@@ -1056,7 +1056,18 @@ async fn the_drafts_after_a_list_are_as_they_are_now_and_none_of_who_left_or_its
     // It reads until it has been caught up and its list has come ...
     let mut seen = Vec::new();
     let deadline = Instant::now() + WAIT;
-    while conn_status(&server, &doc, &stuck_id).await.unwrap().behind {
+    loop {
+        let Some(c) = conn_status(&server, &doc, &stuck_id).await else {
+            // How it went says why: a close code from the server, or 1006 for a socket that ended.
+            let closed = stuck.closed().await;
+            panic!(
+                "the slow reader was dropped ({closed:?}) after {} messages",
+                seen.len()
+            );
+        };
+        if !c.behind {
+            break;
+        }
         if let Some(m) = stuck.try_recv(Duration::from_millis(5)).await {
             seen.push(m);
         }

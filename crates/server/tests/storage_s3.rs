@@ -360,6 +360,41 @@ async fn a_failure_that_passes_within_the_retries_is_not_seen() {
     assert_eq!(nothing_stored(&b.storage, "").await, Vec::<String>::new());
 }
 
+/// Garage answers `NoSuchUpload` (404) to the completion of an upload when another upload of the
+/// same key completed meanwhile. A blob's key is content-addressed, so the blob already there is
+/// this one; but a 404 with nothing (or something else) under the key is still an error.
+#[tokio::test]
+async fn an_upload_overtaken_by_another_of_the_same_blob_succeeds() {
+    let b = bucket().await;
+    let data = noise(2 * PART + 5, 11);
+    let key = blob_key("org1", &sha_of(&data));
+    b.blobs
+        .put_stream(&key, chunked(&data, 70_000), u64::MAX)
+        .await
+        .unwrap();
+
+    b.fake.inject(1, Fault::Status(404), Seen::completes_upload);
+    let outcome = b
+        .blobs
+        .put_stream(&key, chunked(&data, 50_000), u64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(outcome.sha256, sha_of(&data));
+    assert!(read_back(b.blobs.as_ref(), &key).await.unwrap() == data);
+
+    // Nothing under the key: the 404 is an error, and nothing is left behind.
+    let other = noise(2 * PART + 5, 12);
+    let other_key = blob_key("org1", &sha_of(&other));
+    b.fake.inject(1, Fault::Status(404), Seen::completes_upload);
+    assert!(
+        b.blobs
+            .put_stream(&other_key, chunked(&other, 70_000), u64::MAX)
+            .await
+            .is_err()
+    );
+    assert!(!b.blobs.exists(&other_key).await.unwrap());
+}
+
 #[tokio::test]
 async fn a_store_that_does_not_answer_fails_a_lookup_within_its_bound() {
     let b = bucket_with("", |t| {
