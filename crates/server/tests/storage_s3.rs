@@ -350,12 +350,49 @@ async fn a_failure_that_passes_within_the_retries_is_not_seen() {
     b.fake.inject(2, Fault::Status(500), Seen::is_list);
     b.fake.inject(2, Fault::Status(500), Seen::is_batch_delete);
     b.blobs.delete_prefix("orgs/org1/").await.unwrap();
-    b.fake
-        .inject(2, Fault::Status(500), |r| r.method == "DELETE");
+    // One delete goes out as `DELETE /key` or, from object_store 0.14, as a batch of one.
+    b.fake.inject(2, Fault::Status(500), |r| {
+        r.method == "DELETE" || r.is_batch_delete()
+    });
     b.blobs.delete(snapshot).await.unwrap();
     b.fake.inject(2, Fault::Status(500), Seen::is_list);
     b.blobs.health().await.unwrap();
     assert_eq!(nothing_stored(&b.storage, "").await, Vec::<String>::new());
+}
+
+/// Garage answers `NoSuchUpload` (404) to the completion of an upload when another upload of the
+/// same key completed meanwhile. A blob's key is content-addressed, so the blob already there is
+/// this one; but a 404 with nothing (or something else) under the key is still an error.
+#[tokio::test]
+async fn an_upload_overtaken_by_another_of_the_same_blob_succeeds() {
+    let b = bucket().await;
+    let data = noise(2 * PART + 5, 11);
+    let key = blob_key("org1", &sha_of(&data));
+    b.blobs
+        .put_stream(&key, chunked(&data, 70_000), u64::MAX)
+        .await
+        .unwrap();
+
+    b.fake.inject(1, Fault::Status(404), Seen::completes_upload);
+    let outcome = b
+        .blobs
+        .put_stream(&key, chunked(&data, 50_000), u64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(outcome.sha256, sha_of(&data));
+    assert!(read_back(b.blobs.as_ref(), &key).await.unwrap() == data);
+
+    // Nothing under the key: the 404 is an error, and nothing is left behind.
+    let other = noise(2 * PART + 5, 12);
+    let other_key = blob_key("org1", &sha_of(&other));
+    b.fake.inject(1, Fault::Status(404), Seen::completes_upload);
+    assert!(
+        b.blobs
+            .put_stream(&other_key, chunked(&other, 70_000), u64::MAX)
+            .await
+            .is_err()
+    );
+    assert!(!b.blobs.exists(&other_key).await.unwrap());
 }
 
 #[tokio::test]
@@ -1084,8 +1121,9 @@ async fn a_server_starts_only_on_a_bucket_it_can_fully_use() {
         .inject(ALWAYS, Fault::Status(403), |r| r.method == "PUT");
     assert!(b.blobs.verify().await.is_err());
     b.fake.heal();
-    b.fake
-        .inject(ALWAYS, Fault::Status(403), |r| r.method == "DELETE");
+    b.fake.inject(ALWAYS, Fault::Status(403), |r| {
+        r.method == "DELETE" || r.is_batch_delete()
+    });
     assert!(b.blobs.verify().await.is_err());
     b.fake.heal();
     b.blobs.verify().await.unwrap();

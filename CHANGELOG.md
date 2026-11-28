@@ -110,6 +110,8 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   (it creates none), a database written by a newer version or one it cannot reach; an empty database
   exits 0 with "database at none". `serve` migrates before it listens. SIGHUP stops
   the server like SIGTERM.
+- Two uploads of one blob at once both succeed on stores (Garage) that answer the later completion with
+  `NoSuchUpload`: the blob's key names its content, so the one already stored is kept.
 
 #### Removed
 - `OSWX_COLLAB_MAX_BLOB_UPLOADS`: replaced by `UPLOAD_MEMORY`; the server refuses to start while it is set.

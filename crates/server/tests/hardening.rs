@@ -530,6 +530,7 @@ async fn names_can_be_swapped_or_reused_within_one_change() {
 
 #[tokio::test]
 async fn a_reader_that_never_reads_is_dropped_before_it_costs_memory() {
+    let _alone = FLOODS.lock().await;
     // (so the per-socket limit is 80 kB behind the frame being written)
     let server = TestServer::start_with(|s| s.max_change_bytes = 20000).await;
     let w = World::new(&server).await.unwrap();
@@ -587,6 +588,7 @@ async fn a_reader_that_never_reads_is_dropped_before_it_costs_memory() {
 
 #[tokio::test]
 async fn a_document_socket_keeps_its_place_while_its_writer_still_flushes() {
+    let _alone = FLOODS.lock().await;
     use tokio::io::AsyncWriteExt;
     let server = TestServer::start().await;
     let w = World::new(&server).await.unwrap();
@@ -656,6 +658,12 @@ async fn a_document_socket_keeps_its_place_while_its_writer_still_flushes() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// Held by the tests that flood a slow reader, so that they run one at a time: each counts on its
+/// server keeping up with the flood, and several at once on a small machine (CI's macOS runners,
+/// three cores, in a debug build) starve each other until a reader that should be kept is dropped
+/// or an answer takes longer than the tests wait.
+static FLOODS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The status of one connection of the document.
 async fn conn_status(
@@ -728,6 +736,7 @@ async fn flood_until_behind(
 /// again. What must arrive (a change) still does, in order.
 #[tokio::test]
 async fn a_reader_behind_is_caught_up_with_a_small_list_and_then_the_drafts() {
+    let _alone = FLOODS.lock().await;
     let hooks = oswx_server::room::Hooks {
         // (Those that never read below stay.)
         frozen_after: Duration::from_secs(3600),
@@ -873,6 +882,7 @@ async fn a_reader_behind_is_caught_up_with_a_small_list_and_then_the_drafts() {
 /// again sooner.
 #[tokio::test]
 async fn a_reader_is_caught_up_at_most_once_a_period() {
+    let _alone = FLOODS.lock().await;
     let every = Duration::from_secs(5);
     let hooks = oswx_server::room::Hooks {
         catch_up_every: every,
@@ -944,6 +954,7 @@ async fn a_reader_is_caught_up_at_most_once_a_period() {
 /// allowance rests on the unit tests in `room::conn`.
 #[tokio::test]
 async fn a_reader_frozen_behind_is_closed_and_leaves() {
+    let _alone = FLOODS.lock().await;
     let hooks = oswx_server::room::Hooks {
         frozen_after: Duration::from_secs(1),
         // The drafts its socket's buffers took before they filled (a MiB or two here) would give
@@ -1003,6 +1014,7 @@ async fn a_reader_frozen_behind_is_closed_and_leaves() {
 /// has done both, and only then does it read on.
 #[tokio::test]
 async fn the_drafts_after_a_list_are_as_they_are_now_and_none_of_who_left_or_its_own() {
+    let _alone = FLOODS.lock().await;
     let hooks = oswx_server::room::Hooks {
         frozen_after: Duration::from_secs(3600),
         ..Default::default()
@@ -1056,7 +1068,18 @@ async fn the_drafts_after_a_list_are_as_they_are_now_and_none_of_who_left_or_its
     // It reads until it has been caught up and its list has come ...
     let mut seen = Vec::new();
     let deadline = Instant::now() + WAIT;
-    while conn_status(&server, &doc, &stuck_id).await.unwrap().behind {
+    loop {
+        let Some(c) = conn_status(&server, &doc, &stuck_id).await else {
+            // How it went says why: a close code from the server, or 1006 for a socket that ended.
+            let closed = stuck.closed().await;
+            panic!(
+                "the slow reader was dropped ({closed:?}) after {} messages",
+                seen.len()
+            );
+        };
+        if !c.behind {
+            break;
+        }
         if let Some(m) = stuck.try_recv(Duration::from_millis(5)).await {
             seen.push(m);
         }
@@ -1329,6 +1352,7 @@ async fn slow_reader(
 /// gets the change and then the peers, and is never closed.
 #[tokio::test]
 async fn a_slow_reader_taking_a_big_frame_while_presence_floods_is_not_frozen() {
+    let _alone = FLOODS.lock().await;
     let after = Duration::from_secs(1);
     let hooks = oswx_server::room::Hooks {
         frozen_after: after,
@@ -1440,6 +1464,7 @@ fn presence_bytes(peers: &[Peer]) -> usize {
 /// presence follows the list.
 #[tokio::test]
 async fn readers_behind_at_once_get_lists_within_the_presence_budget_and_the_rest_after() {
+    let _alone = FLOODS.lock().await;
     let hooks = oswx_server::room::Hooks {
         frozen_after: Duration::from_secs(3600),
         ..Default::default()

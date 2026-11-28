@@ -56,8 +56,8 @@ use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path as ObjectPath;
 use object_store::{
-    BackoffConfig, ClientOptions, Error as StoreError, GetResult, ObjectStore, PutPayload,
-    RetryConfig,
+    BackoffConfig, ClientOptions, Error as StoreError, GetResult, ObjectStore, ObjectStoreExt,
+    PutPayload, RetryConfig,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -522,6 +522,11 @@ impl S3Blobs {
         Ok(())
     }
 
+    /// The size of the object at `path`, if one can be seen there now.
+    async fn stored_size(&self, path: &ObjectPath) -> Option<u64> {
+        self.quick.head(path).await.ok().map(|meta| meta.size)
+    }
+
     /// Removes `batch` (and empties it); answers how many could not be removed, and why the first
     /// of them could not. (One request names the whole batch: when the request itself fails, the
     /// store's client reports that once, and none of the batch is known to be removed.)
@@ -562,6 +567,8 @@ struct Upload {
     in_flight: JoinSet<object_store::Result<(usize, PartId)>>,
     done: Vec<Option<PartId>>,
     secrets: Arc<Secrets>,
+    /// The bytes of every part sent so far.
+    sent: u64,
     completed: bool,
 }
 
@@ -577,6 +584,7 @@ impl Upload {
             in_flight: JoinSet::new(),
             done: Vec::new(),
             secrets: blobs.secrets.clone(),
+            sent: 0,
             completed: false,
         })
     }
@@ -600,6 +608,7 @@ impl Upload {
     /// one's wait.
     async fn send(&mut self, index: usize, data: Bytes) -> object_store::Result<()> {
         self.ready().await?;
+        self.sent += data.len() as u64;
         let (store, path, id) = (self.store.clone(), self.path.clone(), self.id.clone());
         self.in_flight.spawn(async move {
             let part = store
@@ -620,6 +629,11 @@ impl Upload {
             self.done[index] = Some(part);
         }
         Ok(())
+    }
+
+    /// The bytes of every part sent so far: the object's size once completed.
+    fn sent(&self) -> u64 {
+        self.sent
     }
 
     /// Waits for every part, then completes the upload: only now is the object visible.
@@ -785,7 +799,16 @@ impl Blobs for S3Blobs {
                         .await
                         .map_err(failed)?;
                 }
-                upload.finish().await.map_err(failed)?;
+                let size = upload.sent();
+                match upload.finish().await {
+                    Ok(()) => {}
+                    // Some stores (Garage) answer that the upload no longer exists when another
+                    // upload of the same key completed meanwhile. The key is content-addressed:
+                    // if an object of the size this one would have had is there, it is this blob.
+                    Err(StoreError::NotFound { .. })
+                        if self.stored_size(&path).await == Some(size) => {}
+                    Err(e) => return Err(failed(e)),
+                }
             }
             _ => {
                 last[..HEADER_LEN].copy_from_slice(&blob_header(raw_len));
