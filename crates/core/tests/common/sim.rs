@@ -1,60 +1,128 @@
-//! What the convergence tests share: a seeded random generator, the starting document, and random
-//! edits a simulated client ([`SimClient`], an engine plus counters) makes on its live document.
+//! What the convergence tests share: a seeded random generator, the starting document, and a
+//! simulated client ([`SimClient`]: an engine, what became of its changes, and its saved state to
+//! restart from) with its random turns: edits on its live document, undos, redos and snapshots. It
+//! answers `name_taken` by renaming, as the app does.
 //! Used by the core's `tests/convergence.rs` and, through `#[path]`, by the server's socket-driven
 //! convergence test.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use oswx_core::client::{Engine, Event};
+use oswx_core::client::{Engine, Event, LocalChange};
 use oswx_core::wire::Peer;
-use oswx_core::{Change, Op, Path, Plain, Pos, RejectCode, Rules, Seq, ServerMsg, Value, apply};
+use oswx_core::{
+    Change, ChangeEvent, ClientMsg, Op, Path, Plain, Pos, RejectCode, Rules, Seq, ServerMsg, Value,
+    apply,
+};
 use serde_json::json;
 
-/// A simulated client: an engine, the ids it hands out, and how its own changes ended.
+/// The `welcome` a client `id` gets: `content` or the `changes` since its `last_seq`.
+pub fn welcome(
+    id: &str,
+    seq: Seq,
+    content: Option<Value>,
+    changes: Option<Vec<ChangeEvent>>,
+) -> ServerMsg {
+    let user = id.split('.').next().unwrap();
+    ServerMsg::Welcome {
+        seq,
+        project_id: "p".to_owned(),
+        role: "editor".to_owned(),
+        read_only: false,
+        read_only_reason: None,
+        you: Peer {
+            client_id: Arc::from(id),
+            user_id: user.to_owned(),
+            name: user.to_owned(),
+            colour: "#000000".to_owned(),
+            read_only: false,
+            presence: None,
+            draft: None,
+        },
+        peers: Vec::new(),
+        locks: Vec::new(),
+        broken: BTreeMap::new(),
+        content,
+        changes,
+    }
+}
+
+/// The change a `change` frame carries.
+fn change_of(msg: ClientMsg) -> Change {
+    match msg {
+        ClientMsg::Change(change) => change,
+        other => panic!("the engine sends only changes here: {other:?}"),
+    }
+}
+
+/// A simulated client: an engine, the ids it hands out, how its own changes ended, and its saved
+/// state (a snapshot and the records of the local changes made since), to restart from.
 pub struct SimClient {
     pub engine: Engine,
     next_change: u64,
     next_item: u64,
-    /// `accepted` events: each change of this client the server took, once.
-    pub accepted: usize,
-    /// The code of every refusal received. Counted from the frames: the refusal of a change already
-    /// rolled back with another one gives no event.
-    pub refusals: Vec<RejectCode>,
+    /// The caller's clock, in milliseconds: one tick per local change.
+    clock: i64,
+    /// Every change this client made, in order.
+    pub made: Vec<Arc<str>>,
+    /// The changes it was told the server took (`accepted` events; a restart may repeat one).
+    pub accepted: HashSet<Arc<str>>,
+    /// The changes it was told were rolled back (refused, or dropped with a refused one).
+    pub rolled_back: HashSet<Arc<str>>,
+    /// The code of each refusal that rolled a change back, by change id (the last one).
+    pub refusals: HashMap<Arc<str>, RejectCode>,
+    /// The codes of refusals of changes rolled back already (or settled): they give no event.
+    pub late_refusals: Vec<RejectCode>,
+    /// `name_taken` refusals answered by renaming.
+    pub renames: usize,
+    pub undos: usize,
+    pub redos: usize,
+    pub restarts: usize,
+    /// Restarts from a snapshot older than a frame received: what the frames since said is lost,
+    /// and changes the server answered may be pending again.
+    pub lossy_restarts: usize,
+    /// Changes that may be refused for what the client could not know, `id_taken` or `invalid`:
+    /// those pending again after a lossy restart (judged again, an insert repeats its id, an undo
+    /// is a second one), and those made while one of them, or a change rolled back with a
+    /// `too_old` one, still awaited its answer (the server may have taken it: a change to an item
+    /// it removed does not apply).
+    pub tainted: HashSet<Arc<str>>,
+    /// Changes rolled back with a `too_old` one whose answers are still to come.
+    uncertain: HashSet<Arc<str>>,
+    /// Every change rolled back with a `too_old` one: the server may have taken it anyway.
+    pub too_old_rolled_back: HashSet<Arc<str>>,
+    snapshot: Vec<u8>,
+    records: Vec<Vec<u8>>,
+    received_since_snapshot: bool,
 }
 
 impl SimClient {
     /// A client that joined and got `doc` at `seq` in its welcome.
     pub fn new(id: &str, doc: Value, seq: Seq) -> SimClient {
         let mut engine = Engine::new(id, doc.clone(), seq);
-        let user = id.split('.').next().unwrap();
-        engine.receive(ServerMsg::Welcome {
-            seq,
-            project_id: "p".to_owned(),
-            role: "editor".to_owned(),
-            read_only: false,
-            read_only_reason: None,
-            you: Peer {
-                client_id: Arc::from(id),
-                user_id: user.to_owned(),
-                name: user.to_owned(),
-                colour: "#000000".to_owned(),
-                read_only: false,
-                presence: None,
-                draft: None,
-            },
-            peers: Vec::new(),
-            locks: Vec::new(),
-            broken: BTreeMap::new(),
-            content: Some(doc),
-            changes: None,
-        });
+        let out = engine.receive(welcome(id, seq, Some(doc), None));
+        assert!(out.send.is_empty());
         SimClient {
+            snapshot: engine.save(),
             engine,
             next_change: 0,
             next_item: 0,
-            accepted: 0,
-            refusals: Vec::new(),
+            clock: 0,
+            made: Vec::new(),
+            accepted: HashSet::new(),
+            rolled_back: HashSet::new(),
+            refusals: HashMap::new(),
+            late_refusals: Vec::new(),
+            renames: 0,
+            undos: 0,
+            redos: 0,
+            restarts: 0,
+            lossy_restarts: 0,
+            tainted: HashSet::new(),
+            uncertain: HashSet::new(),
+            too_old_rolled_back: HashSet::new(),
+            records: Vec::new(),
+            received_since_snapshot: false,
         }
     }
 
@@ -69,25 +137,93 @@ impl SimClient {
         Arc::from(format!("{}.{}", self.id(), self.next_item))
     }
 
-    pub fn edit(&mut self, ops: Vec<Op>, reads: BTreeSet<Path>) -> Change {
+    fn new_change_id(&mut self) -> String {
         self.next_change += 1;
-        let change_id = format!("{}#{}", self.id(), self.next_change);
-        let change = self.engine.edit(ops, reads, &change_id, "edit");
-        assert_eq!(
-            self.engine.resends().last(),
-            Some(&oswx_core::ClientMsg::Change(change.clone())),
-            "an edit goes out at once"
-        );
-        change
+        self.clock += 1;
+        format!("{}#{}", self.id(), self.next_change)
     }
 
-    /// Hands a server frame to the engine, and checks that what it says to apply turns what the
-    /// client showed into its new live document. (Nothing here is answered `server_error` and
-    /// fewer than 1,000 changes are ever in flight, so nothing is to be sent.)
-    pub fn receive(&mut self, msg: ServerMsg) {
-        if let ServerMsg::Rejected { code, .. } = &msg {
-            self.refusals.push(*code);
+    /// A local change made: kept, its record appended; the frame to send, if it went out.
+    fn made(&mut self, lc: LocalChange) -> Vec<Change> {
+        let pending = self.engine.resends();
+        let tainted_pending = pending
+            .iter()
+            .any(|m| matches!(m, ClientMsg::Change(c) if self.tainted.contains(&c.change_id)));
+        if tainted_pending || !self.uncertain.is_empty() {
+            self.tainted.insert(lc.change.change_id.clone());
         }
+        self.made.push(lc.change.change_id.clone());
+        self.records.push(lc.record);
+        lc.frame.map(change_of).into_iter().collect()
+    }
+
+    /// Makes `ops` (on `live`) as a local change, through `local_change`: the frames to send.
+    pub fn edit(&mut self, ops: Vec<Op>, reads: BTreeSet<Path>, offline: bool) -> Vec<Change> {
+        let after = apply(self.live(), &ops, &Rules::default(), None)
+            .expect("an edit applies to live")
+            .doc
+            .to_plain();
+        self.make(&after, reads, "edit", offline)
+    }
+
+    /// The change that turns `live` into `after`.
+    fn make(
+        &mut self,
+        after: &Plain,
+        reads: BTreeSet<Path>,
+        command: &str,
+        offline: bool,
+    ) -> Vec<Change> {
+        let id = self.new_change_id();
+        let made = self
+            .engine
+            .local_change(after, reads, &id, command, offline, self.clock)
+            .expect("a valid document");
+        assert_eq!(&self.live().to_plain(), after, "live is what the user left");
+        match made {
+            Some(lc) => self.made(lc),
+            None => Vec::new(),
+        }
+    }
+
+    /// Undoes (or, `redo`, redoes) the newest change it can: the frames to send.
+    pub fn undo(&mut self, redo: bool, offline: bool) -> Vec<Change> {
+        let id = self.new_change_id();
+        let shown = self.live().clone();
+        let taken = if redo {
+            self.engine.redo(&id, offline, self.clock)
+        } else {
+            self.engine.undo(&id, offline, self.clock)
+        };
+        let Some((ops, lc)) = taken else {
+            return Vec::new();
+        };
+        let shown = apply(&shown, &ops, &Rules::default(), None)
+            .expect("an undo's operations apply to what was shown")
+            .doc;
+        assert_eq!(shown.to_plain(), self.live().to_plain(), "undo gives live");
+        if redo {
+            self.redos += 1;
+        } else {
+            self.undos += 1;
+        }
+        self.made(lc)
+    }
+
+    /// Hands a server frame to the engine, checks that what it says to apply turns what the client
+    /// showed into its new live document, and answers a `name_taken` by renaming. Returns the
+    /// frames to send: the engine's (resends after a welcome), then any new change.
+    pub fn receive(&mut self, msg: ServerMsg) -> Vec<Change> {
+        let rejected = match &msg {
+            ServerMsg::Rejected {
+                change_id, code, ..
+            } => Some((change_id.clone(), *code)),
+            _ => None,
+        };
+        if let Some((change_id, _)) = &rejected {
+            self.uncertain.remove(change_id);
+        }
+        self.received_since_snapshot = true;
         let shown = self.live().clone();
         let out = self.engine.receive(msg);
         let shown = apply(&shown, &out.apply, &Rules::default(), None)
@@ -98,12 +234,166 @@ impl SimClient {
             self.live().to_plain(),
             "what to apply gives live"
         );
-        assert!(out.send.is_empty(), "nothing to send: {:?}", out.send);
-        self.accepted += out
-            .events
-            .iter()
-            .filter(|e| matches!(e, Event::Accepted { .. }))
-            .count();
+        let mut send: Vec<Change> = out.send.into_iter().map(change_of).collect();
+        let mut rolled = false;
+        for event in out.events {
+            match event {
+                Event::Welcome { .. } => {
+                    // Changes dropped earlier are given up; one the server took is in the
+                    // welcome.
+                    self.uncertain.clear();
+                }
+                Event::Accepted { change_id, .. } => {
+                    self.uncertain.remove(&change_id);
+                    self.accepted.insert(change_id);
+                }
+                Event::TooOld { rolled_back, .. } => {
+                    rolled = true;
+                    for r in rolled_back {
+                        self.uncertain.insert(r.change_id.clone());
+                        self.too_old_rolled_back.insert(r.change_id.clone());
+                        self.rolled_back.insert(r.change_id);
+                    }
+                }
+                Event::Refused { rolled_back, .. } => {
+                    rolled = true;
+                    self.rolled_back
+                        .extend(rolled_back.into_iter().map(|r| r.change_id));
+                }
+                Event::NameTaken {
+                    name,
+                    rolled_back,
+                    before,
+                } => {
+                    rolled = true;
+                    self.rolled_back
+                        .extend(rolled_back.into_iter().map(|r| r.change_id));
+                    send.extend(self.rename(&name, &before));
+                }
+                _ => {}
+            }
+        }
+        if let Some((change_id, code)) = rejected {
+            if rolled {
+                self.refusals.insert(change_id, code);
+            } else {
+                self.late_refusals.push(code);
+            }
+        }
+        send
+    }
+
+    /// What the app does with `name_taken`: renames its own feature called `name` in `before` (the
+    /// live document before the rollback) to `<name>-<n>`, and makes the change from the rolled
+    /// back `live` to that.
+    fn rename(&mut self, name: &Arc<str>, before: &Value) -> Vec<Change> {
+        let theirs: HashSet<(Arc<str>, Arc<str>)> = features(self.confirmed())
+            .into_iter()
+            .map(|(id, _, n)| (id, n))
+            .collect();
+        let mine = features(before)
+            .into_iter()
+            .find(|(id, _, n)| n == name && !theirs.contains(&(id.clone(), n.clone())));
+        let mut after = before.clone();
+        if let Some((id, _, _)) = mine {
+            let taken: HashSet<Arc<str>> = features(before)
+                .into_iter()
+                .chain(features(self.live()))
+                .map(|(_, _, n)| n)
+                .collect();
+            let new: Arc<str> = (1..)
+                .map(|n| Arc::from(format!("{name}-{n}")))
+                .find(|n| !taken.contains(n))
+                .unwrap();
+            let op = Op::Set {
+                path: feature_path(&id, &["name"]),
+                value: Value::Str(new),
+            };
+            after = apply(&after, &[op], &Rules::default(), None)
+                .expect("a rename applies")
+                .doc;
+            self.renames += 1;
+        }
+        self.make(&after.to_plain(), BTreeSet::new(), "rename", false)
+    }
+
+    /// Writes a snapshot. `keep_records`: the file of records is not started anew (a crash between
+    /// the two), so the tail holds records the snapshot covers.
+    pub fn save(&mut self, keep_records: bool) {
+        self.snapshot = self.engine.save();
+        if !keep_records {
+            self.records.clear();
+        }
+        self.received_since_snapshot = false;
+    }
+
+    /// The app restarts: the engine comes back from the snapshot and the records since. With
+    /// nothing received since the snapshot, it comes back exactly as it was.
+    pub fn restart(&mut self) {
+        let tail: Vec<&[u8]> = self.records.iter().map(Vec::as_slice).collect();
+        let loaded = Engine::load_with_tail(&self.snapshot, &tail).expect("the saved state loads");
+        assert_eq!(
+            loaded.live(),
+            &loaded.expected_live(),
+            "loaded live is confirmed plus pending"
+        );
+        if self.received_since_snapshot {
+            self.lossy_restarts += 1;
+            self.tainted
+                .extend(loaded.resends().into_iter().map(|m| change_of(m).change_id));
+        } else {
+            assert_eq!(
+                loaded.live().to_plain(),
+                self.live().to_plain(),
+                "{}: the restarted engine shows what it showed",
+                self.id()
+            );
+            assert_eq!(
+                loaded.resends(),
+                self.engine.resends(),
+                "{}: the same changes are pending",
+                self.id()
+            );
+            assert_eq!(
+                loaded.save(),
+                self.engine.save(),
+                "{}: the restarted engine is the one saved",
+                self.id()
+            );
+        }
+        self.engine = loaded;
+        self.restarts += 1;
+    }
+
+    /// Whether a refusal `code` of change `id` is one the scenarios can give: `id_taken` and
+    /// `invalid` only for a tainted change.
+    pub fn expected_refusal(&self, id: &str, code: RejectCode) -> bool {
+        match code {
+            RejectCode::Stale
+            | RejectCode::Dependency
+            | RejectCode::NameTaken
+            | RejectCode::TooOld => true,
+            RejectCode::IdTaken | RejectCode::Invalid => self.tainted.contains(id),
+            _ => false,
+        }
+    }
+
+    /// Every change made was settled (heard accepted, or rolled back), and every refusal that
+    /// rolled one back had a reason the scenarios can give.
+    pub fn check_settled(&self, ctx: &str) {
+        for id in &self.made {
+            assert!(
+                self.accepted.contains(id) || self.rolled_back.contains(id),
+                "{ctx}: {}'s change {id} was neither accepted nor rolled back",
+                self.id()
+            );
+        }
+        for (id, code) in &self.refusals {
+            assert!(
+                self.expected_refusal(id, *code),
+                "{ctx}: {id} was refused {code:?}"
+            );
+        }
     }
 
     pub fn has_pending(&self) -> bool {
@@ -125,9 +415,35 @@ impl SimClient {
     pub fn expected_live(&self) -> Value {
         self.engine.expected_live()
     }
+
+    /// The `last_seq` for a reconnect's `hello`.
+    pub fn last_seq(&self) -> Option<Seq> {
+        self.engine.hello_last_seq()
+    }
 }
 
-/// A small seeded generator (SplitMix64), so that a run is the same on every machine and the
+/// One client's turn: now and then a snapshot, then up to two local changes (edits, now and then
+/// an undo or a redo). Returns the frames to send (dropped by the caller while offline).
+pub fn random_turn(rng: &mut Rng, client: &mut SimClient, offline: bool) -> Vec<Change> {
+    if rng.chance(0.15) {
+        client.save(rng.chance(0.3));
+    }
+    let mut send = Vec::new();
+    for _ in 0..rng.below(3) {
+        let roll = rng.unit();
+        send.extend(if roll < 0.1 {
+            client.undo(false, offline)
+        } else if roll < 0.15 {
+            client.undo(true, offline)
+        } else {
+            let (ops, reads) = random_edit(rng, client);
+            client.edit(ops, reads, offline)
+        });
+    }
+    send
+}
+
+// A small seeded generator (SplitMix64), so that a run is the same on every machine and the
 /// crates need no extra dependency.
 pub struct Rng(u64);
 
