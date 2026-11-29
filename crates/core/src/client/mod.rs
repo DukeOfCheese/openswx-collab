@@ -37,6 +37,22 @@
 //! A change rolled back here while its answer is still to come (dropped) keeps its place in the
 //! undo history until that answer: a refusal takes it out, an acceptance keeps it as for any
 //! accepted change. Meanwhile `undo` and `redo` pass over it.
+//!
+//! What the app must expect (the contract the convergence tests hold it to):
+//!
+//! - **A restart from a snapshot older than answers received** brings back as pending the
+//!   changes those answers settled, and resends them at the next welcome. An accepted one is
+//!   settled again, idempotently (`accepted` with its old seq, or its event in the catch-up). A
+//!   refused one is judged again: it may now be accepted although the user was told it was rolled
+//!   back, or be refused for what it did itself (an insert `id_taken` when a change remade from it
+//!   was taken, an undo `invalid` when another undo of the same change was taken), and changes
+//!   made on top of it may be `invalid`. So the app must write a snapshot after every rollback,
+//!   before it tells the user; acceptances alone need no snapshot.
+//! - **A change rolled back with a `too_old` one** that went out is dropped, not refused: the
+//!   server judges it on its own and may still take it. Taken live or in a catch-up, it comes back
+//!   as an `Accepted` event; taken before a welcome that carries the whole document, it is simply
+//!   in that document, with no `Accepted` event. Changes made meanwhile, on the rolled-back
+//!   `live`, may then be `invalid` (they touch something that change removed).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;

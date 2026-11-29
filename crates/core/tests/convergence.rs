@@ -10,7 +10,7 @@ mod common;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use common::sim::{Rng, SimClient, features, initial, random_turn, welcome};
+use common::sim::{Rng, SimClient, features, initial, random_restart, random_turn, welcome};
 use oswx_core::{
     Change, ChangeEvent, ClientId, Head, Index, Known, Op, Refusal, RejectCode, Rules, Seq,
     ServerMsg, Value, apply, decide,
@@ -151,6 +151,12 @@ impl Server {
         );
         let ok = match decided {
             Ok(ok) => ok,
+            // As the room: an undo judged from below the index's floor can never work, so it is
+            // `invalid`, not `too_old` (which says: reload and try again).
+            Err(Refusal::TooOld) if change.undo_of.is_some() => {
+                let why = "that change is too old to take back".to_owned();
+                return self.reject(from, change.change_id, Refusal::Invalid(why));
+            }
             Err(refusal) => return self.reject(from, change.change_id, refusal),
         };
         let seq = ok.seq;
@@ -218,8 +224,12 @@ struct Stats {
     dependency: usize,
     name_taken: usize,
     too_old: usize,
-    /// `id_taken` or `invalid`, for changes judged again after a lossy restart.
+    /// `id_taken` or `invalid` for tainted pending changes, with a cause in the log.
     judged_again: usize,
+    /// `id_taken` or `invalid` for changes rolled back already, with a cause in the log.
+    late_odd: usize,
+    /// Undos refused `invalid` for a change older than the history the server keeps.
+    undo_too_old: usize,
     renames: usize,
     undos: usize,
     redos: usize,
@@ -340,7 +350,7 @@ fn run(seed: u64) -> Stats {
                     let rounds = w.rng.below(3);
                     w.go_offline(i, rounds);
                 }
-                w.clients[i].restart();
+                random_restart(&mut w.rng, &mut w.clients[i]);
             }
             let offline = !w.online(i);
             let send = random_turn(&mut w.rng, &mut w.clients[i], offline);
@@ -429,6 +439,11 @@ fn run(seed: u64) -> Stats {
     let ctx = format!("seed {seed}");
     for (i, c) in w.clients.iter().enumerate() {
         c.check_settled(&ctx);
+        let (judged_again, late_odd, undo_too_old) =
+            c.check_refusals(&ctx, &w.server.log, INDEX_KEEP);
+        stats.judged_again += judged_again;
+        stats.late_odd += late_odd;
+        stats.undo_too_old += undo_too_old;
         let taken = w
             .server
             .accepted
@@ -454,7 +469,7 @@ fn run(seed: u64) -> Stats {
                 stats.accepted_unheard += 1;
             }
         }
-        for code in &c.late_refusals {
+        for (_, code) in &c.late_refusals {
             if *code == RejectCode::Dependency {
                 stats.dependency += 1;
             }
@@ -465,7 +480,7 @@ fn run(seed: u64) -> Stats {
                 RejectCode::Dependency => stats.dependency += 1,
                 RejectCode::NameTaken => stats.name_taken += 1,
                 RejectCode::TooOld => stats.too_old += 1,
-                _ => stats.judged_again += 1,
+                _ => {}
             }
         }
         stats.submitted += c.made.len();
@@ -496,8 +511,9 @@ fn random_concurrent_editing_converges() {
     }
     eprintln!(
         "{} runs: submitted {}, accepted {}, stale {}, dependency {}, name_taken {}, too_old {}, \
-         judged again {}, renames {}, undos {} ({} accepted), redos {}, offline stretches {}, \
-         restarts {} ({} lossy), welcomes {} whole / {} catch-up, accepted unheard {}",
+         id_taken/invalid {} pending + {} late, undos too old {}, renames {}, undos {} ({} accepted), redos {}, \
+         offline stretches {}, restarts {} ({} lossy), welcomes {} whole / {} catch-up, \
+         accepted unheard {}",
         runs.len(),
         total(|s| s.submitted),
         total(|s| s.accepted),
@@ -506,6 +522,8 @@ fn random_concurrent_editing_converges() {
         total(|s| s.name_taken),
         total(|s| s.too_old),
         total(|s| s.judged_again),
+        total(|s| s.late_odd),
+        total(|s| s.undo_too_old),
         total(|s| s.renames),
         total(|s| s.undos),
         total(|s| s.undos_accepted),
@@ -531,6 +549,10 @@ fn random_concurrent_editing_converges() {
         ("a redo was made", total(|s| s.redos)),
         ("a client went offline", total(|s| s.offline_stretches)),
         (
+            "a tainted change was refused id_taken or invalid",
+            total(|s| s.judged_again),
+        ),
+        (
             "a client restarted with nothing lost",
             total(|s| s.restarts - s.lossy_restarts),
         ),
@@ -550,4 +572,10 @@ fn random_concurrent_editing_converges() {
     for (what, n) in did {
         assert!(n > 0, "no run where {what}");
     }
+    let clean = total(|s| s.restarts - s.lossy_restarts);
+    assert!(
+        clean * 2 >= total(|s| s.restarts),
+        "at least half the restarts lose nothing: {clean} of {}",
+        total(|s| s.restarts)
+    );
 }

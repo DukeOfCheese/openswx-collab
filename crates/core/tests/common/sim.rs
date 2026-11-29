@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use oswx_core::client::{Engine, Event, LocalChange};
+use oswx_core::client::{Engine, Event, LocalChange, RolledBack};
 use oswx_core::wire::Peer;
 use oswx_core::{
     Change, ChangeEvent, ClientMsg, Op, Path, Plain, Pos, RejectCode, Rules, Seq, ServerMsg, Value,
@@ -71,8 +71,12 @@ pub struct SimClient {
     pub rolled_back: HashSet<Arc<str>>,
     /// The code of each refusal that rolled a change back, by change id (the last one).
     pub refusals: HashMap<Arc<str>, RejectCode>,
-    /// The codes of refusals of changes rolled back already (or settled): they give no event.
-    pub late_refusals: Vec<RejectCode>,
+    /// Refusals of changes rolled back already (or settled): they give no event.
+    pub late_refusals: Vec<(Arc<str>, RejectCode)>,
+    /// Every change made, by id.
+    changes: HashMap<Arc<str>, Change>,
+    /// The message of the last refusal of each change.
+    messages: HashMap<Arc<str>, String>,
     /// `name_taken` refusals answered by renaming.
     pub renames: usize,
     pub undos: usize,
@@ -82,10 +86,11 @@ pub struct SimClient {
     /// and changes the server answered may be pending again.
     pub lossy_restarts: usize,
     /// Changes that may be refused for what the client could not know, `id_taken` or `invalid`:
-    /// those pending again after a lossy restart (judged again, an insert repeats its id, an undo
-    /// is a second one), and those made while one of them, or a change rolled back with a
-    /// `too_old` one, still awaited its answer (the server may have taken it: a change to an item
-    /// it removed does not apply).
+    /// those pending again after a lossy restart although their answers had come (judged again,
+    /// an insert repeats its id, an undo is a second one), and those made while one of them, or a
+    /// change rolled back with a `too_old` one, still awaited its answer (the server may have
+    /// taken it: a change to an item it removed does not apply). Each such refusal must still have
+    /// one of those causes in the server's log ([`explained`]).
     pub tainted: HashSet<Arc<str>>,
     /// Changes rolled back with a `too_old` one whose answers are still to come.
     uncertain: HashSet<Arc<str>>,
@@ -94,6 +99,8 @@ pub struct SimClient {
     snapshot: Vec<u8>,
     records: Vec<Vec<u8>>,
     received_since_snapshot: bool,
+    /// The changes whose answers (acceptance, refusal, rollback) came since the snapshot.
+    answered_since_snapshot: HashSet<Arc<str>>,
 }
 
 impl SimClient {
@@ -113,6 +120,8 @@ impl SimClient {
             rolled_back: HashSet::new(),
             refusals: HashMap::new(),
             late_refusals: Vec::new(),
+            changes: HashMap::new(),
+            messages: HashMap::new(),
             renames: 0,
             undos: 0,
             redos: 0,
@@ -123,6 +132,7 @@ impl SimClient {
             too_old_rolled_back: HashSet::new(),
             records: Vec::new(),
             received_since_snapshot: false,
+            answered_since_snapshot: HashSet::new(),
         }
     }
 
@@ -153,6 +163,8 @@ impl SimClient {
             self.tainted.insert(lc.change.change_id.clone());
         }
         self.made.push(lc.change.change_id.clone());
+        self.changes
+            .insert(lc.change.change_id.clone(), lc.change.clone());
         self.records.push(lc.record);
         lc.frame.map(change_of).into_iter().collect()
     }
@@ -220,8 +232,15 @@ impl SimClient {
             } => Some((change_id.clone(), *code)),
             _ => None,
         };
+        if let ServerMsg::Rejected {
+            change_id, message, ..
+        } = &msg
+        {
+            self.messages.insert(change_id.clone(), message.clone());
+        }
         if let Some((change_id, _)) = &rejected {
             self.uncertain.remove(change_id);
+            self.answered_since_snapshot.insert(change_id.clone());
         }
         self.received_since_snapshot = true;
         let shown = self.live().clone();
@@ -245,11 +264,13 @@ impl SimClient {
                 }
                 Event::Accepted { change_id, .. } => {
                     self.uncertain.remove(&change_id);
+                    self.answered_since_snapshot.insert(change_id.clone());
                     self.accepted.insert(change_id);
                 }
                 Event::TooOld { rolled_back, .. } => {
                     rolled = true;
                     for r in rolled_back {
+                        self.answered_since_snapshot.insert(r.change_id.clone());
                         self.uncertain.insert(r.change_id.clone());
                         self.too_old_rolled_back.insert(r.change_id.clone());
                         self.rolled_back.insert(r.change_id);
@@ -257,8 +278,7 @@ impl SimClient {
                 }
                 Event::Refused { rolled_back, .. } => {
                     rolled = true;
-                    self.rolled_back
-                        .extend(rolled_back.into_iter().map(|r| r.change_id));
+                    self.rolled_back_now(rolled_back);
                 }
                 Event::NameTaken {
                     name,
@@ -266,8 +286,7 @@ impl SimClient {
                     before,
                 } => {
                     rolled = true;
-                    self.rolled_back
-                        .extend(rolled_back.into_iter().map(|r| r.change_id));
+                    self.rolled_back_now(rolled_back);
                     send.extend(self.rename(&name, &before));
                 }
                 _ => {}
@@ -277,10 +296,17 @@ impl SimClient {
             if rolled {
                 self.refusals.insert(change_id, code);
             } else {
-                self.late_refusals.push(code);
+                self.late_refusals.push((change_id, code));
             }
         }
         send
+    }
+
+    fn rolled_back_now(&mut self, rolled_back: Vec<RolledBack>) {
+        for r in rolled_back {
+            self.answered_since_snapshot.insert(r.change_id.clone());
+            self.rolled_back.insert(r.change_id);
+        }
     }
 
     /// What the app does with `name_taken`: renames its own feature called `name` in `before` (the
@@ -314,6 +340,8 @@ impl SimClient {
                 .doc;
             self.renames += 1;
         }
+        // The remade change carries no `reads`: the app works them out from what the change relies
+        // on, which this simulation does not model.
         self.make(&after.to_plain(), BTreeSet::new(), "rename", false)
     }
 
@@ -325,6 +353,7 @@ impl SimClient {
             self.records.clear();
         }
         self.received_since_snapshot = false;
+        self.answered_since_snapshot.clear();
     }
 
     /// The app restarts: the engine comes back from the snapshot and the records since. With
@@ -339,8 +368,13 @@ impl SimClient {
         );
         if self.received_since_snapshot {
             self.lossy_restarts += 1;
-            self.tainted
-                .extend(loaded.resends().into_iter().map(|m| change_of(m).change_id));
+            // Pending again although answered: resent, they are judged again.
+            let again = loaded
+                .resends()
+                .into_iter()
+                .map(|m| change_of(m).change_id)
+                .filter(|id| self.answered_since_snapshot.contains(id));
+            self.tainted.extend(again);
         } else {
             assert_eq!(
                 loaded.live().to_plain(),
@@ -365,21 +399,7 @@ impl SimClient {
         self.restarts += 1;
     }
 
-    /// Whether a refusal `code` of change `id` is one the scenarios can give: `id_taken` and
-    /// `invalid` only for a tainted change.
-    pub fn expected_refusal(&self, id: &str, code: RejectCode) -> bool {
-        match code {
-            RejectCode::Stale
-            | RejectCode::Dependency
-            | RejectCode::NameTaken
-            | RejectCode::TooOld => true,
-            RejectCode::IdTaken | RejectCode::Invalid => self.tainted.contains(id),
-            _ => false,
-        }
-    }
-
-    /// Every change made was settled (heard accepted, or rolled back), and every refusal that
-    /// rolled one back had a reason the scenarios can give.
+    /// Every change made was settled (heard accepted, or rolled back).
     pub fn check_settled(&self, ctx: &str) {
         for id in &self.made {
             assert!(
@@ -388,12 +408,60 @@ impl SimClient {
                 self.id()
             );
         }
-        for (id, code) in &self.refusals {
-            assert!(
-                self.expected_refusal(id, *code),
-                "{ctx}: {id} was refused {code:?}"
-            );
+    }
+
+    /// Every refusal, of a pending change or a late one, had a reason the scenarios can give:
+    /// `stale`, `dependency`, `name_taken`, `too_old`; or `id_taken` or `invalid` with a cause
+    /// found in the server's `log` ([`explained`]), and, for a change still pending, only a
+    /// tainted one. An undo of a change older than the history the server keeps (`keep` changes)
+    /// is `invalid` too, as the room words it. Returns how many `id_taken` and `invalid` refusals
+    /// there were: of pending changes, of late ones, and of undos too old.
+    pub fn check_refusals(
+        &self,
+        ctx: &str,
+        log: &[ChangeEvent],
+        keep: Seq,
+    ) -> (usize, usize, usize) {
+        let pending = self.refusals.iter().map(|(id, code)| (id, *code, false));
+        let late = self
+            .late_refusals
+            .iter()
+            .map(|(id, code)| (id, *code, true));
+        let mut odd = (0, 0, 0);
+        for (id, code, late) in pending.chain(late) {
+            match code {
+                RejectCode::Stale
+                | RejectCode::Dependency
+                | RejectCode::NameTaken
+                | RejectCode::TooOld => {}
+                RejectCode::Invalid if undo_too_old(self.id(), &self.changes[id], log, keep) => {
+                    odd.2 += 1;
+                }
+                RejectCode::IdTaken | RejectCode::Invalid => {
+                    if late {
+                        odd.1 += 1;
+                    } else {
+                        odd.0 += 1;
+                    }
+                    assert!(
+                        late || self.tainted.contains(id),
+                        "{ctx}: {id} was refused {code:?} ({}) for nothing the client could not \
+                         know: {:?}",
+                        self.messages[id],
+                        self.changes[id]
+                    );
+                    let change = &self.changes[id];
+                    assert!(
+                        explained(self.id(), change, code, log),
+                        "{ctx}: {id} was refused {code:?} ({}) with no cause in the log: \
+                         {change:?}",
+                        self.messages[id]
+                    );
+                }
+                other => panic!("{ctx}: {id} was refused {other:?}"),
+            }
         }
+        odd
     }
 
     pub fn has_pending(&self) -> bool {
@@ -422,10 +490,97 @@ impl SimClient {
     }
 }
 
+/// Whether the server's `log` shows why `change` of client `me` was refused `code` (`id_taken` or
+/// `invalid`) although the client could not see it coming:
+///
+/// - `id_taken`: an item it inserts was inserted by an accepted change (the same insert, judged
+///   again after a restart, or one remade from it);
+/// - `invalid`, for an undo: the undone change was never accepted (it was refused, and the undo
+///   went with it), or another undo of it was accepted (an undo judged again after a restart);
+/// - `invalid`, otherwise: it touches an item an accepted change removed (one taken after being
+///   rolled back with a `too_old` change, or one the client showed again after a restart).
+pub fn explained(me: &str, change: &Change, code: RejectCode, log: &[ChangeEvent]) -> bool {
+    match code {
+        RejectCode::IdTaken => inserted(&change.ops)
+            .iter()
+            .any(|id| log.iter().any(|e| inserted(&e.ops).contains(id))),
+        RejectCode::Invalid => {
+            if let Some(target) = &change.undo_of {
+                let accepted = log
+                    .iter()
+                    .any(|e| &*e.client_id == me && e.change_id == *target);
+                let undone = log.iter().any(|e| {
+                    &*e.client_id == me
+                        && e.undo_of.as_ref() == Some(target)
+                        && e.change_id != change.change_id
+                });
+                if !accepted || undone {
+                    return true;
+                }
+            }
+            touched(&change.ops).iter().any(|id| {
+                log.iter().any(|e| {
+                    e.ops
+                        .iter()
+                        .any(|op| matches!(op, Op::Remove { id: gone, .. } if gone == id))
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `change` is an undo of a change of `me` that the history kept by the server (`keep`
+/// changes, as of the head the `log` reaches) no longer covers: the room refuses it `invalid` ("too
+/// old to take back"), as an undo below the index's floor can never work.
+pub fn undo_too_old(me: &str, change: &Change, log: &[ChangeEvent], keep: Seq) -> bool {
+    let Some(target) = &change.undo_of else {
+        return false;
+    };
+    log.iter()
+        .find(|e| &*e.client_id == me && e.change_id == *target)
+        .is_some_and(|e| e.seq + keep <= log.len() as Seq)
+}
+
+/// The ids of the items `ops` insert.
+fn inserted(ops: &[Op]) -> Vec<Arc<str>> {
+    ops.iter()
+        .filter_map(|op| match op {
+            Op::Insert { item, .. } => match item.at(&["id"]) {
+                Some(Value::Str(id)) => Some(id.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// The ids of the features `ops` write in, move or remove.
+fn touched(ops: &[Op]) -> Vec<Arc<str>> {
+    ops.iter()
+        .filter_map(|op| match op {
+            Op::Set { path, .. } | Op::Unset { path } => {
+                (path.len() >= 2 && &*path[0] == "features").then(|| path[1].clone())
+            }
+            Op::Move { id, .. } | Op::Remove { id, .. } => Some(id.clone()),
+            Op::Insert { .. } => None,
+        })
+        .collect()
+}
+
+/// A restart: half the time the app wrote a snapshot just before (nothing is lost), otherwise it
+/// comes back from whatever snapshot it last wrote.
+pub fn random_restart(rng: &mut Rng, client: &mut SimClient) {
+    if rng.chance(0.5) {
+        client.save(rng.chance(0.3));
+    }
+    client.restart();
+}
+
 /// One client's turn: now and then a snapshot, then up to two local changes (edits, now and then
 /// an undo or a redo). Returns the frames to send (dropped by the caller while offline).
 pub fn random_turn(rng: &mut Rng, client: &mut SimClient, offline: bool) -> Vec<Change> {
-    if rng.chance(0.15) {
+    if rng.chance(0.25) {
         client.save(rng.chance(0.3));
     }
     let mut send = Vec::new();
@@ -443,7 +598,7 @@ pub fn random_turn(rng: &mut Rng, client: &mut SimClient, offline: bool) -> Vec<
     send
 }
 
-// A small seeded generator (SplitMix64), so that a run is the same on every machine and the
+/// A small seeded generator (SplitMix64), so that a run is the same on every machine and the
 /// crates need no extra dependency.
 pub struct Rng(u64);
 

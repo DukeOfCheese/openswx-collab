@@ -17,9 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use oswx_core::{Change, RejectCode, Seq, ServerMsg};
+use oswx_core::{Change, ChangeEvent, RejectCode, Seq, ServerMsg};
 use oswx_server::room::Hooks;
-use sim::{Rng, SimClient, random_turn};
+use sim::{Rng, SimClient, random_restart, random_turn};
 
 const ROUNDS: usize = 40;
 /// The server's `catchup_limit`, made small so that a long stretch offline ends with the whole
@@ -39,6 +39,9 @@ struct Stats {
     name_taken: usize,
     too_old: usize,
     judged_again: usize,
+    late_odd: usize,
+    /// Undos refused `invalid` for a change older than the history the server keeps.
+    undo_too_old: usize,
     renames: usize,
     undos: usize,
     redos: usize,
@@ -176,7 +179,7 @@ async fn run(server: &TestServer, world: &World, tokens: &[String; 4], seed: u64
                     let rounds = rng.below(3);
                     c.go_offline(&mut rng, rounds).await;
                 }
-                c.sim.restart();
+                random_restart(&mut rng, &mut c.sim);
             }
             let offline = c.live.is_none();
             let send = random_turn(&mut rng, &mut c.sim, offline);
@@ -249,21 +252,40 @@ async fn run(server: &TestServer, world: &World, tokens: &[String; 4], seed: u64
     let rows = server
         .state
         .store
-        .changes_between(&doc, 0, i64::MAX, 100_000)
+        .change_events_between(&doc, 0, i64::MAX, 100_000)
         .await
         .unwrap();
     assert_eq!(rows.len() as u64, head.seq, "seed {seed}");
     let mut taken: HashMap<String, HashSet<Arc<str>>> = HashMap::new();
+    let mut log = Vec::new();
     for row in rows {
         let (Some(client), Some(id)) = (row.client_id, row.change_id) else {
             panic!("seed {seed}: a change nobody sent");
         };
-        taken.entry(client).or_default().insert(Arc::from(id));
+        taken
+            .entry(client.clone())
+            .or_default()
+            .insert(Arc::from(id.as_str()));
+        log.push(ChangeEvent {
+            seq: row.seq as Seq,
+            client_id: Arc::from(client),
+            author: row.author_id,
+            author_name: String::new(),
+            change_id: Arc::from(id),
+            ops: oswx_server::record::decode_ops(&row.ops).unwrap(),
+            command: Arc::from(row.command),
+            undo_of: row.undo_of.map(Arc::from),
+            reverts: row.reverts.map(|r| r as Seq),
+        });
     }
     let ctx = format!("seed {seed}");
     for c in &clients {
         let s = &c.sim;
         s.check_settled(&ctx);
+        let (judged_again, late_odd, undo_too_old) = s.check_refusals(&ctx, &log, INDEX_KEEP);
+        stats.judged_again += judged_again;
+        stats.late_odd += late_odd;
+        stats.undo_too_old += undo_too_old;
         let theirs = taken.remove(s.id()).unwrap_or_default();
         for id in &s.accepted {
             assert!(theirs.contains(id), "{ctx}: {id} heard accepted, not taken");
@@ -277,7 +299,7 @@ async fn run(server: &TestServer, world: &World, tokens: &[String; 4], seed: u64
             );
         }
         stats.accepted += theirs.len();
-        for code in &s.late_refusals {
+        for (_, code) in &s.late_refusals {
             if *code == RejectCode::Dependency {
                 stats.dependency += 1;
             }
@@ -288,7 +310,7 @@ async fn run(server: &TestServer, world: &World, tokens: &[String; 4], seed: u64
                 RejectCode::Dependency => stats.dependency += 1,
                 RejectCode::NameTaken => stats.name_taken += 1,
                 RejectCode::TooOld => stats.too_old += 1,
-                _ => stats.judged_again += 1,
+                _ => {}
             }
         }
         stats.submitted += s.made.len();
