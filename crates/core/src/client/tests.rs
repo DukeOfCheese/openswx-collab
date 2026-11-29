@@ -251,7 +251,10 @@ fn undo_sends_the_kept_inverse_with_undo_of() {
     let older = change(&mut e, &[("u.c.1", 1), ("u.c.2", 5)], "u.c#1");
     let newer = change(&mut e, &[("u.c.1", 2), ("u.c.2", 5)], "u.c#2");
 
-    let (ops, lc) = e.undo("u.c#3", false, 9).expect("something to undo");
+    let (ops, lc) = e
+        .undo("u.c#3", false, 9)
+        .unwrap()
+        .expect("something to undo");
     assert_eq!(lc.change.undo_of, Some(newer.change.change_id.clone()));
     assert_eq!(lc.change.ops, ops);
     assert_eq!(
@@ -260,10 +263,13 @@ fn undo_sends_the_kept_inverse_with_undo_of() {
     );
 
     // The newer change is undone; the next undo takes the older one.
-    let (_, lc) = e.undo("u.c#4", false, 9).expect("the older change");
+    let (_, lc) = e
+        .undo("u.c#4", false, 9)
+        .unwrap()
+        .expect("the older change");
     assert_eq!(lc.change.undo_of, Some(older.change.change_id.clone()));
     assert_eq!(e.live().to_plain(), plain_doc(&before));
-    assert!(e.undo("u.c#5", false, 9).is_none());
+    assert!(e.undo("u.c#5", false, 9).unwrap().is_none());
     assert_eq!(e.live(), &e.expected_live());
 }
 
@@ -271,14 +277,17 @@ fn undo_sends_the_kept_inverse_with_undo_of() {
 fn redo_is_an_undo_of_the_undo() {
     let mut e = feature_engine(&[("u.c.1", 1)]);
     change(&mut e, &[("u.c.1", 2)], "u.c#1");
-    let (_, undo) = e.undo("u.c#2", false, 0).unwrap();
+    let (_, undo) = e.undo("u.c#2", false, 0).unwrap().unwrap();
     assert_eq!(e.live().to_plain(), plain_doc(&[("u.c.1", 1)]));
-    let (_, redo) = e.redo("u.c#3", false, 0).expect("something to redo");
+    let (_, redo) = e
+        .redo("u.c#3", false, 0)
+        .unwrap()
+        .expect("something to redo");
     assert_eq!(redo.change.undo_of, Some(undo.change.change_id.clone()));
     assert_eq!(e.live().to_plain(), plain_doc(&[("u.c.1", 2)]));
-    assert!(e.redo("u.c#4", false, 0).is_none());
+    assert!(e.redo("u.c#4", false, 0).unwrap().is_none());
     // The redone edit can be undone again.
-    let (_, again) = e.undo("u.c#5", false, 0).unwrap();
+    let (_, again) = e.undo("u.c#5", false, 0).unwrap().unwrap();
     assert_eq!(again.change.undo_of, Some(redo.change.change_id.clone()));
     assert_eq!(e.live().to_plain(), plain_doc(&[("u.c.1", 1)]));
 }
@@ -287,9 +296,9 @@ fn redo_is_an_undo_of_the_undo() {
 fn a_new_change_ends_the_redo_side() {
     let mut e = feature_engine(&[("u.c.1", 1)]);
     change(&mut e, &[("u.c.1", 2)], "u.c#1");
-    e.undo("u.c#2", false, 0).unwrap();
+    e.undo("u.c#2", false, 0).unwrap().unwrap();
     change(&mut e, &[("u.c.1", 4)], "u.c#3");
-    assert!(e.redo("u.c#4", false, 0).is_none());
+    assert!(e.redo("u.c#4", false, 0).unwrap().is_none());
 }
 
 #[test]
@@ -299,7 +308,11 @@ fn the_undo_history_keeps_a_hundred_changes() {
         change(&mut e, &[("u.c.1", n)], &format!("u.c#{n}"));
     }
     let mut undone = 0;
-    while e.undo(&format!("u.c#u{undone}"), false, 0).is_some() {
+    while e
+        .undo(&format!("u.c#u{undone}"), false, 0)
+        .unwrap()
+        .is_some()
+    {
         undone += 1;
     }
     assert_eq!(undone, 100);
@@ -310,15 +323,15 @@ fn the_undo_history_keeps_a_hundred_changes() {
 fn undoing_a_pending_change_then_its_refusal_rolls_back_both() {
     let mut e = feature_engine(&[("u.c.1", 1)]);
     let a = change(&mut e, &[("u.c.1", 2)], "u.c#1");
-    let (_, u) = e.undo("u.c#2", false, 0).unwrap();
+    let (_, u) = e.undo("u.c#2", false, 0).unwrap().unwrap();
     assert_eq!(u.change.depends, vec![a.change.change_id.clone()]);
 
     e.receive(rejected(&a.change.change_id, RejectCode::Stale));
     assert_eq!(e.pending_count(), 0);
     assert_eq!(e.live(), e.confirmed());
     // Neither is left in the history; the dropped undo's answer is still expected.
-    assert!(e.undo("u.c#3", false, 0).is_none());
-    assert!(e.redo("u.c#3", false, 0).is_none());
+    assert!(e.undo("u.c#3", false, 0).unwrap().is_none());
+    assert!(e.redo("u.c#3", false, 0).unwrap().is_none());
     e.receive(rejected(&u.change.change_id, RejectCode::Dependency));
     assert!(!e.has_pending());
 }
@@ -328,10 +341,10 @@ fn a_refused_undo_gives_its_change_back_to_the_history() {
     let mut e = feature_engine(&[("u.c.1", 1)]);
     let a = change(&mut e, &[("u.c.1", 2)], "u.c#1");
     e.receive(accepted(&a.change.change_id, 1));
-    let (_, u) = e.undo("u.c#2", false, 0).unwrap();
+    let (_, u) = e.undo("u.c#2", false, 0).unwrap().unwrap();
     e.receive(rejected(&u.change.change_id, RejectCode::Stale));
     assert_eq!(e.live().to_plain(), plain_doc(&[("u.c.1", 2)]));
-    let (_, again) = e.undo("u.c#3", false, 0).expect("undoable again");
+    let (_, again) = e.undo("u.c#3", false, 0).unwrap().expect("undoable again");
     assert_eq!(again.change.undo_of, Some(a.change.change_id));
 }
 
@@ -344,15 +357,18 @@ fn a_chained_refusal_still_leaves_the_original_undoable() {
     let mut e = feature_engine(&[("u.c.1", 1)]);
     let a = change(&mut e, &[("u.c.1", 2)], "u.c#1");
     accept(&mut e, &a, 1);
-    let (_, u) = e.undo("u.c#2", false, 0).unwrap();
-    let (_, r) = e.redo("u.c#3", false, 0).unwrap();
+    let (_, u) = e.undo("u.c#2", false, 0).unwrap().unwrap();
+    let (_, r) = e.redo("u.c#3", false, 0).unwrap().unwrap();
     assert_eq!(r.change.command.as_ref(), "redo");
     assert_eq!(r.change.depends, vec![u.change.change_id.clone()]);
 
     e.receive(rejected(&u.change.change_id, RejectCode::Stale));
     assert_eq!(e.live(), e.confirmed());
     assert_eq!(e.live().to_plain(), plain_doc(&[("u.c.1", 2)]));
-    let (_, again) = e.undo("u.c#4", false, 0).expect("A is undoable again");
+    let (_, again) = e
+        .undo("u.c#4", false, 0)
+        .unwrap()
+        .expect("A is undoable again");
     assert_eq!(again.change.undo_of, Some(a.change.change_id));
 }
 
@@ -363,12 +379,15 @@ fn a_new_change_during_an_undo_does_not_lose_its_source() {
     let b = change(&mut e, &[("u.c.1", 2), ("u.c.2", 2), ("u.c.3", 1)], "u.c#2");
     accept(&mut e, &a, 1);
     accept(&mut e, &b, 2);
-    let (_, u) = e.undo("u.c#3", false, 0).unwrap();
+    let (_, u) = e.undo("u.c#3", false, 0).unwrap().unwrap();
     // A change made now ends the redo side, where the undo of B was kept.
     change(&mut e, &[("u.c.1", 2), ("u.c.2", 1), ("u.c.3", 9)], "u.c#4");
     e.receive(rejected(&u.change.change_id, RejectCode::Stale));
     assert_eq!(e.live(), &e.expected_live());
-    let (_, again) = e.undo("u.c#5", false, 0).expect("B is undoable again");
+    let (_, again) = e
+        .undo("u.c#5", false, 0)
+        .unwrap()
+        .expect("B is undoable again");
     assert_eq!(again.change.undo_of, Some(b.change.change_id));
 }
 
@@ -379,15 +398,19 @@ fn restoring_entries_never_leaves_a_history_over_the_cap() {
         let c = change(&mut e, &[("u.c.1", n), ("u.c.2", 0)], &format!("u.c#{n}"));
         accept(&mut e, &c, n as u64);
     }
-    let (_, u1) = e.undo("u.c#u1", false, 0).unwrap();
-    e.undo("u.c#u2", false, 0).unwrap();
+    let (_, u1) = e.undo("u.c#u1", false, 0).unwrap().unwrap();
+    e.undo("u.c#u2", false, 0).unwrap().unwrap();
     // Two changes on something else fill the undo side again to 100.
     change(&mut e, &[("u.c.1", 98), ("u.c.2", 1)], "u.c#101");
     change(&mut e, &[("u.c.1", 98), ("u.c.2", 2)], "u.c#102");
     // The refused undo takes its dependant with it: two entries come back at once.
     e.receive(rejected(&u1.change.change_id, RejectCode::Stale));
     let mut undone = 0;
-    while e.undo(&format!("u.c#x{undone}"), false, 0).is_some() {
+    while e
+        .undo(&format!("u.c#x{undone}"), false, 0)
+        .unwrap()
+        .is_some()
+    {
         undone += 1;
     }
     assert_eq!(undone, 100);
@@ -417,7 +440,8 @@ fn welcome_with_content_replaces_and_resends_pending() {
         out.events,
         vec![Event::Welcome {
             replaced: true,
-            read_only: false
+            read_only: false,
+            pending: 2
         }]
     );
     assert_turns_into(&before, &out.apply, e.live());
@@ -805,7 +829,8 @@ fn an_own_event_in_a_catch_up_for_a_dropped_change_brings_it_in() {
         vec![
             Event::Welcome {
                 replaced: false,
-                read_only: false
+                read_only: false,
+                pending: 0
             },
             Event::Accepted {
                 change_id: b.change_id.clone(),
@@ -826,8 +851,8 @@ fn a_dropped_undo_accepted_after_all_is_undone_once_and_can_be_redone() {
     let a = change(&mut e, &[("u.c.1", 2), ("u.c.2", 1)], "u.c#1");
     accept(&mut e, &a, 1);
     let r = change(&mut e, &[("u.c.1", 2), ("u.c.2", 5)], "u.c#2");
-    let (_, ur) = e.undo("u.c#3", false, 0).unwrap();
-    let (_, ua) = e.undo("u.c#4", false, 0).unwrap();
+    let (_, ur) = e.undo("u.c#3", false, 0).unwrap().unwrap();
+    let (_, ua) = e.undo("u.c#4", false, 0).unwrap().unwrap();
     assert_eq!(ua.change.undo_of, Some(a.change.change_id.clone()));
 
     e.receive(rejected(&r.change.change_id, RejectCode::TooOld));
@@ -847,9 +872,10 @@ fn a_dropped_undo_accepted_after_all_is_undone_once_and_can_be_redone() {
     assert!(!e.has_pending());
 
     // A is undone already: nothing is left to undo, and the undo can be redone.
-    assert!(e.undo("u.c#5", false, 0).is_none());
+    assert!(e.undo("u.c#5", false, 0).unwrap().is_none());
     let (_, redo) = e
         .redo("u.c#6", false, 0)
+        .unwrap()
         .expect("the undo of A can be redone");
     assert_eq!(redo.change.undo_of, Some(ua.change.change_id));
     assert_eq!(
@@ -869,20 +895,20 @@ fn a_dropped_edit_accepted_after_all_can_be_undone() {
         plain_doc(&[("u.c.1", 1), ("u.c.2", 1)])
     );
     // While its answer is on the way, undo passes over it.
-    assert!(e.undo("u.c#x", false, 0).is_none());
+    assert!(e.undo("u.c#x", false, 0).unwrap().is_none());
     accept(&mut e, &b, 1);
     assert_eq!(
         e.live().to_plain(),
         plain_doc(&[("u.c.1", 1), ("u.c.2", 7)])
     );
 
-    let (_, u) = e.undo("u.c#3", false, 0).expect("B can be undone");
+    let (_, u) = e.undo("u.c#3", false, 0).unwrap().expect("B can be undone");
     assert_eq!(u.change.undo_of, Some(b.change.change_id));
     assert_eq!(
         e.live().to_plain(),
         plain_doc(&[("u.c.1", 1), ("u.c.2", 1)])
     );
-    assert!(e.undo("u.c#4", false, 0).is_none());
+    assert!(e.undo("u.c#4", false, 0).unwrap().is_none());
 }
 
 // ---------------------------------------------------------------------------- saving and loading
@@ -894,7 +920,10 @@ fn save_then_load_gives_the_same_engine() {
     let a = change(&mut e, &[("u.c.1", 2), ("u.c.2", 1)], "u.c#1");
     let _b = change(&mut e, &[("u.c.1", 3), ("u.c.2", 1)], "u.c#2");
     accept(&mut e, &a, 2);
-    let (_, undone) = e.undo("u.c#3", true, 11).expect("something to undo");
+    let (_, undone) = e
+        .undo("u.c#3", true, 11)
+        .unwrap()
+        .expect("something to undo");
     assert_eq!(undone.change.undo_of.as_deref(), Some("u.c#2"));
 
     let bytes = e.save();
@@ -911,7 +940,7 @@ fn save_then_load_gives_the_same_engine() {
     assert_eq!(loaded.save(), bytes);
     // And the history works: the undo can be undone.
     let mut loaded = loaded;
-    assert!(loaded.redo("u.c#4", false, 12).is_some());
+    assert!(loaded.redo("u.c#4", false, 12).unwrap().is_some());
 }
 
 /// The operations of a remote change that adds a feature of someone else's.
@@ -927,7 +956,8 @@ fn a_crash_after_a_change_resends_it_with_its_original_fields() {
     let first = change(&mut e, &[("u.c.1", 2), ("u.c.2", 1)], "u.c#1");
     let snapshot = e.save();
     // Something arrives, then a change is made on top of it; only its record reaches the disk.
-    e.receive(remote(1, set_feature_free(&e)));
+    let free = set_feature_free(&e);
+    e.receive(remote(1, free.clone()));
     let second = change(
         &mut e,
         &[("u.c.1", 3), ("u.c.2", 1), ("u2.c.3", 5)],
@@ -952,7 +982,9 @@ fn a_crash_after_a_change_resends_it_with_its_original_fields() {
     let again = Engine::load_with_tail(&snapshot, &[first.record.as_slice()]).unwrap();
     assert_eq!(again.pending_count(), 1);
 
-    // The server settles each once.
+    // The welcome catches up on what arrived before the crash; the server settles each once.
+    let missed = event(1, "u2.c1", "u2.c1#1", free);
+    loaded.receive(welcome(0, None, Some(vec![missed])));
     loaded.receive(accepted("u.c#1", 2));
     loaded.receive(accepted("u.c#2", 3));
     loaded.receive(accepted("u.c#2", 3));
@@ -967,8 +999,8 @@ fn a_tail_of_undo_and_redo_rebuilds_the_history() {
     let a = change(&mut e, &[("u.c.1", 2)], "u.c#1");
     accept(&mut e, &a, 1);
     let snapshot = e.save();
-    let (_, undo) = e.undo("u.c#2", false, 5).expect("undo");
-    let (_, redo) = e.redo("u.c#3", false, 6).expect("redo");
+    let (_, undo) = e.undo("u.c#2", false, 5).unwrap().expect("undo");
+    let (_, redo) = e.redo("u.c#3", false, 6).unwrap().expect("redo");
     let loaded =
         Engine::load_with_tail(&snapshot, &[undo.record.as_slice(), redo.record.as_slice()])
             .unwrap();
@@ -1065,9 +1097,9 @@ fn a_tail_record_for_an_accepted_change_is_not_made_again() {
     assert_eq!(loaded.save(), snapshot);
     // The history holds the change once, and the redo side is not cleared.
     let mut e = loaded;
-    assert!(e.undo("u.c#2", false, 1).is_some());
-    assert!(e.undo("u.c#3", false, 1).is_none());
-    assert!(e.redo("u.c#4", false, 1).is_some());
+    assert!(e.undo("u.c#2", false, 1).unwrap().is_some());
+    assert!(e.undo("u.c#3", false, 1).unwrap().is_none());
+    assert!(e.redo("u.c#4", false, 1).unwrap().is_some());
 }
 
 #[test]
@@ -1162,7 +1194,7 @@ fn a_change_too_large_even_whole_is_refused_and_recorded_nowhere() {
     assert_eq!(made, Err(crate::ValueError::TooManyOps));
     assert_eq!(e.pending_count(), 0);
     assert_eq!(e.live(), &start);
-    assert!(e.undo("u1", false, 0).is_none());
+    assert!(e.undo("u1", false, 0).unwrap().is_none());
 }
 
 /// An engine whose history holds `u.c#1` (inserts `u.c.2`) and `u.c#2` (sets `u.c.1`'s param),
@@ -1187,7 +1219,7 @@ fn engine_with_a_stale_entry() -> Engine {
 fn an_undo_that_skips_an_entry_leaves_a_tail_that_rebuilds_the_same_history() {
     let mut e = engine_with_a_stale_entry();
     let snapshot = e.save();
-    let (_, undo) = e.undo("u.c#3", false, 5).expect("an undo");
+    let (_, undo) = e.undo("u.c#3", false, 5).unwrap().expect("an undo");
     assert_eq!(
         undo.change.undo_of.as_deref(),
         Some("u.c#1"),
@@ -1216,6 +1248,416 @@ fn an_undo_that_finds_nothing_changes_nothing() {
     // The one entry does not apply: nothing to undo, and nothing to record, so the state must not
     // change either (a load from a snapshot taken before would not see the change).
     let before = e.save();
-    assert!(e.undo("u.c#2", false, 6).is_none());
+    assert!(e.undo("u.c#2", false, 6).unwrap().is_none());
     assert_eq!(e.save(), before);
+}
+
+// ------------------------------------------------------------------------------------ desync
+
+/// Operations that apply to no document here: a removal from a list that does not exist.
+fn not_applying() -> Vec<Op> {
+    vec![Op::Remove {
+        list: path(&["nowhere"]),
+        id: Arc::from("x"),
+    }]
+}
+
+/// After a desync: one `Desync` event, the pending changes kept and `live` as it was, no
+/// `last_seq` for the next hello, nothing sent, and the server's frames ignored until a welcome.
+fn assert_desynced(e: &mut Engine, events: &[Event], live: &Value, pending: usize) {
+    assert!(
+        events.iter().any(|ev| matches!(ev, Event::Desync { .. })),
+        "a desync: {events:?}"
+    );
+    assert_eq!(e.pending_count(), pending);
+    assert_eq!(e.live(), live);
+    assert_eq!(e.live(), &e.expected_live());
+    assert_eq!(e.hello_last_seq(), None);
+    // A change made now waits for the next welcome.
+    let made = e
+        .local_change(
+            &map(&[("a", 7), ("b", 7)]).to_plain(),
+            BTreeSet::new(),
+            "u1.c1#late",
+            "edit",
+            false,
+            0,
+        )
+        .unwrap()
+        .expect("a difference");
+    assert_eq!(made.frame, None);
+    // Someone else's change is ignored meanwhile, however well it applies.
+    let shown = e.live().clone();
+    let out = e.receive(remote(e.seq() + 1, set("b", 5)));
+    assert_eq!(out, super::Outcome::default());
+    assert_eq!(e.live(), &shown);
+}
+
+/// The welcome after a desync carries the whole document: the engine follows the server again.
+fn assert_recovers(e: &mut Engine, seq: Seq, content: Value) {
+    let pending: Vec<ClientMsg> = e.resends();
+    let out = e.receive(welcome(seq, Some(content.clone()), None));
+    assert!(matches!(
+        out.events.as_slice(),
+        [Event::Welcome { replaced: true, .. }]
+    ));
+    assert_eq!(out.send, pending, "the pending changes go out again");
+    assert_eq!(e.confirmed(), &content);
+    assert_eq!(e.seq(), seq);
+    assert_eq!(e.hello_last_seq(), Some(seq));
+    assert_eq!(e.live(), &e.expected_live());
+    // And frames are followed again.
+    e.receive(remote(seq + 1, set("c", 1)));
+    assert_eq!(e.seq(), seq + 1);
+    assert_eq!(get(e.confirmed(), "c"), Value::Int(1));
+}
+
+#[test]
+fn a_remote_change_that_does_not_apply_is_a_desync_not_a_panic() {
+    let mut e = engine("u1.c1", doc(), 0);
+    e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    let live = e.live().clone();
+    let out = e.receive(remote(1, not_applying()));
+    assert_eq!(out.apply, Vec::new());
+    assert_eq!(e.seq(), 0);
+    assert_eq!(e.confirmed(), &doc());
+    assert_desynced(&mut e, &out.events, &live, 1);
+    assert_recovers(&mut e, 4, map(&[("a", 0), ("b", 3)]));
+    assert_eq!(
+        get(e.live(), "a"),
+        Value::Int(7),
+        "the change made meanwhile"
+    );
+}
+
+#[test]
+fn a_remote_change_that_skips_a_seq_is_a_desync() {
+    let mut e = engine("u1.c1", doc(), 0);
+    let live = e.live().clone();
+    let out = e.receive(remote(2, set("b", 1)));
+    assert_eq!(e.seq(), 0);
+    assert_desynced(&mut e, &out.events, &live, 0);
+    assert_recovers(&mut e, 2, map(&[("a", 0), ("b", 1)]));
+}
+
+#[test]
+fn an_accepted_that_skips_a_seq_is_a_desync() {
+    let mut e = engine("u1.c1", doc(), 0);
+    let a = e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    let live = e.live().clone();
+    let out = e.receive(accepted(&a.change_id, 3));
+    assert!(
+        !out.events
+            .iter()
+            .any(|ev| matches!(ev, Event::Accepted { .. }))
+    );
+    assert_eq!(e.seq(), 0);
+    assert_desynced(&mut e, &out.events, &live, 1);
+    // Answers are ignored until the welcome too.
+    let out = e.receive(accepted(&a.change_id, 1));
+    assert_eq!(out.events, Vec::new());
+    assert_eq!(e.pending_count(), 2);
+    // The server had taken it: the welcome's document holds it, and the resend is answered with
+    // its old seq, which only takes it out of the queue.
+    assert_recovers(&mut e, 3, map(&[("a", 1), ("b", 0)]));
+    let out = e.receive(accepted(&a.change_id, 3));
+    assert_eq!(
+        out.events,
+        vec![Event::Accepted {
+            change_id: a.change_id.clone(),
+            seq: 3
+        }]
+    );
+    assert_eq!(e.pending_count(), 1);
+    assert_eq!(e.live(), &e.expected_live());
+}
+
+#[test]
+fn a_revert_result_whose_ops_do_not_apply_is_a_desync() {
+    let mut e = engine("u1.c1", doc(), 0);
+    e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    let live = e.live().clone();
+    let out = e.receive(revert_result(true, Some(1), not_applying()));
+    assert!(matches!(
+        out.events.as_slice(),
+        [Event::Desync { .. }, Event::Reverted { ok: true, .. }]
+    ));
+    assert_desynced(&mut e, &out.events, &live, 1);
+    assert_recovers(&mut e, 1, map(&[("a", 0), ("b", 0)]));
+}
+
+#[test]
+fn a_desync_in_a_catch_up_stops_following_the_rest_of_it() {
+    let mut e = engine("u1.c1", doc(), 0);
+    e.disconnected();
+    let out = e.receive(welcome(
+        3,
+        None,
+        Some(vec![
+            event(1, "u2.c1", "u2.c1#1", set("a", 1)),
+            event(3, "u2.c1", "u2.c1#3", set("b", 3)),
+        ]),
+    ));
+    assert_eq!(e.seq(), 1, "the first event is followed");
+    assert!(matches!(
+        out.events.as_slice(),
+        [
+            Event::Welcome { .. },
+            Event::Remote { .. },
+            Event::Desync { .. }
+        ]
+    ));
+    assert_eq!(e.hello_last_seq(), None);
+    assert_eq!(out.send, Vec::new());
+}
+
+#[test]
+fn a_desynced_state_saved_asks_for_the_whole_document_after_a_load() {
+    let mut e = engine("u1.c1", doc(), 0);
+    e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    e.receive(remote(1, not_applying()));
+    let loaded = Engine::load(&e.save()).unwrap();
+    assert_eq!(loaded.hello_last_seq(), None);
+    assert_eq!(loaded.pending_count(), 1);
+}
+
+// ------------------------------------------------------------------------------- size limits
+
+fn big_string(bytes: usize) -> Value {
+    Value::Str(Arc::from("x".repeat(bytes)))
+}
+
+/// `doc()` with `a` set to `v`.
+fn doc_with_a(v: Value) -> Value {
+    let Value::Map(m) = doc() else { unreachable!() };
+    Value::Map(m.update(Arc::from("a"), v))
+}
+
+#[test]
+fn a_change_over_eight_mib_is_refused_and_recorded_nowhere() {
+    let mut e = engine("u1.c1", doc(), 0);
+    let before = e.save();
+    let after = doc_with_a(big_string(super::MAX_CHANGE_BYTES)).to_plain();
+    let made = e.local_change(&after, BTreeSet::new(), "u1.c1#1", "big", false, 0);
+    assert_eq!(made, Err(crate::ValueError::ChangeTooLarge));
+    assert_eq!(e.save(), before, "nothing recorded");
+    assert_eq!(e.live(), &doc());
+    // Just under the limit goes.
+    let after = doc_with_a(big_string(super::MAX_CHANGE_BYTES - 1024)).to_plain();
+    let made = e.local_change(&after, BTreeSet::new(), "u1.c1#2", "big", false, 0);
+    assert!(made.unwrap().unwrap().frame.is_some());
+}
+
+#[test]
+fn a_change_of_more_values_than_a_frame_may_hold_is_refused() {
+    let mut e = engine("u1.c1", doc(), 0);
+    let before = e.save();
+    let n = i64::try_from(crate::wire::MAX_NODES).unwrap();
+    let list = Plain::Array((0..n).map(Plain::from).collect());
+    let after = Plain::Map(vec![
+        (Plain::from("a"), list),
+        (Plain::from("b"), Plain::from(0)),
+    ]);
+    let made = e.local_change(&after, BTreeSet::new(), "u1.c1#1", "many", false, 0);
+    assert_eq!(made, Err(crate::ValueError::ChangeTooLarge));
+    assert_eq!(e.save(), before);
+}
+
+#[test]
+fn an_undo_too_large_to_send_is_refused_and_changes_nothing() {
+    // The document holds a value too large to send back whole; a change replaces it.
+    let start = doc_with_a(big_string(super::MAX_CHANGE_BYTES));
+    let mut e = engine("u1.c1", start, 0);
+    let small = e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    e.receive(accepted(&small.change_id, 1));
+    let before = e.save();
+    let live = e.live().clone();
+    assert_eq!(
+        e.undo("u1.c1#2", false, 0).map(|u| u.is_some()),
+        Err(crate::ValueError::ChangeTooLarge)
+    );
+    assert_eq!(
+        e.save(),
+        before,
+        "the history and the queue are as they were"
+    );
+    assert_eq!(e.live(), &live);
+    // It stays in the history: asked again, the same answer.
+    assert_eq!(
+        e.undo("u1.c1#3", false, 0).map(|u| u.is_some()),
+        Err(crate::ValueError::ChangeTooLarge)
+    );
+}
+
+// --------------------------------------------------------------------------------- read-only
+
+fn read_only(msg: ServerMsg) -> ServerMsg {
+    match msg {
+        ServerMsg::Welcome {
+            seq,
+            project_id,
+            role,
+            read_only_reason,
+            you,
+            peers,
+            locks,
+            broken,
+            content,
+            changes,
+            ..
+        } => ServerMsg::Welcome {
+            seq,
+            project_id,
+            role,
+            read_only: true,
+            read_only_reason,
+            you,
+            peers,
+            locks,
+            broken,
+            content,
+            changes,
+        },
+        other => other,
+    }
+}
+
+#[test]
+fn a_read_only_welcome_holds_the_pending_changes() {
+    let mut e = Engine::new("u1.c1", doc(), 0);
+    e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    e.edit(set("b", 2), BTreeSet::new(), "u1.c1#2", "edit");
+    let out = e.receive(read_only(welcome(0, Some(doc()), None)));
+    assert_eq!(out.send, Vec::new(), "nothing is sent");
+    assert_eq!(
+        out.events,
+        vec![Event::Welcome {
+            replaced: true,
+            read_only: true,
+            pending: 2
+        }]
+    );
+    // A change made meanwhile is held too.
+    let made = e
+        .local_change(
+            &map(&[("a", 1), ("b", 2), ("c", 3)]).to_plain(),
+            BTreeSet::new(),
+            "u1.c1#3",
+            "edit",
+            false,
+            0,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(made.frame, None);
+    assert_eq!(e.pending_count(), 3);
+    // A later welcome that is not read-only sends them all.
+    let out = e.receive(welcome(0, Some(doc()), None));
+    assert_eq!(out.send.len(), 3);
+    assert_eq!(out.send, e.resends());
+}
+
+#[test]
+fn discard_pending_rolls_every_pending_change_back_at_once() {
+    let mut e = Engine::new("u1.c1", doc(), 0);
+    assert_eq!(e.discard_pending(), None, "nothing pending");
+    e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "one");
+    e.undo("u1.c1#2", false, 0).unwrap().unwrap();
+    e.edit(set("b", 2), BTreeSet::new(), "u1.c1#3", "three");
+    e.receive(read_only(welcome(0, Some(doc()), None)));
+    let shown = e.live().clone();
+    let (before, rolled_back) = e.discard_pending().expect("pending changes");
+    assert_eq!(before, shown);
+    assert_eq!(
+        rolled_back
+            .iter()
+            .map(|r| &*r.change_id)
+            .collect::<Vec<_>>(),
+        vec!["u1.c1#1", "u1.c1#2", "u1.c1#3"]
+    );
+    assert_eq!(e.live(), &doc());
+    assert_eq!(e.live(), e.confirmed());
+    assert!(!e.has_pending());
+    // They left the history.
+    assert!(e.undo("u1.c1#4", false, 0).unwrap().is_none());
+    assert!(e.redo("u1.c1#5", false, 0).unwrap().is_none());
+    assert_eq!(e.discard_pending(), None);
+}
+
+#[test]
+fn a_discarded_change_already_sent_is_settled_by_its_answer() {
+    let mut e = engine("u1.c1", doc(), 0);
+    let a = e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    let b = e.edit(set("b", 1), BTreeSet::new(), "u1.c1#2", "edit");
+    let (_, rolled_back) = e.discard_pending().unwrap();
+    assert_eq!(rolled_back.len(), 2);
+    assert_eq!(e.live(), &doc());
+    assert!(e.has_pending(), "their answers are still to come");
+    // The server took one: it comes in as an acceptance.
+    let out = e.receive(accepted(&a.change_id, 1));
+    assert_eq!(
+        out.events,
+        vec![Event::Accepted {
+            change_id: a.change_id.clone(),
+            seq: 1
+        }]
+    );
+    assert_eq!(get(e.live(), "a"), Value::Int(1));
+    assert_turns_into(&doc(), &out.apply, e.live());
+    // And refused the other: nothing more to do.
+    let out = e.receive(rejected(&b.change_id, RejectCode::Stale));
+    assert_eq!(out.events, Vec::new());
+    assert!(!e.has_pending());
+    // The accepted one can be undone.
+    assert!(e.undo("u1.c1#3", false, 0).unwrap().is_some());
+}
+
+// ------------------------------------------------------------------------------ disconnected
+
+#[test]
+fn a_change_made_after_the_connection_dropped_waits_for_the_next_welcome() {
+    let mut e = engine("u1.c1", doc(), 0);
+    e.receive(remote(1, set("b", 1)));
+    e.disconnected();
+    let made = e
+        .local_change(
+            &map(&[("a", 1), ("b", 1)]).to_plain(),
+            BTreeSet::new(),
+            "u1.c1#1",
+            "edit",
+            true,
+            0,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(made.frame, None);
+    assert_eq!(e.hello_last_seq(), Some(1), "the seq reached is kept");
+    let out = e.receive(welcome(1, None, Some(Vec::new())));
+    assert_eq!(out.send, vec![ClientMsg::Change(made.change)]);
+}
+
+#[test]
+fn a_server_error_while_disconnected_is_not_resent_until_the_welcome() {
+    let mut e = engine("u1.c1", doc(), 0);
+    let a = e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    e.disconnected();
+    let out = e.receive(rejected(&a.change_id, RejectCode::ServerError));
+    assert_eq!(out.send, Vec::new());
+    let out = e.receive(welcome(0, None, Some(Vec::new())));
+    assert_eq!(out.send, vec![ClientMsg::Change(a)]);
+}
+
+#[test]
+fn a_welcome_whose_document_is_not_a_map_is_a_desync() {
+    let mut e = engine("u1.c1", doc(), 0);
+    e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    let live = e.live().clone();
+    let out = e.receive(welcome(3, Some(Value::Int(1)), None));
+    assert!(matches!(
+        out.events.as_slice(),
+        [Event::Welcome { pending: 1, .. }, Event::Desync { .. }]
+    ));
+    assert_eq!(out.send, Vec::new());
+    assert_desynced(&mut e, &out.events, &live, 1);
+    assert_recovers(&mut e, 3, map(&[("a", 0), ("b", 0)]));
 }

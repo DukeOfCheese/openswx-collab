@@ -30,7 +30,9 @@
 //!
 //! What is not saved is worked out again on load: `live` (`confirmed` with the pending changes
 //! applied), each pending change's inverse, and which changes went out (after a load nothing
-//! counts as sent until the next welcome).
+//! counts as sent until the next welcome, which also says again whether the document is
+//! read-only). `welcomed` is false after a desync, so a state saved then asks for the whole
+//! document at the next `hello`.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -528,6 +530,9 @@ fn read_snapshot(bytes: &[u8]) -> Result<Engine, StateError> {
         pending,
         dropped,
         welcomed: f.flag("welcomed")?,
+        online: false,
+        read_only: false,
+        desynced: false,
         undo,
         redo,
         taken,

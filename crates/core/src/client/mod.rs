@@ -20,8 +20,9 @@
 //! The engine also keeps the client's undo history: its own changes, accepted or pending, newest
 //! last, each with the inverse it got when it was made. Undoing a change sends that inverse as a new
 //! change with `undo_of` set; the undo can itself be undone, which is redo. A change made after an
-//! undo ends the redo side. A change the server refused, and what was dropped with it, leaves the
-//! history.
+//! undo ends the redo side. A change the server refused, and what was rolled back with it and will
+//! get no answer, leaves the history (one rolled back while its answer is still to come stays until
+//! that answer, below).
 //!
 //! Server frames go in through `receive` (in `receive.rs`), which says what to apply to the open
 //! document, what to send and what to show.
@@ -29,7 +30,14 @@
 //! At most `MAX_IN_FLIGHT` changes are in flight (sent and not answered yet, dropped ones
 //! included), and changes go out in the order they were made: a change made while others wait
 //! waits too, and goes out in some later `Outcome::send` as answers free room. Nothing counts as
-//! sent before the first welcome; the welcome's resends send the first ones.
+//! sent before a welcome on the current connection (none after `disconnected`, a load or a
+//! desync), nor while the last welcome said `read_only`; the welcome's resends send the first ones.
+//!
+//! A server frame the engine cannot follow (operations that do not apply to `confirmed`, or a seq
+//! that skips one) gives `Event::Desync`: the engine keeps its pending changes, forgets where it
+//! was (`hello_last_seq` is `None`, so the next `hello` asks for the whole document), and ignores
+//! the server's changes and answers until the next welcome, which rebases the pending changes on
+//! the document it carries.
 //!
 //! The state saves to bytes and loads again (`save`, `load`, `load_with_tail`, in `state.rs`), with
 //! one record per local change (`LocalChange::record`) to append between snapshots.
@@ -63,7 +71,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use crate::wire::MAX_OPS;
+use crate::wire::{MAX_NODES, MAX_OPS, encode_client, scan};
 use crate::{
     Change, ClientId, ClientMsg, Op, OpError, Path, Plain, Rules, Seq, Value, ValueError, Write,
     apply, diff, removed, writes,
@@ -83,6 +91,10 @@ const MAX_IN_FLIGHT: usize = 1000;
 /// How many changes the undo history (and the redo side) keeps.
 const HISTORY_CAP: usize = 100;
 
+/// The largest `change` frame the engine makes, in bytes: the protocol's default
+/// `max_change_bytes` (8 MiB), the largest change a server takes unless its operator raised it.
+pub const MAX_CHANGE_BYTES: usize = 8 * 1024 * 1024;
+
 /// A change the user can undo (or, on the redo side, an undo they can take back).
 #[derive(Clone, Debug)]
 struct Entry {
@@ -95,9 +107,9 @@ struct Entry {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalChange {
     pub change: Change,
-    /// `change` as the `change` message to send now; `None` when it has to wait (no welcome yet,
-    /// or earlier changes are waiting for room in flight): it goes out later in an
-    /// `Outcome::send`.
+    /// `change` as the `change` message to send now; `None` when it has to wait (no welcome on
+    /// this connection yet, the connection dropped, the document is read-only, or earlier changes
+    /// are waiting for room in flight): it goes out later in an `Outcome::send`.
     pub frame: Option<ClientMsg>,
     /// What to append to the file of records, durably, before `frame` goes out: `load_with_tail`
     /// rebuilds the change from it (see `save_change`).
@@ -139,8 +151,17 @@ pub struct Engine {
     /// operations: the server refuses one that depended on the refused change, but may take one
     /// rolled back with a `too_old` change.
     dropped: HashMap<Arc<str>, Vec<Op>>,
-    /// Whether a welcome has been processed (so `seq` is the server's, to catch up from).
+    /// Whether `seq` is the server's, to catch up from: a welcome was processed and no desync
+    /// happened since.
     welcomed: bool,
+    /// Whether the current connection has been welcomed: changes go out only then. Not saved; a
+    /// load, `disconnected` and a desync clear it.
+    online: bool,
+    /// Whether the last welcome said `read_only`: nothing is sent meanwhile.
+    read_only: bool,
+    /// A server frame could not be followed: the server's changes and answers are ignored until
+    /// the next welcome.
+    desynced: bool,
     /// The changes `undo` can take back, newest last.
     undo: Vec<Entry>,
     /// The undos `redo` can take back, newest last.
@@ -166,6 +187,9 @@ impl Engine {
             pending: VecDeque::new(),
             dropped: HashMap::new(),
             welcomed: false,
+            online: false,
+            read_only: false,
+            desynced: false,
             undo: Vec::new(),
             redo: Vec::new(),
             taken: Vec::new(),
@@ -205,9 +229,11 @@ impl Engine {
         !self.pending.is_empty() || !self.dropped.is_empty()
     }
 
-    /// Makes an edit the user did on `live`: applies it locally at once and returns the change to
-    /// send. `reads` are the paths the edit relies on without writing them.
-    /// `change_id` and `command` (the label shown in history) come from the caller.
+    /// For tests only: makes an edit the user did on `live` from its operations, applies it locally
+    /// at once and returns the change to send. `reads` are the paths the edit relies on without
+    /// writing them. `change_id` and `command` (the label shown in history) come from the caller.
+    /// An app uses `local_change`, which also gives the record to keep and the frame to send.
+    #[doc(hidden)]
     pub fn edit(
         &mut self,
         ops: Vec<Op>,
@@ -215,9 +241,10 @@ impl Engine {
         change_id: &str,
         command: &str,
     ) -> Change {
-        let (change, inverse) = self
-            .record(ops, reads, change_id, command, None, false, 0)
-            .expect("an edit is made against the live document");
+        let Ok((change, inverse)) = self.record(ops, reads, change_id, command, None, false, 0)
+        else {
+            panic!("an edit is made against the live document, and is small enough");
+        };
         self.remember(&change, inverse);
         change
     }
@@ -230,7 +257,9 @@ impl Engine {
     /// A change has at most `MAX_OPS` operations (the protocol's 10,000). When the difference
     /// needs more, the change sets each top-level key it touches to its new value whole (or unsets
     /// it), which sends more data but fewer operations; when even that is too many, it is
-    /// `ValueError::TooManyOps` and nothing is recorded.
+    /// `ValueError::TooManyOps` and nothing is recorded. A change whose `change` frame would be over
+    /// `MAX_CHANGE_BYTES` or hold more than the wire's `MAX_NODES` values is
+    /// `ValueError::ChangeTooLarge`, and nothing is recorded either.
     pub fn local_change(
         &mut self,
         after: &Plain,
@@ -250,9 +279,14 @@ impl Engine {
                 return Err(ValueError::TooManyOps);
             }
         }
-        let (change, inverse) = self
-            .record(ops, reads, change_id, command, None, offline, at_ms)
-            .expect("a difference applies to the document it was made against");
+        let made = self.record(ops, reads, change_id, command, None, offline, at_ms);
+        let (change, inverse) = match made {
+            Ok(made) => made,
+            Err(Unmade::TooLarge(e)) => return Err(e),
+            Err(Unmade::Apply(e)) => {
+                panic!("a difference applies to the document it was made against: {e}")
+            }
+        };
         self.remember(&change, inverse.clone());
         let at = PendingRecord::new(RecordKind::Edit, &change, offline, at_ms, inverse);
         Ok(Some(self.local(change, at)))
@@ -262,15 +296,19 @@ impl Engine {
     /// document and the change to send (`undo_of` the undone change, its kept inverse as the
     /// operations). `None` when there is nothing to undo. A change whose inverse no longer applies
     /// (something it touched was changed since) is skipped and leaves the history; when none
-    /// applies, nothing changes.
+    /// applies, nothing changes. An undo whose frame would be too large (as for `local_change`) is
+    /// `ValueError::ChangeTooLarge`, and nothing changes either.
     pub fn undo(
         &mut self,
         change_id: &str,
         offline: bool,
         at_ms: i64,
-    ) -> Option<(Vec<Op>, LocalChange)> {
-        let (entry, ops, change, inverse) =
-            self.take_back(Side::Undo, "undo", change_id, offline, at_ms)?;
+    ) -> Result<Option<(Vec<Op>, LocalChange)>, ValueError> {
+        let Some((entry, ops, change, inverse)) =
+            self.take_back(Side::Undo, "undo", change_id, offline, at_ms)?
+        else {
+            return Ok(None);
+        };
         self.taken
             .push((change.change_id.clone(), Side::Undo, entry));
         self.redo.push(Entry {
@@ -279,7 +317,7 @@ impl Engine {
         });
         cap(&mut self.redo);
         let at = PendingRecord::new(RecordKind::Undo, &change, offline, at_ms, inverse);
-        Some((ops, self.local(change, at)))
+        Ok(Some((ops, self.local(change, at))))
     }
 
     /// Takes back the newest undo, as an undo of that undo. Same shape as `undo`. A change made
@@ -289,9 +327,12 @@ impl Engine {
         change_id: &str,
         offline: bool,
         at_ms: i64,
-    ) -> Option<(Vec<Op>, LocalChange)> {
-        let (entry, ops, change, inverse) =
-            self.take_back(Side::Redo, "redo", change_id, offline, at_ms)?;
+    ) -> Result<Option<(Vec<Op>, LocalChange)>, ValueError> {
+        let Some((entry, ops, change, inverse)) =
+            self.take_back(Side::Redo, "redo", change_id, offline, at_ms)?
+        else {
+            return Ok(None);
+        };
         self.taken
             .push((change.change_id.clone(), Side::Redo, entry));
         self.undo.push(Entry {
@@ -300,7 +341,47 @@ impl Engine {
         });
         cap(&mut self.undo);
         let at = PendingRecord::new(RecordKind::Redo, &change, offline, at_ms, inverse);
-        Some((ops, self.local(change, at)))
+        Ok(Some((ops, self.local(change, at))))
+    }
+
+    /// The connection dropped: nothing counts as sent from now until the next welcome, so a change
+    /// made meanwhile comes back with `frame: None` and goes out with that welcome's resends. The
+    /// seq reached is kept, so the next `hello` still catches up from it.
+    pub fn disconnected(&mut self) {
+        self.online = false;
+    }
+
+    /// Gives up every pending change at once: rolls them all back out of `live`, newest first, and
+    /// takes them out of the undo history as a refusal would. Returns `live` as it was before and
+    /// what was rolled back, oldest first (the app keeps a copy if the user may want the work
+    /// back); `None` when nothing is pending. For a read-only document, or a change that never
+    /// gets an answer. A change that went out and has no answer yet is dropped, as one rolled back
+    /// with a `too_old` change is: its answer, if one comes, settles it then (the server may still
+    /// take it, and it then comes in as an `Accepted` event).
+    pub fn discard_pending(&mut self) -> Option<(Value, Vec<RolledBack>)> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let before = self.live.clone();
+        let mut gone = HashSet::new();
+        let mut rolled_back = Vec::with_capacity(self.pending.len());
+        for p in std::mem::take(&mut self.pending) {
+            rolled_back.push(RolledBack {
+                change_id: p.change.change_id.clone(),
+                command: p.change.command.clone(),
+                offline: p.offline,
+                at_ms: p.at_ms,
+            });
+            if p.sent {
+                self.dropped.insert(p.change.change_id, p.change.ops);
+            } else {
+                gone.insert(p.change.change_id);
+            }
+        }
+        self.forget(&gone);
+        // `live` with every pending change taken back out, newest first, is `confirmed`.
+        self.live = self.confirmed.clone();
+        Some((before, rolled_back))
     }
 
     /// The newest pending change, `change`, with its frame if it went out, and its `record`.
@@ -326,7 +407,9 @@ impl Engine {
     /// Takes entries from `side`, newest first, until one's inverse applies, and makes the change
     /// that undoes it; an entry whose inverse does not apply leaves the history. Entries of dropped
     /// changes stay where they are, waiting for their answers. Returns the entry, the operations,
-    /// the change and the change's own inverse.
+    /// the change and the change's own inverse; when the change would be too large to send, the
+    /// history stays as it was.
+    #[allow(clippy::type_complexity)]
     fn take_back(
         &mut self,
         side: Side,
@@ -334,7 +417,7 @@ impl Engine {
         change_id: &str,
         offline: bool,
         at_ms: i64,
-    ) -> Option<(Entry, Vec<Op>, Change, Vec<Op>)> {
+    ) -> Result<Option<(Entry, Vec<Op>, Change, Vec<Op>)>, ValueError> {
         // Entries are skipped only by an undo that is made (its record lets a load skip them
         // too): when none applies, the history stays as it was.
         let kept = match side {
@@ -351,7 +434,7 @@ impl Engine {
                 .rposition(|e| !self.dropped.contains_key(&e.change_id))
             else {
                 *stack = kept;
-                return None;
+                return Ok(None);
             };
             let entry = stack.remove(at);
             let ops = entry.inverse.clone();
@@ -365,15 +448,24 @@ impl Engine {
                 offline,
                 at_ms,
             );
-            if let Ok((change, inverse)) = made {
-                return Some((entry, ops, change, inverse));
+            match made {
+                Ok((change, inverse)) => return Ok(Some((entry, ops, change, inverse))),
+                Err(Unmade::Apply(_)) => {}
+                Err(Unmade::TooLarge(e)) => {
+                    match side {
+                        Side::Undo => self.undo = kept,
+                        Side::Redo => self.redo = kept,
+                    }
+                    return Err(e);
+                }
             }
         }
     }
 
     /// Applies `ops` to `live` and queues them as a change of this client. A change that undoes
     /// another (`undo_of`) also depends on it while that is pending. Returns the change and the
-    /// inverse `live` gave; the history is the caller's to update.
+    /// inverse `live` gave; the history is the caller's to update. Nothing changes when the
+    /// operations do not apply or the change would be too large to send.
     #[allow(clippy::too_many_arguments)]
     fn record(
         &mut self,
@@ -384,9 +476,8 @@ impl Engine {
         undo_of: Option<Arc<str>>,
         offline: bool,
         at_ms: i64,
-    ) -> Result<(Change, Vec<Op>), OpError> {
-        let applied = apply(&self.live, &ops, &Rules::default(), None)?;
-        self.live = applied.doc;
+    ) -> Result<(Change, Vec<Op>), Unmade> {
+        let applied = apply(&self.live, &ops, &Rules::default(), None).map_err(Unmade::Apply)?;
         let wrote = written_paths(&ops);
         let touched: BTreeSet<Path> = wrote.iter().chain(&reads).cloned().collect();
         let depends = self
@@ -406,9 +497,13 @@ impl Engine {
             undo_of,
             command: Arc::from(command),
         };
+        check_size(&change).map_err(Unmade::TooLarge)?;
+        self.live = applied.doc;
         self.last_made = Some(change.change_id.clone());
-        // It goes out now if nothing waits before it and there is room.
-        let sent = self.welcomed
+        // It goes out now if the connection is welcomed and not read-only, nothing waits before
+        // it, and there is room.
+        let sent = self.online
+            && !self.read_only
             && self.pending.back().is_none_or(|p| p.sent)
             && self.pending.len() + self.dropped.len() < MAX_IN_FLIGHT;
         self.pending.push_back(Pending {
@@ -476,6 +571,25 @@ impl Engine {
         }
         doc
     }
+}
+
+/// Why `record` made no change.
+enum Unmade {
+    /// The operations do not apply to `live`.
+    Apply(OpError),
+    /// The change would be too large to send (`ValueError::ChangeTooLarge`).
+    TooLarge(ValueError),
+}
+
+/// Refuses a change whose `change` frame would be over `MAX_CHANGE_BYTES` or hold more than
+/// `MAX_NODES` values: the server would not read it.
+fn check_size(change: &Change) -> Result<(), ValueError> {
+    let frame = encode_client(&ClientMsg::Change(change.clone()));
+    let too_many = scan(&frame, None).map_or(true, |s| s.nodes > MAX_NODES);
+    if frame.len() > MAX_CHANGE_BYTES || too_many {
+        return Err(ValueError::ChangeTooLarge);
+    }
+    Ok(())
 }
 
 /// `ops` (a difference that turns the live document into `after`) as whole-value operations on the

@@ -50,6 +50,14 @@ pub enum ValueError {
     /// top-level key it touches whole.
     #[error("the change needs more than {} operations", crate::wire::MAX_OPS)]
     TooManyOps,
+    /// A change's `change` frame would be larger than the protocol's default `max_change_bytes`
+    /// (8 MiB), or hold more values than a frame may.
+    #[error(
+        "the change is too large to send: over {} bytes or {} values",
+        crate::client::MAX_CHANGE_BYTES,
+        crate::wire::MAX_NODES
+    )]
+    ChangeTooLarge,
 }
 
 /// Items with ids, in the order of their positions.

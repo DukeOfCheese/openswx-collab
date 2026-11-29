@@ -213,7 +213,7 @@ def test_too_old():
 def test_the_welcome_comes_back_without_its_content():
     e = Engine(CID, {}, 0)
     out = e.receive(welcome(4, content=DOC))
-    assert out["events"] == [{"kind": "welcome", "replaced": True, "read_only": False}]
+    assert out["events"] == [{"kind": "welcome", "replaced": True, "read_only": False, "pending": 0}]
     other = out["other"]
     assert other["t"] == "welcome"
     assert other["role"] == "editor"
@@ -627,3 +627,234 @@ def test_calls_from_another_thread_under_a_lock():
     assert e.seq == 50
     assert e.live()["properties"]["n"] == 50
     assert len(e.live()["mine"]) == 50
+
+
+# ------------------------------------------------------------------------------ desync
+
+
+def remote(seq, ops, change_id=None):
+    return frame(
+        t="change",
+        seq=seq,
+        client_id=OTHER,
+        author="u2",
+        author_name="Bob",
+        change_id=change_id or f"x{seq}",
+        ops=ops,
+        command="edit",
+    )
+
+
+NOT_APPLYING = [{"op": "remove", "list": ["nowhere"], "id": "x"}]
+UNITS_IN = [{"op": "set", "path": ["properties", "units"], "value": "in"}]
+
+
+def desynced(e, out, live):
+    """After a desync: the event, the pending changes kept, no last_seq, nothing sent, and the
+    server's frames ignored until the next welcome; the engine still takes local changes."""
+    assert [ev["kind"] for ev in out["events"]].count("desync") == 1
+    [ev] = [ev for ev in out["events"] if ev["kind"] == "desync"]
+    assert isinstance(ev["reason"], str) and ev["reason"]
+    assert out["apply"] == [] and out["send"] == []
+    assert e.live() == live
+    assert unpack(e.hello(TOKEN, None, "openswx")).get("last_seq") is None
+    ignored = e.receive(remote(e.seq + 1, UNITS_IN))
+    assert ignored["events"] == [] and ignored["apply"] == []
+    more = copy.deepcopy(live)
+    more["properties"]["late"] = 1
+    sent, record = e.local_change(more, [], "late", "Late", False, 0)
+    assert sent is None and record
+
+
+def recovers(e, seq, content):
+    pending = [unpack(f)["change_id"] for f in e.resends()]
+    out = e.receive(welcome(seq, content=content))
+    assert out["events"][0]["kind"] == "welcome"
+    assert out["events"][0]["replaced"] is True
+    assert [unpack(f)["change_id"] for f in out["send"]] == pending
+    assert e.confirmed() == content
+    assert e.seq == seq
+    assert unpack(e.hello(TOKEN, None, "openswx"))["last_seq"] == seq
+    out = e.receive(remote(seq + 1, UNITS_IN))
+    assert out["events"][0]["kind"] == "remote"
+    assert e.confirmed()["properties"]["units"] == "in"
+
+
+def test_a_remote_change_that_does_not_apply_is_a_desync():
+    e = welcomed()
+    e.local_change(after_sketch(), [], "c1", "New sketch", False, 0)
+    out = e.receive(remote(1, NOT_APPLYING))
+    desynced(e, out, after_sketch())
+    assert e.seq == 0
+    assert e.pending_count == 2
+    recovers(e, 3, DOC)
+    assert e.live()["features"] == [SKETCH]
+    assert e.live()["properties"]["late"] == 1
+
+
+def test_an_accepted_that_skips_a_seq_is_a_desync():
+    e = welcomed()
+    e.local_change(after_sketch(), [], "c1", "New sketch", False, 0)
+    out = e.receive(accepted("c1", 5))
+    assert all(ev["kind"] != "accepted" for ev in out["events"])
+    desynced(e, out, after_sketch())
+    assert e.receive(accepted("c1", 1))["events"] == []
+    # (A welcome's content is in the wire form, so this one holds no keyed list.)
+    recovers(e, 5, {"features": [], "properties": {"units": "cm"}})
+    # The resend is answered with its old seq (the server had it): it only leaves the queue.
+    out = e.receive(accepted("c1", 5))
+    assert out["events"] == [{"kind": "accepted", "change_id": "c1", "seq": 5}]
+    assert e.pending_count == 1  # the change made while desynced
+
+
+def test_a_revert_result_with_bad_ops_is_a_desync():
+    e = welcomed()
+    out = e.receive(frame(t="change.revert.result", request_id="r1", ok=True, seq=1, ops=NOT_APPLYING))
+    assert [ev["kind"] for ev in out["events"]] == ["desync", "reverted"]
+    desynced(e, out, DOC)
+    recovers(e, 1, DOC)
+
+
+def test_a_desynced_engine_saved_and_loaded_asks_for_the_whole_document():
+    e = welcomed()
+    e.receive(remote(2, UNITS_IN))
+    loaded = Engine.load(e.save(), [])
+    assert unpack(loaded.hello(TOKEN, None, "openswx")).get("last_seq") is None
+
+
+# ----------------------------------------------------------------------------- size limits
+
+
+def test_a_change_over_eight_mib_is_refused():
+    e = welcomed()
+    big = copy.deepcopy(DOC)
+    big["blob"] = "x" * (8 * 1024 * 1024)
+    with pytest.raises(ValueError, match="too large"):
+        e.local_change(big, [], "c1", "Big", False, 0)
+    assert e.pending_count == 0
+    assert e.live() == DOC
+    assert e.undo("u1", False, 0) is None
+
+
+def test_a_change_of_more_than_a_million_values_is_refused():
+    e = welcomed()
+    many = copy.deepcopy(DOC)
+    many["values"] = list(range(1_000_000))
+    with pytest.raises(ValueError, match="too large"):
+        e.local_change(many, [], "c1", "Many", False, 0)
+    assert e.pending_count == 0
+
+
+def test_an_undo_too_large_to_send_is_refused():
+    start = {**DOC, "blob": "x" * (8 * 1024 * 1024)}
+    e = Engine(CID, start, 0)
+    e.receive(welcome(0, content=start))
+    e.local_change({**DOC, "blob": ""}, [], "c1", "Clear", False, 0)
+    with pytest.raises(ValueError, match="too large"):
+        e.undo("u1", False, 0)
+    assert e.pending_count == 1
+    assert e.live()["blob"] == ""
+
+
+# ------------------------------------------------------------------- read-only, discarding
+
+
+def test_a_read_only_welcome_holds_the_changes():
+    e = Engine(CID, DOC, 0)
+    e.local_change(after_sketch(), [], "c1", "New sketch", True, 1)
+    out = e.receive(welcome(0, content=DOC, read_only=True))
+    assert out["send"] == []
+    assert out["events"] == [{"kind": "welcome", "replaced": True, "read_only": True, "pending": 1}]
+    more = after_sketch()
+    more["properties"]["units"] = "in"
+    sent, _ = e.local_change(more, [], "c2", "Units", False, 2)
+    assert sent is None
+    out = e.receive(welcome(0, content=DOC))
+    assert [unpack(f)["change_id"] for f in out["send"]] == ["c1", "c2"]
+
+
+def test_discard_pending_gives_up_every_pending_change():
+    e = Engine(CID, DOC, 0)
+    assert e.discard_pending() is None
+    e.local_change(after_sketch(), [], "c1", "New sketch", True, 1)
+    more = after_sketch()
+    more["properties"]["units"] = "in"
+    e.local_change(more, [], "c2", "Units", True, 2)
+    e.receive(welcome(0, content=DOC, read_only=True))
+    before, rolled_back = e.discard_pending()
+    assert before == more
+    assert rolled_back == [
+        {"change_id": "c1", "command": "New sketch", "offline": True, "at_ms": 1},
+        {"change_id": "c2", "command": "Units", "offline": True, "at_ms": 2},
+    ]
+    assert e.live() == DOC
+    assert e.pending_count == 0 and not e.has_pending
+    assert e.undo("u1", False, 0) is None
+    assert e.discard_pending() is None
+    assert Engine.load(e.save(), []).pending_count == 0
+
+
+def test_a_discarded_change_that_went_out_is_settled_by_its_answer():
+    e = welcomed()
+    e.local_change(after_sketch(), [], "c1", "New sketch", False, 0)
+    e.discard_pending()
+    assert e.live() == DOC
+    assert e.has_pending
+    out = e.receive(accepted("c1", 1))
+    assert out["events"] == [{"kind": "accepted", "change_id": "c1", "seq": 1}]
+    assert e.live() == after_sketch()
+    assert not e.has_pending
+
+
+# ---------------------------------------------------------------------------- disconnected
+
+
+def test_after_disconnected_frames_wait_for_the_welcome():
+    e = welcomed()
+    e.receive(remote(1, UNITS_IN))
+    e.disconnected()
+    doc = e.live()
+    doc["features"].append(dict(SKETCH))
+    sent, record = e.local_change(doc, [], "c1", "New sketch", True, 0)
+    assert sent is None and record
+    assert unpack(e.hello(TOKEN, None, "openswx"))["last_seq"] == 1
+    out = e.receive(welcome(1, changes=[]))
+    assert [unpack(f)["change_id"] for f in out["send"]] == ["c1"]
+
+
+def test_a_loaded_engine_sends_nothing_before_its_welcome():
+    e = welcomed()
+    loaded = Engine.load(e.save(), [])
+    sent, _ = loaded.local_change(after_sketch(), [], "c1", "New sketch", False, 0)
+    assert sent is None
+    out = loaded.receive(welcome(0, changes=[]))
+    assert [unpack(f)["change_id"] for f in out["send"]] == ["c1"]
+
+
+# ---------------------------------------------------------------------------------- errors
+
+
+def test_the_error_types():
+    assert issubclass(core.EngineStopped, RuntimeError)
+    assert issubclass(core.StateVersionError, RuntimeError)
+    assert core.EngineStopped is not core.StateVersionError
+
+
+def test_state_from_a_newer_version_is_a_state_version_error():
+    with pytest.raises(core.StateVersionError):
+        Engine.load(msgpack.packb({"v": 99}), [])
+    good = welcomed().save()
+    with pytest.raises(core.StateVersionError):
+        Engine.load(good, [msgpack.packb({"v": 2, "kind": "edit"})])
+    # Damaged state is not that error: an app may treat the two differently.
+    with pytest.raises(RuntimeError) as info:
+        Engine.load(b"garbage", [])
+    assert not isinstance(info.value, core.StateVersionError)
+
+
+@pytest.mark.parametrize("bad", ["nodot", "u1.short", "u1.has space!", ".abcdefgh01"])
+def test_a_snapshot_with_a_bad_client_id_is_refused(bad):
+    state = msgpack.unpackb(welcomed().save())
+    state["client_id"] = bad
+    with pytest.raises(RuntimeError, match="malformed"):
+        Engine.load(msgpack.packb(state), [])

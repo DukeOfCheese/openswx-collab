@@ -319,6 +319,7 @@ impl World {
         // (What reading sent goes nowhere: the connection is gone.)
         self.in_flight[i].clear();
         self.server.disconnect(i);
+        self.clients[i].disconnected();
         self.offline_for[i] = rounds;
     }
 

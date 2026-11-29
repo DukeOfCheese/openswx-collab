@@ -16,23 +16,29 @@ engine = Engine("user-1.install-abc123", doc, 0)
 ws.send(engine.hello(token, format_version=3, app="openswx 1.0"))
 
 # After a command changed the document:
-made = engine.local_change(doc_after, reads=[], change_id=new_id(), command="Extrude",
-                           offline=False, at_ms=now_ms())
-if made:
-    frame, record = made
-    journal.append(record)      # durably, before the frame goes out
-    if frame is not None:       # None: it waits behind other changes and goes out later
-        ws.send(frame)
+with lock:
+    made = engine.local_change(doc_after, reads=[], change_id=new_id(), command="Extrude",
+                               offline=False, at_ms=now_ms())
+    if made:
+        frame, record = made
+        journal.append_and_fsync(record)   # before the frame goes out
+        if frame is not None:              # None: do not send; it goes out in a later "send"
+            ws.send(frame)
 
 # For each frame from the server:
-out = engine.receive(frame)
-apply_to_open_document(out["apply"])
-for f in out["send"]:
-    ws.send(f)
-for event in out["events"]:
-    ...                         # welcome, accepted, refused, name_taken, too_old, remote, reverted
-if out["other"]:
-    ...                         # presence, drafts, peers, locks, the welcome's peers and role
+with lock:
+    out = engine.receive(frame)
+    apply_to_open_document(out["apply"])
+    for f in out["send"]:
+        ws.send(f)
+    for event in out["events"]:
+        ...    # welcome, accepted, refused, name_taken, too_old, remote, reverted, desync
+    if out["other"]:
+        ...    # presence, drafts, peers, locks, the welcome's peers and role
+
+# When the connection drops:
+with lock:
+    engine.disconnected()
 ```
 
 `engine.save()` is a snapshot; `Engine.load(snapshot, records)` brings the engine back with the local
@@ -49,13 +55,52 @@ operation is a dict: `set` (`path`, `value`), `unset` (`path`), `insert` (`list`
 in the list once the operation is applied; operations apply in order.
 
 What the server would refuse raises `ValueError` before anything changes: NaN or infinity, bytes, the
-zero character, keys that are not strings, integers outside 64 bits, nesting deeper than 64, ids and commands longer than the protocol allows. Saved state that cannot
-be read raises `RuntimeError`.
+zero character, keys that are not strings, integers outside 64 bits, nesting deeper than 64, ids and
+commands longer than the protocol allows, and a change (or an undo or redo) whose frame would be over
+8 MiB or hold more than 1,000,000 values.
+
+## Contract for the app
+
+The engine keeps the sync rules; the app keeps its side of them, or changes are lost, or resent after the
+user was told they were undone.
+
+1. **A rollback is saved before it is shown.** After any event that rolls changes back (`refused`,
+   `name_taken`, `too_old`) and after `discard_pending()`, write the snapshot (`engine.save()`) durably
+   *before* telling the user or keeping a copy of `before`. A restart from an older snapshot brings those
+   changes back as pending and resends them, and the server may then take a change the user was told is
+   undone.
+2. **Durable writes, in order.** Append each record (from `local_change`, `undo`, `redo`) to the records
+   file and fsync it before the command returns to the user and before its frame is sent. Write a
+   snapshot durably (write a temporary file, fsync it, rename it over the old one) before truncating the
+   records file.
+3. **`after` is what the user sees.** The document passed to `local_change` must be `live()` with this
+   command's edit applied, read and diffed under the same lock as `receive` and applying its `apply`
+   operations. If a remote change is applied between reading the document and calling `local_change`,
+   the new change silently reverts it.
+4. **Connection drops and held frames.** Call `disconnected()` when the connection drops. A `frame` of
+   `None` (from `local_change`, `undo` or `redo`) means *do not send*: the change comes out of a later
+   `receive` outcome's `send` (the next welcome's, or when answers free room).
+5. **`desync`.** The engine could not follow the server (operations that do not apply, or a seq that
+   skips one). It keeps the pending changes and ignores the server's changes and answers until the next
+   welcome. Reconnect: the next `hello` carries no `last_seq`, so the server sends the whole document and
+   the pending changes are rebased on it.
+6. **Read-only.** A `welcome` event with `read_only: true` means nothing is sent: pending changes (the
+   event's `pending` says how many) and new ones are held. Show that. To give them up, call
+   `discard_pending()`, which returns `live()` as it was and what was rolled back, so the app can keep a
+   copy (after saving the snapshot, rule 1). It also serves for a change that never gets an answer.
+7. **Errors.** `ValueError`: a value the server would refuse, or a change too large; nothing changed.
+   `StateVersionError` (a `RuntimeError`): the saved state was written by a newer version; keep it, never
+   delete it in answer, and update. Other unreadable saved state: `RuntimeError`. `EngineStopped` (a
+   `RuntimeError`): an internal error stopped the engine; every later call raises it too; load it again
+   from saved state. A call that overlaps another raises plain `RuntimeError` (see Threads). The messages
+   of these exceptions carry no document content, but Rust's default panic hook prints a panic's message
+   and location to stderr when one happens.
 
 ## Threads
 
 An `Engine` can be called from several threads, but never from two at once: hold one lock around each
-call. An overlapping call raises `RuntimeError` instead of corrupting the engine.
+call (the same lock as in rule 3). An overlapping call raises `RuntimeError` instead of corrupting the
+engine.
 
 ## Building
 

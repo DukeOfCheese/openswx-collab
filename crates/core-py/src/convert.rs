@@ -314,7 +314,8 @@ fn conflict<'py>(py: Python<'py>, c: &Conflict) -> PyResult<Obj<'py>> {
     Ok(d.into_any())
 }
 
-fn rolled_back<'py>(py: Python<'py>, list: &[RolledBack]) -> PyResult<Obj<'py>> {
+/// Changes rolled back, as dicts: `{"change_id", "command", "offline", "at_ms"}`.
+pub fn rolled_back<'py>(py: Python<'py>, list: &[RolledBack]) -> PyResult<Obj<'py>> {
     let out = PyList::empty(py);
     for r in list {
         let d = PyDict::new(py);
@@ -334,10 +335,16 @@ fn event<'py>(py: Python<'py>, e: &Event) -> PyResult<Obj<'py>> {
         Event::Welcome {
             replaced,
             read_only,
+            pending,
         } => {
             d.set_item("kind", "welcome")?;
             d.set_item("replaced", replaced)?;
             d.set_item("read_only", read_only)?;
+            d.set_item("pending", pending)?;
+        }
+        Event::Desync { reason } => {
+            d.set_item("kind", "desync")?;
+            d.set_item("reason", reason)?;
         }
         Event::Accepted { change_id, seq } => {
             d.set_item("kind", "accepted")?;

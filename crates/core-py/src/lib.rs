@@ -3,35 +3,54 @@
 //!
 //! Every value from Python goes through `convert`, which refuses what the server would, so a bad
 //! value is a `ValueError` and never a change the server cannot read. Nothing panics across the
-//! boundary: each entry point catches a panic and raises `RuntimeError` (with no detail, which could
-//! hold document content). An engine that panicked mid-change may be inconsistent, so it refuses
-//! every later call; the app loads it again from its saved state.
+//! boundary: each entry point catches a panic and raises an exception whose message carries no
+//! detail. (Rust's default panic hook still prints the panic's message and location to stderr
+//! before it is caught; an app that must not show document content there, should a panic message
+//! hold some, captures or silences stderr.) An engine that panicked mid-change may be
+//! inconsistent, so it raises `EngineStopped` then and on every later call; the app loads it again
+//! from its saved state. Saved state written by a newer version raises `StateVersionError`, which
+//! the app must not answer by deleting that state.
 //!
 //! Threads: an `Engine` may be used from several threads (openswx calls it from its network thread
 //! and its command thread), but the caller must serialise the calls, for example with one lock held
-//! around each. A call that overlaps another raises `RuntimeError` (PyO3's borrow check) rather than
-//! corrupting the engine. The calls hold the interpreter while they run; each is quick.
+//! around each. A call that overlaps another raises plain `RuntimeError` (PyO3's borrow check)
+//! rather than corrupting the engine. The calls hold the interpreter while they run; each is quick.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use oswx_core::client::LocalChange;
+use oswx_core::client::{LocalChange, StateError};
 use oswx_core::limits::MAX_CHANGE_ID;
 use oswx_core::wire::{
     MAX_APP, MAX_CLIENT_ID, MAX_COMMAND, MAX_READS, MAX_TOKEN, MAX_USER_ID, MIN_CLIENT_ID,
     SMALL_FRAME,
 };
 use oswx_core::{ClientMsg, Engine, Op, PROTOCOL_VERSION, Value, decode_client, decode_server};
+use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList, PyString};
 
 mod convert;
 
+create_exception!(
+    openswx_collab_core,
+    EngineStopped,
+    PyRuntimeError,
+    "The engine stopped after an internal error: load it again from saved state."
+);
+create_exception!(
+    openswx_collab_core,
+    StateVersionError,
+    PyRuntimeError,
+    "The saved state was written by a newer version of openswx-collab-core: keep it (do not \
+     delete it), and update."
+);
+
 use convert::{no_zero, value_error};
 
 /// What a panic is reported as.
 const PANICKED: &str = "internal error in openswx_collab_core";
-/// What every call on an engine that panicked raises.
+/// What a call that panicked on an engine, and every later call on it, raises (`EngineStopped`).
 const UNUSABLE: &str =
     "this engine stopped after an internal error: load it again from saved state";
 
@@ -52,14 +71,14 @@ impl PyEngine {
     /// Runs `f` on the engine; a panic stops the engine for good.
     fn with<T>(&mut self, f: impl FnOnce(&mut Engine) -> PyResult<T>) -> PyResult<T> {
         if self.stopped {
-            return Err(PyRuntimeError::new_err(UNUSABLE));
+            return Err(EngineStopped::new_err(UNUSABLE));
         }
         let engine = &mut self.engine;
         match catch_unwind(AssertUnwindSafe(|| f(engine))) {
             Ok(out) => out,
             Err(_) => {
                 self.stopped = true;
-                Err(PyRuntimeError::new_err(PANICKED))
+                Err(EngineStopped::new_err(UNUSABLE))
             }
         }
     }
@@ -67,7 +86,7 @@ impl PyEngine {
     /// Runs `f` on the engine without changing it.
     fn read<T>(&self, f: impl FnOnce(&Engine) -> PyResult<T>) -> PyResult<T> {
         if self.stopped {
-            return Err(PyRuntimeError::new_err(UNUSABLE));
+            return Err(EngineStopped::new_err(UNUSABLE));
         }
         guarded(|| f(&self.engine))
     }
@@ -160,15 +179,21 @@ impl PyEngine {
     }
 
     /// The engine a snapshot (`save`) was saved from, with the records of the local changes made
-    /// since (each `local_change`, `undo` and `redo` record, oldest first). `RuntimeError` when
-    /// they cannot be read.
+    /// since (each `local_change`, `undo` and `redo` record, oldest first). `StateVersionError`
+    /// when they were written by a newer version, `RuntimeError` when they cannot be read
+    /// otherwise (a client id the constructor would refuse among it).
     #[staticmethod]
     #[pyo3(signature = (snapshot, tail))]
-    fn load(snapshot: &[u8], tail: Vec<Bound<'_, PyBytes>>) -> PyResult<PyEngine> {
+    fn load(py: Python<'_>, snapshot: &[u8], tail: Vec<Bound<'_, PyBytes>>) -> PyResult<PyEngine> {
         guarded(|| {
             let tail: Vec<&[u8]> = tail.iter().map(|b| b.as_bytes()).collect();
-            let engine = Engine::load_with_tail(snapshot, &tail)
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+            let engine = Engine::load_with_tail(snapshot, &tail).map_err(|e| match e {
+                StateError::Version(_) => StateVersionError::new_err(e.to_string()),
+                StateError::Malformed(_) => PyRuntimeError::new_err(e.to_string()),
+            })?;
+            check_client_id(engine.client_id()).map_err(|e| {
+                PyRuntimeError::new_err(format!("the saved state is malformed: {}", e.value(py)))
+            })?;
             Ok(PyEngine {
                 engine,
                 stopped: false,
@@ -213,7 +238,8 @@ impl PyEngine {
 
     /// Makes the change that turns `live()` into `after`: `None` when nothing differs, else
     /// `(frame, record)`. Write `record` durably before sending `frame`; `frame` is `None` when the
-    /// change has to wait (it goes out later in `receive`'s `send`).
+    /// change has to wait (it goes out later in `receive`'s `send`). `ValueError` when the change
+    /// would be too large to send (over 8 MiB, or more values than a frame may hold).
     #[allow(clippy::too_many_arguments)]
     fn local_change<'py>(
         &mut self,
@@ -249,7 +275,7 @@ impl PyEngine {
         self.with(|e| {
             check_change_id(change_id)?;
             let before = e.live().clone();
-            let made = e.undo(change_id, offline, at_ms);
+            let made = e.undo(change_id, offline, at_ms).map_err(value_error)?;
             taken_back(py, &before, made)
         })
     }
@@ -265,8 +291,34 @@ impl PyEngine {
         self.with(|e| {
             check_change_id(change_id)?;
             let before = e.live().clone();
-            let made = e.redo(change_id, offline, at_ms);
+            let made = e.redo(change_id, offline, at_ms).map_err(value_error)?;
             taken_back(py, &before, made)
+        })
+    }
+
+    /// The connection dropped: a change made from now on comes back with `frame` `None` and goes
+    /// out with the next welcome's `send`. The next `hello` still catches up from the seq reached.
+    fn disconnected(&mut self) -> PyResult<()> {
+        self.with(|e| {
+            e.disconnected();
+            Ok(())
+        })
+    }
+
+    /// Gives up every pending change at once, newest first: `None` when nothing is pending, else
+    /// `(before, rolled_back)`, `before` being `live()` as it was (keep a copy of it if the user
+    /// may want the work back) and `rolled_back` the changes taken out, oldest first. Write a
+    /// snapshot (`save`) durably before telling the user. Read `live()` for the document now.
+    fn discard_pending<'py>(
+        &mut self,
+        py: Python<'py>,
+    ) -> PyResult<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
+        self.with(|e| match e.discard_pending() {
+            None => Ok(None),
+            Some((before, rolled_back)) => Ok(Some((
+                convert::value(py, &before)?,
+                convert::rolled_back(py, &rolled_back)?,
+            ))),
         })
     }
 
@@ -372,6 +424,8 @@ fn decode_server_frame<'py>(py: Python<'py>, frame: &[u8]) -> PyResult<Bound<'py
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PROTOCOL_VERSION", PROTOCOL_VERSION)?;
+    m.add("EngineStopped", m.py().get_type::<EngineStopped>())?;
+    m.add("StateVersionError", m.py().get_type::<StateVersionError>())?;
     m.add_class::<PyEngine>()?;
     m.add_function(wrap_pyfunction!(encode_client, m)?)?;
     m.add_function(wrap_pyfunction!(decode_server_frame, m)?)?;

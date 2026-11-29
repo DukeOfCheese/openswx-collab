@@ -222,7 +222,7 @@ impl SimClient {
         } else {
             self.engine.undo(&id, offline, self.clock)
         };
-        let Some((ops, lc)) = taken else {
+        let Some((ops, lc)) = taken.expect("an undo is small enough to send") else {
             return Vec::new();
         };
         let shown = apply(&shown, &ops, &Rules::default(), None)
@@ -320,6 +320,12 @@ impl SimClient {
                     rolled = true;
                     self.rolled_back_now(rolled_back);
                     send.extend(self.rename(&name, &before));
+                }
+                Event::Desync { reason } => {
+                    panic!(
+                        "{}: the engine lost track of the server: {reason}",
+                        self.id()
+                    )
                 }
                 _ => {}
             }
@@ -518,6 +524,11 @@ impl SimClient {
 
     pub fn expected_live(&self) -> Value {
         self.engine.expected_live()
+    }
+
+    /// The connection dropped: what the client makes now waits for the next welcome.
+    pub fn disconnected(&mut self) {
+        self.engine.disconnected();
     }
 
     /// The `last_seq` for a reconnect's `hello`.

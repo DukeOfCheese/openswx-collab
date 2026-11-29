@@ -7,6 +7,14 @@
 //! as an event (in a catch-up, or live after a reconnect) settles it; `server_error` is resent with
 //! the same fields; any other refusal rolls the change back with what depends on it, and `too_old`
 //! with every later pending change.
+//!
+//! Change events and answers reach a client in seq order with no seq missing (a change of this
+//! client's comes as its `accepted`, a revert it asked for as its `change.revert.result`). A frame
+//! that breaks this, or whose operations do not apply to `confirmed`, is a desync
+//! (`Event::Desync`): nothing of it is applied, the pending changes are kept, and the server's
+//! changes and answers are ignored until the next welcome, which the next `hello` (without
+//! `last_seq`) makes carry the whole document. Refusals are still handled meanwhile: they only
+//! take changes out of `live`.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -38,8 +46,15 @@ pub struct Outcome {
 /// Something the UI may show or act on.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// A connection is ready. `replaced`: the welcome carried the whole document.
-    Welcome { replaced: bool, read_only: bool },
+    /// A connection is ready. `replaced`: the welcome carried the whole document. `read_only`:
+    /// the client may only look; nothing is sent until a welcome says otherwise, and the
+    /// `pending` changes (how many there are once the welcome is handled) are held: the app shows
+    /// that, and may give them up with `Engine::discard_pending`.
+    Welcome {
+        replaced: bool,
+        read_only: bool,
+        pending: usize,
+    },
     /// A change of this client is durable at `seq`.
     Accepted { change_id: Arc<str>, seq: Seq },
     /// A change of this client was refused; it and what depended on it are rolled back. `before`
@@ -85,6 +100,12 @@ pub enum Event {
         code: Option<String>,
         message: Option<String>,
     },
+    /// The engine could not follow the server (operations that do not apply here, or a seq that
+    /// skips one): nothing of that frame was applied and the pending changes are kept. The app
+    /// reconnects; the next `hello` asks for the whole document, and its welcome rebases the
+    /// pending changes on it. Until then the server's changes and answers are ignored. `reason`
+    /// says what went wrong, without document content.
+    Desync { reason: String },
 }
 
 /// A change of this client taken back out of `live`, oldest first.
@@ -176,7 +197,12 @@ impl Engine {
                 message,
             } => {
                 let shown = match seq {
-                    Some(seq) if ok && seq > self.seq => self.advance(ops, seq),
+                    Some(seq) if ok && !self.desynced && seq > self.seq => {
+                        match self.next(&ops, seq) {
+                            Ok(doc) => self.advance(doc, ops, seq),
+                            Err(why) => self.desync(why, &mut out.events),
+                        }
+                    }
                     _ => Shown::Same,
                 };
                 out.events.push(Event::Reverted {
@@ -204,7 +230,8 @@ impl Engine {
     }
 
     /// The `last_seq` for a `hello`: the seq reached, once a welcome has been processed; `None`
-    /// before (the server then sends the whole document).
+    /// before, and after a desync until the next welcome (the server then sends the whole
+    /// document).
     pub fn hello_last_seq(&self) -> Option<Seq> {
         self.welcomed.then_some(self.seq)
     }
@@ -220,9 +247,9 @@ impl Engine {
     }
 
     /// Sends waiting changes, in order, while fewer than `MAX_IN_FLIGHT` are in flight. Nothing
-    /// goes out before a welcome.
+    /// goes out before a welcome on this connection, nor while it is read-only.
     fn fill(&mut self, send: &mut Vec<ClientMsg>) {
-        if !self.welcomed {
+        if !self.online || self.read_only {
             return;
         }
         let sent = self.pending.iter().take_while(|p| p.sent).count();
@@ -242,10 +269,25 @@ impl Engine {
         out: &mut Outcome,
     ) -> Shown {
         self.welcomed = true;
+        self.online = true;
+        self.read_only = read_only;
+        self.desynced = false;
+        let at = out.events.len();
         out.events.push(Event::Welcome {
             replaced: content.is_some(),
             read_only,
+            pending: 0,
         });
+        if content
+            .as_ref()
+            .is_some_and(|c| !matches!(c, Value::Map(_)))
+        {
+            if let Some(Event::Welcome { pending, .. }) = out.events.get_mut(at) {
+                *pending = self.pending.len();
+            }
+            let why = "the welcome's document is not a map".to_owned();
+            return self.desync(why, &mut out.events);
+        }
         let mut shown = Shown::Same;
         if let Some(content) = content {
             self.confirmed = content;
@@ -265,18 +307,49 @@ impl Engine {
         for p in &mut self.pending {
             p.sent = false;
         }
+        if let Some(Event::Welcome { pending, .. }) = out.events.get_mut(at) {
+            *pending = self.pending.len();
+        }
         shown
+    }
+
+    /// The server's frame could not be followed: `Event::Desync`, and the engine forgets where it
+    /// was until the next welcome. Nothing is applied.
+    fn desync(&mut self, reason: String, events: &mut Vec<Event>) -> Shown {
+        self.welcomed = false;
+        self.online = false;
+        self.desynced = true;
+        events.push(Event::Desync { reason });
+        Shown::Same
+    }
+
+    /// `confirmed` with the server's change at `seq` applied: it must be the next seq, and its
+    /// operations must apply. Otherwise why not (without document content).
+    fn next(&self, ops: &[Op], seq: Seq) -> Result<Value, String> {
+        if Some(seq) != self.seq.checked_add(1) {
+            return Err(format!(
+                "the server's change at seq {seq} does not follow seq {}, the last one here",
+                self.seq
+            ));
+        }
+        apply(&self.confirmed, ops, &Rules::default(), None)
+            .map(|applied| applied.doc)
+            .map_err(|_| format!("the server's change at seq {seq} does not apply here"))
     }
 
     /// A durable change: someone else's, or one of this client's (a catch-up, or a change the old
     /// connection had sent), which settles it.
     fn change_event(&mut self, ev: ChangeEvent, events: &mut Vec<Event>) -> Shown {
-        if ev.seq <= self.seq {
-            return Shown::Same; // Already in `confirmed`.
+        if self.desynced || ev.seq <= self.seq {
+            return Shown::Same; // Already in `confirmed`, or ignored until the next welcome.
         }
+        let doc = match self.next(&ev.ops, ev.seq) {
+            Ok(doc) => doc,
+            Err(why) => return self.desync(why, events),
+        };
         if *ev.client_id == *self.id {
             if let Some(at) = self.position(&ev.change_id) {
-                let shown = self.settle(at, &ev.ops, ev.seq);
+                let shown = self.settle(at, doc, &ev.ops, ev.seq);
                 events.push(Event::Accepted {
                     change_id: ev.change_id,
                     seq: ev.seq,
@@ -289,7 +362,7 @@ impl Engine {
                     change_id: ev.change_id,
                     seq: ev.seq,
                 });
-                return self.advance(ev.ops, ev.seq);
+                return self.advance(doc, ev.ops, ev.seq);
             }
         }
         events.push(Event::Remote {
@@ -301,10 +374,13 @@ impl Engine {
             undo_of: ev.undo_of,
             reverts: ev.reverts,
         });
-        self.advance(ev.ops, ev.seq)
+        self.advance(doc, ev.ops, ev.seq)
     }
 
     fn accepted(&mut self, change_id: Arc<str>, seq: Seq, events: &mut Vec<Event>) -> Shown {
+        if self.desynced {
+            return Shown::Same; // Ignored until the next welcome; the resend is answered again.
+        }
         if let Some(at) = self.position(&change_id) {
             let shown = if seq <= self.seq {
                 // Already in `confirmed` (a welcome's content had it): it only leaves the queue.
@@ -313,17 +389,28 @@ impl Engine {
                 Shown::Rebuilt
             } else {
                 let ops = self.pending[at].change.ops.clone();
-                self.settle(at, &ops, seq)
+                match self.next(&ops, seq) {
+                    Ok(doc) => self.settle(at, doc, &ops, seq),
+                    Err(why) => return self.desync(why, events),
+                }
             };
             events.push(Event::Accepted { change_id, seq });
             return shown;
         }
-        if let Some(ops) = self.dropped_accepted(&change_id)
-            && seq > self.seq
-        {
+        if let Some(ops) = self.dropped.get(&change_id).cloned() {
+            if seq <= self.seq {
+                // Already in `confirmed`: no longer waited for.
+                self.dropped_accepted(&change_id);
+                return Shown::Same;
+            }
             // Rolled back with a `too_old` one, but the server took it.
+            let doc = match self.next(&ops, seq) {
+                Ok(doc) => doc,
+                Err(why) => return self.desync(why, events),
+            };
+            self.dropped_accepted(&change_id);
             events.push(Event::Accepted { change_id, seq });
-            return self.advance(ops, seq);
+            return self.advance(doc, ops, seq);
         }
         Shown::Same // Settled already (by its event, or an earlier answer).
     }
@@ -354,8 +441,11 @@ impl Engine {
             return Shown::Same; // Settled already.
         };
         if code == RejectCode::ServerError {
-            out.send
-                .push(ClientMsg::Change(self.pending[at].change.clone()));
+            // Sent again at once, unless nothing may go out now (the next welcome resends it).
+            if self.online && !self.read_only {
+                out.send
+                    .push(ClientMsg::Change(self.pending[at].change.clone()));
+            }
             return Shown::Same;
         }
         let before = self.live.clone();
@@ -384,10 +474,12 @@ impl Engine {
         Shown::Rebuilt
     }
 
-    /// The feature name a `name_taken` change would repeat. `confirmed` is the document the server
-    /// judged it on (answers come in order), so applying the change there with the server's rules
-    /// meets the same name; failing that, the name from the server's message ("the name X is
-    /// taken"), or the message itself.
+    /// The feature name a `name_taken` change would repeat. `confirmed` is normally the document
+    /// the server judged it on: answers and change events reach this client in the order the
+    /// server made them (though answers need not come in the order the changes were sent: one
+    /// resent after `server_error` is answered after later ones), so applying the change there with
+    /// the server's rules meets the same name. Failing that (after a desync, say), the name from the
+    /// server's message ("the name X is taken"), or the message itself.
     fn taken_name(&self, change: &Change, message: &str) -> Arc<str> {
         if let Err(OpError::NameTaken(name)) =
             apply(&self.confirmed, &change.ops, &Rules::openswx(), None)
@@ -415,12 +507,10 @@ impl Engine {
         p
     }
 
-    /// `pending[at]` is durable at `seq`, the server having applied `ops`.
-    fn settle(&mut self, at: usize, ops: &[Op], seq: Seq) -> Shown {
+    /// `pending[at]` is durable at `seq`, the server having applied `ops` to make `doc` (`next`).
+    fn settle(&mut self, at: usize, doc: Value, ops: &[Op], seq: Seq) -> Shown {
         let p = self.unqueue(at);
-        self.confirmed = apply(&self.confirmed, ops, &Rules::default(), None)
-            .expect("an accepted change applies to the document it was accepted on")
-            .doc;
+        self.confirmed = doc;
         self.seq = seq;
         if at == 0 && p.inverse.is_some() && ops == p.change.ops.as_slice() {
             // `live` was `confirmed` with this change first: it stays as it is.
@@ -431,12 +521,10 @@ impl Engine {
         }
     }
 
-    /// A change the server made durable at `seq` without it being pending here: into `confirmed`,
-    /// and `live` again on top.
-    fn advance(&mut self, ops: Vec<Op>, seq: Seq) -> Shown {
-        self.confirmed = apply(&self.confirmed, &ops, &Rules::default(), None)
-            .expect("a durable change applies to the document it was made on")
-            .doc;
+    /// A change the server made durable at `seq` without it being pending here, its `ops` making
+    /// `doc` (`next`): into `confirmed`, and `live` again on top.
+    fn advance(&mut self, doc: Value, ops: Vec<Op>, seq: Seq) -> Shown {
+        self.confirmed = doc;
         self.seq = seq;
         if self.pending.is_empty() {
             self.live = self.confirmed.clone();

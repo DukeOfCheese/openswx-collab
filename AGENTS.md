@@ -18,7 +18,8 @@ client speaks protocol 2, and is changed only for fixes to that line.
   - `op.rs` (the five operations, `writes`, `removed`), `apply.rs` (apply with its inverse and the rules),
     `diff.rs`, `index.rs` (who last wrote what: the conflict index), `log.rs` (`decide`: judges a change).
   - `wire.rs`: protocol v2 messages (MessagePack), every field typed and bounded. `vectors/`: wire test
-    vectors. `tests/convergence.rs` and `tests/common/client.rs` (the reference client behaviour).
+    vectors. `client/` (the client engine: the reference client behaviour), `tests/convergence.rs`
+    and `tests/common/sim.rs` (the simulated clients and app around it).
 - `crates/core-py/` (`oswx-core-py`): the engine for Python (PyO3, abi3, Python 3.11+), built by maturin as
   the wheel `openswx-collab-core` (module `openswx_collab_core`, Python part in `python/`). Its tests are
   Python (`tests/`, pytest); cargo does not run them. CI (`wheels` in rust.yml) and the release

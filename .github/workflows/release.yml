@@ -175,7 +175,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - name: The version (the tag matches both crates)
+      - name: The version (the tag matches the server, serverd and core-py crates)
         id: version
         run: |
           read_version() {
@@ -183,9 +183,11 @@ jobs:
           }
           server=$(read_version crates/server/Cargo.toml)
           serverd=$(read_version crates/serverd/Cargo.toml)
+          core_py=$(read_version crates/core-py/Cargo.toml)
           test "$server" = "$serverd" || { echo "crates/server says $server but crates/serverd says $serverd"; exit 1; }
           if [ "${GITHUB_EVENT_NAME}" = push ]; then
             test "v$server" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} but the crates say $server"; exit 1; }
+            test "v$core_py" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} but crates/core-py (the wheel) says $core_py"; exit 1; }
           fi
           echo "version=$server" >> "$GITHUB_OUTPUT"
       - name: The CHANGELOG has the version's section

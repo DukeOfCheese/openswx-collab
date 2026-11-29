@@ -105,6 +105,7 @@ impl Client {
         self.send(n).await;
         self.in_flight.clear();
         self.live.take().expect("online").close().await;
+        self.sim.disconnected();
         self.offline_for = rounds;
     }
 

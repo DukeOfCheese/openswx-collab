@@ -62,7 +62,15 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   state. The wheel `openswx-collab-core` (`crates/core-py`, Python 3.11 and later, module
   `openswx_collab_core`) gives it to Python, so openswx does not reimplement the rules; wheels for Linux
   (x86_64 and aarch64), Windows (x64) and macOS (arm64 and x86_64) and an sdist are built in CI and, with
-  `PYPI_PUBLISH` set, published to PyPI on a release tag.
+  `PYPI_PUBLISH` set, published to PyPI on a release tag. A server frame the engine cannot follow (operations
+  that do not apply, a seq that skips one) gives a `desync` event instead of stopping it: it keeps its
+  pending changes and asks for the whole document at the next `hello`. A local change, undo or redo whose
+  `change` frame would be over 8 MiB or hold more than 1,000,000 values is refused (`ValueError`) and
+  recorded nowhere. A read-only welcome holds the pending changes (nothing is sent; the `welcome` event
+  carries `read_only` and `pending`), and `discard_pending()` gives them all up at once. `disconnected()`
+  makes changes made offline wait for the next welcome. In Python, `EngineStopped` and
+  `StateVersionError` (both `RuntimeError`) tell an engine stopped by an internal error and saved state
+  from a newer version apart; the package README states the app's side of the contract.
 - Folders in projects (`/api/projects/{id}/folders`, `/api/folders/{id}`; documents get `folder_id`).
 - `GET /api/ready` (database, storage and journal), `GET /metrics` (Prometheus, behind
   `OSWX_COLLAB_METRICS_TOKEN`), JSON logs (`OSWX_COLLAB_LOG=json`), `OSWX_COLLAB_LOG_LEVEL`.
