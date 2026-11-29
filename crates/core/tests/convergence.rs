@@ -19,6 +19,19 @@ use oswx_core::{
 const CLIENTS: [&str; 4] = ["u1.c1", "u2.c1", "u3.c1", "u1.c2"];
 const ROUNDS: usize = 60;
 const SEEDS: u64 = 30;
+/// Seeds past `SEEDS` that once found a bug: 94 (an undo that skips entries, replayed from a
+/// tail) and 113 (a change remade after a refusal, refused `id_taken` when the refused one, pending
+/// again after a lossy restart, was taken).
+const FOUND: [u64; 2] = [94, 113];
+
+/// The seeds to run: `1..=SEEDS` and `FOUND`, or `1..=N` with `OSWX_CONVERGENCE_SEEDS=N` (for a
+/// longer search).
+fn seeds() -> Vec<u64> {
+    match std::env::var("OSWX_CONVERGENCE_SEEDS") {
+        Ok(n) => (1..=n.parse().expect("a number of seeds")).collect(),
+        Err(_) => (1..=SEEDS).chain(FOUND).collect(),
+    }
+}
 /// A client whose `last_seq` is at most this far behind gets the changes since in its welcome; one
 /// further behind gets the whole document (the server's `catchup_limit`, made small).
 const CATCHUP: Seq = 20;
@@ -499,7 +512,7 @@ fn run(seed: u64) -> Stats {
 
 #[test]
 fn random_concurrent_editing_converges() {
-    let runs: Vec<(u64, Stats)> = (1..=SEEDS).map(|seed| (seed, run(seed))).collect();
+    let runs: Vec<(u64, Stats)> = seeds().into_iter().map(|seed| (seed, run(seed))).collect();
     let total = |f: fn(&Stats) -> usize| runs.iter().map(|(_, st)| f(st)).sum::<usize>();
     for (seed, st) in &runs {
         assert!(

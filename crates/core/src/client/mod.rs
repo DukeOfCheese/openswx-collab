@@ -48,6 +48,12 @@
 //!   was taken, an undo `invalid` when another undo of the same change was taken), and changes
 //!   made on top of it may be `invalid`. So the app must write a snapshot after every rollback,
 //!   before it tells the user; acceptances alone need no snapshot.
+//! - **A change whose answer was lost with a connection**, when the next welcome carries the
+//!   whole document, is applied again on that document until its resend is answered: if the
+//!   server took it, the document may already hold it (it then does not apply) or hold what
+//!   others did to it since (an item it inserted and someone removed shows again meanwhile).
+//!   Changes made on that may be `invalid`. A catch-up welcome has no such window: the change's
+//!   own event settles it.
 //! - **A change rolled back with a `too_old` one** that went out is dropped, not refused: the
 //!   server judges it on its own and may still take it. Taken live or in a catch-up, it comes back
 //!   as an `Accepted` event; taken before a welcome that carries the whole document, it is simply
@@ -255,7 +261,8 @@ impl Engine {
     /// Undoes the newest change nobody has undone yet: returns the operations to apply to the open
     /// document and the change to send (`undo_of` the undone change, its kept inverse as the
     /// operations). `None` when there is nothing to undo. A change whose inverse no longer applies
-    /// (something it touched was changed since) is skipped and leaves the history.
+    /// (something it touched was changed since) is skipped and leaves the history; when none
+    /// applies, nothing changes.
     pub fn undo(
         &mut self,
         change_id: &str,
@@ -328,14 +335,24 @@ impl Engine {
         offline: bool,
         at_ms: i64,
     ) -> Option<(Entry, Vec<Op>, Change, Vec<Op>)> {
+        // Entries are skipped only by an undo that is made (its record lets a load skip them
+        // too): when none applies, the history stays as it was.
+        let kept = match side {
+            Side::Undo => self.undo.clone(),
+            Side::Redo => self.redo.clone(),
+        };
         loop {
             let stack = match side {
                 Side::Undo => &mut self.undo,
                 Side::Redo => &mut self.redo,
             };
-            let at = stack
+            let Some(at) = stack
                 .iter()
-                .rposition(|e| !self.dropped.contains_key(&e.change_id))?;
+                .rposition(|e| !self.dropped.contains_key(&e.change_id))
+            else {
+                *stack = kept;
+                return None;
+            };
             let entry = stack.remove(at);
             let ops = entry.inverse.clone();
             let undone = Some(entry.change_id.clone());

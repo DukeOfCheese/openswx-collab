@@ -260,9 +260,21 @@ impl Engine {
             RecordKind::Redo => (&mut self.redo, &mut self.undo, Side::Redo),
             _ => (&mut self.undo, &mut self.redo, Side::Undo),
         };
-        // An undo's operations are the inverse of the entry it took.
+        // An undo's operations are the inverse of the entry it took. The entries after it, but
+        // for those of dropped changes, were skipped when it was made (their inverses no longer
+        // applied) and left the history.
+        let dropped = &self.dropped;
         let taken = match from.iter().rposition(|e| e.change_id == of) {
-            Some(at) => from.remove(at),
+            Some(at) => {
+                let mut at_or_after = from.split_off(at);
+                let taken = at_or_after.remove(0);
+                from.extend(
+                    at_or_after
+                        .into_iter()
+                        .filter(|e| dropped.contains_key(&e.change_id)),
+                );
+                taken
+            }
             None => Entry {
                 change_id: of,
                 inverse: ops,

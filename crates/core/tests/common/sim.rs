@@ -86,11 +86,16 @@ pub struct SimClient {
     /// and changes the server answered may be pending again.
     pub lossy_restarts: usize,
     /// Changes that may be refused for what the client could not know, `id_taken` or `invalid`:
-    /// those pending again after a lossy restart although their answers had come (judged again,
-    /// an insert repeats its id, an undo is a second one), and those made while one of them, or a
-    /// change rolled back with a `too_old` one, still awaited its answer (the server may have
-    /// taken it: a change to an item it removed does not apply). Each such refusal must still have
-    /// one of those causes in the server's log ([`explained`]).
+    /// - after a lossy restart, the pending changes from the first one whose answer had come
+    ///   (judged again: an insert repeats its id, an undo is a second one; and a change remade
+    ///   after a refusal repeats what the refused one, now perhaps taken, does);
+    /// - at a welcome carrying the whole document, the pending changes that went out before it
+    ///   (the answer may have been lost with the connection: applied again on that document, they
+    ///   may show what the server has removed since);
+    /// - those made while one of these, or a change rolled back with a `too_old` one, still
+    ///   awaited its answer (a change to an item the server removed does not apply).
+    ///
+    /// Each such refusal must still have one of those causes in the server's log ([`explained`]).
     pub tainted: HashSet<Arc<str>>,
     /// Changes rolled back with a `too_old` one whose answers are still to come.
     uncertain: HashSet<Arc<str>>,
@@ -101,6 +106,8 @@ pub struct SimClient {
     received_since_snapshot: bool,
     /// The changes whose answers (acceptance, refusal, rollback) came since the snapshot.
     answered_since_snapshot: HashSet<Arc<str>>,
+    /// The changes whose frames were handed to the caller to send (on some connection).
+    handed_out: HashSet<Arc<str>>,
 }
 
 impl SimClient {
@@ -133,6 +140,7 @@ impl SimClient {
             records: Vec::new(),
             received_since_snapshot: false,
             answered_since_snapshot: HashSet::new(),
+            handed_out: HashSet::new(),
         }
     }
 
@@ -166,7 +174,14 @@ impl SimClient {
         self.changes
             .insert(lc.change.change_id.clone(), lc.change.clone());
         self.records.push(lc.record);
-        lc.frame.map(change_of).into_iter().collect()
+        let send: Vec<Change> = lc.frame.map(change_of).into_iter().collect();
+        self.hand_out(&send);
+        send
+    }
+
+    fn hand_out(&mut self, send: &[Change]) {
+        self.handed_out
+            .extend(send.iter().map(|c| c.change_id.clone()));
     }
 
     /// Makes `ops` (on `live`) as a local change, through `local_change`: the frames to send.
@@ -243,6 +258,23 @@ impl SimClient {
             self.answered_since_snapshot.insert(change_id.clone());
         }
         self.received_since_snapshot = true;
+        if let ServerMsg::Welcome {
+            content: Some(_), ..
+        } = &msg
+        {
+            // A welcome with the whole document after a connection dropped: a pending change
+            // that went out on it may be in that document already (its answer was lost with the
+            // connection), and is applied again on top of it, showing again what the server may
+            // have removed since. Settled only when its resend is answered.
+            let again: Vec<Arc<str>> = self
+                .engine
+                .resends()
+                .into_iter()
+                .map(|m| change_of(m).change_id)
+                .filter(|id| self.handed_out.contains(id))
+                .collect();
+            self.tainted.extend(again);
+        }
         let shown = self.live().clone();
         let out = self.engine.receive(msg);
         let shown = apply(&shown, &out.apply, &Rules::default(), None)
@@ -299,6 +331,7 @@ impl SimClient {
                 self.late_refusals.push((change_id, code));
             }
         }
+        self.hand_out(&send);
         send
     }
 
@@ -368,12 +401,15 @@ impl SimClient {
         );
         if self.received_since_snapshot {
             self.lossy_restarts += 1;
-            // Pending again although answered: resent, they are judged again.
+            // Pending again although answered: resent, they are judged again. So are the pending
+            // changes made after the first of them, on a `live` that showed those answers (a
+            // change remade after a refusal repeats what the refused one does, and that one may
+            // now be taken).
             let again = loaded
                 .resends()
                 .into_iter()
                 .map(|m| change_of(m).change_id)
-                .filter(|id| self.answered_since_snapshot.contains(id));
+                .skip_while(|id| !self.answered_since_snapshot.contains(id));
             self.tainted.extend(again);
         } else {
             assert_eq!(
@@ -530,16 +566,17 @@ pub fn explained(me: &str, change: &Change, code: RejectCode, log: &[ChangeEvent
     }
 }
 
-/// Whether `change` is an undo of a change of `me` that the history kept by the server (`keep`
-/// changes, as of the head the `log` reaches) no longer covers: the room refuses it `invalid` ("too
-/// old to take back"), as an undo below the index's floor can never work.
+/// Whether `change` is an undo of a change of `me` judged from a seq the history kept by the server
+/// (`keep` changes, as of the head the `log` reaches) no longer covers: an undo is judged from the
+/// older of its base and the undone change's seq, and below the index's floor the room refuses it
+/// `invalid` ("too old to take back"), not `too_old`.
 pub fn undo_too_old(me: &str, change: &Change, log: &[ChangeEvent], keep: Seq) -> bool {
     let Some(target) = &change.undo_of else {
         return false;
     };
     log.iter()
         .find(|e| &*e.client_id == me && e.change_id == *target)
-        .is_some_and(|e| e.seq + keep <= log.len() as Seq)
+        .is_some_and(|e| e.seq.min(change.base) + keep <= log.len() as Seq)
 }
 
 /// The ids of the items `ops` insert.

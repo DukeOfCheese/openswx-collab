@@ -1164,3 +1164,58 @@ fn a_change_too_large_even_whole_is_refused_and_recorded_nowhere() {
     assert_eq!(e.live(), &start);
     assert!(e.undo("u1", false, 0).is_none());
 }
+
+/// An engine whose history holds `u.c#1` (inserts `u.c.2`) and `u.c#2` (sets `u.c.1`'s param),
+/// both accepted, after someone else removed `u.c.1`: the inverse of `u.c#2` no longer applies.
+fn engine_with_a_stale_entry() -> Engine {
+    let mut e = feature_engine(&[("u.c.1", 1)]);
+    let a = change(&mut e, &[("u.c.1", 1), ("u.c.2", 1)], "u.c#1");
+    accept(&mut e, &a, 1);
+    let b = change(&mut e, &[("u.c.1", 2), ("u.c.2", 1)], "u.c#2");
+    accept(&mut e, &b, 2);
+    e.receive(remote(
+        3,
+        vec![Op::Remove {
+            list: path(&["features"]),
+            id: Arc::from("u.c.1"),
+        }],
+    ));
+    e
+}
+
+#[test]
+fn an_undo_that_skips_an_entry_leaves_a_tail_that_rebuilds_the_same_history() {
+    let mut e = engine_with_a_stale_entry();
+    let snapshot = e.save();
+    let (_, undo) = e.undo("u.c#3", false, 5).expect("an undo");
+    assert_eq!(
+        undo.change.undo_of.as_deref(),
+        Some("u.c#1"),
+        "u.c#2 is skipped"
+    );
+    let loaded = Engine::load_with_tail(&snapshot, &[undo.record.as_slice()]).unwrap();
+    assert_eq!(
+        loaded.save(),
+        e.save(),
+        "the skipped entry is gone after a load too"
+    );
+}
+
+#[test]
+fn an_undo_that_finds_nothing_changes_nothing() {
+    let mut e = feature_engine(&[("u.c.1", 1)]);
+    let b = change(&mut e, &[("u.c.1", 2)], "u.c#1");
+    accept(&mut e, &b, 1);
+    e.receive(remote(
+        2,
+        vec![Op::Remove {
+            list: path(&["features"]),
+            id: Arc::from("u.c.1"),
+        }],
+    ));
+    // The one entry does not apply: nothing to undo, and nothing to record, so the state must not
+    // change either (a load from a snapshot taken before would not see the change).
+    let before = e.save();
+    assert!(e.undo("u.c#2", false, 6).is_none());
+    assert_eq!(e.save(), before);
+}
