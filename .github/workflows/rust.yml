@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,6 +18,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          # (PyO3's build script, for crates/core-py in the workspace, needs a Python 3.11 or later.)
+          python-version: "3.13"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -24,6 +29,54 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
+
+  wheels:
+    # The wheel `openswx-collab-core` (crates/core-py), built for the five platforms it is released
+    # for, installed into a fresh Python 3.11 and 3.13, and tested (crates/core-py/tests).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64
+            runner: ubuntu-latest
+            manylinux: auto
+          - target: aarch64
+            runner: ubuntu-24.04-arm
+            manylinux: auto
+          - target: x64
+            runner: windows-latest
+          - target: aarch64
+            runner: macos-latest
+          - target: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v10
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked --out dist --manifest-path crates/core-py/Cargo.toml
+      - name: Install into a fresh Python 3.11 and 3.13 and test
+        shell: bash
+        run: |
+          for v in 3.11 3.13; do
+            uv venv --python "$v" "venv-$v"
+            if [ -d "venv-$v/Scripts" ]; then py="venv-$v/Scripts/python"; else py="venv-$v/bin/python"; fi
+            uv pip install --python "$py" --no-index --find-links dist openswx-collab-core
+            uv pip install --python "$py" pytest msgpack
+            # Out of the source tree, so the installed wheel is what imports (not python/).
+            (cd crates/core-py/tests && "../../../$py" -I -m pytest -q --rootdir=. -p no:cacheprovider .)
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.runner }}-${{ matrix.target }}
+          path: dist/
+          retention-days: 7
 
   deny:
     # Advisories, licences, duplicate versions and sources of the Rust dependencies (deny.toml).

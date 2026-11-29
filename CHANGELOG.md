@@ -49,10 +49,20 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   A client frame may hold at most 1,000,000 values; only a `change` may be longer than 512 KiB. Messages
   waiting behind one of the connection's own that the server is still working on: at most 1,024, or
   4 × `max_change_bytes` (4408).
+- Clarified in `docs/protocol.md`: `client_id` is one per installation, kept across runs (8 to 64 of
+  `[A-Za-z0-9_-]`), never on two running connections of one document; an `accepted` at or below the
+  applied seq changes nothing in the document, but takes a still pending change out of the queue; undoing
+  or reverting a change older than the kept history is `invalid`, not `too_old`.
 - Assemblies: `GET .../references` reports the versions at a pinned seq (`pinned.versions`, to be
   preferred over a component's own `ref.version` label).
 
 #### Added
+- The client engine, `oswx_core::client::Engine` in `oswx-core` (`crates/core/src/client/`): the sync rules
+  of protocol 2 for a client, with its offline queue, resends, undo and revert, and restart from saved
+  state. The wheel `openswx-collab-core` (`crates/core-py`, Python 3.11 and later, module
+  `openswx_collab_core`) gives it to Python, so openswx does not reimplement the rules; wheels for Linux
+  (x86_64 and aarch64), Windows (x64) and macOS (arm64 and x86_64) and an sdist are built in CI and, with
+  `PYPI_PUBLISH` set, published to PyPI on a release tag.
 - Folders in projects (`/api/projects/{id}/folders`, `/api/folders/{id}`; documents get `folder_id`).
 - `GET /api/ready` (database, storage and journal), `GET /metrics` (Prometheus, behind
   `OSWX_COLLAB_METRICS_TOKEN`), JSON logs (`OSWX_COLLAB_LOG=json`), `OSWX_COLLAB_LOG_LEVEL`.
