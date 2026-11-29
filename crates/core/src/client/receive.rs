@@ -16,10 +16,7 @@ use crate::{
     Value, apply, diff,
 };
 
-use super::Engine;
-
-/// The most changes resent after a welcome: the protocol's "at most about 1,000 in flight".
-const MAX_RESENDS: usize = 1000;
+use super::{Engine, MAX_IN_FLIGHT};
 
 /// What one server frame did.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -27,7 +24,8 @@ pub struct Outcome {
     /// Operations that turn what the open document showed before the frame into the new `live`,
     /// in order. Compare plain forms: positions in keyed lists may differ.
     pub apply: Vec<Op>,
-    /// Frames to send: the resends after a welcome, or a change the server asked for again.
+    /// Frames to send, in order: the resends after a welcome, a change the server asked for again,
+    /// and changes that waited for room in flight.
     pub send: Vec<ClientMsg>,
     /// What happened, for the UI, in order.
     pub events: Vec<Event>,
@@ -67,11 +65,18 @@ pub enum Event {
         rolled_back: Vec<RolledBack>,
         before: Value,
     },
-    /// Someone else's change, now in the document.
+    /// Someone else's change, now in the document (or one of this client's from before, not
+    /// pending here).
     Remote {
         seq: Seq,
+        client_id: Arc<str>,
+        change_id: Arc<str>,
         author_name: String,
         command: Arc<str>,
+        /// For a client's undo: the change id it undoes.
+        undo_of: Option<Arc<str>>,
+        /// The seq of the change it takes back (an undo, or a revert from history).
+        reverts: Option<Seq>,
     },
     /// The answer to a `change.revert`.
     Reverted {
@@ -187,6 +192,7 @@ impl Engine {
                 Shown::Same
             }
         };
+        self.fill(&mut out.send);
         out.apply = match shown {
             Shown::Same => Vec::new(),
             Shown::Ops(ops) => ops,
@@ -204,13 +210,27 @@ impl Engine {
     }
 
     /// Every pending change as it was first sent (same `change_id`, `base`, `depends`), oldest
-    /// first, at most 1,000.
+    /// first, at most 1,000: what a welcome sends (the rest go out as answers free room).
     pub fn resends(&self) -> Vec<ClientMsg> {
         self.pending
             .iter()
-            .take(MAX_RESENDS)
+            .take(MAX_IN_FLIGHT)
             .map(|p| ClientMsg::Change(p.change.clone()))
             .collect()
+    }
+
+    /// Sends waiting changes, in order, while fewer than `MAX_IN_FLIGHT` are in flight. Nothing
+    /// goes out before a welcome.
+    fn fill(&mut self, send: &mut Vec<ClientMsg>) {
+        if !self.welcomed {
+            return;
+        }
+        let sent = self.pending.iter().take_while(|p| p.sent).count();
+        let room = MAX_IN_FLIGHT.saturating_sub(sent + self.dropped.len());
+        for p in self.pending.iter_mut().skip(sent).take(room) {
+            p.sent = true;
+            send.push(ClientMsg::Change(p.change.clone()));
+        }
     }
 
     fn welcome(
@@ -236,10 +256,15 @@ impl Engine {
         for ev in changes.into_iter().flatten() {
             shown = shown.then(self.change_event(ev, &mut out.events));
         }
-        // Changes dropped with a refused one were never resent: their answers went with the old
-        // connection. (One the server took anyway is in the content, or came as an event above.)
-        self.dropped.clear();
-        out.send = self.resends();
+        // Changes dropped with a refused one are not resent: their answers went with the old
+        // connection, so they count as refused. (One the server took anyway is in the content, or
+        // came as an event above.)
+        let gone: HashSet<Arc<str>> = self.dropped.drain().map(|(id, _)| id).collect();
+        self.forget(&gone);
+        // Nothing is in flight on the new connection; `receive` sends the first ones again.
+        for p in &mut self.pending {
+            p.sent = false;
+        }
         shown
     }
 
@@ -258,7 +283,7 @@ impl Engine {
                 });
                 return shown;
             }
-            if self.dropped.remove(&ev.change_id).is_some() {
+            if self.dropped_accepted(&ev.change_id).is_some() {
                 // Rolled back here, but the server took it: it comes in as any change does.
                 events.push(Event::Accepted {
                     change_id: ev.change_id,
@@ -269,8 +294,12 @@ impl Engine {
         }
         events.push(Event::Remote {
             seq: ev.seq,
+            client_id: ev.client_id,
+            change_id: ev.change_id,
             author_name: ev.author_name,
             command: ev.command,
+            undo_of: ev.undo_of,
+            reverts: ev.reverts,
         });
         self.advance(ev.ops, ev.seq)
     }
@@ -289,7 +318,7 @@ impl Engine {
             events.push(Event::Accepted { change_id, seq });
             return shown;
         }
-        if let Some(ops) = self.dropped.remove(&change_id)
+        if let Some(ops) = self.dropped_accepted(&change_id)
             && seq > self.seq
         {
             // Rolled back with a `too_old` one, but the server took it.
@@ -297,6 +326,14 @@ impl Engine {
             return self.advance(ops, seq);
         }
         Shown::Same // Settled already (by its event, or an earlier answer).
+    }
+
+    /// A dropped change the server took after all: no longer waited for, and kept in the history
+    /// as any accepted change (an undo keeps the entry it took). Its operations, if it was dropped.
+    fn dropped_accepted(&mut self, change_id: &Arc<str>) -> Option<Vec<Op>> {
+        let ops = self.dropped.remove(change_id)?;
+        self.taken.retain(|(made, _, _)| made != change_id);
+        Some(ops)
     }
 
     fn rejected(
@@ -308,7 +345,9 @@ impl Engine {
         out: &mut Outcome,
     ) -> Shown {
         if self.dropped.remove(&change_id).is_some() {
-            // Already taken out with the change it depended on; its reason adds nothing.
+            // Already taken out with the change it depended on; its reason adds nothing. Only its
+            // place in the history was still kept.
+            self.forget(&HashSet::from([change_id]));
             return Shown::Same;
         }
         let Some(at) = self.position(&change_id) else {
@@ -410,8 +449,9 @@ impl Engine {
 
     /// Takes `pending[at]` out of `live` with every pending change that depends on it directly or
     /// through others (or, `to_the_end`, every later one): undoes them from the newest back with
-    /// their inverses, drops them, and applies the survivors again. The others the server still
-    /// answers are kept as dropped. Returns what was taken out, oldest first.
+    /// their inverses, drops them, and applies the survivors again. Those besides the refused one
+    /// that were sent are kept as dropped, with their place in the history, until the server
+    /// answers them; the others leave the history now. Returns what was taken out, oldest first.
     fn roll_back(&mut self, at: usize, to_the_end: bool) -> Vec<RolledBack> {
         let refused = self.pending[at].change.change_id.clone();
         for p in self.pending.iter().skip(at).rev() {
@@ -440,7 +480,8 @@ impl Engine {
                 offline: p.offline,
                 at_ms: p.at_ms,
             });
-            if p.change.change_id != refused {
+            if p.sent && p.change.change_id != refused {
+                doomed.remove(&p.change.change_id);
                 self.dropped.insert(p.change.change_id, p.change.ops);
             }
         }

@@ -3,10 +3,11 @@
 //! Used by the core's `tests/convergence.rs` and, through `#[path]`, by the server's socket-driven
 //! convergence test.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use oswx_core::client::{Engine, Event};
+use oswx_core::wire::Peer;
 use oswx_core::{Change, Op, Path, Plain, Pos, RejectCode, Rules, Seq, ServerMsg, Value, apply};
 use serde_json::json;
 
@@ -23,9 +24,33 @@ pub struct SimClient {
 }
 
 impl SimClient {
+    /// A client that joined and got `doc` at `seq` in its welcome.
     pub fn new(id: &str, doc: Value, seq: Seq) -> SimClient {
+        let mut engine = Engine::new(id, doc.clone(), seq);
+        let user = id.split('.').next().unwrap();
+        engine.receive(ServerMsg::Welcome {
+            seq,
+            project_id: "p".to_owned(),
+            role: "editor".to_owned(),
+            read_only: false,
+            read_only_reason: None,
+            you: Peer {
+                client_id: Arc::from(id),
+                user_id: user.to_owned(),
+                name: user.to_owned(),
+                colour: "#000000".to_owned(),
+                read_only: false,
+                presence: None,
+                draft: None,
+            },
+            peers: Vec::new(),
+            locks: Vec::new(),
+            broken: BTreeMap::new(),
+            content: Some(doc),
+            changes: None,
+        });
         SimClient {
-            engine: Engine::new(id, doc, seq),
+            engine,
             next_change: 0,
             next_item: 0,
             accepted: 0,
@@ -47,11 +72,18 @@ impl SimClient {
     pub fn edit(&mut self, ops: Vec<Op>, reads: BTreeSet<Path>) -> Change {
         self.next_change += 1;
         let change_id = format!("{}#{}", self.id(), self.next_change);
-        self.engine.edit(ops, reads, &change_id, "edit")
+        let change = self.engine.edit(ops, reads, &change_id, "edit");
+        assert_eq!(
+            self.engine.resends().last(),
+            Some(&oswx_core::ClientMsg::Change(change.clone())),
+            "an edit goes out at once"
+        );
+        change
     }
 
     /// Hands a server frame to the engine, and checks that what it says to apply turns what the
-    /// client showed into its new live document.
+    /// client showed into its new live document. (Nothing here is answered `server_error` and
+    /// fewer than 1,000 changes are ever in flight, so nothing is to be sent.)
     pub fn receive(&mut self, msg: ServerMsg) {
         if let ServerMsg::Rejected { code, .. } = &msg {
             self.refusals.push(*code);
@@ -66,6 +98,7 @@ impl SimClient {
             self.live().to_plain(),
             "what to apply gives live"
         );
+        assert!(out.send.is_empty(), "nothing to send: {:?}", out.send);
         self.accepted += out
             .events
             .iter()

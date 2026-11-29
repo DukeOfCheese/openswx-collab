@@ -6,7 +6,8 @@ use std::sync::Arc;
 use super::{Engine, Event, RolledBack};
 use crate::wire::Peer;
 use crate::{
-    ChangeEvent, ClientMsg, Op, Path, Plain, RejectCode, Rules, Seq, ServerMsg, Value, apply,
+    Change, ChangeEvent, ClientMsg, Op, Path, Plain, RejectCode, Rules, Seq, ServerMsg, Value,
+    apply,
 };
 
 fn path(segments: &[&str]) -> Path {
@@ -100,6 +101,13 @@ fn welcome(seq: Seq, content: Option<Value>, changes: Option<Vec<ChangeEvent>>) 
     }
 }
 
+/// An engine on `doc` at `seq`, after the welcome that gave it (so its changes go out at once).
+fn engine(client_id: &str, doc: Value, seq: Seq) -> Engine {
+    let mut e = Engine::new(client_id, doc.clone(), seq);
+    e.receive(welcome(seq, Some(doc), None));
+    e
+}
+
 /// Applying `ops` to `before` shows what `after` shows.
 fn assert_turns_into(before: &Value, ops: &[Op], after: &Value) {
     let applied = apply(before, ops, &Rules::default(), None).expect("the ops apply");
@@ -117,7 +125,7 @@ fn map(pairs: &[(&str, i64)]) -> Value {
 
 #[test]
 fn an_edit_shows_at_once_and_waits_for_its_answer() {
-    let mut e = Engine::new("u1.c1", doc(), 3);
+    let mut e = engine("u1.c1", doc(), 3);
     assert_eq!(e.client_id(), "u1.c1");
     let change = e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
     assert_eq!(&*change.change_id, "u1.c1#1");
@@ -137,7 +145,7 @@ fn an_edit_shows_at_once_and_waits_for_its_answer() {
 
 #[test]
 fn someone_elses_change_goes_under_the_pending_ones() {
-    let mut e = Engine::new("u1.c1", doc(), 0);
+    let mut e = engine("u1.c1", doc(), 0);
     e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
     e.receive(remote(1, set("b", 7)));
     assert_eq!(get(e.live(), "a"), Value::Int(1));
@@ -148,7 +156,7 @@ fn someone_elses_change_goes_under_the_pending_ones() {
 
 #[test]
 fn a_refusal_takes_the_change_and_its_dependants_out() {
-    let mut e = Engine::new("u1.c1", doc(), 0);
+    let mut e = engine("u1.c1", doc(), 0);
     let first = e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
     // Builds on the first (it writes the same path), so it goes with it.
     let second = e.edit(set("a", 2), BTreeSet::new(), "u1.c1#2", "edit");
@@ -186,7 +194,7 @@ fn plain_doc(features: &[(&str, i64)]) -> Plain {
 }
 
 fn feature_engine(features: &[(&str, i64)]) -> Engine {
-    Engine::new(
+    engine(
         "u.c",
         Value::from_plain(&plain_doc(features)).expect("a document"),
         0,
@@ -209,7 +217,7 @@ fn local_change_diffs_against_live_and_queues() {
         .expect("a change");
     assert_eq!(lc.change.ops.len(), 1);
     assert!(matches!(lc.change.ops[0], Op::Insert { .. }));
-    assert_eq!(lc.frame, crate::ClientMsg::Change(lc.change.clone()));
+    assert_eq!(lc.frame, Some(ClientMsg::Change(lc.change.clone())));
     assert_eq!(e.pending_count(), 1);
     assert_eq!(e.live().to_plain(), after);
     assert_eq!(e.live(), &e.expected_live());
@@ -454,7 +462,7 @@ fn own_change_in_catch_up_is_settled_once() {
 
 #[test]
 fn server_error_resends_and_dependents_are_rolled_back() {
-    let mut e = Engine::new("u1.c1", doc(), 0);
+    let mut e = engine("u1.c1", doc(), 0);
     let a = e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
     let b = e.edit(set("a", 2), BTreeSet::new(), "u1.c1#2", "edit");
     assert_eq!(b.depends, vec![a.change_id.clone()]);
@@ -510,7 +518,7 @@ fn named_doc(features: &[(&str, &str)]) -> Plain {
 #[test]
 fn name_taken_reports_the_name_and_the_document_before() {
     let start = named_doc(&[("f1", "Sketch1")]);
-    let mut e = Engine::new("u1.c1", Value::from_plain(&start).unwrap(), 0);
+    let mut e = engine("u1.c1", Value::from_plain(&start).unwrap(), 0);
     let mine = named_doc(&[("f1", "Sketch1"), ("u1.c1.1", "Sketch2")]);
     let lc = e
         .local_change(&mine, BTreeSet::new(), "u1.c1#1", "Sketch", true, 42)
@@ -547,7 +555,7 @@ fn name_taken_reports_the_name_and_the_document_before() {
 
 #[test]
 fn too_old_rolls_back_everything_from_that_change() {
-    let mut e = Engine::new("u1.c1", doc(), 0);
+    let mut e = engine("u1.c1", doc(), 0);
     let a = e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
     let b = e.edit(set("b", 2), BTreeSet::new(), "u1.c1#2", "edit");
     let c = e.edit(set("a", 3), BTreeSet::new(), "u1.c1#3", "edit");
@@ -602,8 +610,12 @@ fn remote_change_rebases_pending_and_returns_ops_to_apply() {
         out.events,
         vec![Event::Remote {
             seq: 1,
+            client_id: Arc::from("u2.c1"),
+            change_id: Arc::from("u2.c1#1"),
             author_name: "Bob".to_owned(),
             command: Arc::from("edit"),
+            undo_of: None,
+            reverts: None,
         }]
     );
 
@@ -616,7 +628,7 @@ fn remote_change_rebases_pending_and_returns_ops_to_apply() {
 
 #[test]
 fn a_frame_the_engine_does_not_own_comes_back_in_other() {
-    let mut e = Engine::new("u1.c1", doc(), 3);
+    let mut e = engine("u1.c1", doc(), 3);
     let msg = ServerMsg::Presence {
         client_id: Arc::from("u2.c1"),
         data: Plain::from("here"),
@@ -625,4 +637,250 @@ fn a_frame_the_engine_does_not_own_comes_back_in_other() {
     assert_eq!(out.other, Some(msg));
     assert!(out.apply.is_empty() && out.send.is_empty() && out.events.is_empty());
     assert_eq!(e.seq(), 3);
+}
+
+#[test]
+fn a_change_made_before_the_welcome_waits_for_it() {
+    let mut e = feature_engine(&[]);
+    let mut e2 = Engine::new("u.c", e.confirmed().clone(), 0);
+    let lc = e2
+        .local_change(
+            &plain_doc(&[("u.c.1", 1)]),
+            BTreeSet::new(),
+            "u.c#1",
+            "x",
+            true,
+            0,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(lc.frame, None);
+    let out = e2.receive(welcome(0, Some(e.live().clone()), None));
+    assert_eq!(out.send, vec![ClientMsg::Change(lc.change)]);
+    // After a welcome, a change goes out at once.
+    let lc = change(&mut e, &[("u.c.1", 1)], "u.c#1");
+    assert!(lc.frame.is_some());
+}
+
+#[test]
+fn at_most_a_thousand_changes_are_in_flight_and_the_rest_wait_their_turn() {
+    let keys: Vec<String> = (0..1003).map(|n| format!("k{n}")).collect();
+    let start = Value::Map(
+        keys.iter()
+            .map(|k| (Arc::from(k.as_str()), Value::Int(0)))
+            .collect(),
+    );
+    let mut e = Engine::new("u1.c1", start.clone(), 0);
+    let changes: Vec<Change> = (0..1002)
+        .map(|n| {
+            e.edit(
+                set(&keys[n], 1),
+                BTreeSet::new(),
+                &format!("u1.c1#{n}"),
+                "edit",
+            )
+        })
+        .collect();
+    let out = e.receive(welcome(0, Some(start), None));
+    assert_eq!(out.send.len(), 1000);
+    assert_eq!(out.send, e.resends());
+    assert_eq!(out.send[999], ClientMsg::Change(changes[999].clone()));
+
+    // Made while two wait: it waits behind them.
+    let mut after = e.live().to_plain();
+    let Plain::Map(pairs) = &mut after else {
+        panic!("a map")
+    };
+    for (k, v) in pairs {
+        if k.as_str() == Some("k1002") {
+            *v = Plain::from(1);
+        }
+    }
+    let lc = e
+        .local_change(&after, BTreeSet::new(), "u1.c1#x", "edit", false, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(lc.frame, None);
+
+    // Each answer frees room for the next, in the order they were made.
+    let out = e.receive(accepted(&changes[0].change_id, 1));
+    assert_eq!(out.send, vec![ClientMsg::Change(changes[1000].clone())]);
+    let out = e.receive(accepted(&changes[1].change_id, 2));
+    assert_eq!(out.send, vec![ClientMsg::Change(changes[1001].clone())]);
+    let out = e.receive(accepted(&changes[2].change_id, 3));
+    assert_eq!(out.send, vec![ClientMsg::Change(lc.change.clone())]);
+    let out = e.receive(accepted(&changes[3].change_id, 4));
+    assert!(out.send.is_empty());
+    // 999 in flight: the next change goes out at once.
+    let next = e.edit(set("k0", 2), BTreeSet::new(), "u1.c1#y", "edit");
+    assert_eq!(e.resends().last(), Some(&ClientMsg::Change(next)));
+}
+
+#[test]
+fn an_answer_for_a_change_the_welcome_content_already_holds_only_settles_it() {
+    let mut e = engine("u1.c1", doc(), 0);
+    let a = e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    // A reconnect: the change was stored before the old connection went.
+    let content = map(&[("a", 1), ("b", 0)]);
+    let out = e.receive(welcome(5, Some(content.clone()), None));
+    assert_eq!(out.send, vec![ClientMsg::Change(a.clone())]);
+    assert_eq!(e.live(), &content);
+
+    let before = e.live().clone();
+    let out = e.receive(accepted(&a.change_id, 3));
+    assert_eq!(e.pending_count(), 0);
+    assert_eq!(e.seq(), 5);
+    assert_eq!(e.confirmed(), &content);
+    assert_eq!(e.live(), &content);
+    assert!(out.apply.is_empty());
+    assert_turns_into(&before, &out.apply, e.live());
+    assert_eq!(
+        out.events,
+        vec![Event::Accepted {
+            change_id: a.change_id.clone(),
+            seq: 3
+        }]
+    );
+}
+
+fn revert_result(ok: bool, seq: Option<Seq>, ops: Vec<Op>) -> ServerMsg {
+    ServerMsg::RevertResult {
+        request_id: "r1".to_owned(),
+        ok,
+        seq,
+        ops,
+        code: (!ok).then(|| "stale".to_owned()),
+        message: (!ok).then(|| "someone changed it".to_owned()),
+    }
+}
+
+#[test]
+fn a_revert_result_moves_confirmed_and_rebuilds_live() {
+    let mut e = engine("u1.c1", doc(), 0);
+    e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    let reverted = |ok: bool| Event::Reverted {
+        request_id: "r1".to_owned(),
+        ok,
+        code: (!ok).then(|| "stale".to_owned()),
+        message: (!ok).then(|| "someone changed it".to_owned()),
+    };
+
+    let before = e.live().clone();
+    let out = e.receive(revert_result(true, Some(1), set("b", 4)));
+    assert_eq!(e.seq(), 1);
+    assert_eq!(e.confirmed(), &map(&[("a", 0), ("b", 4)]));
+    assert_eq!(e.live(), &map(&[("a", 1), ("b", 4)]));
+    assert_turns_into(&before, &out.apply, e.live());
+    assert_eq!(out.events, vec![reverted(true)]);
+
+    let out = e.receive(revert_result(false, None, Vec::new()));
+    assert!(out.apply.is_empty());
+    assert_eq!(e.seq(), 1);
+    assert_eq!(out.events, vec![reverted(false)]);
+
+    // An answer at or below the seq reached changes nothing.
+    let out = e.receive(revert_result(true, Some(1), set("b", 9)));
+    assert!(out.apply.is_empty());
+    assert_eq!(e.confirmed(), &map(&[("a", 0), ("b", 4)]));
+    assert_eq!(out.events, vec![reverted(true)]);
+}
+
+#[test]
+fn an_own_event_in_a_catch_up_for_a_dropped_change_brings_it_in() {
+    let mut e = engine("u1.c1", doc(), 0);
+    let a = e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    let b = e.edit(set("b", 2), BTreeSet::new(), "u1.c1#2", "edit");
+    e.receive(rejected(&a.change_id, RejectCode::TooOld));
+    assert_eq!(e.live(), &doc());
+    assert!(e.has_pending());
+
+    let before = e.live().clone();
+    let out = e.receive(welcome(
+        1,
+        None,
+        Some(vec![event(1, "u1.c1", &b.change_id, b.ops.clone())]),
+    ));
+    assert_eq!(
+        out.events,
+        vec![
+            Event::Welcome {
+                replaced: false,
+                read_only: false
+            },
+            Event::Accepted {
+                change_id: b.change_id.clone(),
+                seq: 1
+            }
+        ]
+    );
+    assert!(!e.has_pending());
+    assert!(out.send.is_empty());
+    assert_eq!(e.confirmed(), &map(&[("a", 0), ("b", 2)]));
+    assert_eq!(e.live(), e.confirmed());
+    assert_turns_into(&before, &out.apply, e.live());
+}
+
+#[test]
+fn a_dropped_undo_accepted_after_all_is_undone_once_and_can_be_redone() {
+    let mut e = feature_engine(&[("u.c.1", 1), ("u.c.2", 1)]);
+    let a = change(&mut e, &[("u.c.1", 2), ("u.c.2", 1)], "u.c#1");
+    accept(&mut e, &a, 1);
+    let r = change(&mut e, &[("u.c.1", 2), ("u.c.2", 5)], "u.c#2");
+    let (_, ur) = e.undo("u.c#3", false, 0).unwrap();
+    let (_, ua) = e.undo("u.c#4", false, 0).unwrap();
+    assert_eq!(ua.change.undo_of, Some(a.change.change_id.clone()));
+
+    e.receive(rejected(&r.change.change_id, RejectCode::TooOld));
+    assert_eq!(
+        e.live().to_plain(),
+        plain_doc(&[("u.c.1", 2), ("u.c.2", 1)])
+    );
+    e.receive(rejected(&ur.change.change_id, RejectCode::Dependency));
+    // The server took the undo of A after all.
+    let before = e.live().clone();
+    let out = e.receive(accepted(&ua.change.change_id, 2));
+    assert_eq!(
+        e.live().to_plain(),
+        plain_doc(&[("u.c.1", 1), ("u.c.2", 1)])
+    );
+    assert_turns_into(&before, &out.apply, e.live());
+    assert!(!e.has_pending());
+
+    // A is undone already: nothing is left to undo, and the undo can be redone.
+    assert!(e.undo("u.c#5", false, 0).is_none());
+    let (_, redo) = e
+        .redo("u.c#6", false, 0)
+        .expect("the undo of A can be redone");
+    assert_eq!(redo.change.undo_of, Some(ua.change.change_id));
+    assert_eq!(
+        e.live().to_plain(),
+        plain_doc(&[("u.c.1", 2), ("u.c.2", 1)])
+    );
+}
+
+#[test]
+fn a_dropped_edit_accepted_after_all_can_be_undone() {
+    let mut e = feature_engine(&[("u.c.1", 1), ("u.c.2", 1)]);
+    let r = change(&mut e, &[("u.c.1", 2), ("u.c.2", 1)], "u.c#1");
+    let b = change(&mut e, &[("u.c.1", 2), ("u.c.2", 7)], "u.c#2");
+    e.receive(rejected(&r.change.change_id, RejectCode::TooOld));
+    assert_eq!(
+        e.live().to_plain(),
+        plain_doc(&[("u.c.1", 1), ("u.c.2", 1)])
+    );
+    // While its answer is on the way, undo passes over it.
+    assert!(e.undo("u.c#x", false, 0).is_none());
+    accept(&mut e, &b, 1);
+    assert_eq!(
+        e.live().to_plain(),
+        plain_doc(&[("u.c.1", 1), ("u.c.2", 7)])
+    );
+
+    let (_, u) = e.undo("u.c#3", false, 0).expect("B can be undone");
+    assert_eq!(u.change.undo_of, Some(b.change.change_id));
+    assert_eq!(
+        e.live().to_plain(),
+        plain_doc(&[("u.c.1", 1), ("u.c.2", 1)])
+    );
+    assert!(e.undo("u.c#4", false, 0).is_none());
 }

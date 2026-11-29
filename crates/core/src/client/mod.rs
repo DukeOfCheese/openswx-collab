@@ -25,6 +25,15 @@
 //!
 //! Server frames go in through `receive` (in `receive.rs`), which says what to apply to the open
 //! document, what to send and what to show.
+//!
+//! At most `MAX_IN_FLIGHT` changes are in flight (sent and not answered yet, dropped ones
+//! included), and changes go out in the order they were made: a change made while others wait
+//! waits too, and goes out in some later `Outcome::send` as answers free room. Nothing counts as
+//! sent before the first welcome; the welcome's resends send the first ones.
+//!
+//! A change rolled back here while its answer is still to come (dropped) keeps its place in the
+//! undo history until that answer: a refusal takes it out, an acceptance keeps it as for any
+//! accepted change. Meanwhile `undo` and `redo` pass over it.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -39,6 +48,9 @@ mod receive;
 mod tests;
 
 pub use receive::{Event, Outcome, RolledBack};
+
+/// How many changes may be in flight at once: the protocol's "at most about 1,000".
+const MAX_IN_FLIGHT: usize = 1000;
 
 /// How many changes the undo history (and the redo side) keeps.
 const HISTORY_CAP: usize = 100;
@@ -55,17 +67,10 @@ struct Entry {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalChange {
     pub change: Change,
-    /// `change` as the `change` message to send.
-    pub frame: ClientMsg,
-}
-
-impl LocalChange {
-    fn new(change: Change) -> LocalChange {
-        LocalChange {
-            frame: ClientMsg::Change(change.clone()),
-            change,
-        }
-    }
+    /// `change` as the `change` message to send now; `None` when it has to wait (no welcome yet,
+    /// or earlier changes are waiting for room in flight): it goes out later in an
+    /// `Outcome::send`.
+    pub frame: Option<ClientMsg>,
 }
 
 /// Which side of the history an undo or redo takes from.
@@ -87,6 +92,8 @@ struct Pending {
     wrote: BTreeSet<Path>,
     /// The operations that take it back out of `live`; `None` if it did not apply last time.
     inverse: Option<Vec<Op>>,
+    /// Whether it went out on the current connection. The sent changes are the first ones.
+    sent: bool,
 }
 
 /// One client's view of one document.
@@ -201,7 +208,7 @@ impl Engine {
             .record(ops, reads, change_id, command, None, offline, at_ms)
             .expect("a difference applies to the document it was made against");
         self.remember(&change, inverse);
-        Ok(Some(LocalChange::new(change)))
+        Ok(Some(self.local(change)))
     }
 
     /// Undoes the newest change nobody has undone yet: returns the operations to apply to the open
@@ -223,7 +230,7 @@ impl Engine {
             inverse,
         });
         cap(&mut self.redo);
-        Some((ops, LocalChange::new(change)))
+        Some((ops, self.local(change)))
     }
 
     /// Takes back the newest undo, as an undo of that undo. Same shape as `undo`. A change made
@@ -243,7 +250,16 @@ impl Engine {
             inverse,
         });
         cap(&mut self.undo);
-        Some((ops, LocalChange::new(change)))
+        Some((ops, self.local(change)))
+    }
+
+    /// The newest pending change, `change`, with its frame if it went out.
+    fn local(&self, change: Change) -> LocalChange {
+        let sent = self.pending.back().is_some_and(|p| p.sent);
+        LocalChange {
+            frame: sent.then(|| ClientMsg::Change(change.clone())),
+            change,
+        }
     }
 
     /// A new change of the user's: undoable, and the end of the redo side.
@@ -256,8 +272,10 @@ impl Engine {
         self.redo.clear();
     }
 
-    /// Pops entries from `side` until one's inverse applies, and makes the change that undoes it.
-    /// Returns the entry, the operations, the change and the change's own inverse.
+    /// Takes entries from `side`, newest first, until one's inverse applies, and makes the change
+    /// that undoes it; an entry whose inverse does not apply leaves the history. Entries of dropped
+    /// changes stay where they are, waiting for their answers. Returns the entry, the operations,
+    /// the change and the change's own inverse.
     fn take_back(
         &mut self,
         side: Side,
@@ -267,10 +285,14 @@ impl Engine {
         at_ms: i64,
     ) -> Option<(Entry, Vec<Op>, Change, Vec<Op>)> {
         loop {
-            let entry = match side {
-                Side::Undo => self.undo.pop()?,
-                Side::Redo => self.redo.pop()?,
+            let stack = match side {
+                Side::Undo => &mut self.undo,
+                Side::Redo => &mut self.redo,
             };
+            let at = stack
+                .iter()
+                .rposition(|e| !self.dropped.contains_key(&e.change_id))?;
+            let entry = stack.remove(at);
             let ops = entry.inverse.clone();
             let undone = Some(entry.change_id.clone());
             let made = self.record(
@@ -323,12 +345,17 @@ impl Engine {
             undo_of,
             command: Arc::from(command),
         };
+        // It goes out now if nothing waits before it and there is room.
+        let sent = self.welcomed
+            && self.pending.back().is_none_or(|p| p.sent)
+            && self.pending.len() + self.dropped.len() < MAX_IN_FLIGHT;
         self.pending.push_back(Pending {
             change: change.clone(),
             offline,
             at_ms,
             wrote,
             inverse: Some(applied.inverse.clone()),
+            sent,
         });
         Ok((change, applied.inverse))
     }
@@ -354,14 +381,17 @@ impl Engine {
 
     /// Takes the `gone` changes out of the history. An undo or redo among them gives back the
     /// entry it took, to the side it came from, unless that entry is gone too (then the entry it
-    /// took is given back by its own record, and so on down a chain).
+    /// took is given back by its own record, and so on down a chain). An undo still waiting whose
+    /// entry is gone keeps nothing to give back.
     fn forget(&mut self, gone: &HashSet<Arc<str>>) {
         self.undo.retain(|e| !gone.contains(&e.change_id));
         self.redo.retain(|e| !gone.contains(&e.change_id));
         let taken = std::mem::take(&mut self.taken);
         for (made, side, entry) in taken {
             if !gone.contains(&made) {
-                self.taken.push((made, side, entry));
+                if !gone.contains(&entry.change_id) {
+                    self.taken.push((made, side, entry));
+                }
             } else if !gone.contains(&entry.change_id) {
                 match side {
                     Side::Undo => self.undo.push(entry),
