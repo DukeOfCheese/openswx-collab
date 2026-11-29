@@ -126,6 +126,9 @@ pub struct Engine {
     /// took it from. Kept here, not on the stacks, because a new change can clear the redo side
     /// while the undo is in flight. When the undo is refused, the entry goes back.
     taken: Vec<(Arc<str>, Side, Entry)>,
+    /// The `change_id` of the newest local change made, even once accepted or refused: what a
+    /// saved snapshot covers, so that `load_with_tail` skips the records up to it.
+    last_made: Option<Arc<str>>,
 }
 
 impl Engine {
@@ -143,6 +146,7 @@ impl Engine {
             undo: Vec::new(),
             redo: Vec::new(),
             taken: Vec::new(),
+            last_made: None,
         }
     }
 
@@ -357,6 +361,7 @@ impl Engine {
             undo_of,
             command: Arc::from(command),
         };
+        self.last_made = Some(change.change_id.clone());
         // It goes out now if nothing waits before it and there is room.
         let sent = self.welcomed
             && self.pending.back().is_none_or(|p| p.sent)

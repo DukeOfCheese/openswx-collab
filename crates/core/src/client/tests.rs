@@ -1049,3 +1049,58 @@ fn a_truncated_record_is_malformed_not_a_panic() {
         ));
     }
 }
+
+// A crash between rewriting the snapshot and starting the file of records anew leaves records
+// the snapshot already covers.
+
+#[test]
+fn a_tail_record_for_an_accepted_change_is_not_made_again() {
+    let mut e = feature_engine(&[("u.c.1", 1)]);
+    let a = change(&mut e, &[("u.c.1", 2)], "u.c#1");
+    accept(&mut e, &a, 1);
+    let snapshot = e.save();
+    let loaded = Engine::load_with_tail(&snapshot, &[a.record.as_slice()]).unwrap();
+    assert_eq!(loaded.pending_count(), 0);
+    assert!(loaded.resends().is_empty());
+    assert_eq!(loaded.save(), snapshot);
+    // The history holds the change once, and the redo side is not cleared.
+    let mut e = loaded;
+    assert!(e.undo("u.c#2", false, 1).is_some());
+    assert!(e.undo("u.c#3", false, 1).is_none());
+    assert!(e.redo("u.c#4", false, 1).is_some());
+}
+
+#[test]
+fn a_tail_record_for_a_dropped_change_is_not_resent() {
+    let mut e = feature_engine(&[("u.c.1", 1), ("u.c.2", 1)]);
+    let _a = change(&mut e, &[("u.c.1", 2), ("u.c.2", 1)], "u.c#1");
+    let b = change(&mut e, &[("u.c.1", 3), ("u.c.2", 1)], "u.c#2");
+    e.receive(rejected("u.c#1", RejectCode::Stale));
+    let snapshot = e.save();
+    let mut loaded = Engine::load_with_tail(&snapshot, &[b.record.as_slice()]).unwrap();
+    assert_eq!(loaded.pending_count(), 0);
+    let out = loaded.receive(welcome(0, None, None));
+    assert!(out.send.is_empty());
+    assert_eq!(loaded.pending_count(), 0);
+}
+
+#[test]
+fn a_snapshot_covering_part_of_the_tail_skips_only_that_part() {
+    let mut e = feature_engine(&[("u.c.1", 1)]);
+    let a = change(&mut e, &[("u.c.1", 2)], "u.c#1");
+    let b = change(&mut e, &[("u.c.1", 3)], "u.c#2");
+    let snapshot = e.save(); // covers a and b
+    let c = change(&mut e, &[("u.c.1", 4)], "u.c#3");
+    let tail = [
+        a.record.as_slice(),
+        b.record.as_slice(),
+        c.record.as_slice(),
+    ];
+    let loaded = Engine::load_with_tail(&snapshot, &tail).unwrap();
+    assert_eq!(loaded.pending_count(), 3);
+    assert_eq!(loaded.save(), e.save());
+    // A snapshot that covers nothing of the tail applies all of it.
+    let fresh = feature_engine(&[("u.c.1", 1)]);
+    let loaded = Engine::load_with_tail(&fresh.save(), &tail).unwrap();
+    assert_eq!(loaded.pending_count(), 3);
+}

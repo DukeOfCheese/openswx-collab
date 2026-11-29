@@ -17,6 +17,8 @@
 //! |---|---|
 //! | `v` | 1 |
 //! | `client_id`, `seq`, `welcomed` | as in the engine |
+//! | `last_made` | the `change_id` of the newest local change the snapshot covers, accepted or
+//! refused since or not (absent before any) |
 //! | `confirmed` | the confirmed document |
 //! | `pending` | the pending changes, oldest first: `{change, offline, at_ms}` |
 //! | `dropped` | changes rolled back whose answers are still to come: `{id, ops}` |
@@ -163,7 +165,7 @@ impl Engine {
                 ])
             })
             .collect();
-        write(&Plain::Map(vec![
+        let mut fields = vec![
             entry("v", Plain::from(VERSION)),
             entry("client_id", Plain::from(&*self.id)),
             entry("seq", Plain::from(self.seq)),
@@ -174,7 +176,11 @@ impl Engine {
             entry("undo", entries_to_wire(&self.undo)),
             entry("redo", entries_to_wire(&self.redo)),
             entry("taken", Plain::Array(taken)),
-        ]))
+        ];
+        if let Some(id) = &self.last_made {
+            fields.push(entry("last_made", Plain::from(&**id)));
+        }
+        write(&Plain::Map(fields))
     }
 
     /// The engine a snapshot was saved from.
@@ -186,11 +192,22 @@ impl Engine {
     /// (a `LocalChange::record`, oldest first) is queued as it was, with its `change_id`, `base`
     /// and `depends`, and goes into the undo history as it did. A record whose `change_id` is
     /// already pending in the snapshot is skipped, so a snapshot and a file of records that
-    /// overlap are fine.
+    /// overlap are fine: the records up to and including the snapshot's `last_made` are skipped
+    /// whatever became of those changes (accepted, refused or dropped since), the rest are applied;
+    /// if `last_made` is not among them, all are newer. A record already pending is skipped too.
     pub fn load_with_tail(snapshot: &[u8], tail: &[&[u8]]) -> Result<Engine, StateError> {
         let mut e = read_snapshot(snapshot)?;
-        for record in tail {
-            let record = read_record(record)?;
+        let records = tail
+            .iter()
+            .map(|r| read_record(r))
+            .collect::<Result<Vec<_>, _>>()?;
+        let covered = e.last_made.as_ref().and_then(|id| {
+            records
+                .iter()
+                .rposition(|r| r.change.change_id == *id)
+                .map(|at| at + 1)
+        });
+        for record in records.into_iter().skip(covered.unwrap_or(0)) {
             e.replay(record)?;
         }
         e.rebuild();
@@ -222,6 +239,7 @@ impl Engine {
             change_id: change.change_id.clone(),
             inverse,
         };
+        self.last_made = Some(change.change_id.clone());
         let id = change.change_id.clone();
         let ops = change.ops.clone();
         self.pending.push_back(Pending {
@@ -341,6 +359,16 @@ impl<'a> Fields<'a> {
         match self.get(key)?.as_bool() {
             Some(b) => Ok(b),
             None => bad(format!("{} {key} is not a flag", self.what)),
+        }
+    }
+
+    fn opt_text(&self, key: &str) -> Result<Option<&'a str>, StateError> {
+        match self.pairs.iter().find(|(k, _)| k.as_str() == Some(key)) {
+            Some((_, v)) => match v.as_str() {
+                Some(s) => Ok(Some(s)),
+                None => bad(format!("{} {key} is not text", self.what)),
+            },
+            None => Ok(None),
         }
     }
 
@@ -491,5 +519,6 @@ fn read_snapshot(bytes: &[u8]) -> Result<Engine, StateError> {
         undo,
         redo,
         taken,
+        last_made: f.opt_text("last_made")?.map(Arc::from),
     })
 }
