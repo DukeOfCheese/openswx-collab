@@ -271,3 +271,73 @@ fn a_refused_undo_gives_its_change_back_to_the_history() {
     let (_, again) = e.undo("u.c#3", false, 0).expect("undoable again");
     assert_eq!(again.change.undo_of, Some(a.change.change_id));
 }
+
+fn accept(e: &mut Engine, c: &super::LocalChange, seq: u64) {
+    e.receive_simple(ToClient::Accepted {
+        change_id: c.change.change_id.clone(),
+        seq,
+    });
+}
+
+#[test]
+fn a_chained_refusal_still_leaves_the_original_undoable() {
+    let mut e = feature_engine(&[("u.c.1", 1)]);
+    let a = change(&mut e, &[("u.c.1", 2)], "u.c#1");
+    accept(&mut e, &a, 1);
+    let (_, u) = e.undo("u.c#2", false, 0).unwrap();
+    let (_, r) = e.redo("u.c#3", false, 0).unwrap();
+    assert_eq!(r.change.command.as_ref(), "redo");
+    assert_eq!(r.change.depends, vec![u.change.change_id.clone()]);
+
+    e.receive_simple(ToClient::Refused {
+        change_id: u.change.change_id,
+        refusal: Refusal::TooOld,
+    });
+    assert_eq!(e.live(), e.confirmed());
+    assert_eq!(e.live().to_plain(), plain_doc(&[("u.c.1", 2)]));
+    let (_, again) = e.undo("u.c#4", false, 0).expect("A is undoable again");
+    assert_eq!(again.change.undo_of, Some(a.change.change_id));
+}
+
+#[test]
+fn a_new_change_during_an_undo_does_not_lose_its_source() {
+    let mut e = feature_engine(&[("u.c.1", 1), ("u.c.2", 1), ("u.c.3", 1)]);
+    let a = change(&mut e, &[("u.c.1", 2), ("u.c.2", 1), ("u.c.3", 1)], "u.c#1");
+    let b = change(&mut e, &[("u.c.1", 2), ("u.c.2", 2), ("u.c.3", 1)], "u.c#2");
+    accept(&mut e, &a, 1);
+    accept(&mut e, &b, 2);
+    let (_, u) = e.undo("u.c#3", false, 0).unwrap();
+    // A change made now ends the redo side, where the undo of B was kept.
+    change(&mut e, &[("u.c.1", 2), ("u.c.2", 1), ("u.c.3", 9)], "u.c#4");
+    e.receive_simple(ToClient::Refused {
+        change_id: u.change.change_id,
+        refusal: Refusal::TooOld,
+    });
+    assert_eq!(e.live(), &e.expected_live());
+    let (_, again) = e.undo("u.c#5", false, 0).expect("B is undoable again");
+    assert_eq!(again.change.undo_of, Some(b.change.change_id));
+}
+
+#[test]
+fn restoring_entries_never_leaves_a_history_over_the_cap() {
+    let mut e = feature_engine(&[("u.c.1", 0), ("u.c.2", 0)]);
+    for n in 1..=100 {
+        let c = change(&mut e, &[("u.c.1", n), ("u.c.2", 0)], &format!("u.c#{n}"));
+        accept(&mut e, &c, n as u64);
+    }
+    let (_, u1) = e.undo("u.c#u1", false, 0).unwrap();
+    e.undo("u.c#u2", false, 0).unwrap();
+    // Two changes on something else fill the undo side again to 100.
+    change(&mut e, &[("u.c.1", 98), ("u.c.2", 1)], "u.c#101");
+    change(&mut e, &[("u.c.1", 98), ("u.c.2", 2)], "u.c#102");
+    // The refused undo takes its dependant with it: two entries come back at once.
+    e.receive_simple(ToClient::Refused {
+        change_id: u1.change.change_id,
+        refusal: Refusal::TooOld,
+    });
+    let mut undone = 0;
+    while e.undo(&format!("u.c#x{undone}"), false, 0).is_some() {
+        undone += 1;
+    }
+    assert_eq!(undone, 100);
+}

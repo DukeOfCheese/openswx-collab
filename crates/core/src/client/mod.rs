@@ -59,9 +59,6 @@ struct Entry {
     change_id: Arc<str>,
     /// The operations that take the change back out of the document, as of when it was made.
     inverse: Vec<Op>,
-    /// The entry this change undid, if it is an undo or a redo; it goes back to its side when this
-    /// change is refused.
-    undoes: Option<Box<Entry>>,
 }
 
 /// A change made on the client, ready to send.
@@ -82,7 +79,7 @@ impl LocalChange {
 }
 
 /// Which side of the history an undo or redo takes from.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Side {
     Undo,
     Redo,
@@ -118,6 +115,10 @@ pub struct Engine {
     undo: Vec<Entry>,
     /// The undos `redo` can take back, newest last.
     redo: Vec<Entry>,
+    /// For each undo or redo the server has not answered yet: the entry it took and the side it
+    /// took it from. Kept here, not on the stacks, because a new change can clear the redo side
+    /// while the undo is in flight. When the undo is refused, the entry goes back.
+    taken: Vec<(Arc<str>, Side, Entry)>,
 }
 
 impl Engine {
@@ -133,6 +134,7 @@ impl Engine {
             dropped: HashSet::new(),
             undo: Vec::new(),
             redo: Vec::new(),
+            taken: Vec::new(),
         }
     }
 
@@ -220,11 +222,12 @@ impl Engine {
         at_ms: i64,
     ) -> Option<(Vec<Op>, LocalChange)> {
         let (entry, ops, change, inverse) =
-            self.take_back(Side::Undo, change_id, offline, at_ms)?;
+            self.take_back(Side::Undo, "undo", change_id, offline, at_ms)?;
+        self.taken
+            .push((change.change_id.clone(), Side::Undo, entry));
         self.redo.push(Entry {
             change_id: change.change_id.clone(),
             inverse,
-            undoes: Some(Box::new(entry)),
         });
         cap(&mut self.redo);
         Some((ops, LocalChange::new(change)))
@@ -239,11 +242,12 @@ impl Engine {
         at_ms: i64,
     ) -> Option<(Vec<Op>, LocalChange)> {
         let (entry, ops, change, inverse) =
-            self.take_back(Side::Redo, change_id, offline, at_ms)?;
+            self.take_back(Side::Redo, "redo", change_id, offline, at_ms)?;
+        self.taken
+            .push((change.change_id.clone(), Side::Redo, entry));
         self.undo.push(Entry {
             change_id: change.change_id.clone(),
             inverse,
-            undoes: Some(Box::new(entry)),
         });
         cap(&mut self.undo);
         Some((ops, LocalChange::new(change)))
@@ -254,7 +258,6 @@ impl Engine {
         self.undo.push(Entry {
             change_id: change.change_id.clone(),
             inverse,
-            undoes: None,
         });
         cap(&mut self.undo);
         self.redo.clear();
@@ -265,6 +268,7 @@ impl Engine {
     fn take_back(
         &mut self,
         side: Side,
+        command: &str,
         change_id: &str,
         offline: bool,
         at_ms: i64,
@@ -280,7 +284,7 @@ impl Engine {
                 ops.clone(),
                 BTreeSet::new(),
                 change_id,
-                "undo",
+                command,
                 undone,
                 offline,
                 at_ms,
@@ -368,6 +372,7 @@ impl Engine {
                     first.inverse.is_some(),
                     "an accepted change applied locally"
                 );
+                self.taken.retain(|(made, _, _)| *made != change_id);
                 self.confirmed = apply(&self.confirmed, &first.change.ops, &Rules::default(), None)
                     .expect("an accepted change applies to the document it was accepted on")
                     .doc;
@@ -440,25 +445,22 @@ impl Engine {
     }
 
     /// Takes the `gone` changes out of the history. An undo or redo among them gives back the
-    /// entry it took, unless that is gone too.
+    /// entry it took, to the side it came from, unless that entry is gone too (then the entry it
+    /// took is given back by its own record, and so on down a chain).
     fn forget(&mut self, gone: &HashSet<Arc<str>>) {
-        let (mut back_undo, mut back_redo) = (Vec::new(), Vec::new());
-        for (stack, back) in [
-            (&mut self.undo, &mut back_redo),
-            (&mut self.redo, &mut back_undo),
-        ] {
-            stack.retain(|e| {
-                let keep = !gone.contains(&e.change_id);
-                if let (false, Some(o)) = (keep, &e.undoes) {
-                    back.push((**o).clone());
+        self.undo.retain(|e| !gone.contains(&e.change_id));
+        self.redo.retain(|e| !gone.contains(&e.change_id));
+        let taken = std::mem::take(&mut self.taken);
+        for (made, side, entry) in taken {
+            if !gone.contains(&made) {
+                self.taken.push((made, side, entry));
+            } else if !gone.contains(&entry.change_id) {
+                match side {
+                    Side::Undo => self.undo.push(entry),
+                    Side::Redo => self.redo.push(entry),
                 }
-                keep
-            });
+            }
         }
-        back_undo.retain(|o| !gone.contains(&o.change_id));
-        back_redo.retain(|o| !gone.contains(&o.change_id));
-        self.undo.extend(back_undo);
-        self.redo.extend(back_redo);
         cap(&mut self.undo);
         cap(&mut self.redo);
     }
@@ -479,7 +481,7 @@ impl Engine {
 /// Drops the oldest entries beyond `HISTORY_CAP`.
 fn cap(stack: &mut Vec<Entry>) {
     if stack.len() > HISTORY_CAP {
-        stack.remove(0);
+        stack.drain(..stack.len() - HISTORY_CAP);
     }
 }
 
