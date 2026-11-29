@@ -16,12 +16,19 @@
 //! change that no longer applies (something it built on was changed by someone else, or by one of
 //! the client's own changes that was refused) stays queued without effect: the server judges it
 //! against the same history and will refuse it.
+//!
+//! The engine also keeps the client's undo history: its own changes, accepted or pending, newest
+//! last, each with the inverse it got when it was made. Undoing a change sends that inverse as a new
+//! change with `undo_of` set; the undo can itself be undone, which is redo. A change made after an
+//! undo ends the redo side. A change the server refused, and what was dropped with it, leaves the
+//! history.
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::{
-    Change, ClientId, Op, Path, Refusal, Rules, Seq, Value, Write, apply, removed, writes,
+    Change, ClientId, ClientMsg, Op, OpError, Path, Plain, Refusal, Rules, Seq, Value, ValueError,
+    Write, apply, diff, removed, writes,
 };
 
 #[cfg(test)]
@@ -43,10 +50,54 @@ pub enum ToClient {
     },
 }
 
+/// How many changes the undo history (and the redo side) keeps.
+const HISTORY_CAP: usize = 100;
+
+/// A change the user can undo (or, on the redo side, an undo they can take back).
+#[derive(Clone, Debug)]
+struct Entry {
+    change_id: Arc<str>,
+    /// The operations that take the change back out of the document, as of when it was made.
+    inverse: Vec<Op>,
+    /// The entry this change undid, if it is an undo or a redo; it goes back to its side when this
+    /// change is refused.
+    undoes: Option<Box<Entry>>,
+}
+
+/// A change made on the client, ready to send.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalChange {
+    pub change: Change,
+    /// `change` as the `change` message to send.
+    pub frame: ClientMsg,
+}
+
+impl LocalChange {
+    fn new(change: Change) -> LocalChange {
+        LocalChange {
+            frame: ClientMsg::Change(change.clone()),
+            change,
+        }
+    }
+}
+
+/// Which side of the history an undo or redo takes from.
+#[derive(Clone, Copy)]
+enum Side {
+    Undo,
+    Redo,
+}
+
 /// One of the client's own changes that the server has not answered yet.
 #[derive(Clone, Debug)]
 struct Pending {
     change: Change,
+    /// Whether it was made without a connection.
+    #[allow(dead_code)] // Kept for the queue that is saved to disk.
+    offline: bool,
+    /// When it was made, in milliseconds, by the caller's clock.
+    #[allow(dead_code)] // Kept for the queue that is saved to disk.
+    at_ms: i64,
     /// What the change wrote or removed, for working out which later changes build on it.
     wrote: BTreeSet<Path>,
     /// The operations that take it back out of `live`; `None` if it did not apply last time.
@@ -63,6 +114,10 @@ pub struct Engine {
     pending: VecDeque<Pending>,
     /// Changes dropped because one they depend on was refused; the server refuses them too.
     dropped: HashSet<Arc<str>>,
+    /// The changes `undo` can take back, newest last.
+    undo: Vec<Entry>,
+    /// The undos `redo` can take back, newest last.
+    redo: Vec<Entry>,
 }
 
 impl Engine {
@@ -76,6 +131,8 @@ impl Engine {
             live: doc,
             pending: VecDeque::new(),
             dropped: HashSet::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
         }
     }
 
@@ -121,15 +178,143 @@ impl Engine {
         change_id: &str,
         command: &str,
     ) -> Change {
-        let applied = apply(&self.live, &ops, &Rules::default(), None)
+        let (change, inverse) = self
+            .record(ops, reads, change_id, command, None, false, 0)
             .expect("an edit is made against the live document");
+        self.remember(&change, inverse);
+        change
+    }
+
+    /// Makes the change that turns `live` into `after`, the document as the user left it. `None`
+    /// when nothing differs. Otherwise the change is applied and queued, and returned with the
+    /// message to send. `offline` says the client has no connection; `at_ms` is the time, by the
+    /// caller's clock.
+    pub fn local_change(
+        &mut self,
+        after: &Plain,
+        reads: BTreeSet<Path>,
+        change_id: &str,
+        command: &str,
+        offline: bool,
+        at_ms: i64,
+    ) -> Result<Option<LocalChange>, ValueError> {
+        let ops = diff(&self.live, after)?;
+        if ops.is_empty() {
+            return Ok(None);
+        }
+        let (change, inverse) = self
+            .record(ops, reads, change_id, command, None, offline, at_ms)
+            .expect("a difference applies to the document it was made against");
+        self.remember(&change, inverse);
+        Ok(Some(LocalChange::new(change)))
+    }
+
+    /// Undoes the newest change nobody has undone yet: returns the operations to apply to the open
+    /// document and the change to send (`undo_of` the undone change, its kept inverse as the
+    /// operations). `None` when there is nothing to undo. A change whose inverse no longer applies
+    /// (something it touched was changed since) is skipped and leaves the history.
+    pub fn undo(
+        &mut self,
+        change_id: &str,
+        offline: bool,
+        at_ms: i64,
+    ) -> Option<(Vec<Op>, LocalChange)> {
+        let (entry, ops, change, inverse) =
+            self.take_back(Side::Undo, change_id, offline, at_ms)?;
+        self.redo.push(Entry {
+            change_id: change.change_id.clone(),
+            inverse,
+            undoes: Some(Box::new(entry)),
+        });
+        cap(&mut self.redo);
+        Some((ops, LocalChange::new(change)))
+    }
+
+    /// Takes back the newest undo, as an undo of that undo. Same shape as `undo`. A change made
+    /// since the undo ends the redo side, so this is `None` then.
+    pub fn redo(
+        &mut self,
+        change_id: &str,
+        offline: bool,
+        at_ms: i64,
+    ) -> Option<(Vec<Op>, LocalChange)> {
+        let (entry, ops, change, inverse) =
+            self.take_back(Side::Redo, change_id, offline, at_ms)?;
+        self.undo.push(Entry {
+            change_id: change.change_id.clone(),
+            inverse,
+            undoes: Some(Box::new(entry)),
+        });
+        cap(&mut self.undo);
+        Some((ops, LocalChange::new(change)))
+    }
+
+    /// A new change of the user's: undoable, and the end of the redo side.
+    fn remember(&mut self, change: &Change, inverse: Vec<Op>) {
+        self.undo.push(Entry {
+            change_id: change.change_id.clone(),
+            inverse,
+            undoes: None,
+        });
+        cap(&mut self.undo);
+        self.redo.clear();
+    }
+
+    /// Pops entries from `side` until one's inverse applies, and makes the change that undoes it.
+    /// Returns the entry, the operations, the change and the change's own inverse.
+    fn take_back(
+        &mut self,
+        side: Side,
+        change_id: &str,
+        offline: bool,
+        at_ms: i64,
+    ) -> Option<(Entry, Vec<Op>, Change, Vec<Op>)> {
+        loop {
+            let entry = match side {
+                Side::Undo => self.undo.pop()?,
+                Side::Redo => self.redo.pop()?,
+            };
+            let ops = entry.inverse.clone();
+            let undone = Some(entry.change_id.clone());
+            let made = self.record(
+                ops.clone(),
+                BTreeSet::new(),
+                change_id,
+                "undo",
+                undone,
+                offline,
+                at_ms,
+            );
+            if let Ok((change, inverse)) = made {
+                return Some((entry, ops, change, inverse));
+            }
+        }
+    }
+
+    /// Applies `ops` to `live` and queues them as a change of this client. A change that undoes
+    /// another (`undo_of`) also depends on it while that is pending. Returns the change and the
+    /// inverse `live` gave; the history is the caller's to update.
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        ops: Vec<Op>,
+        reads: BTreeSet<Path>,
+        change_id: &str,
+        command: &str,
+        undo_of: Option<Arc<str>>,
+        offline: bool,
+        at_ms: i64,
+    ) -> Result<(Change, Vec<Op>), OpError> {
+        let applied = apply(&self.live, &ops, &Rules::default(), None)?;
         self.live = applied.doc;
         let wrote = written_paths(&ops);
         let touched: BTreeSet<Path> = wrote.iter().chain(&reads).cloned().collect();
         let depends = self
             .pending
             .iter()
-            .filter(|p| overlaps(&touched, &p.wrote))
+            .filter(|p| {
+                overlaps(&touched, &p.wrote) || undo_of.as_ref() == Some(&p.change.change_id)
+            })
             .map(|p| p.change.change_id.clone())
             .collect();
         let change = Change {
@@ -138,15 +323,17 @@ impl Engine {
             ops,
             reads,
             depends,
-            undo_of: None,
+            undo_of,
             command: Arc::from(command),
         };
         self.pending.push_back(Pending {
             change: change.clone(),
+            offline,
+            at_ms,
             wrote,
-            inverse: Some(applied.inverse),
+            inverse: Some(applied.inverse.clone()),
         });
-        change
+        Ok((change, applied.inverse))
     }
 
     /// Processes one server message.
@@ -246,9 +433,34 @@ impl Engine {
         }
         self.pending
             .retain(|p| !doomed.contains(&p.change.change_id));
+        self.forget(&doomed);
         doomed.remove(refused);
         self.dropped.extend(doomed);
         self.reapply(at);
+    }
+
+    /// Takes the `gone` changes out of the history. An undo or redo among them gives back the
+    /// entry it took, unless that is gone too.
+    fn forget(&mut self, gone: &HashSet<Arc<str>>) {
+        let (mut back_undo, mut back_redo) = (Vec::new(), Vec::new());
+        for (stack, back) in [
+            (&mut self.undo, &mut back_redo),
+            (&mut self.redo, &mut back_undo),
+        ] {
+            stack.retain(|e| {
+                let keep = !gone.contains(&e.change_id);
+                if let (false, Some(o)) = (keep, &e.undoes) {
+                    back.push((**o).clone());
+                }
+                keep
+            });
+        }
+        back_undo.retain(|o| !gone.contains(&o.change_id));
+        back_redo.retain(|o| !gone.contains(&o.change_id));
+        self.undo.extend(back_undo);
+        self.redo.extend(back_redo);
+        cap(&mut self.undo);
+        cap(&mut self.redo);
     }
 
     /// `confirmed` with the pending changes applied: what `live` must always equal.
@@ -261,6 +473,13 @@ impl Engine {
             }
         }
         doc
+    }
+}
+
+/// Drops the oldest entries beyond `HISTORY_CAP`.
+fn cap(stack: &mut Vec<Entry>) {
+    if stack.len() > HISTORY_CAP {
+        stack.remove(0);
     }
 }
 
