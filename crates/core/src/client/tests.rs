@@ -884,3 +884,168 @@ fn a_dropped_edit_accepted_after_all_can_be_undone() {
     );
     assert!(e.undo("u.c#4", false, 0).is_none());
 }
+
+// ---------------------------------------------------------------------------- saving and loading
+
+#[test]
+fn save_then_load_gives_the_same_engine() {
+    let mut e = feature_engine(&[("u.c.1", 1), ("u.c.2", 1)]);
+    e.receive(remote(1, set_feature_free(&e)));
+    let a = change(&mut e, &[("u.c.1", 2), ("u.c.2", 1)], "u.c#1");
+    let _b = change(&mut e, &[("u.c.1", 3), ("u.c.2", 1)], "u.c#2");
+    accept(&mut e, &a, 2);
+    let (_, undone) = e.undo("u.c#3", true, 11).expect("something to undo");
+    assert_eq!(undone.change.undo_of.as_deref(), Some("u.c#2"));
+
+    let bytes = e.save();
+    let loaded = Engine::load(&bytes).expect("a saved engine loads");
+    assert_eq!(loaded.client_id(), e.client_id());
+    assert_eq!(loaded.seq(), e.seq());
+    assert_eq!(loaded.confirmed(), e.confirmed());
+    assert_eq!(loaded.live(), e.live());
+    assert_eq!(loaded.pending_count(), e.pending_count());
+    assert_eq!(loaded.resends(), e.resends());
+    assert_eq!(loaded.hello_last_seq(), e.hello_last_seq());
+    // The undo history, the redo side and the rest come out the same: saving again gives the
+    // same bytes.
+    assert_eq!(loaded.save(), bytes);
+    // And the history works: the undo can be undone.
+    let mut loaded = loaded;
+    assert!(loaded.redo("u.c#4", false, 12).is_some());
+}
+
+/// The operations of a remote change that adds a feature of someone else's.
+fn set_feature_free(e: &Engine) -> Vec<Op> {
+    let mut features = vec![("u.c.1", 1), ("u.c.2", 1), ("u2.c.3", 5)];
+    features.truncate(3);
+    crate::diff(e.confirmed(), &plain_doc(&features)).unwrap()
+}
+
+#[test]
+fn a_crash_after_a_change_resends_it_with_its_original_fields() {
+    let mut e = feature_engine(&[("u.c.1", 1), ("u.c.2", 1)]);
+    let first = change(&mut e, &[("u.c.1", 2), ("u.c.2", 1)], "u.c#1");
+    let snapshot = e.save();
+    // Something arrives, then a change is made on top of it; only its record reaches the disk.
+    e.receive(remote(1, set_feature_free(&e)));
+    let second = change(
+        &mut e,
+        &[("u.c.1", 3), ("u.c.2", 1), ("u2.c.3", 5)],
+        "u.c#2",
+    );
+    assert_eq!(second.change.base, 1);
+    assert_eq!(second.change.depends, vec![first.change.change_id.clone()]);
+
+    let mut loaded = Engine::load_with_tail(&snapshot, &[second.record.as_slice()])
+        .expect("the snapshot and its tail load");
+    assert_eq!(loaded.seq(), 0);
+    assert_eq!(
+        loaded.resends(),
+        vec![
+            ClientMsg::Change(first.change.clone()),
+            ClientMsg::Change(second.change.clone()),
+        ]
+    );
+    assert_eq!(loaded.live(), &loaded.expected_live());
+
+    // A record the snapshot already holds is skipped.
+    let again = Engine::load_with_tail(&snapshot, &[first.record.as_slice()]).unwrap();
+    assert_eq!(again.pending_count(), 1);
+
+    // The server settles each once.
+    loaded.receive(accepted("u.c#1", 2));
+    loaded.receive(accepted("u.c#2", 3));
+    loaded.receive(accepted("u.c#2", 3));
+    assert_eq!(loaded.pending_count(), 0);
+    assert_eq!(loaded.seq(), 3);
+    assert_eq!(loaded.live(), loaded.confirmed());
+}
+
+#[test]
+fn a_tail_of_undo_and_redo_rebuilds_the_history() {
+    let mut e = feature_engine(&[("u.c.1", 1)]);
+    let a = change(&mut e, &[("u.c.1", 2)], "u.c#1");
+    accept(&mut e, &a, 1);
+    let snapshot = e.save();
+    let (_, undo) = e.undo("u.c#2", false, 5).expect("undo");
+    let (_, redo) = e.redo("u.c#3", false, 6).expect("redo");
+    let loaded =
+        Engine::load_with_tail(&snapshot, &[undo.record.as_slice(), redo.record.as_slice()])
+            .unwrap();
+    assert_eq!(loaded.live(), e.live());
+    assert_eq!(loaded.save(), e.save());
+}
+
+#[test]
+fn dropped_changes_survive_a_save() {
+    let mut e = feature_engine(&[("u.c.1", 1), ("u.c.2", 1)]);
+    let _a = change(&mut e, &[("u.c.1", 2), ("u.c.2", 1)], "u.c#1");
+    let _b = change(&mut e, &[("u.c.1", 3), ("u.c.2", 1)], "u.c#2");
+    e.receive(rejected("u.c#1", RejectCode::Stale));
+    assert!(e.has_pending());
+    let loaded = Engine::load(&e.save()).unwrap();
+    assert!(loaded.has_pending());
+    assert_eq!(loaded.save(), e.save());
+}
+
+#[test]
+fn a_newer_state_version_is_refused() {
+    let bytes = rmp(Plain::Map(vec![(Plain::from("v"), Plain::from(2))]));
+    assert!(matches!(
+        Engine::load(&bytes),
+        Err(super::StateError::Version(2))
+    ));
+    let e = feature_engine(&[("u.c.1", 1)]);
+    let mut lc = feature_engine(&[("u.c.1", 1)]);
+    let c = change(&mut lc, &[("u.c.1", 2)], "u.c#1");
+    assert!(
+        matches!(
+            Engine::load_with_tail(&bytes, &[]),
+            Err(super::StateError::Version(2))
+        ) && matches!(
+            Engine::load_with_tail(&e.save(), &[bytes.as_slice()]),
+            Err(super::StateError::Version(2))
+        )
+    );
+    assert!(Engine::load_with_tail(&e.save(), &[c.record.as_slice()]).is_ok());
+}
+
+fn rmp(p: Plain) -> Vec<u8> {
+    let mut buf = Vec::new();
+    rmpv::encode::write_value(&mut buf, &p).unwrap();
+    buf
+}
+
+#[test]
+fn a_truncated_record_is_malformed_not_a_panic() {
+    let mut e = feature_engine(&[("u.c.1", 1)]);
+    let snapshot = e.save();
+    let c = change(&mut e, &[("u.c.1", 2)], "u.c#1");
+    for n in 0..c.record.len() {
+        assert!(matches!(
+            Engine::load_with_tail(&snapshot, &[&c.record[..n]]),
+            Err(super::StateError::Malformed(_))
+        ));
+    }
+    for n in 0..snapshot.len() {
+        assert!(matches!(
+            Engine::load(&snapshot[..n]),
+            Err(super::StateError::Malformed(_))
+        ));
+    }
+    // Garbage and wrong shapes.
+    for junk in [
+        vec![],
+        vec![0xc1],
+        rmp(Plain::from(1)),
+        rmp(Plain::Map(vec![])),
+        rmp(Plain::Map(vec![(Plain::from("v"), Plain::from("x"))])),
+        rmp(Plain::Map(vec![(Plain::from("v"), Plain::from(1))])),
+        [snapshot.clone(), vec![0]].concat(),
+    ] {
+        assert!(matches!(
+            Engine::load(&junk),
+            Err(super::StateError::Malformed(_))
+        ));
+    }
+}

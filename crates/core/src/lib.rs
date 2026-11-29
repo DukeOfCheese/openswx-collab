@@ -13,7 +13,9 @@ pub mod value;
 pub mod wire;
 
 pub use apply::{Applied, Rules, apply, apply_with};
-pub use client::{Engine, Event, Outcome, RolledBack};
+pub use client::{
+    Engine, Event, Outcome, PendingRecord, RecordKind, RolledBack, StateError, save_change,
+};
 pub use diff::diff;
 pub use index::{ClientId, Conflict, ConflictKind, Index, Seq};
 pub use log::{Accepted, Change, Head, Known, Refusal, SERVER_CLIENT, decide, decide_server};

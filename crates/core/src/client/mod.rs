@@ -31,6 +31,9 @@
 //! waits too, and goes out in some later `Outcome::send` as answers free room. Nothing counts as
 //! sent before the first welcome; the welcome's resends send the first ones.
 //!
+//! The state saves to bytes and loads again (`save`, `load`, `load_with_tail`, in `state.rs`), with
+//! one record per local change (`LocalChange::record`) to append between snapshots.
+//!
 //! A change rolled back here while its answer is still to come (dropped) keeps its place in the
 //! undo history until that answer: a refusal takes it out, an acceptance keeps it as for any
 //! accepted change. Meanwhile `undo` and `redo` pass over it.
@@ -44,10 +47,12 @@ use crate::{
 };
 
 mod receive;
+mod state;
 #[cfg(test)]
 mod tests;
 
 pub use receive::{Event, Outcome, RolledBack};
+pub use state::{PendingRecord, RecordKind, StateError, save_change};
 
 /// How many changes may be in flight at once: the protocol's "at most about 1,000".
 const MAX_IN_FLIGHT: usize = 1000;
@@ -71,6 +76,9 @@ pub struct LocalChange {
     /// or earlier changes are waiting for room in flight): it goes out later in an
     /// `Outcome::send`.
     pub frame: Option<ClientMsg>,
+    /// What to append to the file of records, durably, before `frame` goes out: `load_with_tail`
+    /// rebuilds the change from it (see `save_change`).
+    pub record: Vec<u8>,
 }
 
 /// Which side of the history an undo or redo takes from.
@@ -207,8 +215,9 @@ impl Engine {
         let (change, inverse) = self
             .record(ops, reads, change_id, command, None, offline, at_ms)
             .expect("a difference applies to the document it was made against");
-        self.remember(&change, inverse);
-        Ok(Some(self.local(change)))
+        self.remember(&change, inverse.clone());
+        let at = PendingRecord::new(RecordKind::Edit, &change, offline, at_ms, inverse);
+        Ok(Some(self.local(change, at)))
     }
 
     /// Undoes the newest change nobody has undone yet: returns the operations to apply to the open
@@ -227,10 +236,11 @@ impl Engine {
             .push((change.change_id.clone(), Side::Undo, entry));
         self.redo.push(Entry {
             change_id: change.change_id.clone(),
-            inverse,
+            inverse: inverse.clone(),
         });
         cap(&mut self.redo);
-        Some((ops, self.local(change)))
+        let at = PendingRecord::new(RecordKind::Undo, &change, offline, at_ms, inverse);
+        Some((ops, self.local(change, at)))
     }
 
     /// Takes back the newest undo, as an undo of that undo. Same shape as `undo`. A change made
@@ -247,18 +257,20 @@ impl Engine {
             .push((change.change_id.clone(), Side::Redo, entry));
         self.undo.push(Entry {
             change_id: change.change_id.clone(),
-            inverse,
+            inverse: inverse.clone(),
         });
         cap(&mut self.undo);
-        Some((ops, self.local(change)))
+        let at = PendingRecord::new(RecordKind::Redo, &change, offline, at_ms, inverse);
+        Some((ops, self.local(change, at)))
     }
 
-    /// The newest pending change, `change`, with its frame if it went out.
-    fn local(&self, change: Change) -> LocalChange {
+    /// The newest pending change, `change`, with its frame if it went out, and its `record`.
+    fn local(&self, change: Change, record: PendingRecord) -> LocalChange {
         let sent = self.pending.back().is_some_and(|p| p.sent);
         LocalChange {
             frame: sent.then(|| ClientMsg::Change(change.clone())),
             change,
+            record: save_change(&record),
         }
     }
 
