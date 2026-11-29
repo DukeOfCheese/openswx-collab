@@ -1,0 +1,29 @@
+[build-system]
+requires = ["maturin>=1.9.4,<2"]
+build-backend = "maturin"
+
+[project]
+name = "openswx-collab-core"
+description = "The openswx collaboration client engine: the sync rules of protocol 2, from Rust"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dynamic = ["version"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+]
+
+[project.optional-dependencies]
+# The tests (tests/): msgpack makes the server frames they feed the engine.
+test = ["pytest", "msgpack"]
+
+[project.urls]
+Homepage = "https://github.com/DukeOfCheese/openswx-collab"
+
+[tool.maturin]
+# A Python package (python/openswx_collab_core) around the compiled module `_core`.
+python-source = "python"
+module-name = "openswx_collab_core._core"
+# What `maturin develop` leaves in the package beside the module (debug info on Windows).
+exclude = ["python/openswx_collab_core/*.pdb"]

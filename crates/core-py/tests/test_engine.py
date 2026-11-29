@@ -1,0 +1,603 @@
+"""The engine from Python: what openswx relies on, and what it must refuse.
+
+Server frames are made with `msgpack` (the wire is MessagePack); the engine's own frames are read back
+the same way.
+"""
+
+import copy
+import threading
+
+import msgpack
+import pytest
+
+import openswx_collab_core as core
+from openswx_collab_core import Engine
+
+CID = "u1.abcdefgh01"
+OTHER = "u2.zyxwvuts99"
+TOKEN = "s3cret-t0ken-never-shown"
+
+
+def frame(**fields):
+    return msgpack.packb(fields)
+
+
+def unpack(data):
+    return msgpack.unpackb(data)
+
+
+def peer(client_id, name="Ann"):
+    user, _ = client_id.split(".", 1)
+    return {"client_id": client_id, "user_id": user, "name": name, "colour": "#ff0000"}
+
+
+def welcome(seq, content=None, changes=None, read_only=False):
+    msg = {
+        "t": "welcome",
+        "seq": seq,
+        "project_id": "p1",
+        "role": "editor",
+        "read_only": read_only,
+        "you": peer(CID),
+        "peers": [peer(OTHER, "Bob")],
+        "locks": [],
+        "broken": {},
+    }
+    if content is not None:
+        msg["content"] = content
+    if changes is not None:
+        msg["changes"] = changes
+    return msgpack.packb(msg)
+
+
+def accepted(change_id, seq):
+    return frame(t="change.accepted", change_id=change_id, seq=seq)
+
+
+def rejected(change_id, code, message="no"):
+    return frame(t="change.rejected", change_id=change_id, code=code, message=message, conflicts=[])
+
+
+DOC = {"features": [], "properties": {"units": "mm"}}
+SKETCH = {"id": CID + ".1", "name": "Sketch1", "type": "sketch"}
+
+
+def after_sketch():
+    doc = copy.deepcopy(DOC)
+    doc["features"].append(dict(SKETCH))
+    return doc
+
+
+def welcomed():
+    """An engine on DOC that has been welcomed at seq 0 (the welcome carries the document)."""
+    e = Engine(CID, DOC, 0)
+    e.receive(welcome(0, content=DOC))
+    return e
+
+
+# ------------------------------------------------------------------------------------- basics
+
+
+def test_protocol_version_is_two():
+    assert core.PROTOCOL_VERSION == 2
+
+
+def test_a_new_engine_shows_its_document():
+    e = Engine(CID, DOC, 5)
+    assert e.seq == 5
+    assert e.pending_count == 0
+    assert e.client_id == CID
+    assert e.live() == DOC
+    assert e.confirmed() == DOC
+
+
+def test_a_client_id_must_be_user_dot_client():
+    for bad in ["nodot", "u1.short", "u1.has space!", ".abcdefgh01", "u1.abcdefgh01\x00"]:
+        with pytest.raises(ValueError):
+            Engine(bad, DOC, 0)
+
+
+def test_a_document_must_be_a_map():
+    with pytest.raises(ValueError):
+        Engine(CID, [1, 2], 0)
+
+
+# ---------------------------------------------------------------------------- local changes
+
+
+def test_a_local_change_round_trip():
+    e = welcomed()
+    out = e.local_change(after_sketch(), [], "c1", "New sketch", False, 1000)
+    assert out is not None
+    sent, record = out
+    assert isinstance(sent, bytes) and isinstance(record, bytes)
+    msg = unpack(sent)
+    assert msg["t"] == "change"
+    assert msg["change_id"] == "c1"
+    assert msg["base_seq"] == 0
+    assert msg["command"] == "New sketch"
+    assert [op["op"] for op in msg["ops"]] == ["insert"]
+    assert msg["ops"][0]["list"] == ["features"]
+    assert msg["ops"][0]["item"] == SKETCH
+    assert e.pending_count == 1
+    assert e.live() == after_sketch()
+    assert e.confirmed() == DOC
+
+
+def test_nothing_changed_is_none():
+    e = welcomed()
+    assert e.local_change(copy.deepcopy(DOC), [], "c1", "Nothing", False, 0) is None
+    assert e.pending_count == 0
+
+
+def test_a_change_before_the_welcome_waits_and_goes_out_with_it():
+    e = Engine(CID, DOC, 0)
+    sent, record = e.local_change(after_sketch(), [], "c1", "New sketch", True, 7)
+    assert sent is None
+    assert record
+    out = e.receive(welcome(0, content=DOC))
+    assert [unpack(f)["change_id"] for f in out["send"]] == ["c1"]
+
+
+def test_reads_are_sent():
+    e = welcomed()
+    sent, _ = e.local_change(after_sketch(), [["properties", "units"]], "c1", "New sketch", False, 0)
+    assert unpack(sent)["reads"] == [["properties", "units"]]
+
+
+def test_an_accepted_answer_settles_the_change():
+    e = welcomed()
+    e.local_change(after_sketch(), [], "c1", "New sketch", False, 1000)
+    out = e.receive(accepted("c1", 1))
+    assert out["events"] == [{"kind": "accepted", "change_id": "c1", "seq": 1}]
+    assert out["apply"] == []
+    assert out["send"] == []
+    assert out["other"] is None
+    assert e.pending_count == 0
+    assert e.seq == 1
+    assert e.confirmed() == after_sketch()
+
+
+def test_a_refusal_rolls_the_change_back():
+    e = welcomed()
+    e.local_change(after_sketch(), [], "c1", "New sketch", False, 1000)
+    out = e.receive(rejected("c1", "stale", "someone got there first"))
+    [ev] = out["events"]
+    assert ev["kind"] == "refused"
+    assert ev["change_id"] == "c1"
+    assert ev["code"] == "stale"
+    assert ev["message"] == "someone got there first"
+    assert ev["conflicts"] == []
+    assert ev["before"] == after_sketch()
+    assert ev["rolled_back"] == [
+        {"change_id": "c1", "command": "New sketch", "offline": False, "at_ms": 1000}
+    ]
+    assert out["apply"] == [{"op": "remove", "list": ["features"], "id": SKETCH["id"]}]
+    assert e.pending_count == 0
+    assert e.live() == DOC
+
+
+def test_a_refusal_lists_its_conflicts():
+    e = welcomed()
+    e.local_change(after_sketch(), [], "c1", "New sketch", False, 0)
+    conflict = {"path": ["features"], "seq": 3, "by": OTHER, "kind": "written"}
+    out = e.receive(
+        frame(t="change.rejected", change_id="c1", code="stale", message="", conflicts=[conflict])
+    )
+    assert out["events"][0]["conflicts"] == [conflict]
+
+
+def test_a_name_taken_refusal():
+    e = welcomed()
+    e.local_change(after_sketch(), [], "c1", "New sketch", False, 0)
+    out = e.receive(rejected("c1", "name_taken", "Sketch1"))
+    [ev] = out["events"]
+    assert ev["kind"] == "name_taken"
+    assert ev["before"] == after_sketch()
+    assert [r["change_id"] for r in ev["rolled_back"]] == ["c1"]
+
+
+def test_too_old():
+    e = welcomed()
+    e.local_change(after_sketch(), [], "c1", "New sketch", False, 0)
+    out = e.receive(rejected("c1", "too_old"))
+    [ev] = out["events"]
+    assert ev["kind"] == "too_old"
+    assert ev["before"] == after_sketch()
+    assert [r["change_id"] for r in ev["rolled_back"]] == ["c1"]
+
+
+# ----------------------------------------------------------------------- others and the welcome
+
+
+def test_the_welcome_comes_back_without_its_content():
+    e = Engine(CID, {}, 0)
+    out = e.receive(welcome(4, content=DOC))
+    assert out["events"] == [{"kind": "welcome", "replaced": True, "read_only": False}]
+    other = out["other"]
+    assert other["t"] == "welcome"
+    assert other["role"] == "editor"
+    assert other["you"]["client_id"] == CID
+    assert [p["client_id"] for p in other["peers"]] == [OTHER]
+    assert "content" not in other and "changes" not in other
+    assert e.seq == 4
+    assert e.live() == DOC
+
+
+def test_someone_elses_change():
+    e = welcomed()
+    op = {"op": "set", "path": ["properties", "units"], "value": "in"}
+    out = e.receive(
+        frame(
+            t="change",
+            seq=1,
+            client_id=OTHER,
+            author="u2",
+            author_name="Bob",
+            change_id="x1",
+            ops=[op],
+            command="Units",
+        )
+    )
+    assert out["apply"] == [op]
+    assert out["events"] == [
+        {
+            "kind": "remote",
+            "seq": 1,
+            "client_id": OTHER,
+            "change_id": "x1",
+            "author_name": "Bob",
+            "command": "Units",
+            "undo_of": None,
+            "reverts": None,
+        }
+    ]
+    assert e.live()["properties"]["units"] == "in"
+    assert e.seq == 1
+
+
+def test_presence_is_handed_back():
+    e = welcomed()
+    out = e.receive(frame(t="presence", client_id=OTHER, data={"sel": ["f1"]}))
+    assert out["other"] == {"t": "presence", "client_id": OTHER, "data": {"sel": ["f1"]}}
+    assert out["events"] == [] and out["apply"] == []
+
+
+def test_a_revert_result():
+    e = welcomed()
+    out = e.receive(
+        frame(t="change.revert.result", request_id="r1", ok=False, ops=[], code="stale", message="x")
+    )
+    assert out["events"] == [
+        {"kind": "reverted", "request_id": "r1", "ok": False, "code": "stale", "message": "x"}
+    ]
+
+
+def test_a_frame_that_is_not_a_message_is_refused_and_the_engine_carries_on():
+    e = welcomed()
+    for bad in [b"", b"\xc1", frame(t="nonsense"), frame(t="change.accepted", change_id="c1")]:
+        with pytest.raises(ValueError):
+            e.receive(bad)
+    assert e.local_change(after_sketch(), [], "c1", "New sketch", False, 0) is not None
+
+
+# ------------------------------------------------------------------------------- undo, redo
+
+
+def test_undo_and_redo():
+    origin = {"id": "o", "name": "Origin"}
+    start = {**DOC, "features": [origin]}
+    e = welcomed()
+    e.local_change(start, [], "c0", "Origin", False, 0)
+    e.receive(accepted("c0", 1))
+    e.local_change({**DOC, "features": [origin, SKETCH]}, [], "c1", "New sketch", False, 0)
+    ops, sent, record = e.undo("u1", False, 5)
+    assert ops == [{"op": "remove", "list": ["features"], "id": SKETCH["id"]}]
+    msg = unpack(sent)
+    assert msg["change_id"] == "u1" and msg["undo_of"] == "c1"
+    assert record
+    assert e.live() == start
+    ops, sent, _ = e.redo("r1", False, 6)
+    [op] = ops
+    assert op["op"] == "insert"
+    assert op["list"] == ["features"]
+    assert op["item"] == SKETCH
+    assert op["index"] == 1
+    assert isinstance(op["pos"], str)
+    assert unpack(sent)["undo_of"] == "u1"
+    assert e.live() == {**DOC, "features": [origin, SKETCH]}
+
+
+def test_undoing_the_first_item_of_a_list_empties_it():
+    e = welcomed()
+    e.local_change(after_sketch(), [], "c1", "New sketch", False, 0)
+    ops, _, _ = e.undo("u1", False, 5)
+    assert ops == [{"op": "set", "path": ["features"], "value": []}]
+    assert e.live() == DOC
+
+
+def test_nothing_to_undo_is_none():
+    e = welcomed()
+    assert e.undo("u1", False, 0) is None
+    assert e.redo("r1", False, 0) is None
+
+
+def test_ops_carry_the_index_an_item_lands_at():
+    e = welcomed()
+    a = {"id": CID + ".a", "name": "A"}
+    b = {"id": CID + ".b", "name": "B"}
+    c = {"id": CID + ".c", "name": "C"}
+    e.local_change({**DOC, "features": [a, b, c]}, [], "c1", "Three", False, 0)
+    e.local_change({**DOC, "features": [c, a, b]}, [], "c2", "Move C", False, 0)
+    ops, _, _ = e.undo("u1", False, 0)
+    [move] = ops
+    assert move["op"] == "move" and move["id"] == c["id"] and move["index"] == 2
+    assert e.live()["features"] == [a, b, c]
+
+
+# --------------------------------------------------------------------------- saving, loading
+
+
+def test_save_and_load_keep_the_pending_change():
+    e = welcomed()
+    e.local_change(after_sketch(), [], "c1", "New sketch", False, 1000)
+    loaded = Engine.load(e.save(), [])
+    assert loaded.pending_count == 1
+    assert loaded.live() == after_sketch()
+    assert loaded.confirmed() == DOC
+    assert [unpack(f)["change_id"] for f in loaded.resends()] == ["c1"]
+    out = loaded.receive(accepted("c1", 1))
+    assert out["events"][0]["kind"] == "accepted"
+    assert loaded.pending_count == 0
+
+
+def test_a_tail_of_records_is_replayed_on_a_snapshot():
+    e = welcomed()
+    snapshot = e.save()
+    _, record = e.local_change(after_sketch(), [], "c1", "New sketch", False, 1000)
+    loaded = Engine.load(snapshot, [record])
+    assert loaded.pending_count == 1
+    assert loaded.live() == after_sketch()
+    assert unpack(loaded.resends()[0]) == unpack(e.resends()[0])
+
+
+def test_state_that_cannot_load_is_a_runtime_error():
+    for bad in [b"", b"garbage", msgpack.packb({"v": 99})]:
+        with pytest.raises(RuntimeError):
+            Engine.load(bad, [])
+    good = welcomed().save()
+    with pytest.raises(RuntimeError):
+        Engine.load(good, [b"not a record"])
+
+
+# -------------------------------------------------------------------------------- the hello
+
+
+def test_hello():
+    e = Engine(CID, DOC, 0)
+    msg = unpack(e.hello(TOKEN, 3, "openswx 1.0"))
+    assert msg["t"] == "hello"
+    assert msg["protocol"] == 2
+    assert msg["token"] == TOKEN
+    assert msg["client_id"] == "abcdefgh01"
+    assert msg["format_version"] == 3
+    assert msg["app"] == "openswx 1.0"
+    assert msg.get("last_seq") is None
+    e.receive(welcome(9, content=DOC))
+    msg = unpack(e.hello(TOKEN, None, "openswx 1.0"))
+    assert msg["last_seq"] == 9
+    assert msg.get("format_version") is None
+
+
+def test_the_token_is_never_shown():
+    e = Engine(CID, DOC, 0)
+    e.hello(TOKEN, 3, "openswx")
+    assert TOKEN not in repr(e)
+    assert TOKEN.encode() not in e.save()
+    for token, app in [(TOKEN * 30, "openswx"), (TOKEN + "\x00", "openswx"), (TOKEN, "a" * 101)]:
+        with pytest.raises(ValueError) as info:
+            e.hello(token, None, app)
+        assert TOKEN not in str(info.value)
+        assert TOKEN not in repr(info.value)
+    with pytest.raises(ValueError):
+        e.hello("", None, "openswx")
+
+
+# ------------------------------------------------------------------------- module functions
+
+
+def test_encode_client():
+    for msg in [
+        {"t": "presence", "data": {"selection": ["f1"], "camera": [0.5, 1.0]}},
+        {"t": "draft", "data": None},
+        {"t": "lock.acquire", "request_id": "q1", "paths": [["features", "f1"]]},
+        {"t": "lock.release", "paths": [["features", "f1"]]},
+        {"t": "change.revert", "request_id": "q2", "seq": 4},
+        {"t": "rebuild.report", "seq": 4, "errors": {"f1": "bad sketch"}},
+        {"t": "ping"},
+    ]:
+        assert unpack(core.encode_client(msg))["t"] == msg["t"]
+    assert unpack(core.encode_client({"t": "presence", "data": {"a": 1}})) == {
+        "t": "presence",
+        "data": {"a": 1},
+    }
+
+
+def test_encode_client_refuses_what_the_server_would():
+    for bad in [
+        {"t": "presence", "data": {"x": float("nan")}},
+        {"t": "presence", "data": {"x": b"raw"}},
+        {"t": "presence", "data": [1]},
+        {"t": "nonsense"},
+        {"t": "lock.acquire", "request_id": "q", "paths": [[]]},
+        {"t": "hello", "protocol": 2, "token": "x", "client_id": "abcdefgh01"},
+        {
+            "t": "change",
+            "change_id": "c1",
+            "base_seq": 0,
+            "ops": [{"op": "unset", "path": ["x"]}],
+        },
+        {1: "t"},
+        [1, 2],
+    ]:
+        with pytest.raises(ValueError):
+            core.encode_client(bad)
+
+
+def test_decode_server():
+    assert core.decode_server(accepted("c1", 3)) == {"t": "change.accepted", "change_id": "c1", "seq": 3}
+    with pytest.raises(ValueError):
+        core.decode_server(b"\x00")
+
+
+# ------------------------------------------------------------- hostile values (Review Focus 5)
+
+
+def deep(n):
+    """A map nested `n` maps deep, counting the outermost."""
+    doc = {}
+    inner = doc
+    for _ in range(n - 1):
+        inner["a"] = {}
+        inner = inner["a"]
+    return doc
+
+
+def cyclic():
+    x = []
+    x.append(x)
+    return {"x": x}
+
+
+HOSTILE = [
+    ("nan", {"x": float("nan")}),
+    ("infinity", {"x": float("inf")}),
+    ("bytes", {"x": b"\x00"}),
+    ("bytearray", {"x": bytearray(b"ab")}),
+    ("duplicate ids", {"features": [{"id": "a", "n": 1}, {"id": "a", "n": 2}]}),
+    ("65 deep", deep(65)),
+    ("cycle", cyclic()),
+    ("zero character", {"x": "a\x00b"}),
+    ("zero character in a key", {"a\x00": 1}),
+    ("integer key", {1: "x"}),
+    ("integer too large", {"x": 2**63}),
+    ("integer too small", {"x": -(2**63) - 1}),
+    ("lone surrogate", {"x": "\ud800"}),
+    ("set", {"x": {1, 2}}),
+    ("object", {"x": object()}),
+    ("not a map", [1, 2]),
+    ("key too long", {"k" * 201: 1}),
+    ("the keyed-list key", {"$list": 1}),
+]
+
+
+@pytest.mark.parametrize("name,doc", HOSTILE, ids=[h[0] for h in HOSTILE])
+def test_a_refused_value_raises_value_error_and_the_engine_carries_on(name, doc):
+    e = welcomed()
+    e.local_change(after_sketch(), [], "c1", "New sketch", False, 0)
+    with pytest.raises(ValueError):
+        e.local_change(doc, [], "c2", "Bad", False, 0)
+    assert e.pending_count == 1
+    assert e.live() == after_sketch()
+    more = after_sketch()
+    more["properties"]["units"] = "in"
+    assert e.local_change(more, [], "c3", "Units", False, 0) is not None
+    assert e.pending_count == 2
+
+
+def test_duplicate_ids_say_which():
+    e = welcomed()
+    with pytest.raises(ValueError, match="duplicate id a"):
+        e.local_change({"features": [{"id": "a"}, {"id": "a"}]}, [], "c1", "Bad", False, 0)
+
+
+def test_too_deep_says_so():
+    e = welcomed()
+    with pytest.raises(ValueError, match="deeper than 64"):
+        e.local_change(deep(65), [], "c1", "Bad", False, 0)
+
+
+def test_64_deep_is_fine():
+    e = welcomed()
+    assert e.local_change(deep(64), [], "c1", "Deep", False, 0) is not None
+
+
+def test_floats_and_large_integers_that_fit_are_kept():
+    e = welcomed()
+    doc = {**DOC, "x": 2**63 - 1, "y": -(2**63), "z": 0.1, "w": True, "n": None}
+    e.local_change(doc, [], "c1", "Values", False, 0)
+    assert e.live() == doc
+    assert type(e.live()["w"]) is bool
+
+
+@pytest.mark.parametrize(
+    "change_id,command,reads",
+    [
+        ("", "ok", []),
+        ("c" * 65, "ok", []),
+        ("c\x00", "ok", []),
+        ("c1", "x" * 201, []),
+        ("c1", "ok\x00", []),
+        ("c1", "ok", [[]]),
+        ("c1", "ok", [["a"] * 65]),
+        ("c1", "ok", [["$list"]]),
+        ("c1", "ok", [[""]]),
+        ("c1", "ok", [[f"a{i}"] for i in range(1001)]),
+        ("c1", "ok", "features"),
+    ],
+)
+def test_a_change_the_server_would_refuse_to_read_is_refused_first(change_id, command, reads):
+    e = welcomed()
+    with pytest.raises((ValueError, TypeError)):
+        e.local_change(after_sketch(), reads, change_id, command, False, 0)
+    assert e.pending_count == 0
+    assert e.live() == DOC
+
+
+def test_undo_ids_are_checked_too():
+    e = welcomed()
+    e.local_change(after_sketch(), [], "c1", "New sketch", False, 0)
+    with pytest.raises(ValueError):
+        e.undo("u" * 65, False, 0)
+    assert e.live() == after_sketch()
+
+
+# ---------------------------------------------------------------------------------- threads
+
+
+def test_calls_from_another_thread_under_a_lock():
+    e = welcomed()
+    lock = threading.Lock()
+    errors = []
+
+    def network():
+        try:
+            for seq in range(1, 51):
+                op = {"op": "set", "path": ["properties", "n"], "value": seq}
+                f = frame(
+                    t="change",
+                    seq=seq,
+                    client_id=OTHER,
+                    author="u2",
+                    author_name="Bob",
+                    change_id=f"x{seq}",
+                    ops=[op],
+                    command="n",
+                )
+                with lock:
+                    e.receive(f)
+        except Exception as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    t = threading.Thread(target=network)
+    t.start()
+    for i in range(50):
+        with lock:
+            doc = e.live()
+            doc.setdefault("mine", {})[str(i)] = i
+            e.local_change(doc, [], f"c{i}", "mine", False, i)
+    t.join()
+    assert errors == []
+    assert e.seq == 50
+    assert e.live()["properties"]["n"] == 50
+    assert len(e.live()["mine"]) == 50
