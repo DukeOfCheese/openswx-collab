@@ -6,9 +6,6 @@
 mod common;
 
 #[allow(dead_code)]
-#[path = "../../core/tests/common/client.rs"]
-mod client;
-#[allow(dead_code)]
 #[path = "../../core/tests/common/sim.rs"]
 mod sim;
 
@@ -16,11 +13,11 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use client::{Client, ToClient};
 use common::*;
+use oswx_core::client::ToClient;
 use oswx_core::wire::{RejectCode, ServerMsg};
 use oswx_core::{Change, Refusal};
-use sim::{Rng, random_edit};
+use sim::{Rng, SimClient, random_edit};
 
 const ROUNDS: usize = 40;
 
@@ -54,13 +51,13 @@ fn to_client(msg: ServerMsg) -> Option<ToClient> {
 }
 
 /// Hands every message that has arrived for client `i` to it.
-async fn deliver(live: &mut Live, client: &mut Client) {
+async fn deliver(live: &mut Live, client: &mut SimClient) {
     while let Some(msg) = live.try_recv(Duration::from_millis(2)).await {
         if let Some(m) = to_client(msg) {
             client.receive(m);
             assert_eq!(
-                client.live,
-                client.expected_live(),
+                client.live(),
+                &client.expected_live(),
                 "live is confirmed plus pending"
             );
         }
@@ -69,7 +66,7 @@ async fn deliver(live: &mut Live, client: &mut Client) {
 }
 
 /// Reads for client `i` until `done` holds.
-async fn deliver_until(live: &mut Live, client: &mut Client, done: impl Fn(&Client) -> bool) {
+async fn deliver_until(live: &mut Live, client: &mut SimClient, done: impl Fn(&SimClient) -> bool) {
     while !done(client) {
         if let Some(m) = to_client(live.recv().await) {
             client.receive(m);
@@ -97,7 +94,7 @@ async fn run(server: &TestServer, world: &World, tokens: &[String; 4], seed: u64
         let hello = Hello::client(&format!("sim-client-{i}"));
         let live = Live::connect_with(server, &doc, token, hello).await;
         let content = live.welcome.content.clone().expect("the document");
-        clients.push(Client::new(&live.client_id, content, live.welcome.seq));
+        clients.push(SimClient::new(&live.client_id, content, live.welcome.seq));
         lives.push(live);
     }
     let mut rng = Rng::new(seed);
@@ -138,19 +135,22 @@ async fn run(server: &TestServer, world: &World, tokens: &[String; 4], seed: u64
     }
     let head = server.room(&doc).durable_head().await.unwrap();
     for (live, client) in lives.iter_mut().zip(&mut clients) {
-        deliver_until(live, client, |c| c.seq >= head.seq).await;
+        deliver_until(live, client, |c| c.seq() >= head.seq).await;
         assert_eq!(
-            client.seq, head.seq,
+            client.seq(),
+            head.seq,
             "seed {seed}: {} heard every change",
             client.id
         );
         assert_eq!(
-            client.confirmed, head.doc,
+            client.confirmed(),
+            &head.doc,
             "seed {seed}: {} has the document",
             client.id
         );
         assert_eq!(
-            client.live, head.doc,
+            client.live(),
+            &head.doc,
             "seed {seed}: {} shows the document",
             client.id
         );

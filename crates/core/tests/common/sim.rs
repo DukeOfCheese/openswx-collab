@@ -1,14 +1,77 @@
 //! What the convergence tests share: a seeded random generator, the starting document, and random
-//! edits a simulated client ([`super::client::Client`]) makes on its live document. Used by the core's
+//! edits a simulated client ([`SimClient`], an engine plus counters) makes on its live document. Used by the core's
 //! `tests/convergence.rs` and, through `#[path]`, by the server's socket-driven convergence test.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use oswx_core::{Op, Path, Plain, Pos, Value};
+use oswx_core::client::{Engine, ToClient};
+use oswx_core::{Change, ClientId, Op, Path, Plain, Pos, Refusal, Seq, Value};
 use serde_json::json;
 
-use super::client::Client;
+/// A simulated client: an engine, the ids it hands out, and how its own changes ended.
+pub struct SimClient {
+    pub id: ClientId,
+    pub engine: Engine,
+    next_change: u64,
+    next_item: u64,
+    pub accepted: usize,
+    pub refusals: Vec<Refusal>,
+}
+
+impl SimClient {
+    pub fn new(id: &str, doc: Value, seq: Seq) -> SimClient {
+        SimClient {
+            id: Arc::from(id),
+            engine: Engine::new(id, doc, seq),
+            next_change: 0,
+            next_item: 0,
+            accepted: 0,
+            refusals: Vec::new(),
+        }
+    }
+
+    /// A fresh item id, `<user>.<client>.<counter>`.
+    pub fn new_item_id(&mut self) -> Arc<str> {
+        self.next_item += 1;
+        Arc::from(format!("{}.{}", self.id, self.next_item))
+    }
+
+    pub fn edit(&mut self, ops: Vec<Op>, reads: BTreeSet<Path>) -> Change {
+        self.next_change += 1;
+        let change_id = format!("{}#{}", self.id, self.next_change);
+        self.engine.edit(ops, reads, &change_id, "edit")
+    }
+
+    pub fn receive(&mut self, msg: ToClient) {
+        match &msg {
+            ToClient::Accepted { .. } => self.accepted += 1,
+            ToClient::Refused { refusal, .. } => self.refusals.push(refusal.clone()),
+            ToClient::Change { .. } => {}
+        }
+        self.engine.receive_simple(msg);
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.engine.has_pending()
+    }
+
+    pub fn seq(&self) -> Seq {
+        self.engine.seq()
+    }
+
+    pub fn live(&self) -> &Value {
+        self.engine.live()
+    }
+
+    pub fn confirmed(&self) -> &Value {
+        self.engine.confirmed()
+    }
+
+    pub fn expected_live(&self) -> Value {
+        self.engine.expected_live()
+    }
+}
 
 /// A small seeded generator (SplitMix64), so that a run is the same on every machine and the
 /// crates need no extra dependency.
@@ -127,8 +190,8 @@ fn feature_path(id: &str, rest: &[&str]) -> Path {
 
 /// A random edit of the client's live document: its operations and what it reads. Edits cluster
 /// on a few features and fields so that clients get in each other's way.
-pub fn random_edit(rng: &mut Rng, client: &mut Client) -> (Vec<Op>, BTreeSet<Path>) {
-    let live = client.live.clone();
+pub fn random_edit(rng: &mut Rng, client: &mut SimClient) -> (Vec<Op>, BTreeSet<Path>) {
+    let live = client.live().clone();
     let feats = features(&live);
     let pick = |rng: &mut Rng| feats[rng.below(feats.len())].0.clone();
     let roll = rng.unit();

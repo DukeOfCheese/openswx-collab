@@ -1,6 +1,7 @@
-//! A simulated client: the reference for the real client engine.
+//! The client engine: the state a client keeps to edit while the server has not answered yet.
 //!
-//! The client keeps
+//! Sans-I/O: it never reads a clock, a socket or a random number; the caller passes in ids and
+//! messages. The engine keeps
 //!
 //! - `confirmed`: the document as of the last server message it processed, and that message's seq;
 //! - `pending`: its own changes the server has not answered yet, in the order it sent them;
@@ -19,11 +20,16 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
-use oswx_core::{
+use crate::{
     Change, ClientId, Op, Path, Refusal, Rules, Seq, Value, Write, apply, removed, writes,
 };
 
-/// What the server sends one client, in the order it decided things.
+#[cfg(test)]
+mod tests;
+
+/// What the server sends one client, in the order it decided things (the engine's entry point
+/// until it reads wire messages itself).
+#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub enum ToClient {
     /// Someone else's accepted change.
@@ -47,42 +53,55 @@ struct Pending {
     inverse: Option<Vec<Op>>,
 }
 
+/// One client's view of one document.
 #[derive(Debug)]
-pub struct Client {
-    pub id: ClientId,
-    pub confirmed: Value,
-    pub seq: Seq,
-    pub live: Value,
+pub struct Engine {
+    id: ClientId,
+    confirmed: Value,
+    seq: Seq,
+    live: Value,
     pending: VecDeque<Pending>,
     /// Changes dropped because one they depend on was refused; the server refuses them too.
     dropped: HashSet<Arc<str>>,
-    next_change: u64,
-    next_item: u64,
-    /// How the client's own changes ended, for the test's statistics.
-    pub accepted: usize,
-    pub refusals: Vec<Refusal>,
 }
 
-impl Client {
-    pub fn new(id: &str, doc: Value, seq: Seq) -> Client {
-        Client {
-            id: Arc::from(id),
+impl Engine {
+    /// An engine on `doc` as of `seq`. `client_id` is `<user id>.<client id>`, as the welcome's
+    /// `you.client_id`.
+    pub fn new(client_id: &str, doc: Value, seq: Seq) -> Engine {
+        Engine {
+            id: Arc::from(client_id),
             confirmed: doc.clone(),
             seq,
             live: doc,
             pending: VecDeque::new(),
             dropped: HashSet::new(),
-            next_change: 0,
-            next_item: 0,
-            accepted: 0,
-            refusals: Vec::new(),
         }
     }
 
-    /// A fresh item id, `<user>.<client>.<counter>`.
-    pub fn new_item_id(&mut self) -> Arc<str> {
-        self.next_item += 1;
-        Arc::from(format!("{}.{}", self.id, self.next_item))
+    /// This client's id, `<user id>.<client id>`.
+    pub fn client_id(&self) -> &str {
+        &self.id
+    }
+
+    /// The document as of the last server message processed.
+    pub fn confirmed(&self) -> &Value {
+        &self.confirmed
+    }
+
+    /// What the user sees: `confirmed` with the pending changes applied.
+    pub fn live(&self) -> &Value {
+        &self.live
+    }
+
+    /// The seq of the last server message processed.
+    pub fn seq(&self) -> Seq {
+        self.seq
+    }
+
+    /// How many of the client's own changes wait for the server's answer.
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
     }
 
     /// Whether any change of this client still waits for its answer: a pending one, or one dropped
@@ -94,11 +113,17 @@ impl Client {
 
     /// Makes an edit the user did on `live`: applies it locally at once and returns the change to
     /// send. `reads` are the paths the edit relies on without writing them.
-    pub fn edit(&mut self, ops: Vec<Op>, reads: BTreeSet<Path>) -> Change {
+    /// `change_id` and `command` (the label shown in history) come from the caller.
+    pub fn edit(
+        &mut self,
+        ops: Vec<Op>,
+        reads: BTreeSet<Path>,
+        change_id: &str,
+        command: &str,
+    ) -> Change {
         let applied = apply(&self.live, &ops, &Rules::default(), None)
             .expect("an edit is made against the live document");
         self.live = applied.doc;
-        self.next_change += 1;
         let wrote = written_paths(&ops);
         let touched: BTreeSet<Path> = wrote.iter().chain(&reads).cloned().collect();
         let depends = self
@@ -108,13 +133,13 @@ impl Client {
             .map(|p| p.change.change_id.clone())
             .collect();
         let change = Change {
-            change_id: Arc::from(format!("{}#{}", self.id, self.next_change)),
+            change_id: Arc::from(change_id),
             base: self.seq,
             ops,
             reads,
             depends,
             undo_of: None,
-            command: Arc::from("edit"),
+            command: Arc::from(command),
         };
         self.pending.push_back(Pending {
             change: change.clone(),
@@ -124,7 +149,9 @@ impl Client {
         change
     }
 
-    pub fn receive(&mut self, msg: ToClient) {
+    /// Processes one server message.
+    #[doc(hidden)]
+    pub fn receive_simple(&mut self, msg: ToClient) {
         match msg {
             ToClient::Change { seq, ops } => {
                 assert_eq!(seq, self.seq + 1, "changes arrive in order, none missing");
@@ -158,10 +185,11 @@ impl Client {
                     .expect("an accepted change applies to the document it was accepted on")
                     .doc;
                 self.seq = seq;
-                self.accepted += 1;
             }
-            ToClient::Refused { change_id, refusal } => {
-                self.refusals.push(refusal);
+            ToClient::Refused {
+                change_id,
+                refusal: _,
+            } => {
                 if self.dropped.remove(&change_id) {
                     return; // Already taken out with the change it depended on.
                 }
@@ -224,6 +252,7 @@ impl Client {
     }
 
     /// `confirmed` with the pending changes applied: what `live` must always equal.
+    #[doc(hidden)]
     pub fn expected_live(&self) -> Value {
         let mut doc = self.confirmed.clone();
         for p in &self.pending {

@@ -7,8 +7,8 @@ mod common;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use common::client::{Client, ToClient};
-use common::sim::{Rng, features, initial, random_edit};
+use common::sim::{Rng, SimClient, features, initial, random_edit};
+use oswx_core::client::ToClient;
 use oswx_core::{
     Change, ClientId, Head, Index, Known, Op, Refusal, Rules, Seq, Value, apply, decide,
 };
@@ -108,12 +108,12 @@ struct Stats {
     name_taken: usize,
 }
 
-fn deliver(server: &mut Server, clients: &mut [Client], to: usize) {
+fn deliver(server: &mut Server, clients: &mut [SimClient], to: usize) {
     while let Some(msg) = server.outbox[to].pop_front() {
         clients[to].receive(msg);
         assert_eq!(
-            clients[to].live,
-            clients[to].expected_live(),
+            clients[to].live(),
+            &clients[to].expected_live(),
             "live is confirmed plus pending"
         );
     }
@@ -139,9 +139,9 @@ fn run(seed: u64) -> Stats {
     let mut rng = Rng::new(seed);
     let start = initial();
     let mut server = Server::new(start.clone());
-    let mut clients: Vec<Client> = CLIENTS
+    let mut clients: Vec<SimClient> = CLIENTS
         .iter()
-        .map(|id| Client::new(id, start.clone(), 0))
+        .map(|id| SimClient::new(id, start.clone(), 0))
         .collect();
     let mut in_flight: Vec<VecDeque<Change>> = vec![VecDeque::new(); CLIENTS.len()];
     let mut stats = Stats::default();
@@ -176,14 +176,21 @@ fn run(seed: u64) -> Stats {
             "seed {seed}: {} has unanswered changes",
             c.id
         );
-        assert_eq!(c.seq, head.seq, "seed {seed}: {} heard every change", c.id);
         assert_eq!(
-            c.confirmed, head.doc,
+            c.seq(),
+            head.seq,
+            "seed {seed}: {} heard every change",
+            c.id
+        );
+        assert_eq!(
+            c.confirmed(),
+            &head.doc,
             "seed {seed}: {} has the server's document",
             c.id
         );
         assert_eq!(
-            c.live, head.doc,
+            c.live(),
+            &head.doc,
             "seed {seed}: {} shows the server's document",
             c.id
         );

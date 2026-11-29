@@ -1,6 +1,7 @@
 //! The pure document model shared by the collaboration server and the Python wheel.
 
 pub mod apply;
+pub mod client;
 pub mod diff;
 pub mod index;
 pub mod limits;
@@ -12,6 +13,7 @@ pub mod value;
 pub mod wire;
 
 pub use apply::{Applied, Rules, apply, apply_with};
+pub use client::{Engine, ToClient};
 pub use diff::diff;
 pub use index::{ClientId, Conflict, ConflictKind, Index, Seq};
 pub use log::{Accepted, Change, Head, Known, Refusal, SERVER_CLIENT, decide, decide_server};
