@@ -171,7 +171,9 @@ class Engine:
     ) -> tuple[bytes | None, bytes] | None:
         """The change that turns ``live()`` into ``after``, as ``(frame, record)``; ``None`` when
         nothing differs. Write ``record`` durably before sending ``frame``. ``frame`` is ``None``
-        when the change waits behind others; it goes out later in an ``Outcome``'s ``send``."""
+        when the change waits behind others; it goes out later in an ``Outcome``'s ``send``. A
+        change that would need more than 10,000 operations sets the top-level keys it touches
+        whole; ``ValueError`` if even that is too many."""
 
     def undo(
         self, change_id: str, offline: bool, at_ms: int

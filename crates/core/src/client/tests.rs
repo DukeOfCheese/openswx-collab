@@ -1104,3 +1104,63 @@ fn a_snapshot_covering_part_of_the_tail_skips_only_that_part() {
     let loaded = Engine::load_with_tail(&fresh.save(), &tail).unwrap();
     assert_eq!(loaded.pending_count(), 3);
 }
+
+/// A document whose `features` are `n` items `{"id": "f<i>", "v": v}`, and `extra` top-level keys.
+fn big_doc(n: usize, v: i64, extra: &[(&str, i64)]) -> Plain {
+    let items = (0..n)
+        .map(|i| {
+            Plain::Map(vec![
+                (Plain::from("id"), Plain::from(format!("f{i}"))),
+                (Plain::from("v"), Plain::from(v)),
+            ])
+        })
+        .collect();
+    let mut pairs = vec![(Plain::from("features"), Plain::Array(items))];
+    pairs.extend(
+        extra
+            .iter()
+            .map(|(k, v)| (Plain::from(*k), Plain::from(*v))),
+    );
+    Plain::Map(pairs)
+}
+
+#[test]
+fn a_change_over_ten_thousand_ops_replaces_the_keys_it_touches_whole() {
+    let before = big_doc(10_001, 0, &[("a", 1), ("b", 1), ("c", 1)]);
+    let mut e = engine("u1.c1", Value::from_plain(&before).unwrap(), 0);
+    let after = big_doc(10_001, 1, &[("a", 2), ("c", 1)]);
+    assert!(crate::diff(e.live(), &after).unwrap().len() > crate::wire::MAX_OPS);
+    let made = e
+        .local_change(&after, BTreeSet::new(), "c1", "big", false, 0)
+        .unwrap()
+        .expect("a change");
+    let ops = &made.change.ops;
+    assert_eq!(ops.len(), 3, "features, a and b: {ops:?}");
+    let start = Value::from_plain(&before).unwrap();
+    let applied = apply(&start, ops, &Rules::default(), None).unwrap();
+    assert_eq!(
+        applied.doc.to_plain(),
+        Value::from_plain(&after).unwrap().to_plain()
+    );
+    assert_eq!(e.live().to_plain(), applied.doc.to_plain());
+    assert_eq!(e.pending_count(), 1);
+}
+
+#[test]
+fn a_change_too_large_even_whole_is_refused_and_recorded_nowhere() {
+    let keys: Vec<String> = (0..10_001).map(|i| format!("k{i}")).collect();
+    let pairs = |v: i64| -> Plain {
+        Plain::Map(
+            keys.iter()
+                .map(|k| (Plain::from(k.as_str()), Plain::from(v)))
+                .collect(),
+        )
+    };
+    let start = Value::from_plain(&pairs(0)).unwrap();
+    let mut e = engine("u1.c1", start.clone(), 0);
+    let made = e.local_change(&pairs(1), BTreeSet::new(), "c1", "big", false, 0);
+    assert_eq!(made, Err(crate::ValueError::TooManyOps));
+    assert_eq!(e.pending_count(), 0);
+    assert_eq!(e.live(), &start);
+    assert!(e.undo("u1", false, 0).is_none());
+}

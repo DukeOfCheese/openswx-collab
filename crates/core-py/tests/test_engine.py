@@ -474,7 +474,6 @@ HOSTILE = [
     ("infinity", {"x": float("inf")}),
     ("bytes", {"x": b"\x00"}),
     ("bytearray", {"x": bytearray(b"ab")}),
-    ("duplicate ids", {"features": [{"id": "a", "n": 1}, {"id": "a", "n": 2}]}),
     ("65 deep", deep(65)),
     ("cycle", cyclic()),
     ("zero character", {"x": "a\x00b"}),
@@ -505,10 +504,37 @@ def test_a_refused_value_raises_value_error_and_the_engine_carries_on(name, doc)
     assert e.pending_count == 2
 
 
-def test_duplicate_ids_say_which():
-    e = welcomed()
-    with pytest.raises(ValueError, match="duplicate id a"):
-        e.local_change({"features": [{"id": "a"}, {"id": "a"}]}, [], "c1", "Bad", False, 0)
+def test_a_list_that_repeats_an_id_is_a_plain_list():
+    twice = [{"id": "a", "n": 1}, {"id": "a", "n": 2}]
+    e = Engine(CID, {"features": twice}, 0)
+    e.receive(welcome(0, content={"features": twice}))
+    assert e.live() == {"features": twice}
+    changed = [{"id": "a", "n": 1}, {"id": "a", "n": 3}]
+    sent, _ = e.local_change({"features": changed}, [], "c1", "Edit", False, 0)
+    assert unpack(sent)["ops"] == [{"op": "set", "path": ["features"], "value": changed}]
+    assert e.live() == {"features": changed}
+
+
+def test_a_change_over_ten_thousand_ops_replaces_the_keys_it_touches_whole():
+    def doc(v):
+        return {"features": [{"id": f"f{i}", "v": v} for i in range(10_001)], "a": v, "b": 0}
+
+    e = Engine(CID, doc(0), 0)
+    out = e.local_change(doc(1), [], "c1", "Big", False, 0)
+    assert out is not None
+    _, record = out
+    loaded = Engine.load(Engine(CID, doc(0), 0).save(), [record])
+    [change] = [unpack(f) for f in loaded.resends()]
+    assert sorted(op["path"][0] for op in change["ops"]) == ["a", "features"]
+    assert all(op["op"] == "set" for op in change["ops"])
+    assert e.live() == doc(1)
+
+
+def test_a_change_too_large_even_whole_is_refused():
+    e = Engine(CID, {f"k{i}": 0 for i in range(10_001)}, 0)
+    with pytest.raises(ValueError, match="more than 10000 operations"):
+        e.local_change({f"k{i}": 1 for i in range(10_001)}, [], "c1", "Big", False, 0)
+    assert e.pending_count == 0
 
 
 def test_too_deep_says_so():

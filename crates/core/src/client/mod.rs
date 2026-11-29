@@ -57,6 +57,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use crate::wire::MAX_OPS;
 use crate::{
     Change, ClientId, ClientMsg, Op, OpError, Path, Plain, Rules, Seq, Value, ValueError, Write,
     apply, diff, removed, writes,
@@ -219,6 +220,11 @@ impl Engine {
     /// when nothing differs. Otherwise the change is applied and queued, and returned with the
     /// message to send. `offline` says the client has no connection; `at_ms` is the time, by the
     /// caller's clock.
+    ///
+    /// A change has at most `MAX_OPS` operations (the protocol's 10,000). When the difference
+    /// needs more, the change sets each top-level key it touches to its new value whole (or unsets
+    /// it), which sends more data but fewer operations; when even that is too many, it is
+    /// `ValueError::TooManyOps` and nothing is recorded.
     pub fn local_change(
         &mut self,
         after: &Plain,
@@ -228,9 +234,15 @@ impl Engine {
         offline: bool,
         at_ms: i64,
     ) -> Result<Option<LocalChange>, ValueError> {
-        let ops = diff(&self.live, after)?;
+        let mut ops = diff(&self.live, after)?;
         if ops.is_empty() {
             return Ok(None);
+        }
+        if ops.len() > MAX_OPS {
+            ops = whole_keys(&ops, after)?;
+            if ops.len() > MAX_OPS {
+                return Err(ValueError::TooManyOps);
+            }
         }
         let (change, inverse) = self
             .record(ops, reads, change_id, command, None, offline, at_ms)
@@ -447,6 +459,37 @@ impl Engine {
         }
         doc
     }
+}
+
+/// `ops` (a difference that turns the live document into `after`) as whole-value operations on the
+/// top-level keys they touch: a `Set` of each one's new value, or an `Unset` where it is gone.
+/// Every operation of a difference starts at a top-level key, and protected keys are never among
+/// them.
+fn whole_keys(ops: &[Op], after: &Plain) -> Result<Vec<Op>, ValueError> {
+    let Value::Map(after) = Value::from_plain(after)? else {
+        return Err(ValueError::Unsupported);
+    };
+    let touched: BTreeSet<&Arc<str>> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Set { path, .. } | Op::Unset { path } => path.first(),
+            Op::Insert { list, .. } | Op::Remove { list, .. } | Op::Move { list, .. } => {
+                list.first()
+            }
+        })
+        .collect();
+    Ok(touched
+        .into_iter()
+        .map(|key| match after.get(key) {
+            Some(value) => Op::Set {
+                path: vec![key.clone()],
+                value: value.clone(),
+            },
+            None => Op::Unset {
+                path: vec![key.clone()],
+            },
+        })
+        .collect())
 }
 
 /// Drops the oldest entries beyond `HISTORY_CAP`.

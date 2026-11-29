@@ -42,14 +42,14 @@ welcome with their original ids.
 ## Documents and operations
 
 Documents are plain data (dict, list, str, int, float, bool, None). A list of dicts that all carry a
-string `id` is a keyed list: the engine matches its items by id, and paths go through it by id. An
+string `id` is a keyed list: the engine matches its items by id, and paths go through it by id. (When two
+items share an id it is a plain list, replaced whole.) An
 operation is a dict: `set` (`path`, `value`), `unset` (`path`), `insert` (`list`, `item`, `pos`,
 `index`), `remove` (`list`, `id`), `move` (`list`, `id`, `pos`, `index`). `index` is where the item is
 in the list once the operation is applied; operations apply in order.
 
 What the server would refuse raises `ValueError` before anything changes: NaN or infinity, bytes, the
-zero character, keys that are not strings, integers outside 64 bits, nesting deeper than 64, a keyed
-list that repeats an id, ids and commands longer than the protocol allows. Saved state that cannot
+zero character, keys that are not strings, integers outside 64 bits, nesting deeper than 64, ids and commands longer than the protocol allows. Saved state that cannot
 be read raises `RuntimeError`.
 
 ## Threads

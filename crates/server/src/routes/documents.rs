@@ -157,6 +157,7 @@ fn content_error(err: &ValueError) -> ApiError {
         ValueError::Unsupported => {
             "holds something a document cannot (a $list key, or an integer out of range)"
         }
+        ValueError::TooManyOps => "is too large a change",
     };
     ApiError::Unprocessable(format!("content {why}"))
 }

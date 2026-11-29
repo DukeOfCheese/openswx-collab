@@ -46,6 +46,10 @@ pub enum ValueError {
     BadId,
     #[error("unsupported value")]
     Unsupported,
+    /// A change would need more operations than one change may carry, even replacing every
+    /// top-level key it touches whole.
+    #[error("the change needs more than {} operations", crate::wire::MAX_OPS)]
+    TooManyOps,
 }
 
 /// Items with ids, in the order of their positions.

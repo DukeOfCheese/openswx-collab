@@ -4,16 +4,13 @@
 //! `list`, `tuple` and `dict` alone. It refuses what the server refuses, before anything reaches the
 //! engine: NaN and infinity, `bytes` and `bytearray`, the zero character in a string or key, a key
 //! that is not a string, an integer outside the 64-bit signed range, a string that is not valid
-//! Unicode, and nesting deeper than its limit (which also ends a list that contains itself). A
-//! document is also refused when a list of maps with string `id`s repeats an id: the core would read
-//! such a list as a plain list, replaced whole, and a feature list replaced whole wipes out
-//! everyone else's edits to it.
+//! Unicode, and nesting deeper than its limit (which also ends a list that contains itself).
 //!
 //! The core to Python: documents in their plain form (a keyed list is a list of its items in order),
 //! operations and events as dicts, frames as `bytes`, and a server message as the dict MessagePack
 //! gives for it, with its `t`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use oswx_core::client::{Event, Outcome, RolledBack};
 use oswx_core::limits::MAX_DEPTH;
@@ -35,12 +32,11 @@ pub fn value_error(e: impl std::fmt::Display) -> PyErr {
 
 // ------------------------------------------------------------------------------- from Python
 
-/// A document from Python: a map nested at most `MAX_DEPTH` containers deep, whose lists of maps
-/// with string `id`s never repeat an id. The core checks the rest when it reads the result.
+/// A document from Python: a value nested at most `MAX_DEPTH` containers deep. The core checks the
+/// rest when it reads the result (a list of maps that repeats an id is a plain list there, replaced
+/// whole, as the server reads it too).
 pub fn document(obj: &Bound<'_, PyAny>) -> PyResult<Plain> {
-    let plain = to_plain(obj, MAX_DEPTH)?;
-    refuse_repeated_ids(&plain).map_err(value_error)?;
-    Ok(plain)
+    to_plain(obj, MAX_DEPTH)
 }
 
 /// Any value from Python, nested at most `max_depth` containers deep.
@@ -132,33 +128,6 @@ pub fn no_zero(s: &str) -> PyResult<()> {
         return Err(value_error("a string holds the zero character"));
     }
     Ok(())
-}
-
-/// The `id` of a map item, as the core reads it to tell a keyed list.
-fn item_id(p: &Plain) -> Option<&str> {
-    let Plain::Map(pairs) = p else { return None };
-    pairs
-        .iter()
-        .find(|(k, _)| k.as_str() == Some("id"))
-        .and_then(|(_, v)| v.as_str())
-}
-
-/// Refuses a list whose items are all maps with string `id`s when two share an id.
-fn refuse_repeated_ids(p: &Plain) -> Result<(), ValueError> {
-    match p {
-        Plain::Array(items) => {
-            let ids: Option<Vec<&str>> = items.iter().map(item_id).collect();
-            if let Some(ids) = ids {
-                let mut seen = HashSet::with_capacity(ids.len());
-                if let Some(id) = ids.into_iter().find(|id| !seen.insert(*id)) {
-                    return Err(ValueError::DuplicateId(id.into()));
-                }
-            }
-            items.iter().try_for_each(refuse_repeated_ids)
-        }
-        Plain::Map(pairs) => pairs.iter().try_for_each(|(_, v)| refuse_repeated_ids(v)),
-        _ => Ok(()),
-    }
 }
 
 // --------------------------------------------------------------------------------- to Python
