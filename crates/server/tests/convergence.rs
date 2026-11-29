@@ -1,7 +1,7 @@
 //! Several clients edit one document at random over real WebSockets, without waiting for each other.
 //! Whatever the server accepts or refuses, every client must end with the server's document, a
 //! client that connects afterwards gets it too, and a restart serves the same document at the same
-//! seq. (A port of `tests/test_convergence.py`, driven by the reference client of the core's tests.)
+//! seq. (A port of `tests/test_convergence.py`, each client an `oswx_core::client::Engine`.)
 
 mod common;
 
@@ -10,67 +10,31 @@ mod common;
 mod sim;
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use oswx_core::client::ToClient;
-use oswx_core::wire::{RejectCode, ServerMsg};
-use oswx_core::{Change, Refusal};
+use oswx_core::{Change, RejectCode};
 use sim::{Rng, SimClient, random_edit};
 
 const ROUNDS: usize = 40;
 
-/// What the server sends one client, as the reference client reads it (`None`: nothing for it).
-fn to_client(msg: ServerMsg) -> Option<ToClient> {
-    match msg {
-        ServerMsg::Change(ev) => Some(ToClient::Change {
-            seq: ev.seq,
-            ops: ev.ops,
-        }),
-        ServerMsg::Accepted { change_id, seq } => Some(ToClient::Accepted { change_id, seq }),
-        ServerMsg::Rejected {
-            change_id,
-            code,
-            message,
-            conflicts,
-        } => {
-            let refusal = match code {
-                RejectCode::Stale => Refusal::Stale(conflicts),
-                RejectCode::Dependency => Refusal::Dependency(Arc::from("")),
-                RejectCode::NameTaken => Refusal::NameTaken(Arc::from("")),
-                RejectCode::IdTaken => Refusal::IdTaken(Arc::from("")),
-                RejectCode::TooOld => Refusal::TooOld,
-                RejectCode::Invalid => Refusal::Invalid(message),
-                other => panic!("unexpected refusal {other:?}: {message}"),
-            };
-            Some(ToClient::Refused { change_id, refusal })
-        }
-        _ => None,
-    }
-}
-
 /// Hands every message that has arrived for client `i` to it.
 async fn deliver(live: &mut Live, client: &mut SimClient) {
     while let Some(msg) = live.try_recv(Duration::from_millis(2)).await {
-        if let Some(m) = to_client(msg) {
-            client.receive(m);
-            assert_eq!(
-                client.live(),
-                &client.expected_live(),
-                "live is confirmed plus pending"
-            );
-        }
+        client.receive(msg);
+        assert_eq!(
+            client.live(),
+            &client.expected_live(),
+            "live is confirmed plus pending"
+        );
     }
-    assert!(live.closed.is_none(), "the server closed {}", client.id);
+    assert!(live.closed.is_none(), "the server closed {}", client.id());
 }
 
 /// Reads for client `i` until `done` holds.
 async fn deliver_until(live: &mut Live, client: &mut SimClient, done: impl Fn(&SimClient) -> bool) {
     while !done(client) {
-        if let Some(m) = to_client(live.recv().await) {
-            client.receive(m);
-        }
+        client.receive(live.recv().await);
     }
 }
 
@@ -140,19 +104,19 @@ async fn run(server: &TestServer, world: &World, tokens: &[String; 4], seed: u64
             client.seq(),
             head.seq,
             "seed {seed}: {} heard every change",
-            client.id
+            client.id()
         );
         assert_eq!(
             client.confirmed(),
             &head.doc,
             "seed {seed}: {} has the document",
-            client.id
+            client.id()
         );
         assert_eq!(
             client.live(),
             &head.doc,
             "seed {seed}: {} shows the document",
-            client.id
+            client.id()
         );
     }
     // A client that connects now gets the same document.
@@ -168,9 +132,9 @@ async fn run(server: &TestServer, world: &World, tokens: &[String; 4], seed: u64
     assert_eq!(stats.accepted as u64, head.seq, "seed {seed}");
     for refusal in clients.iter().flat_map(|c| &c.refusals) {
         match refusal {
-            Refusal::Stale(_) => stats.stale += 1,
-            Refusal::Dependency(_) => stats.dependency += 1,
-            Refusal::NameTaken(_) => stats.name_taken += 1,
+            RejectCode::Stale => stats.stale += 1,
+            RejectCode::Dependency => stats.dependency += 1,
+            RejectCode::NameTaken => stats.name_taken += 1,
             other => panic!("seed {seed}: unexpected refusal {other:?}"),
         }
     }

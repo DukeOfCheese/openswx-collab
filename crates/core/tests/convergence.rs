@@ -8,9 +8,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use common::sim::{Rng, SimClient, features, initial, random_edit};
-use oswx_core::client::ToClient;
 use oswx_core::{
-    Change, ClientId, Head, Index, Known, Op, Refusal, Rules, Seq, Value, apply, decide,
+    Change, ChangeEvent, ClientId, Head, Index, Known, Op, Refusal, RejectCode, Rules, Seq,
+    ServerMsg, Value, apply, decide,
 };
 
 const CLIENTS: [&str; 4] = ["u1.c1", "u2.c1", "u3.c1", "u1.c2"];
@@ -24,7 +24,7 @@ struct Server {
     refused: HashMap<ClientId, HashSet<Arc<str>>>,
     log: Vec<(Seq, ClientId, Vec<Op>)>,
     /// Messages on their way to each client, in the order they were sent.
-    outbox: Vec<VecDeque<ToClient>>,
+    outbox: Vec<VecDeque<ServerMsg>>,
 }
 
 impl Server {
@@ -72,29 +72,49 @@ impl Server {
                     doc: accepted.doc,
                     index: accepted.index,
                 };
-                self.log.push((seq, client, change.ops.clone()));
+                self.log.push((seq, client.clone(), change.ops.clone()));
                 for (to, outbox) in self.outbox.iter_mut().enumerate() {
                     outbox.push_back(if to == from {
-                        ToClient::Accepted {
+                        ServerMsg::Accepted {
                             change_id: change.change_id.clone(),
                             seq,
                         }
                     } else {
-                        ToClient::Change {
+                        ServerMsg::Change(ChangeEvent {
                             seq,
+                            client_id: client.clone(),
+                            author: client.split('.').next().unwrap().to_owned(),
+                            author_name: String::new(),
+                            change_id: change.change_id.clone(),
                             ops: change.ops.clone(),
-                        }
+                            command: change.command.clone(),
+                            undo_of: None,
+                            reverts: None,
+                        })
                     });
                 }
             }
             Err(refusal) => {
                 refused.insert(change.change_id.clone());
-                self.outbox[from].push_back(ToClient::Refused {
-                    change_id: change.change_id,
-                    refusal,
-                });
+                self.outbox[from].push_back(rejected(change.change_id, refusal));
             }
         }
+    }
+}
+
+/// The `change.rejected` frame the server sends for `refusal` (a name as the server words it).
+fn rejected(change_id: Arc<str>, refusal: Refusal) -> ServerMsg {
+    let code = refusal.code();
+    let (message, conflicts) = match refusal {
+        Refusal::Stale(conflicts) => ("someone else changed this".to_owned(), conflicts),
+        Refusal::NameTaken(name) => (format!("the name {name} is taken"), Vec::new()),
+        other => (format!("{other:?}"), Vec::new()),
+    };
+    ServerMsg::Rejected {
+        change_id,
+        code,
+        message,
+        conflicts,
     }
 }
 
@@ -174,25 +194,25 @@ fn run(seed: u64) -> Stats {
         assert!(
             !c.has_pending(),
             "seed {seed}: {} has unanswered changes",
-            c.id
+            c.id()
         );
         assert_eq!(
             c.seq(),
             head.seq,
             "seed {seed}: {} heard every change",
-            c.id
+            c.id()
         );
         assert_eq!(
             c.confirmed(),
             &head.doc,
             "seed {seed}: {} has the server's document",
-            c.id
+            c.id()
         );
         assert_eq!(
             c.live(),
             &head.doc,
             "seed {seed}: {} shows the server's document",
-            c.id
+            c.id()
         );
     }
 
@@ -221,9 +241,9 @@ fn run(seed: u64) -> Stats {
     );
     for refusal in clients.iter().flat_map(|c| &c.refusals) {
         match refusal {
-            Refusal::Stale(_) => stats.stale += 1,
-            Refusal::Dependency(_) => stats.dependency += 1,
-            Refusal::NameTaken(_) => stats.name_taken += 1,
+            RejectCode::Stale => stats.stale += 1,
+            RejectCode::Dependency => stats.dependency += 1,
+            RejectCode::NameTaken => stats.name_taken += 1,
             other => panic!("seed {seed}: unexpected refusal {other:?}"),
         }
     }

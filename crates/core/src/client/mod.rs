@@ -22,33 +22,23 @@
 //! change with `undo_of` set; the undo can itself be undone, which is redo. A change made after an
 //! undo ends the redo side. A change the server refused, and what was dropped with it, leaves the
 //! history.
+//!
+//! Server frames go in through `receive` (in `receive.rs`), which says what to apply to the open
+//! document, what to send and what to show.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::{
-    Change, ClientId, ClientMsg, Op, OpError, Path, Plain, Refusal, Rules, Seq, Value, ValueError,
-    Write, apply, diff, removed, writes,
+    Change, ClientId, ClientMsg, Op, OpError, Path, Plain, Rules, Seq, Value, ValueError, Write,
+    apply, diff, removed, writes,
 };
 
+mod receive;
 #[cfg(test)]
 mod tests;
 
-/// What the server sends one client, in the order it decided things (the engine's entry point
-/// until it reads wire messages itself).
-#[doc(hidden)]
-#[derive(Clone, Debug)]
-pub enum ToClient {
-    /// Someone else's accepted change.
-    Change { seq: Seq, ops: Vec<Op> },
-    /// This client's change was accepted as `seq`.
-    Accepted { change_id: Arc<str>, seq: Seq },
-    /// This client's change was refused; it never becomes part of the document.
-    Refused {
-        change_id: Arc<str>,
-        refusal: Refusal,
-    },
-}
+pub use receive::{Event, Outcome, RolledBack};
 
 /// How many changes the undo history (and the redo side) keeps.
 const HISTORY_CAP: usize = 100;
@@ -90,10 +80,8 @@ enum Side {
 struct Pending {
     change: Change,
     /// Whether it was made without a connection.
-    #[allow(dead_code)] // Kept for the queue that is saved to disk.
     offline: bool,
     /// When it was made, in milliseconds, by the caller's clock.
-    #[allow(dead_code)] // Kept for the queue that is saved to disk.
     at_ms: i64,
     /// What the change wrote or removed, for working out which later changes build on it.
     wrote: BTreeSet<Path>,
@@ -109,8 +97,12 @@ pub struct Engine {
     seq: Seq,
     live: Value,
     pending: VecDeque<Pending>,
-    /// Changes dropped because one they depend on was refused; the server refuses them too.
-    dropped: HashSet<Arc<str>>,
+    /// Changes rolled back with a refused one whose answers are still to come, with their
+    /// operations: the server refuses one that depended on the refused change, but may take one
+    /// rolled back with a `too_old` change.
+    dropped: HashMap<Arc<str>, Vec<Op>>,
+    /// Whether a welcome has been processed (so `seq` is the server's, to catch up from).
+    welcomed: bool,
     /// The changes `undo` can take back, newest last.
     undo: Vec<Entry>,
     /// The undos `redo` can take back, newest last.
@@ -131,7 +123,8 @@ impl Engine {
             seq,
             live: doc,
             pending: VecDeque::new(),
-            dropped: HashSet::new(),
+            dropped: HashMap::new(),
+            welcomed: false,
             undo: Vec::new(),
             redo: Vec::new(),
             taken: Vec::new(),
@@ -340,61 +333,6 @@ impl Engine {
         Ok((change, applied.inverse))
     }
 
-    /// Processes one server message.
-    #[doc(hidden)]
-    pub fn receive_simple(&mut self, msg: ToClient) {
-        match msg {
-            ToClient::Change { seq, ops } => {
-                assert_eq!(seq, self.seq + 1, "changes arrive in order, none missing");
-                self.confirmed = apply(&self.confirmed, &ops, &Rules::default(), None)
-                    .expect("an accepted change applies to the document it was accepted on")
-                    .doc;
-                self.seq = seq;
-                self.rebuild();
-            }
-            ToClient::Accepted { change_id, seq } => {
-                assert_eq!(seq, self.seq + 1, "changes arrive in order, none missing");
-                assert!(
-                    !self.dropped.contains(&change_id),
-                    "a dropped change is never accepted"
-                );
-                let first = self
-                    .pending
-                    .pop_front()
-                    .expect("an answer to a pending change");
-                assert_eq!(
-                    first.change.change_id, change_id,
-                    "answers come in the order of sending"
-                );
-                // `confirmed` was the server's document just before this change, and `live` was
-                // last rebuilt on it, so the change applied there too: `live` stays as it is.
-                assert!(
-                    first.inverse.is_some(),
-                    "an accepted change applied locally"
-                );
-                self.taken.retain(|(made, _, _)| *made != change_id);
-                self.confirmed = apply(&self.confirmed, &first.change.ops, &Rules::default(), None)
-                    .expect("an accepted change applies to the document it was accepted on")
-                    .doc;
-                self.seq = seq;
-            }
-            ToClient::Refused {
-                change_id,
-                refusal: _,
-            } => {
-                if self.dropped.remove(&change_id) {
-                    return; // Already taken out with the change it depended on.
-                }
-                assert_eq!(
-                    self.pending.front().map(|p| &p.change.change_id),
-                    Some(&change_id),
-                    "answers come in the order of sending"
-                );
-                self.roll_back(&change_id);
-            }
-        }
-    }
-
     /// `live` again from `confirmed` and the pending changes, refreshing their inverses.
     fn rebuild(&mut self) {
         self.live = self.confirmed.clone();
@@ -412,36 +350,6 @@ impl Engine {
                 Err(_) => None,
             };
         }
-    }
-
-    /// Takes a refused change, and every pending change that depends on it directly or through
-    /// others, out of `live`: undoes the pending changes from the newest back to the refused one
-    /// with their inverses, drops the doomed ones, and applies the survivors again.
-    fn roll_back(&mut self, refused: &Arc<str>) {
-        let at = self
-            .pending
-            .iter()
-            .position(|p| &p.change.change_id == refused)
-            .expect("the refused change is pending");
-        for p in self.pending.iter().skip(at).rev() {
-            if let Some(inverse) = &p.inverse {
-                self.live = apply(&self.live, inverse, &Rules::default(), None)
-                    .expect("an inverse restores the document it was made on")
-                    .doc;
-            }
-        }
-        let mut doomed: HashSet<Arc<str>> = HashSet::from([refused.clone()]);
-        for p in self.pending.iter().skip(at + 1) {
-            if p.change.depends.iter().any(|d| doomed.contains(d)) {
-                doomed.insert(p.change.change_id.clone());
-            }
-        }
-        self.pending
-            .retain(|p| !doomed.contains(&p.change.change_id));
-        self.forget(&doomed);
-        doomed.remove(refused);
-        self.dropped.extend(doomed);
-        self.reapply(at);
     }
 
     /// Takes the `gone` changes out of the history. An undo or redo among them gives back the

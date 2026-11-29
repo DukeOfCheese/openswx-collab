@@ -1,28 +1,30 @@
 //! What the convergence tests share: a seeded random generator, the starting document, and random
-//! edits a simulated client ([`SimClient`], an engine plus counters) makes on its live document. Used by the core's
-//! `tests/convergence.rs` and, through `#[path]`, by the server's socket-driven convergence test.
+//! edits a simulated client ([`SimClient`], an engine plus counters) makes on its live document.
+//! Used by the core's `tests/convergence.rs` and, through `#[path]`, by the server's socket-driven
+//! convergence test.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use oswx_core::client::{Engine, ToClient};
-use oswx_core::{Change, ClientId, Op, Path, Plain, Pos, Refusal, Seq, Value};
+use oswx_core::client::{Engine, Event};
+use oswx_core::{Change, Op, Path, Plain, Pos, RejectCode, Rules, Seq, ServerMsg, Value, apply};
 use serde_json::json;
 
 /// A simulated client: an engine, the ids it hands out, and how its own changes ended.
 pub struct SimClient {
-    pub id: ClientId,
     pub engine: Engine,
     next_change: u64,
     next_item: u64,
+    /// `accepted` events: each change of this client the server took, once.
     pub accepted: usize,
-    pub refusals: Vec<Refusal>,
+    /// The code of every refusal received. Counted from the frames: the refusal of a change already
+    /// rolled back with another one gives no event.
+    pub refusals: Vec<RejectCode>,
 }
 
 impl SimClient {
     pub fn new(id: &str, doc: Value, seq: Seq) -> SimClient {
         SimClient {
-            id: Arc::from(id),
             engine: Engine::new(id, doc, seq),
             next_change: 0,
             next_item: 0,
@@ -31,25 +33,44 @@ impl SimClient {
         }
     }
 
+    /// `<user>.<client>`.
+    pub fn id(&self) -> &str {
+        self.engine.client_id()
+    }
+
     /// A fresh item id, `<user>.<client>.<counter>`.
     pub fn new_item_id(&mut self) -> Arc<str> {
         self.next_item += 1;
-        Arc::from(format!("{}.{}", self.id, self.next_item))
+        Arc::from(format!("{}.{}", self.id(), self.next_item))
     }
 
     pub fn edit(&mut self, ops: Vec<Op>, reads: BTreeSet<Path>) -> Change {
         self.next_change += 1;
-        let change_id = format!("{}#{}", self.id, self.next_change);
+        let change_id = format!("{}#{}", self.id(), self.next_change);
         self.engine.edit(ops, reads, &change_id, "edit")
     }
 
-    pub fn receive(&mut self, msg: ToClient) {
-        match &msg {
-            ToClient::Accepted { .. } => self.accepted += 1,
-            ToClient::Refused { refusal, .. } => self.refusals.push(refusal.clone()),
-            ToClient::Change { .. } => {}
+    /// Hands a server frame to the engine, and checks that what it says to apply turns what the
+    /// client showed into its new live document.
+    pub fn receive(&mut self, msg: ServerMsg) {
+        if let ServerMsg::Rejected { code, .. } = &msg {
+            self.refusals.push(*code);
         }
-        self.engine.receive_simple(msg);
+        let shown = self.live().clone();
+        let out = self.engine.receive(msg);
+        let shown = apply(&shown, &out.apply, &Rules::default(), None)
+            .expect("what to apply applies to what was shown")
+            .doc;
+        assert_eq!(
+            shown.to_plain(),
+            self.live().to_plain(),
+            "what to apply gives live"
+        );
+        self.accepted += out
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::Accepted { .. }))
+            .count();
     }
 
     pub fn has_pending(&self) -> bool {

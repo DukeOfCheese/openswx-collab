@@ -1,10 +1,13 @@
 //! Unit tests of the engine: one client against a server played by hand.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use super::{Engine, ToClient};
-use crate::{Op, Path, Plain, Refusal, Value};
+use super::{Engine, Event, RolledBack};
+use crate::wire::Peer;
+use crate::{
+    ChangeEvent, ClientMsg, Op, Path, Plain, RejectCode, Rules, Seq, ServerMsg, Value, apply,
+};
 
 fn path(segments: &[&str]) -> Path {
     segments.iter().map(|s| Arc::from(*s)).collect()
@@ -33,6 +36,85 @@ fn get(doc: &Value, key: &str) -> Value {
     m.get(key).expect("the key").clone()
 }
 
+fn accepted(change_id: &str, seq: Seq) -> ServerMsg {
+    ServerMsg::Accepted {
+        change_id: Arc::from(change_id),
+        seq,
+    }
+}
+
+fn rejected(change_id: &str, code: RejectCode) -> ServerMsg {
+    rejected_with(change_id, code, "")
+}
+
+fn rejected_with(change_id: &str, code: RejectCode, message: &str) -> ServerMsg {
+    ServerMsg::Rejected {
+        change_id: Arc::from(change_id),
+        code,
+        message: message.to_owned(),
+        conflicts: Vec::new(),
+    }
+}
+
+/// A change event of `client_id`.
+fn event(seq: Seq, client_id: &str, change_id: &str, ops: Vec<Op>) -> ChangeEvent {
+    ChangeEvent {
+        seq,
+        client_id: Arc::from(client_id),
+        author: client_id.split('.').next().unwrap().to_owned(),
+        author_name: "Bob".to_owned(),
+        change_id: Arc::from(change_id),
+        ops,
+        command: Arc::from("edit"),
+        undo_of: None,
+        reverts: None,
+    }
+}
+
+/// Someone else's change, as `seq`.
+fn remote(seq: Seq, ops: Vec<Op>) -> ServerMsg {
+    ServerMsg::Change(event(seq, "u2.c1", &format!("u2.c1#{seq}"), ops))
+}
+
+fn welcome(seq: Seq, content: Option<Value>, changes: Option<Vec<ChangeEvent>>) -> ServerMsg {
+    ServerMsg::Welcome {
+        seq,
+        project_id: "p1".to_owned(),
+        role: "editor".to_owned(),
+        read_only: false,
+        read_only_reason: None,
+        you: Peer {
+            client_id: Arc::from("u1.c1"),
+            user_id: "u1".to_owned(),
+            name: "Ada".to_owned(),
+            colour: "#123456".to_owned(),
+            read_only: false,
+            presence: None,
+            draft: None,
+        },
+        peers: Vec::new(),
+        locks: Vec::new(),
+        broken: BTreeMap::new(),
+        content,
+        changes,
+    }
+}
+
+/// Applying `ops` to `before` shows what `after` shows.
+fn assert_turns_into(before: &Value, ops: &[Op], after: &Value) {
+    let applied = apply(before, ops, &Rules::default(), None).expect("the ops apply");
+    assert_eq!(applied.doc.to_plain(), after.to_plain());
+}
+
+fn map(pairs: &[(&str, i64)]) -> Value {
+    Value::Map(
+        pairs
+            .iter()
+            .map(|(k, v)| (Arc::from(*k), Value::Int(*v)))
+            .collect(),
+    )
+}
+
 #[test]
 fn an_edit_shows_at_once_and_waits_for_its_answer() {
     let mut e = Engine::new("u1.c1", doc(), 3);
@@ -46,10 +128,7 @@ fn an_edit_shows_at_once_and_waits_for_its_answer() {
     assert!(e.has_pending());
     assert_eq!(e.pending_count(), 1);
 
-    e.receive_simple(ToClient::Accepted {
-        change_id: change.change_id.clone(),
-        seq: 4,
-    });
+    e.receive(accepted(&change.change_id, 4));
     assert!(!e.has_pending());
     assert_eq!(e.seq(), 4);
     assert_eq!(get(e.confirmed(), "a"), Value::Int(1));
@@ -60,10 +139,7 @@ fn an_edit_shows_at_once_and_waits_for_its_answer() {
 fn someone_elses_change_goes_under_the_pending_ones() {
     let mut e = Engine::new("u1.c1", doc(), 0);
     e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
-    e.receive_simple(ToClient::Change {
-        seq: 1,
-        ops: set("b", 7),
-    });
+    e.receive(remote(1, set("b", 7)));
     assert_eq!(get(e.live(), "a"), Value::Int(1));
     assert_eq!(get(e.live(), "b"), Value::Int(7));
     assert_eq!(get(e.confirmed(), "a"), Value::Int(0));
@@ -80,23 +156,14 @@ fn a_refusal_takes_the_change_and_its_dependants_out() {
     assert_eq!(second.depends, vec![first.change_id.clone()]);
     assert!(third.depends.is_empty());
 
-    e.receive_simple(ToClient::Refused {
-        change_id: first.change_id,
-        refusal: Refusal::Dependency(Arc::from("x")),
-    });
+    e.receive(rejected(&first.change_id, RejectCode::Dependency));
     assert_eq!(get(e.live(), "a"), Value::Int(0));
     assert_eq!(get(e.live(), "b"), Value::Int(5));
     // The server will refuse the dependant too; until then it counts as unanswered.
     assert!(e.has_pending());
-    e.receive_simple(ToClient::Refused {
-        change_id: second.change_id,
-        refusal: Refusal::Dependency(Arc::from("x")),
-    });
+    e.receive(rejected(&second.change_id, RejectCode::Dependency));
     assert_eq!(e.pending_count(), 1);
-    e.receive_simple(ToClient::Accepted {
-        change_id: third.change_id,
-        seq: 1,
-    });
+    e.receive(accepted(&third.change_id, 1));
     assert!(!e.has_pending());
     assert_eq!(e.live(), e.confirmed());
 }
@@ -238,19 +305,13 @@ fn undoing_a_pending_change_then_its_refusal_rolls_back_both() {
     let (_, u) = e.undo("u.c#2", false, 0).unwrap();
     assert_eq!(u.change.depends, vec![a.change.change_id.clone()]);
 
-    e.receive_simple(ToClient::Refused {
-        change_id: a.change.change_id.clone(),
-        refusal: Refusal::TooOld,
-    });
+    e.receive(rejected(&a.change.change_id, RejectCode::Stale));
     assert_eq!(e.pending_count(), 0);
     assert_eq!(e.live(), e.confirmed());
     // Neither is left in the history; the dropped undo's answer is still expected.
     assert!(e.undo("u.c#3", false, 0).is_none());
     assert!(e.redo("u.c#3", false, 0).is_none());
-    e.receive_simple(ToClient::Refused {
-        change_id: u.change.change_id,
-        refusal: Refusal::Dependency(Arc::from("u.c#1")),
-    });
+    e.receive(rejected(&u.change.change_id, RejectCode::Dependency));
     assert!(!e.has_pending());
 }
 
@@ -258,25 +319,16 @@ fn undoing_a_pending_change_then_its_refusal_rolls_back_both() {
 fn a_refused_undo_gives_its_change_back_to_the_history() {
     let mut e = feature_engine(&[("u.c.1", 1)]);
     let a = change(&mut e, &[("u.c.1", 2)], "u.c#1");
-    e.receive_simple(ToClient::Accepted {
-        change_id: a.change.change_id.clone(),
-        seq: 1,
-    });
+    e.receive(accepted(&a.change.change_id, 1));
     let (_, u) = e.undo("u.c#2", false, 0).unwrap();
-    e.receive_simple(ToClient::Refused {
-        change_id: u.change.change_id,
-        refusal: Refusal::TooOld,
-    });
+    e.receive(rejected(&u.change.change_id, RejectCode::Stale));
     assert_eq!(e.live().to_plain(), plain_doc(&[("u.c.1", 2)]));
     let (_, again) = e.undo("u.c#3", false, 0).expect("undoable again");
     assert_eq!(again.change.undo_of, Some(a.change.change_id));
 }
 
 fn accept(e: &mut Engine, c: &super::LocalChange, seq: u64) {
-    e.receive_simple(ToClient::Accepted {
-        change_id: c.change.change_id.clone(),
-        seq,
-    });
+    e.receive(accepted(&c.change.change_id, seq));
 }
 
 #[test]
@@ -289,10 +341,7 @@ fn a_chained_refusal_still_leaves_the_original_undoable() {
     assert_eq!(r.change.command.as_ref(), "redo");
     assert_eq!(r.change.depends, vec![u.change.change_id.clone()]);
 
-    e.receive_simple(ToClient::Refused {
-        change_id: u.change.change_id,
-        refusal: Refusal::TooOld,
-    });
+    e.receive(rejected(&u.change.change_id, RejectCode::Stale));
     assert_eq!(e.live(), e.confirmed());
     assert_eq!(e.live().to_plain(), plain_doc(&[("u.c.1", 2)]));
     let (_, again) = e.undo("u.c#4", false, 0).expect("A is undoable again");
@@ -309,10 +358,7 @@ fn a_new_change_during_an_undo_does_not_lose_its_source() {
     let (_, u) = e.undo("u.c#3", false, 0).unwrap();
     // A change made now ends the redo side, where the undo of B was kept.
     change(&mut e, &[("u.c.1", 2), ("u.c.2", 1), ("u.c.3", 9)], "u.c#4");
-    e.receive_simple(ToClient::Refused {
-        change_id: u.change.change_id,
-        refusal: Refusal::TooOld,
-    });
+    e.receive(rejected(&u.change.change_id, RejectCode::Stale));
     assert_eq!(e.live(), &e.expected_live());
     let (_, again) = e.undo("u.c#5", false, 0).expect("B is undoable again");
     assert_eq!(again.change.undo_of, Some(b.change.change_id));
@@ -331,13 +377,252 @@ fn restoring_entries_never_leaves_a_history_over_the_cap() {
     change(&mut e, &[("u.c.1", 98), ("u.c.2", 1)], "u.c#101");
     change(&mut e, &[("u.c.1", 98), ("u.c.2", 2)], "u.c#102");
     // The refused undo takes its dependant with it: two entries come back at once.
-    e.receive_simple(ToClient::Refused {
-        change_id: u1.change.change_id,
-        refusal: Refusal::TooOld,
-    });
+    e.receive(rejected(&u1.change.change_id, RejectCode::Stale));
     let mut undone = 0;
     while e.undo(&format!("u.c#x{undone}"), false, 0).is_some() {
         undone += 1;
     }
     assert_eq!(undone, 100);
+}
+
+#[test]
+fn welcome_with_content_replaces_and_resends_pending() {
+    let mut e = Engine::new("u1.c1", doc(), 0);
+    assert_eq!(e.hello_last_seq(), None);
+    let a = e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    let b = e.edit(set("b", 2), BTreeSet::new(), "u1.c1#2", "edit");
+    let before = e.live().clone();
+
+    let content = map(&[("a", 0), ("b", 0), ("c", 9)]);
+    let out = e.receive(welcome(7, Some(content.clone()), None));
+    assert_eq!(e.confirmed(), &content);
+    assert_eq!(e.seq(), 7);
+    assert_eq!(e.hello_last_seq(), Some(7));
+    assert_eq!(e.live(), &map(&[("a", 1), ("b", 2), ("c", 9)]));
+    assert_eq!(e.live(), &e.expected_live());
+    assert_eq!(
+        out.send,
+        vec![ClientMsg::Change(a.clone()), ClientMsg::Change(b.clone())]
+    );
+    assert_eq!(out.send, e.resends());
+    assert_eq!(
+        out.events,
+        vec![Event::Welcome {
+            replaced: true,
+            read_only: false
+        }]
+    );
+    assert_turns_into(&before, &out.apply, e.live());
+    // The rest of the welcome (peers, locks, ...) is the caller's, without the document.
+    let Some(ServerMsg::Welcome {
+        content, changes, ..
+    }) = out.other
+    else {
+        panic!("the welcome comes back: {:?}", out.other);
+    };
+    assert_eq!((content, changes), (None, None));
+}
+
+#[test]
+fn own_change_in_catch_up_is_settled_once() {
+    let mut e = Engine::new("u1.c1", doc(), 4);
+    let a = e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    let out = e.receive(welcome(
+        5,
+        None,
+        Some(vec![event(5, "u1.c1", &a.change_id, a.ops.clone())]),
+    ));
+    assert_eq!(e.pending_count(), 0);
+    assert_eq!(e.seq(), 5);
+    assert_eq!(get(e.confirmed(), "a"), Value::Int(1));
+    assert_eq!(e.live(), e.confirmed());
+    assert!(out.send.is_empty());
+    assert!(out.apply.is_empty());
+    assert!(out.events.contains(&Event::Accepted {
+        change_id: a.change_id.clone(),
+        seq: 5
+    }));
+
+    // The resend from before the reconnect is answered too: already settled.
+    let out = e.receive(accepted(&a.change_id, 5));
+    assert_eq!(e.pending_count(), 0);
+    assert_eq!(e.seq(), 5);
+    assert!(out.apply.is_empty());
+    assert!(out.events.is_empty());
+    assert_eq!(get(e.confirmed(), "a"), Value::Int(1));
+}
+
+#[test]
+fn server_error_resends_and_dependents_are_rolled_back() {
+    let mut e = Engine::new("u1.c1", doc(), 0);
+    let a = e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    let b = e.edit(set("a", 2), BTreeSet::new(), "u1.c1#2", "edit");
+    assert_eq!(b.depends, vec![a.change_id.clone()]);
+
+    let out = e.receive(rejected(&a.change_id, RejectCode::ServerError));
+    assert_eq!(out.send, vec![ClientMsg::Change(a.clone())]);
+    assert!(out.apply.is_empty());
+    assert_eq!(e.pending_count(), 2);
+    assert_eq!(get(e.live(), "a"), Value::Int(2));
+
+    let before = e.live().clone();
+    let out = e.receive(rejected(&b.change_id, RejectCode::Dependency));
+    assert_eq!(e.pending_count(), 1);
+    assert_eq!(get(e.live(), "a"), Value::Int(1));
+    assert_eq!(e.resends(), vec![ClientMsg::Change(a.clone())]);
+    assert_turns_into(&before, &out.apply, e.live());
+    assert_eq!(
+        out.events,
+        vec![Event::Refused {
+            change_id: b.change_id.clone(),
+            code: RejectCode::Dependency,
+            message: String::new(),
+            conflicts: Vec::new(),
+            rolled_back: vec![RolledBack {
+                change_id: b.change_id.clone(),
+                command: Arc::from("edit"),
+                offline: false,
+                at_ms: 0,
+            }],
+            before,
+        }]
+    );
+
+    // The resend of A goes in.
+    e.receive(accepted(&a.change_id, 1));
+    assert!(!e.has_pending());
+    assert_eq!(get(e.confirmed(), "a"), Value::Int(1));
+}
+
+fn named_doc(features: &[(&str, &str)]) -> Plain {
+    let items = features
+        .iter()
+        .map(|(id, name)| {
+            Plain::Map(vec![
+                (Plain::from("id"), Plain::from(*id)),
+                (Plain::from("name"), Plain::from(*name)),
+            ])
+        })
+        .collect();
+    Plain::Map(vec![(Plain::from("features"), Plain::Array(items))])
+}
+
+#[test]
+fn name_taken_reports_the_name_and_the_document_before() {
+    let start = named_doc(&[("f1", "Sketch1")]);
+    let mut e = Engine::new("u1.c1", Value::from_plain(&start).unwrap(), 0);
+    let mine = named_doc(&[("f1", "Sketch1"), ("u1.c1.1", "Sketch2")]);
+    let lc = e
+        .local_change(&mine, BTreeSet::new(), "u1.c1#1", "Sketch", true, 42)
+        .unwrap()
+        .unwrap();
+    // Someone else's Sketch2 got in first.
+    let theirs = named_doc(&[("f1", "Sketch1"), ("u2.c1.1", "Sketch2")]);
+    let insert = crate::diff(e.confirmed(), &theirs).unwrap();
+    e.receive(remote(1, insert));
+    let before = e.live().clone();
+
+    let out = e.receive(rejected_with(
+        &lc.change.change_id,
+        RejectCode::NameTaken,
+        "the name Sketch2 is taken",
+    ));
+    assert_eq!(
+        out.events,
+        vec![Event::NameTaken {
+            name: Arc::from("Sketch2"),
+            rolled_back: vec![RolledBack {
+                change_id: lc.change.change_id.clone(),
+                command: Arc::from("Sketch"),
+                offline: true,
+                at_ms: 42,
+            }],
+            before: before.clone(),
+        }]
+    );
+    assert_eq!(e.pending_count(), 0);
+    assert_eq!(e.live().to_plain(), theirs);
+    assert_turns_into(&before, &out.apply, e.live());
+}
+
+#[test]
+fn too_old_rolls_back_everything_from_that_change() {
+    let mut e = Engine::new("u1.c1", doc(), 0);
+    let a = e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    let b = e.edit(set("b", 2), BTreeSet::new(), "u1.c1#2", "edit");
+    let c = e.edit(set("a", 3), BTreeSet::new(), "u1.c1#3", "edit");
+    assert!(b.depends.is_empty());
+    let before = e.live().clone();
+
+    let out = e.receive(rejected(&a.change_id, RejectCode::TooOld));
+    assert_eq!(e.pending_count(), 0);
+    assert_eq!(e.live(), e.confirmed());
+    assert_turns_into(&before, &out.apply, e.live());
+    let rolled = |c: &crate::Change| RolledBack {
+        change_id: c.change_id.clone(),
+        command: Arc::from("edit"),
+        offline: false,
+        at_ms: 0,
+    };
+    assert_eq!(
+        out.events,
+        vec![Event::TooOld {
+            rolled_back: vec![rolled(&a), rolled(&b), rolled(&c)],
+            before,
+        }]
+    );
+    // Their answers are still on the way.
+    assert!(e.has_pending());
+    // B did not build on A, and the server took it after all: it is in the document.
+    let out = e.receive(accepted(&b.change_id, 1));
+    assert_eq!(e.seq(), 1);
+    assert_eq!(get(e.live(), "b"), Value::Int(2));
+    assert_eq!(e.live(), e.confirmed());
+    assert_eq!(out.apply, set("b", 2));
+    let out = e.receive(rejected(&c.change_id, RejectCode::Dependency));
+    assert!(out.events.is_empty());
+    assert!(!e.has_pending());
+}
+
+#[test]
+fn remote_change_rebases_pending_and_returns_ops_to_apply() {
+    let mut e = feature_engine(&[("u.c.1", 1), ("u.c.2", 1)]);
+    change(&mut e, &[("u.c.1", 2), ("u.c.2", 1)], "u.c#1");
+    let old = e.live().clone();
+    let theirs = plain_doc(&[("u.c.1", 1), ("u.c.2", 8), ("u2.c.3", 5)]);
+    let ops = crate::diff(e.confirmed(), &theirs).unwrap();
+    let out = e.receive(remote(1, ops));
+    assert_eq!(
+        e.live().to_plain(),
+        plain_doc(&[("u.c.1", 2), ("u.c.2", 8), ("u2.c.3", 5)])
+    );
+    assert!(!out.apply.is_empty());
+    assert_turns_into(&old, &out.apply, e.live());
+    assert_eq!(
+        out.events,
+        vec![Event::Remote {
+            seq: 1,
+            author_name: "Bob".to_owned(),
+            command: Arc::from("edit"),
+        }]
+    );
+
+    // With nothing pending, what to apply is the event's own operations.
+    let mut e = feature_engine(&[("u.c.1", 1)]);
+    let ops = crate::diff(e.confirmed(), &plain_doc(&[("u.c.1", 4)])).unwrap();
+    let out = e.receive(remote(1, ops.clone()));
+    assert_eq!(out.apply, ops);
+}
+
+#[test]
+fn a_frame_the_engine_does_not_own_comes_back_in_other() {
+    let mut e = Engine::new("u1.c1", doc(), 3);
+    let msg = ServerMsg::Presence {
+        client_id: Arc::from("u2.c1"),
+        data: Plain::from("here"),
+    };
+    let out = e.receive(msg.clone());
+    assert_eq!(out.other, Some(msg));
+    assert!(out.apply.is_empty() && out.send.is_empty() && out.events.is_empty());
+    assert_eq!(e.seq(), 3);
 }
