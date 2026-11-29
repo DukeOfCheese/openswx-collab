@@ -1,0 +1,28 @@
+[package]
+name = "oswx-core-py"
+# The wheel's version (maturin reads it): the server's, which it ships with.
+version = "0.2.0-dev"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# The Python extension module `openswx_collab_core._core`, built by maturin (pyproject.toml) as the
+# wheel `openswx-collab-core`. Its tests are in Python (tests/, run with pytest), so cargo neither
+# tests it nor runs its doctests. No `extension-module` feature: PyO3 deprecated it, and maturin
+# (1.9.4 and later) tells PyO3 not to link libpython itself, so plain `cargo build` and
+# `cargo test --workspace` link as for any other crate.
+[lib]
+name = "openswx_collab_core"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[dependencies]
+oswx-core = { path = "../core" }
+pyo3.workspace = true
+rmpv.workspace = true
+
+
+[lints]
+workspace = true

@@ -10,13 +10,20 @@ openswx client lives in the openswx repository, not here. The server is a Cargo 
 2024); the Python server (`protocol/`, `server/`, `tests/`) is the released 0.1.x line, kept until openswx's
 client speaks protocol 2, and is changed only for fixes to that line.
 
-- `crates/core/` (`oswx-core`): the document model. No async, no I/O.
+- `crates/core/` (`oswx-core`): the document model and the client engine. No async, no I/O.
+  - `client/`: `Engine`, a client's side of protocol 2 (offline queue, resends, undo, revert, restart
+    from saved state), driven by frames in and out; the reference for what a client must do.
   - `value.rs` (documents: maps, plain lists, keyed lists; persistent, so a copy is O(1)), `path.rs`,
     `pos.rs` (positions in keyed lists), `limits.rs`.
   - `op.rs` (the five operations, `writes`, `removed`), `apply.rs` (apply with its inverse and the rules),
     `diff.rs`, `index.rs` (who last wrote what: the conflict index), `log.rs` (`decide`: judges a change).
   - `wire.rs`: protocol v2 messages (MessagePack), every field typed and bounded. `vectors/`: wire test
-    vectors. `tests/convergence.rs` and `tests/common/client.rs` (the reference client behaviour).
+    vectors. `client/` (the client engine: the reference client behaviour), `tests/convergence.rs`
+    and `tests/common/sim.rs` (the simulated clients and app around it).
+- `crates/core-py/` (`oswx-core-py`): the engine for Python (PyO3, abi3, Python 3.11+), built by maturin as
+  the wheel `openswx-collab-core` (module `openswx_collab_core`, Python part in `python/`). Its tests are
+  Python (`tests/`, pytest); cargo does not run them. CI (`wheels` in rust.yml) and the release
+  (`core-wheels`, `pypi-core`) build it.
 - `crates/server/` (`oswx-server`): the server as a library.
   - `state.rs`: `AppState`, `app`, and `commit_then` (a commit and what follows it, in a detached task).
   - `room/`: one task per open document. **Every change to a document goes through `room/change.rs`**
@@ -90,6 +97,8 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -j 2 -- -D warnings
 cargo test --workspace -j 2                     # SQLite; files in a folder and in an in-process S3
 python tools/test_postgres_rust.py              # the server's suite on PostgreSQL
+# the wheel's tests, after a change to crates/core-py or to the engine (a venv with pytest and msgpack):
+maturin develop -m crates/core-py/Cargo.toml && python -m pytest crates/core-py/tests
 ```
 
 (`-j 2` on a machine with 16 GB: a full parallel test build can run the compiler out of memory.) A change

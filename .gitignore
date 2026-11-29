@@ -7,3 +7,7 @@ data/
 build/
 dist/
 target/
+# The Python extension module, built in place by `maturin develop` (crates/core-py).
+*.pyd
+*.so
+*.pdb

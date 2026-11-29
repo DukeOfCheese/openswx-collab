@@ -27,6 +27,7 @@ version = 2
 allow = [
     "0BSD",                # quoted_printable
     "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception", # target-lexicon (pyo3-build-config)
     "BSD-2-Clause",        # zstd-sys
     "BSD-3-Clause",        # subtle, zstd, zstd-safe, zstd-sys, matchit
     "BSL-1.0",             # xxhash-rust

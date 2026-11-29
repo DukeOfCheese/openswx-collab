@@ -1,7 +1,6 @@
 //! Shared test helpers: fixtures, and proptest generators for documents and operations.
 #![allow(dead_code)]
 
-pub mod client;
 pub mod sim;
 
 use std::sync::Arc;

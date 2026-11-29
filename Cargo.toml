@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/loadgen", "crates/server", "crates/serverd"]
+members = ["crates/core", "crates/core-py", "crates/loadgen", "crates/server", "crates/serverd"]
 
 [workspace.package]
 edition = "2024"
@@ -50,6 +50,8 @@ tower-http = { version = "0.7", default-features = false, features = ["catch-pan
 tower-service = "0.3"
 serde_json = "1"
 proptest = "1"
+# The Python bindings (crates/core-py), for CPython 3.11 and later through the stable ABI.
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
 rand = "0.10"
 # Makes a certificate authority and a certificate for the mail tests (dev-dependencies only).
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }

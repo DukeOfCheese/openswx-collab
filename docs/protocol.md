@@ -210,8 +210,10 @@ and drafts at most every 50 ms per document, each peer's latest only: a lone ent
 
 ### Joining
 
-`client_id` is one random string per running app (make a new one each time the app starts; keep it across
-reconnects of that run). The server knows you as `<your user id>.<client_id>`: that is
+`client_id` is one random string per installation of the app (8 to 64 characters of `[A-Za-z0-9_-]`): make
+it once and keep it across runs, so a queue of changes made offline and saved to disk still carries the
+ids it was made with after a restart. Never have two running connections of one document with one
+`client_id`. The server knows you as `<your user id>.<client_id>`: that is
 `welcome.you.client_id`, and the form every other message uses (peers, locks, presence, the `client_id` on
 changes). Use it to recognise yourself. Two connections with the same `client_id` replace each other: the
 older one is closed with 4409.
@@ -285,7 +287,8 @@ same client id: the server keeps them in the history for good. Use a UUID.
 **Answers are idempotent on your side too.** An `accepted` for a change id you have already settled (a
 resend after a reconnect, or one whose event you already applied) is a no-op: never apply it again, and
 never move your seq backwards (an `accepted` whose `seq` is at or below the seq you have applied changes
-nothing).
+nothing in the document). If its change id is still pending, though (a whole-document `welcome` already
+holds the change), the change leaves the pending queue.
 
 ### Changes from others
 
@@ -347,7 +350,8 @@ inverse you kept as its `ops`. The server judges it with the inverse it stored i
 for ids), against the older of your base and the undone change's seq: it is `stale` when someone else has
 written the same thing since. A change is undone once (`invalid` the second time); redo is an undo of the
 undo. Its event carries `undo_of` (the change id) and `reverts` (the undone seq). openswx's own
-whole-document undo must be off for cloud documents.
+whole-document undo must be off for cloud documents. Undoing a change older than the history the server
+keeps is refused `invalid` ("that change is too old to take back"), not `too_old`; so is reverting one.
 
 **Revert** from history, `change.revert {request_id, seq}` (editors): the server applies the change's stored
 inverse as a change it makes for you and answers `change.revert.result {request_id, ok: true, seq, ops}`;

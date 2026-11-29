@@ -2,7 +2,9 @@
 #   v0.1.*  the Python server (0.1.x): the Python packages (PyPI), the Python image (with `latest`) and the
 #           GitHub release; the jobs `packages`, `pypi-*`, `image` and `github-release`, as before.
 #   other   the Rust server (0.2 and later): binaries for five targets, the image (tags `<version>` and
-#           `<major>.<minor>` only, never `latest`) and the GitHub release; the jobs `rust-*`.
+#           `<major>.<minor>` only, never `latest`) and the GitHub release; the jobs `rust-*`; and the
+#           client engine's wheels (`openswx-collab-core`, five platforms and an sdist) on PyPI; the jobs
+#           `core-wheels` and `pypi-core`.
 #
 #   python tools/release_notes.py 0.2.0      # check the CHANGELOG section first
 #   git tag -a v0.2.0 -m "openswx-collab 0.2.0" && git push origin v0.2.0
@@ -12,8 +14,9 @@
 #      "DukeOfCheese", repository "openswx-collab", workflow "release.yml", and the environment:
 #        project "openswx-collab-protocol"  environment "pypi"
 #        project "openswx-collab-server"    environment "pypi-server"
-#      (PyPI allows one pending publisher per repository + workflow + environment, hence two environments.)
-#   2. On GitHub: the environments "pypi" and "pypi-server" (Settings -> Environments) and the repository
+#        project "openswx-collab-core"      environment "pypi-core"   (v0.2 and later)
+#      (PyPI allows one pending publisher per repository + workflow + environment, hence one environment each.)
+#   2. On GitHub: the environments "pypi", "pypi-server" and "pypi-core" (Settings -> Environments) and the repository
 #      variable PYPI_PUBLISH = true (Settings -> Secrets and variables -> Actions -> Variables).
 # Both images go to ghcr.io/dukeofcheese/openswx-collab-server with the GitHub token; nothing to set up.
 # Everything except publishing also runs by hand from the Actions tab (both lines), so a broken build
@@ -172,7 +175,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - name: The version (the tag matches both crates)
+      - name: The version (the tag matches the server, serverd and core-py crates)
         id: version
         run: |
           read_version() {
@@ -180,9 +183,11 @@ jobs:
           }
           server=$(read_version crates/server/Cargo.toml)
           serverd=$(read_version crates/serverd/Cargo.toml)
+          core_py=$(read_version crates/core-py/Cargo.toml)
           test "$server" = "$serverd" || { echo "crates/server says $server but crates/serverd says $serverd"; exit 1; }
           if [ "${GITHUB_EVENT_NAME}" = push ]; then
             test "v$server" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} but the crates say $server"; exit 1; }
+            test "v$core_py" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} but crates/core-py (the wheel) says $core_py"; exit 1; }
           fi
           echo "version=$server" >> "$GITHUB_OUTPUT"
       - name: The CHANGELOG has the version's section
@@ -414,3 +419,86 @@ jobs:
           case "${GITHUB_REF_NAME}" in *-*) pre="--prerelease" ;; esac
           gh release create "${GITHUB_REF_NAME}" dist/* --title "openswx-collab ${GITHUB_REF_NAME#v}" \
             --notes-file notes.md --verify-tag $pre
+
+  # ---- The client engine's wheels (0.2 and later): any v* tag except v0.1.*, or a run by hand ----
+
+  core-wheels:
+    needs: rust-check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64
+            runner: ubuntu-latest
+            manylinux: auto
+          - target: aarch64
+            runner: ubuntu-24.04-arm
+            manylinux: auto
+          - target: x64
+            runner: windows-latest
+          - target: aarch64
+            runner: macos-latest
+          - target: x86_64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked --out dist --manifest-path crates/core-py/Cargo.toml
+      - name: Install into a fresh Python 3.11 and 3.13 and test
+        shell: bash
+        run: |
+          for v in 3.11 3.13; do
+            uv venv --python "$v" "venv-$v"
+            if [ -d "venv-$v/Scripts" ]; then py="venv-$v/Scripts/python.exe"; else py="venv-$v/bin/python"; fi
+            uv pip install --python "$py" --no-index --find-links dist openswx-collab-core
+            uv pip install --python "$py" pytest msgpack
+            (cd crates/core-py/tests && "../../../$py" -I -m pytest -q --rootdir=. -p no:cacheprovider .)
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: core-wheel-${{ matrix.runner }}-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  core-sdist:
+    needs: rust-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist --manifest-path crates/core-py/Cargo.toml
+      - uses: actions/upload-artifact@v7
+        with:
+          name: core-sdist
+          path: dist/
+          if-no-files-found: error
+
+  pypi-core:
+    needs: [rust-check, core-wheels, core-sdist]
+    if: startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/v0.1.') && vars.PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi-core
+      url: https://pypi.org/project/openswx-collab-core/
+    permissions:
+      id-token: write  # trusted publishing
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: core-*
+          merge-multiple: true
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
