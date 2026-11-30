@@ -51,13 +51,15 @@
 //! If the journal refuses a record for a cause of its own (a duplicate change id, a failed extra
 //! write, a broken limit, or being out of order), only that record is answered: a duplicate with
 //! the seq the journal holds for it (counting as accepted for the changes that build on it until
-//! then), anything else `server_error`. The changes decided after it are kept and judged again, in
-//! their order, against the durable head; each is then written or refused on its merits, and its
-//! sender sees only the final answer. A change judged again [`MAX_REJUDGE`] times for a systematic
-//! cause is answered `server_error` (a duplicate refusal does not count). A user whose changes the
-//! journal refuses as duplicates more than [`MAX_DUPLICATES`] times in a room is closed there
-//! (1008, misbehaving client). A lost
-//! lease or an unknown outcome unloads the room (see the room module).
+//! then), anything else `server_error`. While that seq is looked up, the answers to what the
+//! duplicate's connections sent after it wait behind its answer, and so do the broadcasts made
+//! meanwhile (`Room::broadcast`), so that those connections still hear every seq in order. The
+//! changes decided after it are kept and judged again, in their order, against the durable head;
+//! each is then written or refused on its merits, and its sender sees only the final answer. A
+//! change judged again [`MAX_REJUDGE`] times for a systematic cause is answered `server_error` (a
+//! duplicate refusal does not count). A user whose changes the journal refuses as duplicates more
+//! than [`MAX_DUPLICATES`] times in a room is closed there (1008, misbehaving client). A lost lease
+//! or an unknown outcome unloads the room (see the room module).
 //!
 //! The server's own changes ([`super::RoomHandle::server_change`]) go through the same pipeline
 //! under [`SERVER_CLIENT`], with no change id, and are broadcast to every connection. So does a
@@ -631,9 +633,9 @@ fn judge(
         ))
         .into());
     }
-    let accepted = match server_stale {
+    let decided = match server_stale {
         // The server's own change: no id prefix, staleness only when asked.
-        Some(check_stale) => decide_server(head, change, &Rules::openswx(), check_stale)?,
+        Some(check_stale) => decide_server(head, change, &Rules::openswx(), check_stale),
         None => {
             let known = |id: &str| known.get(id).copied().unwrap_or(Known::Unknown);
             let undo = reverts.and_then(|r| r.inverse.as_deref());
@@ -644,9 +646,18 @@ fn judge(
                 &known,
                 undo,
                 &Rules::openswx(),
-            )?
+            )
         }
     };
+    let accepted = decided.map_err(|refusal| match refusal {
+        // An undo or revert is judged from the older of its base and the taken-back change's seq.
+        // A change below the index's floor can never be taken back: `invalid`. One still above it
+        // was only undone from an old base: `too_old` (reload and undo again).
+        Refusal::TooOld if reverts.is_some_and(|r| r.seq < head.index.floor()) => {
+            Refusal::Invalid(super::history::TOO_OLD.to_owned())
+        }
+        other => other,
+    })?;
     // A reference that is not a SHA-256 names no blob: missing, without asking storage (and
     // without the room remembering it: only well-formed hashes reach `check_blobs`).
     let malformed: Vec<String> = blobs.iter().filter(|b| !is_sha256(b)).cloned().collect();
@@ -1441,14 +1452,6 @@ impl Room {
     }
 
     fn refuse_item(&mut self, item: Item, refusal: Refusal) {
-        // An undo or revert is judged from the taken-back change's seq: below the index's floor it
-        // can never work, so it is `invalid`, not `too_old` (which says: reload and try again).
-        let refusal = match refusal {
-            Refusal::TooOld if item.reverts.is_some() => {
-                Refusal::Invalid(super::history::TOO_OLD.to_owned())
-            }
-            other => other,
-        };
         let conflicts = match &refusal {
             Refusal::Stale(conflicts) => conflicts.clone(),
             _ => Vec::new(),
@@ -1737,6 +1740,7 @@ impl Room {
                 // client's ids: its unknown ids are looked up from now on.
                 self.recent.set_complete(&key.0, false);
                 self.recent.map.insert(key, Seen::Checking(ticket));
+                self.looked_up.insert(ticket);
                 let user = front.item.author.user.clone();
                 if self.duplicates.add(&user) > MAX_DUPLICATES {
                     misbehaving = Some(user);
@@ -1903,6 +1907,7 @@ impl Room {
         let DuplicateCheck { mut item, result } = check;
         let ticket = item.ticket;
         if let Some(ticket) = ticket {
+            self.looked_up.remove(&ticket);
             // (Connections that sent it again while it was looked up.)
             item.waiters
                 .extend(self.checking.remove(&ticket).unwrap_or_default());

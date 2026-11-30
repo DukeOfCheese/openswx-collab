@@ -351,7 +351,9 @@ for ids), against the older of your base and the undone change's seq: it is `sta
 written the same thing since. A change is undone once (`invalid` the second time); redo is an undo of the
 undo. Its event carries `undo_of` (the change id) and `reverts` (the undone seq). openswx's own
 whole-document undo must be off for cloud documents. Undoing a change older than the history the server
-keeps is refused `invalid` ("that change is too old to take back"), not `too_old`; so is reverting one.
+keeps is refused `invalid` ("that change is too old to take back"), not `too_old`; so is reverting one. An
+undo of a change the history still holds, sent with a `base_seq` older than that history, is `too_old`:
+reload and undo again.
 
 **Revert** from history, `change.revert {request_id, seq}` (editors): the server applies the change's stored
 inverse as a change it makes for you and answers `change.revert.result {request_id, ok: true, seq, ops}`;

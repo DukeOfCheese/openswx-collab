@@ -164,9 +164,14 @@ impl Server {
         );
         let ok = match decided {
             Ok(ok) => ok,
-            // As the room: an undo judged from below the index's floor can never work, so it is
-            // `invalid`, not `too_old` (which says: reload and try again).
-            Err(Refusal::TooOld) if change.undo_of.is_some() => {
+            // As the room: an undo of a change below the index's floor can never work, so it is
+            // `invalid`, not `too_old` (which says: reload and try again); an undo of a later
+            // change judged from an old base is `too_old`.
+            Err(Refusal::TooOld)
+                if undo
+                    .as_ref()
+                    .is_some_and(|(seq, _)| *seq < self.head.index.floor()) =>
+            {
                 let why = "that change is too old to take back".to_owned();
                 return self.reject(from, change.change_id, Refusal::Invalid(why));
             }

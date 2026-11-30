@@ -52,7 +52,11 @@ to version 2. A Python server's database is not opened by the Rust server, and t
 - Clarified in `docs/protocol.md`: `client_id` is one per installation, kept across runs (8 to 64 of
   `[A-Za-z0-9_-]`), never on two running connections of one document; an `accepted` at or below the
   applied seq changes nothing in the document, but takes a still pending change out of the queue; undoing
-  or reverting a change older than the kept history is `invalid`, not `too_old`.
+  or reverting a change older than the kept history is `invalid`, not `too_old`; an undo of a change the
+  history still holds, sent with a `base_seq` older than that history, is `too_old` (it was `invalid`).
+- A connection whose change the journal refused as a duplicate (a race; its seq is then looked up) hears
+  every seq in order meanwhile: changes made durable while it waits for that answer reach it behind the
+  answers to the changes it sent after the duplicate, not ahead of them.
 - Assemblies: `GET .../references` reports the versions at a pinned seq (`pinned.versions`, to be
   preferred over a component's own `ref.version` label).
 

@@ -75,7 +75,7 @@ mod rebuild;
 mod util;
 mod welcome;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -1053,6 +1053,9 @@ struct Room {
     next_ticket: change::Ticket,
     /// Connections that sent a change again while the journal's seq for it is looked up.
     checking: HashMap<change::Ticket, Vec<ConnId>>,
+    /// The tickets of journal duplicates whose seq is being looked up. A connection waiting for
+    /// one of them gets the broadcasts made meanwhile behind its answers (see `Room::broadcast`).
+    looked_up: HashSet<change::Ticket>,
     /// Journal duplicates per user (surviving reconnects), bounded.
     duplicates: util::Tally,
     /// Connections with parked messages that may go on.
@@ -1176,6 +1179,7 @@ pub(crate) fn spawn(state: AppState, init: RoomInit) -> RoomHandle {
         server_queue: VecDeque::new(),
         next_ticket: 0,
         checking: HashMap::new(),
+        looked_up: HashSet::new(),
         duplicates: util::Tally::new(DUPLICATE_USERS),
         ready: VecDeque::new(),
         slow: Vec::new(),

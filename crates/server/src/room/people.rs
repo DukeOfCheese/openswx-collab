@@ -1,7 +1,7 @@
 //! A room's connections: joining, leaving, and the frames the room queues for them (answers in the
 //! order of the messages they answer, broadcasts, removal of connections that do not keep up).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use bytes::Bytes;
 use futures_util::FutureExt;
@@ -28,13 +28,26 @@ impl Room {
     }
 
     /// One frame to every connection but `except`.
+    ///
+    /// A connection waiting for the seq of one of its changes that the journal refused as a
+    /// duplicate may hold answers already settled behind that one (the changes it sent after it,
+    /// durable meanwhile): it gets the frame behind them, so that it hears every seq in order.
     pub(super) fn broadcast(&mut self, frame: &Bytes, except: &[ConnId]) {
         let mut recipients = 0;
-        for (id, c) in &self.conns {
+        for (id, c) in &mut self.conns {
             if except.contains(id) {
                 continue;
             }
             recipients += 1;
+            if let Some(at) = held_at(&c.replies, &self.looked_up) {
+                if c.replies.len() >= super::MAX_REPLIES {
+                    c.outbox.close_now(close::TOO_SLOW, "too slow");
+                    self.slow.push(*id);
+                } else {
+                    c.replies.insert(at, Reply::Ready(frame.clone()));
+                }
+                continue;
+            }
             if c.outbox.push(frame.clone()) == conn::Pushed::TooSlow {
                 self.slow.push(*id);
             }
@@ -294,4 +307,22 @@ impl Room {
             self.locks_at_leave(&c.client);
         }
     }
+}
+
+/// Where in a connection's waiting answers a broadcast goes, if it waits at all: behind a
+/// duplicate's answer whose seq is being looked up (`looked_up`), and ahead of the first answer
+/// that waits for a change still being written (whose seq is newer than anything broadcast now).
+fn held_at(replies: &VecDeque<Reply>, looked_up: &HashSet<Ticket>) -> Option<usize> {
+    if looked_up.is_empty() {
+        return None;
+    }
+    let mut held = false;
+    for (i, reply) in replies.iter().enumerate() {
+        match reply {
+            Reply::Waiting(t) if looked_up.contains(t) => held = true,
+            Reply::Waiting(_) => return held.then_some(i),
+            Reply::Ready(_) => {}
+        }
+    }
+    held.then_some(replies.len())
 }

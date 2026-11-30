@@ -577,17 +577,17 @@ pub fn explained(me: &str, change: &Change, code: RejectCode, log: &[ChangeEvent
     }
 }
 
-/// Whether `change` is an undo of a change of `me` judged from a seq the history kept by the server
-/// (`keep` changes, as of the head the `log` reaches) no longer covers: an undo is judged from the
-/// older of its base and the undone change's seq, and below the index's floor the room refuses it
-/// `invalid` ("too old to take back"), not `too_old`.
+/// Whether `change` is an undo of a change of `me` whose seq the history kept by the server (`keep`
+/// changes, as of the head the `log` reaches) no longer covers: the room refuses it `invalid`
+/// ("too old to take back"), not `too_old`. (An undo of a change the history still covers, judged
+/// from an older base, is `too_old`.)
 pub fn undo_too_old(me: &str, change: &Change, log: &[ChangeEvent], keep: Seq) -> bool {
     let Some(target) = &change.undo_of else {
         return false;
     };
     log.iter()
         .find(|e| &*e.client_id == me && e.change_id == *target)
-        .is_some_and(|e| e.seq.min(change.base) + keep <= log.len() as Seq)
+        .is_some_and(|e| e.seq + keep <= log.len() as Seq)
 }
 
 /// The ids of the items `ops` insert.

@@ -767,6 +767,44 @@ async fn a_change_older_than_the_history_kept_cannot_be_taken_back_and_says_so()
 }
 
 #[tokio::test]
+async fn an_undo_whose_base_is_older_than_the_history_kept_is_too_old() {
+    // The index keeps no history before the latest snapshot (every 2 changes).
+    let hooks = oswx_server::room::Hooks {
+        index_keep: 0,
+        ..oswx_server::room::Hooks::default()
+    };
+    let server =
+        TestServer::start_custom(|s| s.snapshot_every = 2, |s| s.room_hooks = Arc::new(hooks))
+            .await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut a = Live::connect(&server, &doc, &world.admin).await;
+    let name = ["features", "f1", "name"];
+    assert_eq!(
+        a.change(vec![set(&name, json!("Base"))], vec![], vec![])
+            .await
+            .seq(),
+        1
+    );
+    // Change 2 (a snapshot, so the history kept starts there) and its undo, both made on seq 1:
+    // the undo is judged from seq 1, which the history no longer covers, though change 2 is in it.
+    let second = a.make_change(1, vec![set_depth(20)]);
+    a.send_change(&second).await;
+    assert_eq!(a.outcome(&second.change_id).await.seq(), 2);
+    let undo = a.undo_change(1, &second.change_id, kept_inverse(&server, &doc, 2).await);
+    a.send_change(&undo).await;
+    // `too_old`: the client reloads and undoes again, from a base the history covers.
+    assert_eq!(
+        rejected(&a.outcome(&undo.change_id).await).0,
+        RejectCode::TooOld
+    );
+    let again = a.undo_change(2, &second.change_id, kept_inverse(&server, &doc, 2).await);
+    a.send_change(&again).await;
+    assert_eq!(a.outcome(&again.change_id).await.seq(), 3);
+    assert_eq!(depth(&content(&server, &doc, &world.admin, "").await), 10);
+}
+
+#[tokio::test]
 async fn a_revert_or_undo_the_journal_cannot_write_is_a_server_error_and_changes_nothing() {
     let (server, flaky) = TestServer::start_flaky(|_| {}).await;
     let world = World::new(&server).await.unwrap();

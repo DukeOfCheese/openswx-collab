@@ -56,6 +56,7 @@ impl Room {
             && self.held_unchanged.is_empty()
             && self.paused == 0
             && self.checking.is_empty()
+            && self.looked_up.is_empty()
             && self.undo_waiting.is_empty()
     }
 
