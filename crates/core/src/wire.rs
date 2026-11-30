@@ -34,6 +34,8 @@ pub const MAX_OPS: usize = 10_000;
 pub const MAX_READS: usize = 1_000;
 pub const MAX_DEPENDS: usize = 64;
 pub const MAX_COMMAND: usize = 200;
+/// The largest `format_version` a change may move a document to (2^31 − 1).
+pub const MAX_FORMAT_VERSION: i64 = i32::MAX as i64;
 pub const MAX_LOCK_PATHS: usize = 256;
 pub const MAX_PRESENCE: usize = 16 * 1024;
 pub const MAX_DRAFT: usize = 128 * 1024;
@@ -342,6 +344,12 @@ pub enum ServerMsg {
         role: String,
         read_only: bool,
         read_only_reason: Option<String>,
+        /// The document's format version (its top-level `version`), when it has one.
+        format_version: Option<i64>,
+        /// The client may move the document to its newer format (an upgrade): its hello's
+        /// `format_version` is greater than the document's (and at most [`MAX_FORMAT_VERSION`]) and
+        /// it may edit. On the wire only when true.
+        upgradable: bool,
         you: Peer,
         peers: Vec<Peer>,
         locks: Vec<Lock>,
@@ -869,6 +877,7 @@ pub fn encode_client(msg: &ClientMsg) -> Bytes {
             .put("depends", arr(&c.depends, |d| s(d)))
             .put_opt("undo_of", opt_s(&c.undo_of))
             .put("command", s(&c.command))
+            .put_opt("format_version", c.format_version.map(Plain::from))
             .bytes(),
         ClientMsg::Revert { request_id, seq } => Out::new("change.revert")
             .put("request_id", s(request_id))
@@ -952,6 +961,10 @@ pub fn decode_client(frame: &[u8], max: usize) -> Result<ClientMsg, WireError> {
                 Some(p) => shared(p, "command", 0, MAX_COMMAND)?,
                 None => Arc::from(""),
             },
+            format_version: f
+                .opt("format_version")?
+                .map(change_format_version)
+                .transpose()?,
         })),
         "change.revert" => Ok(ClientMsg::Revert {
             request_id: text(f.req("request_id")?, "request_id", 0, MAX_REQUEST_ID)?.to_owned(),
@@ -994,6 +1007,16 @@ fn client_id(p: &Plain) -> Result<String, WireError> {
         return invalid("client_id may only hold letters, digits, _ and -");
     }
     Ok(s.to_owned())
+}
+
+/// A change's `format_version`: an integer from 1 to [`MAX_FORMAT_VERSION`].
+fn change_format_version(p: &Plain) -> Result<i64, WireError> {
+    match p.as_i64() {
+        Some(n) if (1..=MAX_FORMAT_VERSION).contains(&n) => Ok(n),
+        _ => invalid(format!(
+            "format_version must be an integer from 1 to {MAX_FORMAT_VERSION}"
+        )),
+    }
 }
 
 fn distinct(ids: Vec<Arc<str>>) -> Result<Vec<Arc<str>>, WireError> {
@@ -1504,6 +1527,8 @@ pub fn encode_server(msg: &ServerMsg) -> Bytes {
             role,
             read_only,
             read_only_reason,
+            format_version,
+            upgradable,
             you,
             peers,
             locks,
@@ -1516,6 +1541,8 @@ pub fn encode_server(msg: &ServerMsg) -> Bytes {
             .put("role", s(role))
             .put("read_only", *read_only)
             .put_opt("read_only_reason", opt_s(read_only_reason))
+            .put_opt("format_version", format_version.map(Plain::from))
+            .put_opt("upgradable", upgradable.then_some(Plain::from(true)))
             .put("you", peer_to_wire(you))
             .put("peers", arr(peers, peer_to_wire))
             .put("locks", arr(locks, lock_to_wire))
@@ -1654,6 +1681,14 @@ pub fn decode_server(frame: &[u8]) -> Result<ServerMsg, WireError> {
                 .opt("read_only_reason")?
                 .map(|p| string(p, "read_only_reason"))
                 .transpose()?,
+            format_version: f
+                .opt("format_version")?
+                .map(|p| int(p, "format_version"))
+                .transpose()?,
+            upgradable: match f.opt("upgradable")? {
+                Some(p) => flag(p, "upgradable")?,
+                None => false,
+            },
             you: peer_from_wire(f.req("you")?)?,
             peers: peers_from_wire(f.req("peers")?)?,
             locks: locks_from_wire(f.req("locks")?)?,

@@ -410,6 +410,10 @@ pub const SET_DOCUMENT_FOLDER: &str = "UPDATE documents SET folder_id = $2 WHERE
 pub const MARK_DOCUMENT_DELETED: &str =
     "UPDATE documents SET deleted_at = $2 WHERE id = $1 AND deleted_at IS NULL";
 
+/// [`super::Tx::live_documents_in_folders`], completed by [`in_list`].
+pub const LIVE_DOCUMENTS_IN_FOLDERS: &str =
+    "SELECT id FROM documents WHERE deleted_at IS NULL AND folder_id IN ";
+
 /// [`super::Tx::insert_snapshot`].
 pub const INSERT_SNAPSHOT: &str = "INSERT INTO snapshots (document_id, epoch, seq, key, size, \
      created_at) VALUES ($1, $2, $3, $4, $5, $6)";
@@ -571,6 +575,9 @@ pub const RECENT_CHANGE_IDS: &str = "SELECT change_id, seq FROM changes \
 /// [`super::Tx::set_document_head`].
 pub const SET_DOCUMENT_HEAD: &str =
     "UPDATE documents SET head_seq = $2, updated_at = $3 WHERE id = $1";
+
+/// [`super::Tx::set_format_version`].
+pub const SET_FORMAT_VERSION: &str = "UPDATE documents SET format_version = $2 WHERE id = $1";
 
 /// [`super::Tx::set_reverted_by`]: only a row not yet reverted.
 pub const SET_REVERTED_BY: &str = "UPDATE changes SET reverted_by = $3 \

@@ -2044,6 +2044,10 @@ impl Tx for FlakyTx<'_> {
         self.inner.move_child_folders(folder_id, parent_id).await
     }
 
+    async fn live_documents_in_folders(&mut self, folder_ids: &[Id]) -> anyhow::Result<Vec<Id>> {
+        self.inner.live_documents_in_folders(folder_ids).await
+    }
+
     async fn move_folder_documents(
         &mut self,
         folder_id: &str,
@@ -2101,6 +2105,10 @@ impl Tx for FlakyTx<'_> {
     ) -> anyhow::Result<()> {
         self.head_gate.pass().await;
         self.inner.set_document_head(id, head_seq, updated_at).await
+    }
+
+    async fn set_format_version(&mut self, id: &str, version: i64) -> anyhow::Result<()> {
+        self.inner.set_format_version(id, version).await
     }
 
     async fn set_reverted_by(

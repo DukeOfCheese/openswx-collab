@@ -4,7 +4,10 @@
 //! server accepts or refuses, once everyone is back online and quiet every client must have the
 //! server's document and no change may be lost or left unanswered; a client that connects
 //! afterwards gets the document too, and a restart serves the same document at the same seq. (A
-//! port of `tests/test_convergence.py`, each client an `oswx_core::client::Engine`.)
+//! port of `tests/test_convergence.py`, each client an `oswx_core::client::Engine`.) In a second
+//! test one client speaks a newer format than the document and upgrades it mid-run: the others are
+//! closed (4403), join again read-only and give up what they hold; none of their changes lands
+//! after the upgrade.
 
 mod common;
 
@@ -20,6 +23,9 @@ use common::*;
 use oswx_core::{Change, ChangeEvent, RejectCode, Seq, ServerMsg};
 use oswx_server::room::Hooks;
 use sim::{Rng, SimClient, random_restart, random_turn};
+
+/// The client that speaks the newer format, in a run with an upgrade.
+const NEW: usize = 0;
 
 const ROUNDS: usize = 40;
 /// The server's `catchup_limit`, made small so that a long stretch offline ends with the whole
@@ -50,6 +56,13 @@ struct Stats {
     lossy_restarts: usize,
     content_welcomes: usize,
     catchup_welcomes: usize,
+    /// Upgrades made, and those refused `stale`.
+    upgrades: usize,
+    stale_upgrades: usize,
+    /// Changes of clients at the old format refused `read_only` (on their way across the upgrade).
+    read_only: usize,
+    /// Changes held on a document made read-only by the upgrade, given up.
+    discarded: usize,
 }
 
 /// One client: its engine, its connection (none while offline), and what it sent on that
@@ -58,14 +71,20 @@ struct Client {
     sim: SimClient,
     live: Option<Live>,
     hello: String,
+    /// The format version its hello gives.
+    format: i64,
+    /// The document's format version as its last welcome said it.
+    welcomed_at: Option<i64>,
     token: String,
     in_flight: VecDeque<Change>,
     offline_for: usize,
 }
 
 impl Client {
-    /// Hands every message that has arrived to the engine; what that makes goes out at once.
-    async fn deliver(&mut self) {
+    /// Hands every message that has arrived to the engine; what that makes goes out at once. A
+    /// connection closed because someone upgraded the document (4403, only when `upgraded` may
+    /// happen) drops: the client joins again in the next round.
+    async fn deliver(&mut self, upgrades: bool) {
         let Some(live) = self.live.as_mut() else {
             return;
         };
@@ -77,14 +96,27 @@ impl Client {
                 "live is confirmed plus pending"
             );
         }
-        assert!(live.closed.is_none(), "the server closed {}", self.sim.id());
+        match &live.closed {
+            None => {}
+            Some((4403, _)) if upgrades => {
+                self.live = None;
+                self.in_flight.clear();
+                self.sim.disconnected();
+                self.offline_for = 0;
+            }
+            Some(close) => panic!("the server closed {}: {close:?}", self.sim.id()),
+        }
     }
 
-    /// Sends the first `n` frames waiting.
+    /// Sends the first `n` frames waiting. (A connection the server has just closed takes
+    /// nothing: the next `deliver` sees the close.)
     async fn send(&mut self, n: usize) {
         let live = self.live.as_mut().expect("online");
         for change in self.in_flight.drain(..n.min(self.in_flight.len())) {
-            live.send_change(&change).await;
+            live.send_raw_lossy(
+                oswx_core::wire::encode_client(&oswx_core::ClientMsg::Change(change)).to_vec(),
+            )
+            .await;
         }
     }
 
@@ -111,7 +143,7 @@ impl Client {
 
     /// Connects again: `hello` with the same client id and `last_seq`, the welcome, the resends.
     async fn reconnect(&mut self, server: &TestServer, doc: &str, stats: &mut Stats) {
-        let mut hello = Hello::client(&self.hello);
+        let mut hello = Hello::client(&self.hello).format_version(Some(self.format));
         if let Some(seq) = self.sim.last_seq() {
             hello = hello.last_seq(seq);
         }
@@ -128,6 +160,8 @@ impl Client {
             role: w.role,
             read_only: w.read_only,
             read_only_reason: w.read_only_reason,
+            format_version: w.format_version,
+            upgradable: w.upgradable,
             you: w.you,
             peers: w.peers,
             locks: w.locks,
@@ -135,34 +169,120 @@ impl Client {
             content: w.content,
             changes: w.changes,
         };
+        self.welcomed_at = w.format_version;
         self.live = Some(live);
         self.in_flight = self.sim.receive(msg).into();
     }
 }
 
-async fn run(server: &TestServer, world: &World, tokens: &[String; 4], seed: u64) -> Stats {
-    let name = format!("Sim{seed}");
+/// The end of a run with an upgrade: everyone comes back, the upgrade lands if it has not yet
+/// (once everything else has settled), and the clients at the old format, closed by it, join
+/// again read-only and give up what they hold. Returns once every client is online, welcomed at
+/// the new format (but the upgrader, which was not closed) and holds nothing.
+async fn settle_upgrade(server: &TestServer, doc: &str, clients: &mut [Client], stats: &mut Stats) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(std::time::Instant::now() < deadline, "the run settles");
+        let upgraded = format_of(server, doc).await == Some(3);
+        for (i, c) in clients.iter_mut().enumerate() {
+            if c.live.is_none() {
+                c.reconnect(server, doc, stats).await;
+            }
+            if upgraded && i != NEW && c.sim.engine.read_only() {
+                c.sim.discard();
+            }
+        }
+        let others_settled = clients
+            .iter()
+            .enumerate()
+            .all(|(i, c)| i == NEW || (!c.sim.has_pending() && c.in_flight.is_empty()));
+        if !upgraded
+            && others_settled
+            && let Some(send) = clients[NEW].sim.upgrade(3)
+        {
+            clients[NEW].in_flight.extend(send);
+        }
+        for c in clients.iter_mut() {
+            let n = c.in_flight.len();
+            c.send(n).await;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        for c in clients.iter_mut() {
+            c.deliver(true).await;
+        }
+        let done = upgraded
+            && clients.iter().enumerate().all(|(i, c)| {
+                c.live.is_some()
+                    && (i == NEW || c.welcomed_at == Some(3))
+                    && !c.sim.has_pending()
+                    && c.in_flight.is_empty()
+            });
+        if done {
+            return;
+        }
+    }
+}
+
+async fn format_of(server: &TestServer, doc: &str) -> Option<i64> {
+    let doc = server.state.store.document_by_id(doc).await.unwrap();
+    doc.unwrap().format_version
+}
+
+async fn run(
+    server: &TestServer,
+    world: &World,
+    tokens: &[String; 4],
+    seed: u64,
+    upgrade: bool,
+) -> Stats {
+    let name = format!("Sim{seed}{}", if upgrade { "-upgrade" } else { "" });
+    let mut content = sim::initial_json();
+    if upgrade {
+        // The document is at format 2; one client speaks 3, the others 2.
+        content["version"] = serde_json::json!(2);
+    }
     let doc = world
-        .document(server, Some(sim::initial_json()), Some(&name), None)
+        .document(server, Some(content), Some(&name), None)
         .await;
     let mut clients = Vec::new();
+    let mut stats = Stats::default();
     for (i, token) in tokens.iter().enumerate() {
-        let hello = format!("sim-client-{i}");
-        let live = Live::connect_with(server, &doc, token, Hello::client(&hello)).await;
-        let content = live.welcome.content.clone().expect("the document");
-        clients.push(Client {
-            sim: SimClient::new(&live.client_id, content, live.welcome.seq),
-            live: Some(live),
-            hello,
+        let format = if upgrade && i != NEW { 2 } else { 3 };
+        let mut c = Client {
+            sim: SimClient::new("u.placeholder", sim::initial(), 0),
+            live: None,
+            hello: format!("sim-client-{i}"),
+            format,
+            welcomed_at: None,
             token: token.clone(),
             in_flight: VecDeque::new(),
             offline_for: 0,
-        });
+        };
+        let hello = Hello::client(&c.hello).format_version(Some(format));
+        let live = Live::connect_with(server, &doc, token, hello).await;
+        let content = live.welcome.content.clone().expect("the document");
+        c.sim = SimClient::new(&live.client_id, content, live.welcome.seq);
+        c.sim.may_be_read_only = upgrade && i != NEW;
+        if upgrade {
+            // Its own welcome, to say what it may do.
+            live.close().await;
+            c.sim.disconnected();
+            c.reconnect(server, &doc, &mut stats).await;
+        } else {
+            c.live = Some(live);
+        }
+        clients.push(c);
+    }
+    if upgrade {
+        assert!(clients[NEW].sim.engine.can_upgrade());
+        assert!(clients.iter().skip(1).all(|c| !c.sim.engine.read_only()));
     }
     let mut rng = Rng::new(seed);
-    let mut stats = Stats::default();
-    for _ in 0..ROUNDS {
-        for c in clients.iter_mut() {
+    for round in 0..ROUNDS {
+        // Until its upgrade is durable, the new client only looks: it makes no change of its own
+        // but the upgrade, which it tries now and then from a quarter of the way in.
+        let upgraded = upgrade && format_of(server, &doc).await == Some(3);
+        for (i, c) in clients.iter_mut().enumerate() {
             if c.live.is_some() {
                 if rng.chance(0.06) {
                     let rounds = 1 + rng.below(8);
@@ -183,6 +303,12 @@ async fn run(server: &TestServer, world: &World, tokens: &[String; 4], seed: u64
                 random_restart(&mut rng, &mut c.sim);
             }
             let offline = c.live.is_none();
+            if upgrade && i == NEW && !upgraded {
+                if !offline && round >= ROUNDS / 4 && rng.chance(0.3) {
+                    c.in_flight.extend(c.sim.upgrade(3).unwrap_or_default());
+                }
+                continue;
+            }
             let send = random_turn(&mut rng, &mut c.sim, offline);
             if !offline {
                 c.in_flight.extend(send);
@@ -195,13 +321,21 @@ async fn run(server: &TestServer, world: &World, tokens: &[String; 4], seed: u64
                 .filter(|&i| !clients[i].in_flight.is_empty())
                 .collect();
             let from = ready[rng.below(ready.len())];
+            if clients[from].live.is_none() {
+                // (Closed by an upgrade since: what it had waiting is lost.)
+                clients[from].in_flight.clear();
+                continue;
+            }
             clients[from].send(1).await;
         }
         for c in clients.iter_mut() {
             if rng.chance(0.7) {
-                c.deliver().await;
+                c.deliver(upgrade).await;
             }
         }
+    }
+    if upgrade {
+        settle_upgrade(server, &doc, &mut clients, &mut stats).await;
     }
     // Quiet: everyone comes back online and stops editing; everything in flight arrives and is
     // answered, and what the answers make (renames) too.
@@ -323,6 +457,53 @@ async fn run(server: &TestServer, world: &World, tokens: &[String; 4], seed: u64
     }
     assert!(taken.is_empty(), "{ctx}: changes of unknown clients");
     assert_eq!(stats.accepted as u64, head.seq, "{ctx}");
+    if upgrade {
+        // The upgrade landed once; after it, only the client at the new format changed anything.
+        let writes_version = |e: &ChangeEvent| {
+            e.ops.iter().any(
+                |op| matches!(op, oswx_core::Op::Set { path, .. } if path.len() == 1 && &*path[0] == "version"),
+            )
+        };
+        let at = log
+            .iter()
+            .position(writes_version)
+            .expect("the upgrade landed");
+        assert_eq!(log.iter().filter(|e| writes_version(e)).count(), 1, "{ctx}");
+        let new = clients[NEW].sim.id().to_owned();
+        for e in &log[at..] {
+            assert_eq!(
+                *e.client_id, *new,
+                "{ctx}: an old client's change {} after the upgrade",
+                e.seq
+            );
+        }
+        assert_eq!(
+            head.doc.at(&["version"]),
+            Some(&oswx_core::Value::Int(3)),
+            "{ctx}"
+        );
+        assert_eq!(format_of(server, &doc).await, Some(3), "{ctx}");
+        for (i, c) in clients.iter().enumerate() {
+            assert_eq!(c.sim.engine.read_only(), i != NEW, "{ctx}: {}", c.sim.id());
+        }
+        let n = &clients[NEW].sim;
+        stats.upgrades = n.upgrades.len();
+        stats.stale_upgrades = n
+            .upgrades
+            .iter()
+            .filter(|id| n.refusals.get(*id) == Some(&RejectCode::Stale))
+            .count();
+        for c in &clients {
+            let s = &c.sim;
+            stats.discarded += s.discarded;
+            stats.read_only += s
+                .refusals
+                .values()
+                .chain(s.late_refusals.iter().map(|(_, code)| code))
+                .filter(|code| **code == RejectCode::ReadOnly)
+                .count();
+        }
+    }
     for c in clients {
         if let Some(live) = c.live {
             live.close().await;
@@ -353,7 +534,7 @@ async fn random_concurrent_editing_over_sockets_converges() {
     let tokens = [world.admin.clone(), bob, cy, world.admin.clone()];
     let mut runs = Vec::new();
     for seed in 1..=5 {
-        runs.push((seed, run(&server, &world, &tokens, seed).await));
+        runs.push((seed, run(&server, &world, &tokens, seed, false).await));
     }
     eprintln!("{runs:#?}");
     for (seed, st) in &runs {
@@ -399,5 +580,66 @@ async fn random_concurrent_editing_over_sockets_converges() {
         let live = Live::connect(&server, &doc, &world.admin).await;
         assert_eq!(live.welcome.seq, head.seq);
         assert_eq!(live.welcome.content, Some(head.doc));
+    }
+}
+
+#[tokio::test]
+async fn an_upgrade_mid_run_over_sockets_converges() {
+    let hooks = Hooks {
+        index_keep: INDEX_KEEP,
+        ..Hooks::default()
+    };
+    let server = TestServer::start_custom(
+        |s| {
+            s.catchup_limit = CATCHUP;
+            s.snapshot_every = SNAPSHOT_EVERY;
+        },
+        |s| s.room_hooks = Arc::new(hooks),
+    )
+    .await;
+    let world = World::new(&server).await.expect("the world is made");
+    let (bob, _) = world.editor(&server, "bob@example.com").await;
+    let (cy, _) = world.editor(&server, "cy@example.com").await;
+    // Ada's first client speaks the newer format; her second, Bob's and Cy's the old one.
+    let tokens = [world.admin.clone(), bob, cy, world.admin.clone()];
+    let mut runs = Vec::new();
+    for seed in 1..=4 {
+        runs.push((seed, run(&server, &world, &tokens, seed, true).await));
+    }
+    eprintln!("{runs:#?}");
+    let total = |f: fn(&Stats) -> usize| runs.iter().map(|(_, st)| f(st)).sum::<usize>();
+    for (seed, st) in &runs {
+        assert!(st.upgrades > 0, "seed {seed}: {st:?}");
+    }
+    let did = [
+        ("held changes were given up", total(|s| s.discarded)),
+        ("a client restarted", total(|s| s.restarts)),
+    ];
+    for (what, n) in did {
+        assert!(n > 0, "no run where {what}: {runs:?}");
+    }
+    // A restart loads every upgraded document at its new format, at the same seq.
+    let mut heads = Vec::new();
+    for doc in server
+        .state
+        .store
+        .documents_in_project(&world.project)
+        .await
+        .unwrap()
+    {
+        let head = server.room(&doc.id).durable_head().await.unwrap();
+        heads.push((doc.id, head));
+    }
+    let server = server.restart().await;
+    for (doc, head) in heads {
+        assert_eq!(format_of(&server, &doc).await, Some(3));
+        let at_new = Hello::default().format_version(Some(3));
+        let live = Live::connect_with(&server, &doc, &world.admin, at_new).await;
+        assert!(!live.welcome.read_only);
+        assert_eq!(live.welcome.seq, head.seq);
+        assert_eq!(live.welcome.content, Some(head.doc));
+        let at_old = Hello::default().format_version(Some(2));
+        let old = Live::connect_with(&server, &doc, &world.admin, at_old).await;
+        assert!(old.welcome.read_only);
     }
 }

@@ -838,6 +838,10 @@ macro_rules! store_impl {
                 q::mark_document_deleted(self.conn(), id, now).await
             }
 
+            async fn live_documents_in_folders(&mut self, folder_ids: &[Id]) -> Result<Vec<Id>> {
+                q::live_documents_in_folders(self.conn(), folder_ids).await
+            }
+
             async fn insert_folder(&mut self, folder: &Folder) -> Result<()> {
                 q::insert_folder(self.conn(), folder).await
             }
@@ -893,6 +897,10 @@ macro_rules! store_impl {
                 updated_at: f64,
             ) -> Result<()> {
                 q::set_document_head(self.conn(), id, head_seq, updated_at).await
+            }
+
+            async fn set_format_version(&mut self, id: &str, version: i64) -> Result<()> {
+                q::set_format_version(self.conn(), id, version).await
             }
 
             async fn set_reverted_by(
@@ -1926,6 +1934,23 @@ macro_rules! store_impl {
                 Ok(done.rows_affected() == 1)
             }
 
+            pub async fn live_documents_in_folders(
+                c: &mut $Conn,
+                folder_ids: &[Id],
+            ) -> Result<Vec<Id>> {
+                let mut out = Vec::new();
+                for chunk in folder_ids.chunks(IDS_PER_QUERY) {
+                    let text = sql::in_list(sql::LIVE_DOCUMENTS_IN_FOLDERS, chunk.len());
+                    let mut query = sqlx::query_scalar::<_, Id>(&text).persistent(false);
+                    for id in chunk {
+                        query = query.bind(id);
+                    }
+                    out.extend(query.fetch_all(&mut *c).await?);
+                }
+                out.sort_unstable();
+                Ok(out)
+            }
+
             pub async fn insert_snapshot(c: &mut $Conn, s: &SnapshotRow) -> Result<()> {
                 sqlx::query(sql::INSERT_SNAPSHOT)
                     .bind(&s.document_id)
@@ -2187,6 +2212,15 @@ macro_rules! store_impl {
                     .bind(id)
                     .bind(head_seq)
                     .bind(updated_at)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn set_format_version(c: &mut $Conn, id: &str, version: i64) -> Result<()> {
+                sqlx::query(sql::SET_FORMAT_VERSION)
+                    .bind(id)
+                    .bind(version)
                     .execute(c)
                     .await?;
                 Ok(())

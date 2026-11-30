@@ -21,14 +21,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use oswx_core::client::{LocalChange, StateError};
 use oswx_core::limits::MAX_CHANGE_ID;
 use oswx_core::wire::{
-    MAX_APP, MAX_CLIENT_ID, MAX_COMMAND, MAX_READS, MAX_TOKEN, MAX_USER_ID, MIN_CLIENT_ID,
-    SMALL_FRAME,
+    MAX_APP, MAX_CLIENT_ID, MAX_COMMAND, MAX_FORMAT_VERSION, MAX_READS, MAX_TOKEN, MAX_USER_ID,
+    MIN_CLIENT_ID, SMALL_FRAME,
 };
 use oswx_core::{ClientMsg, Engine, Op, PROTOCOL_VERSION, Value, decode_client, decode_server};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyList, PyString};
+use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PyString};
 
 mod convert;
 
@@ -102,6 +102,24 @@ fn length(s: &str, what: &str, min: usize, max: usize) -> PyResult<()> {
         )));
     }
     no_zero(s)
+}
+
+/// A `format_version` argument: an `int` (not a `bool`) from 1 to `MAX_FORMAT_VERSION`, else
+/// `ValueError` (never `OverflowError` or `TypeError`).
+fn format_version_arg(obj: &Bound<'_, PyAny>) -> PyResult<i64> {
+    let refused = || {
+        value_error(format!(
+            "format_version must be an integer from 1 to {MAX_FORMAT_VERSION}"
+        ))
+    };
+    if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
+        return Err(refused());
+    }
+    let n: i64 = obj.extract().map_err(|_| refused())?;
+    if !(1..=MAX_FORMAT_VERSION).contains(&n) {
+        return Err(refused());
+    }
+    Ok(n)
 }
 
 /// A change id the server reads: 1 to `MAX_CHANGE_ID` characters.
@@ -263,6 +281,45 @@ impl PyEngine {
         })
     }
 
+    /// Moves the document to a newer format: `doc` is `live()` as the app migrated it, whose
+    /// top-level `version` is `format_version` (the one the app's `hello` gave). Allowed only while
+    /// `can_upgrade` (the last welcome said `upgradable` and nothing is pending), else
+    /// `ValueError`. Returns `(frame, record)` as `local_change` does; `frame` goes out although
+    /// the document is read-only, and its acceptance ends read-only. It clears the undo history.
+    fn upgrade<'py>(
+        &mut self,
+        py: Python<'py>,
+        doc: &Bound<'py, PyAny>,
+        format_version: &Bound<'py, PyAny>,
+        change_id: &str,
+        command: &str,
+    ) -> PyResult<Made<'py>> {
+        let format_version = format_version_arg(format_version)?;
+        self.with(|e| {
+            check_change_id(change_id)?;
+            length(command, "a command", 0, MAX_COMMAND)?;
+            let doc = Value::from_plain(&convert::document(doc)?).map_err(value_error)?;
+            let made = e
+                .upgrade(doc, format_version, change_id, command)
+                .map_err(value_error)?;
+            Ok(local(py, &made))
+        })
+    }
+
+    /// Whether `upgrade()` may be called now: the last welcome said `upgradable` and nothing of
+    /// this client waits for an answer.
+    #[getter]
+    fn can_upgrade(&self) -> PyResult<bool> {
+        self.read(|e| Ok(e.can_upgrade()))
+    }
+
+    /// Whether the last welcome said the client may only look (until its own upgrade, if any, is
+    /// accepted).
+    #[getter]
+    fn read_only(&self) -> PyResult<bool> {
+        self.read(|e| Ok(e.read_only()))
+    }
+
     /// Undoes the newest change nobody has undone: `None` when there is none, else
     /// `(ops, frame, record)`, `ops` to apply to the open document.
     fn undo<'py>(
@@ -294,6 +351,18 @@ impl PyEngine {
             let made = e.redo(change_id, offline, at_ms).map_err(value_error)?;
             taken_back(py, &before, made)
         })
+    }
+
+    /// Whether `undo()` would make a change now.
+    #[getter]
+    fn can_undo(&self) -> PyResult<bool> {
+        self.read(|e| Ok(e.can_undo()))
+    }
+
+    /// Whether `redo()` would make a change now.
+    #[getter]
+    fn can_redo(&self) -> PyResult<bool> {
+        self.read(|e| Ok(e.can_redo()))
     }
 
     /// The connection dropped: a change made from now on comes back with `frame` `None` and goes
@@ -410,6 +479,23 @@ fn encode_client<'py>(py: Python<'py>, msg: &Bound<'py, PyAny>) -> PyResult<Boun
     })
 }
 
+/// The operations that take the document `old` to `new`, in the form `Engine.receive` returns for
+/// remote operations (so an app applies them as it applies those). `ValueError` for a value the
+/// server would refuse, in either document.
+#[pyfunction]
+fn diff<'py>(
+    py: Python<'py>,
+    old: &Bound<'py, PyAny>,
+    new: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyList>> {
+    guarded(|| {
+        let before = Value::from_plain(&convert::document(old)?).map_err(value_error)?;
+        let after = convert::document(new)?;
+        let ops = oswx_core::diff(&before, &after).map_err(value_error)?;
+        convert::ops(py, &before, &ops)
+    })
+}
+
 /// A server frame as a dict with its `t`; `ValueError` when it is not a server message. (Document
 /// values in it are in their wire form.)
 #[pyfunction]
@@ -429,5 +515,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEngine>()?;
     m.add_function(wrap_pyfunction!(encode_client, m)?)?;
     m.add_function(wrap_pyfunction!(decode_server_frame, m)?)?;
+    m.add_function(wrap_pyfunction!(diff, m)?)?;
     Ok(())
 }

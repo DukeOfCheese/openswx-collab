@@ -19,7 +19,10 @@
 //! change took them from are exempt from the id-prefix check (and only those: other operations
 //! of the undo are judged on their own merits); and its base is the older of the client's base
 //! and the undone change's seq, so that an undo of something someone else has written since is
-//! `stale` (the client's own later writes never conflict). It is journaled with `undo_of` and
+//! `stale` (the client's own later writes never conflict). An undo of a change older than the
+//! history the room keeps for judging is `invalid` (it can never be taken back); an undo of a
+//! later change from a base older than that history is `too_old` (the client reloads and undoes
+//! again, from a newer base). It is journaled with `undo_of` and
 //! `reverts` set to the undone seq, and the undone row's `reverted_by` is set in the same
 //! transaction; its change event carries `undo_of` (the change id) and `reverts` (the seq).
 //!
@@ -309,6 +312,7 @@ impl Room {
             depends: Vec::new(),
             undo_of: None,
             command: Arc::from(command.trim()),
+            format_version: None,
         };
         let item = Item::revert(conn, request_id, client, user, name, change, seq);
         // Judged before anything the requester sent after it (the server's queue goes first).

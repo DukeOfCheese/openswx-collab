@@ -26,7 +26,8 @@
 //! | `taken` | the entries taken by undos and redos not answered yet: `{made, side, id, inverse}` |
 //!
 //! A record, one local change: `{v, kind, change, offline, at_ms, inverse}`, where `kind` is
-//! `edit`, `undo` or `redo` and `inverse` the operations that take the change back out.
+//! `edit`, `undo`, `redo` or `upgrade` and `inverse` the operations that take the change back out.
+//! (An upgrade's change carries its `format_version`, as the `change` message does.)
 //!
 //! What is not saved is worked out again on load: `live` (`confirmed` with the pending changes
 //! applied), each pending change's inverse, and which changes went out (after a load nothing
@@ -73,6 +74,8 @@ pub enum RecordKind {
     Undo,
     /// A redo: an undo of an undo.
     Redo,
+    /// An upgrade to a newer format (`Engine::upgrade`): not undoable, and it clears the history.
+    Upgrade,
 }
 
 impl RecordKind {
@@ -81,6 +84,7 @@ impl RecordKind {
             RecordKind::Edit => "edit",
             RecordKind::Undo => "undo",
             RecordKind::Redo => "redo",
+            RecordKind::Upgrade => "upgrade",
         }
     }
 }
@@ -232,8 +236,11 @@ impl Engine {
         {
             return Ok(());
         }
+        if (kind == RecordKind::Upgrade) != change.format_version.is_some() {
+            return bad("an upgrade record without format_version, or another with one");
+        }
         let undone = match (kind, &change.undo_of) {
-            (RecordKind::Edit, _) => None,
+            (RecordKind::Edit | RecordKind::Upgrade, _) => None,
             (_, Some(of)) => Some(of.clone()),
             (_, None) => return bad("an undo or redo record without undo_of"),
         };
@@ -252,6 +259,11 @@ impl Engine {
             sent: false,
             change,
         });
+        if kind == RecordKind::Upgrade {
+            self.undo.clear();
+            self.redo.clear();
+            return Ok(());
+        }
         let Some(of) = undone else {
             self.undo.push(now);
             cap(&mut self.undo);
@@ -443,6 +455,7 @@ fn read_record(bytes: &[u8]) -> Result<PendingRecord, StateError> {
         "edit" => RecordKind::Edit,
         "undo" => RecordKind::Undo,
         "redo" => RecordKind::Redo,
+        "upgrade" => RecordKind::Upgrade,
         _ => return bad("a record of an unknown kind"),
     };
     Ok(PendingRecord {
@@ -532,6 +545,7 @@ fn read_snapshot(bytes: &[u8]) -> Result<Engine, StateError> {
         welcomed: f.flag("welcomed")?,
         online: false,
         read_only: false,
+        upgradable: false,
         desynced: false,
         undo,
         redo,

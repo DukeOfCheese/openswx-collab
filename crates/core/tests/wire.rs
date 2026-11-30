@@ -109,6 +109,7 @@ fn change() -> Change {
         depends: vec![Arc::from("c0")],
         undo_of: Some(Arc::from("c-1")),
         command: Arc::from("extrude"),
+        format_version: None,
     }
 }
 
@@ -136,6 +137,11 @@ fn client_samples() -> Vec<ClientMsg> {
             depends: vec![],
             undo_of: None,
             command: Arc::from(""),
+            ..change()
+        }),
+        ClientMsg::Change(Change {
+            undo_of: None,
+            format_version: Some(3),
             ..change()
         }),
         ClientMsg::Revert {
@@ -262,6 +268,8 @@ fn welcome(content: bool, read_only: bool) -> ServerMsg {
         role: if read_only { "viewer" } else { "editor" }.into(),
         read_only,
         read_only_reason: read_only.then(|| "viewer role".to_string()),
+        format_version: None,
+        upgradable: false,
         you: peer("client-01"),
         peers: vec![
             peer("client-02"),
@@ -278,11 +286,27 @@ fn welcome(content: bool, read_only: bool) -> ServerMsg {
     }
 }
 
+/// `msg`, a welcome, with the document's format version and the offer to upgrade it.
+fn with_format(mut msg: ServerMsg, version: Option<i64>, offer: bool) -> ServerMsg {
+    if let ServerMsg::Welcome {
+        format_version,
+        upgradable,
+        ..
+    } = &mut msg
+    {
+        *format_version = version;
+        *upgradable = offer;
+    }
+    msg
+}
+
 fn server_samples() -> Vec<ServerMsg> {
     vec![
         welcome(true, false),
         welcome(false, false),
         welcome(true, true),
+        with_format(welcome(true, true), Some(2), true),
+        with_format(welcome(false, false), Some(-7), false),
         ServerMsg::Error {
             code: "bad_token".into(),
             message: "no".into(),
@@ -749,6 +773,76 @@ fn change_fields_and_defaults() {
     ok(&with(change_json(), "args", json!({"a": 1})));
     // So is v1's name for the base.
     bad(&without(with(change_json(), "base", json!(3)), "base_seq"));
+}
+
+#[test]
+fn a_change_format_version_is_an_integer_from_1_to_2_pow_31_minus_1() {
+    let version = |j: &Json| match ok(j) {
+        ClientMsg::Change(c) => c.format_version,
+        other => panic!("a change: {other:?}"),
+    };
+    assert_eq!(version(&change_json()), None);
+    assert_eq!(
+        version(&with(change_json(), "format_version", json!(null))),
+        None
+    );
+    for v in [1, 3, i64::from(i32::MAX)] {
+        assert_eq!(
+            version(&with(change_json(), "format_version", json!(v))),
+            Some(v)
+        );
+    }
+    for v in [
+        json!(0),
+        json!(-1),
+        json!(i64::from(i32::MAX) + 1),
+        json!(u64::MAX),
+        json!(i64::MIN),
+        json!(3.0),
+        json!("3"),
+        json!(true),
+        json!([3]),
+        json!({"v": 3}),
+    ] {
+        bad(&with(change_json(), "format_version", v));
+    }
+    // Encoded only when set.
+    let plain = encode_client(&ClientMsg::Change(change()));
+    assert!(!plain.windows(14).any(|w| w == b"format_version"));
+}
+
+#[test]
+fn a_welcome_carries_format_version_and_upgradable_only_when_set() {
+    let plain = encode_server(&welcome(true, false));
+    assert!(!plain.windows(14).any(|w| w == b"format_version"));
+    assert!(!plain.windows(10).any(|w| w == b"upgradable"));
+    let Plain::Map(pairs) = rmpv::decode::read_value(&mut &plain[..]).unwrap() else {
+        panic!("a map")
+    };
+    let with_field = |key: &str, v: Plain| {
+        let mut pairs = pairs.clone();
+        pairs.push((Plain::from(key), v));
+        decode_server(&raw(&Plain::Map(pairs)))
+    };
+    // `upgradable: false` and `nil` read as absent.
+    for v in [Plain::from(false), Plain::Nil] {
+        let Ok(ServerMsg::Welcome { upgradable, .. }) = with_field("upgradable", v) else {
+            panic!("a welcome")
+        };
+        assert!(!upgradable);
+    }
+    for (key, v) in [
+        ("upgradable", Plain::from(1)),
+        ("upgradable", Plain::from("yes")),
+        ("format_version", Plain::from("3")),
+        ("format_version", Plain::F64(3.0)),
+        ("format_version", Plain::from(u64::MAX)),
+    ] {
+        assert!(
+            matches!(with_field(key, v.clone()), Err(WireError::Invalid(_))),
+            "{key} {v:?}"
+        );
+    }
 }
 
 #[test]

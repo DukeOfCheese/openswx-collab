@@ -6,6 +6,7 @@ from ._core import (
     EngineStopped,
     StateVersionError,
     decode_server,
+    diff,
     encode_client,
 )
 
@@ -15,5 +16,6 @@ __all__ = [
     "EngineStopped",
     "StateVersionError",
     "decode_server",
+    "diff",
     "encode_client",
 ]

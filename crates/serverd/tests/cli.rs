@@ -830,6 +830,7 @@ async fn edit(server: &Server, token: &str, document: &str, changes: u64) -> Soc
             depends: Vec::new(),
             undo_of: None,
             command: Arc::from("edit"),
+            format_version: None,
         };
         socket
             .send(Message::Binary(wire::encode_client(&ClientMsg::Change(

@@ -183,6 +183,61 @@ async fn after_a_restart_a_resend_with_a_new_base_is_known_from_the_join() {
 }
 
 #[tokio::test]
+async fn while_a_duplicates_seq_is_looked_up_its_sender_hears_everything_in_order() {
+    let (server, flaky) = TestServer::start_flaky(|_| {}).await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut a = Live::connect(&server, &doc, &world.admin).await;
+    let mut b = Live::connect(&server, &doc, &world.admin).await;
+    let x = a.make_change(0, vec![var("a", 1)]);
+    assert_eq!(a.resend(&x).await.seq(), 1);
+    b.drain().await;
+    // The room forgets X; A sends it again, the journal refuses it as a duplicate, and the room
+    // looks its seq up (held).
+    server.room(&doc).forget_change_ids().await;
+    flaky.hold_next_lookup();
+    let mut again = x.clone();
+    again.base = 1;
+    a.send_change(&again).await;
+    tokio::time::timeout(WAIT, flaky.next_lookup_gate.until_waiting(1))
+        .await
+        .expect("X's seq is being looked up");
+    // A's next two changes are written meanwhile, and then one of B's.
+    let a2 = a.make_change(1, vec![var("a2", 2)]);
+    let a3 = a.make_change(1, vec![var("a3", 3)]);
+    a.send_change(&a2).await;
+    a.send_change(&a3).await;
+    tokio::time::timeout(WAIT, async {
+        while head_seq(&server, &doc).await < 3 {
+            pause(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("A's two changes are durable");
+    assert_eq!(b.change(vec![var("b", 1)], vec![], vec![]).await.seq(), 4);
+    flaky.next_lookup_gate.open();
+    // A hears the answers in the order it sent the changes, and every seq in order.
+    let mut heard = Vec::new();
+    while heard.len() < 4 {
+        match a.recv().await {
+            ServerMsg::Accepted { change_id, seq } => heard.push((change_id.to_string(), seq)),
+            ServerMsg::Change(ev) => heard.push((format!("event {}", ev.seq), ev.seq)),
+            ServerMsg::Rejected { .. } => panic!("refused: {:?}", a.seen),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        heard,
+        [
+            (x.change_id.to_string(), 1),
+            (a2.change_id.to_string(), 2),
+            (a3.change_id.to_string(), 3),
+            ("event 4".to_owned(), 4),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_client_that_keeps_causing_duplicates_is_closed() {
     let (server, flaky) = TestServer::start_flaky(|_| {}).await;
     let world = World::new(&server).await.unwrap();

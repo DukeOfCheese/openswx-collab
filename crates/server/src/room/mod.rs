@@ -75,7 +75,7 @@ mod rebuild;
 mod util;
 mod welcome;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -937,6 +937,12 @@ struct Conn {
     colour: String,
     /// Why the connection may only look, if it may.
     read_only: Option<String>,
+    /// Its hello's `format_version`.
+    format_version: Option<i64>,
+    /// It has the project's viewer role.
+    viewer: bool,
+    /// Its welcome said `upgradable`: it may send an upgrade (until its own upgrade is durable).
+    upgradable: bool,
     outbox: Arc<Outbox>,
     /// Answers not yet sent, in the order of the messages they answer.
     replies: VecDeque<Reply>,
@@ -1027,7 +1033,10 @@ struct Room {
     doc: Id,
     project: Id,
     org: Id,
+    /// The durable head's format version (the document's `format_version` column).
     format_version: Option<i64>,
+    /// The tentative head's: moved by an upgrade decided and not yet durable.
+    tentative_format: Option<i64>,
     assembly: bool,
     epoch: u64,
     durable: Head,
@@ -1053,6 +1062,9 @@ struct Room {
     next_ticket: change::Ticket,
     /// Connections that sent a change again while the journal's seq for it is looked up.
     checking: HashMap<change::Ticket, Vec<ConnId>>,
+    /// The tickets of journal duplicates whose seq is being looked up. A connection waiting for
+    /// one of them gets the broadcasts made meanwhile behind its answers (see `Room::broadcast`).
+    looked_up: HashSet<change::Ticket>,
     /// Journal duplicates per user (surviving reconnects), bounded.
     duplicates: util::Tally,
     /// Connections with parked messages that may go on.
@@ -1156,6 +1168,7 @@ pub(crate) fn spawn(state: AppState, init: RoomInit) -> RoomHandle {
         project: init.project,
         org: init.org,
         format_version: init.format_version,
+        tentative_format: init.format_version,
         assembly: init.assembly,
         epoch: init.epoch,
         tentative: init.head.clone(),
@@ -1176,6 +1189,7 @@ pub(crate) fn spawn(state: AppState, init: RoomInit) -> RoomHandle {
         server_queue: VecDeque::new(),
         next_ticket: 0,
         checking: HashMap::new(),
+        looked_up: HashSet::new(),
         duplicates: util::Tally::new(DUPLICATE_USERS),
         ready: VecDeque::new(),
         slow: Vec::new(),

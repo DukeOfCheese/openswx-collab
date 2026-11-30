@@ -1,12 +1,12 @@
 //! A room's connections: joining, leaving, and the frames the room queues for them (answers in the
 //! order of the messages they answer, broadcasts, removal of connections that do not keep up).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use bytes::Bytes;
 use futures_util::FutureExt;
 use oswx_core::Seq;
-use oswx_core::wire::{Peer, ServerMsg};
+use oswx_core::wire::{MAX_FORMAT_VERSION, Peer, ServerMsg};
 use std::panic::AssertUnwindSafe;
 
 use super::change::Ticket;
@@ -28,13 +28,26 @@ impl Room {
     }
 
     /// One frame to every connection but `except`.
+    ///
+    /// A connection waiting for the seq of one of its changes that the journal refused as a
+    /// duplicate may hold answers already settled behind that one (the changes it sent after it,
+    /// durable meanwhile): it gets the frame behind them, so that it hears every seq in order.
     pub(super) fn broadcast(&mut self, frame: &Bytes, except: &[ConnId]) {
         let mut recipients = 0;
-        for (id, c) in &self.conns {
+        for (id, c) in &mut self.conns {
             if except.contains(id) {
                 continue;
             }
             recipients += 1;
+            if let Some(at) = held_at(&c.replies, &self.looked_up) {
+                if c.replies.len() >= super::MAX_REPLIES {
+                    c.outbox.close_now(close::TOO_SLOW, "too slow");
+                    self.slow.push(*id);
+                } else {
+                    c.replies.insert(at, Reply::Ready(frame.clone()));
+                }
+                continue;
+            }
             if c.outbox.push(frame.clone()) == conn::Pushed::TooSlow {
                 self.slow.push(*id);
             }
@@ -123,22 +136,19 @@ impl Room {
         }
         // Dead locks go before anyone's are taken up again (or handed to a replacement).
         self.expire_locks();
-        let read_only = if req.role == ProjectRole::Viewer {
+        let viewer = req.role == ProjectRole::Viewer;
+        let read_only = if viewer {
             Some("you have view access to this project".to_owned())
-        } else if let Some(theirs) = self
-            .format_version
-            .filter(|fv| req.format_version != Some(*fv))
-        {
-            let mine = req
-                .format_version
-                .map_or_else(|| "none".to_owned(), |v| v.to_string());
-            Some(format!(
-                "this file uses openswx file format {theirs} and this app uses {mine}; update \
-                 openswx to edit it"
-            ))
         } else {
-            None
+            other_format(self.format_version, req.format_version)
         };
+        // An editor whose app speaks a newer format than the document's may move it there (to a
+        // format an upgrade can name: at most `MAX_FORMAT_VERSION`).
+        let upgradable = !viewer
+            && matches!(
+                (self.format_version, req.format_version),
+                (Some(doc), Some(mine)) if mine > doc && mine <= MAX_FORMAT_VERSION
+            );
         // A connection of the same client is replaced (4409); the newcomer inherits nothing of
         // it. What the old connection had not yet handed to the journal is dropped where it comes
         // back (`Room::live_conn`); what it had handed over completes. The client resends what it
@@ -169,6 +179,9 @@ impl Room {
             name: req.name,
             colour,
             read_only,
+            format_version: req.format_version,
+            viewer,
+            upgradable,
             outbox: req.outbox,
             replies: VecDeque::new(),
             parked: VecDeque::new(),
@@ -206,6 +219,8 @@ impl Room {
             project: self.project.clone(),
             role: req.role,
             read_only: conn.read_only.clone(),
+            format_version: self.format_version,
+            upgradable,
             you,
             peers,
             locks: self.all_locks(),
@@ -293,5 +308,82 @@ impl Room {
         } else if registered && announce {
             self.locks_at_leave(&c.client);
         }
+    }
+}
+
+/// Why a client whose hello said `mine` may only look at a document of format `theirs` (`None`: it
+/// may edit, the formats being the same or the document having none).
+pub(super) fn other_format(theirs: Option<i64>, mine: Option<i64>) -> Option<String> {
+    let theirs = theirs.filter(|fv| mine != Some(*fv))?;
+    Some(match mine {
+        // A newer app: it may move the document to its format first (`upgradable`).
+        Some(mine) if mine > theirs && mine <= MAX_FORMAT_VERSION => format!(
+            "this file uses openswx file format {theirs} and this app uses {mine}; it is moved to \
+             format {mine} before this app edits it"
+        ),
+        _ => {
+            let mine = mine.map_or_else(|| "none".to_owned(), |v| v.to_string());
+            format!(
+                "this file uses openswx file format {theirs} and this app uses {mine}; update \
+                 openswx to edit it"
+            )
+        }
+    })
+}
+
+/// Where in a connection's waiting answers a broadcast goes, if it waits at all: behind a
+/// duplicate's answer whose seq is being looked up (`looked_up`), and ahead of the first answer
+/// that waits for a change still being written (whose seq is newer than anything broadcast now).
+fn held_at(replies: &VecDeque<Reply>, looked_up: &HashSet<Ticket>) -> Option<usize> {
+    if looked_up.is_empty() {
+        return None;
+    }
+    let mut held = false;
+    for (i, reply) in replies.iter().enumerate() {
+        match reply {
+            Reply::Waiting(t) if looked_up.contains(t) => held = true,
+            Reply::Waiting(_) => return held.then_some(i),
+            Reply::Ready(_) => {}
+        }
+    }
+    held.then_some(replies.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_broadcast_waits_behind_a_looked_up_duplicate_and_ahead_of_a_change_being_written() {
+        let frame = Bytes::from_static(b"x");
+        let looked_up: HashSet<Ticket> = HashSet::from([1]);
+        // Nothing looked up: sent at once.
+        let replies = VecDeque::from([Reply::Waiting(2)]);
+        assert_eq!(held_at(&replies, &HashSet::new()), None);
+        // No duplicate of this connection looked up: sent at once.
+        assert_eq!(held_at(&replies, &looked_up), None);
+        // Behind the duplicate and what is settled after it, ahead of a later change still being
+        // written (whose seq is newer than anything broadcast now).
+        let replies = VecDeque::from([
+            Reply::Waiting(1),
+            Reply::Ready(frame.clone()),
+            Reply::Waiting(2),
+            Reply::Ready(frame.clone()),
+        ]);
+        assert_eq!(held_at(&replies, &looked_up), Some(2));
+        // A change being written ahead of the duplicate: sent at once (its seq comes later).
+        let replies = VecDeque::from([Reply::Waiting(2), Reply::Waiting(1)]);
+        assert_eq!(held_at(&replies, &looked_up), None);
+        // Only the duplicate and what follows it: at the end.
+        let replies = VecDeque::from([Reply::Waiting(1), Reply::Ready(frame)]);
+        assert_eq!(held_at(&replies, &looked_up), Some(2));
+    }
+
+    #[test]
+    fn an_app_past_the_wire_limit_is_not_told_it_may_upgrade() {
+        let reason = other_format(Some(2), Some(MAX_FORMAT_VERSION)).unwrap();
+        assert!(reason.contains("moved to format"), "{reason}");
+        let reason = other_format(Some(2), Some(MAX_FORMAT_VERSION + 1)).unwrap();
+        assert!(reason.contains("update openswx"), "{reason}");
     }
 }

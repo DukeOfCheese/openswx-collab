@@ -3,14 +3,17 @@
 //! the server says its name is taken. Whatever the server accepts or refuses, once everyone is back
 //! online and quiet everyone must have the server's document, no change may be lost or left
 //! unanswered, and replaying the accepted changes from the start must give the document again. (A
-//! port of `tests/test_convergence.py`, extended.)
+//! port of `tests/test_convergence.py`, extended.) In a second test one client speaks a newer format
+//! than the document and upgrades it mid-run: the others are closed and may then only look.
 
 mod common;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use common::sim::{Rng, SimClient, features, initial, random_restart, random_turn, welcome};
+use common::sim::{
+    Format, Rng, SimClient, features, initial, random_restart, random_turn, welcome_at,
+};
 use oswx_core::{
     Change, ChangeEvent, ClientId, Head, Index, Known, Op, Refusal, RejectCode, Rules, Seq,
     ServerMsg, Value, apply, decide,
@@ -56,6 +59,15 @@ struct Server {
     online: Vec<bool>,
     content_welcomes: usize,
     catchup_welcomes: usize,
+    /// The document's format version, and each client's (its hello's).
+    format: Option<i64>,
+    formats: Vec<Option<i64>>,
+    /// Each connection's welcome said `upgradable`.
+    upgradable: Vec<bool>,
+    /// The seq of the upgrade, once one is accepted.
+    upgraded_at: Option<Seq>,
+    /// Connections an upgrade closed (4403), for the world to take down.
+    closed: Vec<usize>,
 }
 
 impl Server {
@@ -74,6 +86,21 @@ impl Server {
             online: vec![true; CLIENTS.len()],
             content_welcomes: 0,
             catchup_welcomes: 0,
+            format: None,
+            formats: vec![None; CLIENTS.len()],
+            upgradable: vec![false; CLIENTS.len()],
+            upgraded_at: None,
+            closed: Vec::new(),
+        }
+    }
+
+    /// What client `to`'s welcome says of the formats (as the room works it out).
+    fn format_for(&self, to: usize) -> Format {
+        let mine = self.formats[to];
+        Format {
+            version: self.format,
+            read_only: self.format.is_some() && mine != self.format,
+            upgradable: matches!((self.format, mine), (Some(doc), Some(mine)) if mine > doc),
         }
     }
 
@@ -82,19 +109,22 @@ impl Server {
     fn connect(&mut self, to: usize, last_seq: Option<Seq>) -> ServerMsg {
         assert!(!self.online[to]);
         self.online[to] = true;
+        let format = self.format_for(to);
+        self.upgradable[to] = format.upgradable;
         match last_seq {
             Some(last) if self.head.seq - last <= CATCHUP => {
                 self.catchup_welcomes += 1;
                 let changes = self.log[last as usize..].to_vec();
-                welcome(CLIENTS[to], self.head.seq, None, Some(changes))
+                welcome_at(CLIENTS[to], self.head.seq, None, Some(changes), format)
             }
             _ => {
                 self.content_welcomes += 1;
-                welcome(
+                welcome_at(
                     CLIENTS[to],
                     self.head.seq,
                     Some(self.head.doc.clone()),
                     None,
+                    format,
                 )
             }
         }
@@ -127,6 +157,39 @@ impl Server {
             });
             return;
         }
+        // As the room: an upgrade only from a connection offered it, to its own format, on the
+        // head; any other change from a client at another format than the document's is
+        // read-only, and only an upgrade writes `version`.
+        if let Some(version) = change.format_version {
+            if !self.upgradable[from] || Some(version) != self.formats[from] {
+                let why = "this connection may not upgrade the document".to_owned();
+                return self.reject(from, change.change_id, Refusal::Invalid(why));
+            }
+            if change.base < self.head.seq {
+                return self.reject(from, change.change_id, Refusal::Stale(Vec::new()));
+            }
+        } else if self.format.is_some() && self.formats[from] != self.format {
+            self.refused
+                .entry(client.clone())
+                .or_default()
+                .insert(change.change_id.clone());
+            self.outbox[from].push_back(ServerMsg::Rejected {
+                change_id: change.change_id,
+                code: RejectCode::ReadOnly,
+                message: "this file uses another format".to_owned(),
+                conflicts: Vec::new(),
+            });
+            return;
+        } else if change.ops.iter().any(|op| match op {
+            Op::Set { path, .. } | Op::Unset { path } => {
+                path.first().is_none_or(|k| &**k == "version")
+            }
+            _ => false,
+        }) {
+            let why = "only an upgrade may change version".to_owned();
+            return self.reject(from, change.change_id, Refusal::Invalid(why));
+        }
+        let accepted = self.accepted.entry(client.clone()).or_default();
         // An undo names an accepted change of the sender's not undone yet; it is judged with the
         // inverse kept here, from the older of its base and the undone change's seq.
         let mut judged = change.clone();
@@ -164,14 +227,25 @@ impl Server {
         );
         let ok = match decided {
             Ok(ok) => ok,
-            // As the room: an undo judged from below the index's floor can never work, so it is
-            // `invalid`, not `too_old` (which says: reload and try again).
-            Err(Refusal::TooOld) if change.undo_of.is_some() => {
+            // As the room: an undo of a change below the index's floor can never work, so it is
+            // `invalid`, not `too_old` (which says: reload and try again); an undo of a later
+            // change judged from an old base is `too_old`.
+            Err(Refusal::TooOld)
+                if undo
+                    .as_ref()
+                    .is_some_and(|(seq, _)| *seq < self.head.index.floor()) =>
+            {
                 let why = "that change is too old to take back".to_owned();
                 return self.reject(from, change.change_id, Refusal::Invalid(why));
             }
             Err(refusal) => return self.reject(from, change.change_id, refusal),
         };
+        if let Some(version) = change.format_version
+            && ok.doc.at(&["version"]) != Some(&Value::Int(version))
+        {
+            let why = "an upgrade must leave its version in the document".to_owned();
+            return self.reject(from, change.change_id, Refusal::Invalid(why));
+        }
         let seq = ok.seq;
         accepted.insert(change.change_id.clone(), (seq, ok.inverse));
         refused.remove(&change.change_id);
@@ -208,6 +282,14 @@ impl Server {
             } else {
                 ServerMsg::Change(event.clone())
             });
+        }
+        if let Some(version) = change.format_version {
+            // Everyone else hears of it, then is closed: they join again at the new format.
+            self.format = Some(version);
+            self.upgraded_at = Some(seq);
+            self.upgradable[from] = false;
+            self.closed
+                .extend((0..CLIENTS.len()).filter(|&to| to != from && self.online[to]));
         }
     }
 }
@@ -255,6 +337,11 @@ struct Stats {
     /// Accepted changes their client last heard of as rolled back (dropped with a `too_old` one,
     /// then taken, and come back in a welcome's whole document).
     accepted_unheard: usize,
+    /// Upgrades made, and those refused `stale`.
+    upgrades: usize,
+    stale_upgrades: usize,
+    /// Changes held on a document made read-only by the upgrade, given up.
+    discarded: usize,
 }
 
 /// The world of one run: the server, the clients, and the frames on their way to the server.
@@ -302,7 +389,21 @@ impl World {
             }
             let from = waiting[self.rng.below(waiting.len())];
             let change = self.in_flight[from].pop_front().unwrap();
-            self.server.receive(from, change);
+            self.receive(from, change);
+        }
+    }
+
+    /// The server reads a change of client `from`; the connections an upgrade closed hear what was
+    /// queued for them, then drop (what they still had on its way to the server is lost), and
+    /// join again in the next round.
+    fn receive(&mut self, from: usize, change: Change) {
+        self.server.receive(from, change);
+        for to in std::mem::take(&mut self.server.closed) {
+            self.deliver(to, usize::MAX);
+            self.in_flight[to].clear();
+            self.server.disconnect(to);
+            self.clients[to].disconnected();
+            self.offline_for[to] = 0;
         }
     }
 
@@ -311,7 +412,7 @@ impl World {
     fn go_offline(&mut self, i: usize, rounds: usize) {
         let sent = self.rng.below(self.in_flight[i].len() + 1);
         for change in self.in_flight[i].drain(..sent).collect::<Vec<_>>() {
-            self.server.receive(i, change);
+            self.receive(i, change);
         }
         self.in_flight[i].clear();
         let read = self.rng.below(self.server.outbox[i].len() + 1);
@@ -331,8 +432,20 @@ impl World {
     }
 }
 
-fn run(seed: u64) -> Stats {
-    let start = initial();
+/// The client that speaks the newer format, in a run with an upgrade.
+const NEW: usize = 0;
+
+fn run(seed: u64, upgrade: bool) -> Stats {
+    let mut start = initial();
+    if upgrade {
+        let version = Op::Set {
+            path: vec![Arc::from("version")],
+            value: Value::Int(2),
+        };
+        start = apply(&start, &[version], &Rules::default(), None)
+            .unwrap()
+            .doc;
+    }
     let mut w = World {
         rng: Rng::new(seed),
         server: Server::new(start.clone()),
@@ -344,8 +457,25 @@ fn run(seed: u64) -> Stats {
         offline_for: vec![0; CLIENTS.len()],
     };
     let mut stats = Stats::default();
+    if upgrade {
+        // The document is at format 2; one client speaks 3, the others 2. Each joins again so
+        // that its welcome says so.
+        w.server.format = Some(2);
+        w.server.formats = (0..CLIENTS.len())
+            .map(|i| Some(if i == NEW { 3 } else { 2 }))
+            .collect();
+        for i in 0..CLIENTS.len() {
+            w.server.disconnect(i);
+            w.clients[i].disconnected();
+            w.reconnect(i);
+        }
+        assert!(w.clients[NEW].engine.read_only() && w.clients[NEW].engine.can_upgrade());
+    }
+    // Until its upgrade is durable, the new client only looks: it makes no change of its own but
+    // the upgrade, which it tries now and then from a quarter of the way in.
+    let upgraded = |w: &World| w.server.upgraded_at.is_some();
 
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         for i in 0..CLIENTS.len() {
             if w.online(i) {
                 if w.rng.chance(0.06) {
@@ -367,6 +497,13 @@ fn run(seed: u64) -> Stats {
                 random_restart(&mut w.rng, &mut w.clients[i]);
             }
             let offline = !w.online(i);
+            if upgrade && i == NEW && !upgraded(&w) {
+                if !offline && round >= ROUNDS / 4 && w.rng.chance(0.3) {
+                    let send = w.clients[NEW].upgrade(3).unwrap_or_default();
+                    w.in_flight[NEW].extend(send);
+                }
+                continue;
+            }
             let send = random_turn(&mut w.rng, &mut w.clients[i], offline);
             if !offline {
                 w.in_flight[i].extend(send);
@@ -383,17 +520,35 @@ fn run(seed: u64) -> Stats {
     }
     // Quiet: everyone comes back online and stops editing; everything in flight arrives, and what
     // the answers make (renames) too.
-    for i in 0..CLIENTS.len() {
-        if !w.online(i) {
-            w.reconnect(i);
-        }
-    }
     for _ in 0..100 {
+        for i in 0..CLIENTS.len() {
+            if !w.online(i) {
+                w.reconnect(i);
+            }
+        }
+        if upgrade && !upgraded(&w) && w.in_flight.iter().all(VecDeque::is_empty) {
+            // Once everything else has settled, the upgrade (if it has not landed yet) goes in.
+            if let Some(send) = w.clients[NEW].upgrade(3) {
+                w.in_flight[NEW].extend(send);
+            }
+        }
+        if upgrade && upgraded(&w) {
+            // Changes held on a document a client may only look at are given up.
+            for i in (0..CLIENTS.len()).filter(|&i| i != NEW) {
+                if w.online(i) && w.clients[i].engine.read_only() {
+                    w.clients[i].discard();
+                }
+            }
+        }
         w.submit(usize::MAX);
         for i in 0..CLIENTS.len() {
             w.deliver(i, usize::MAX);
         }
-        if w.in_flight.iter().all(VecDeque::is_empty) {
+        let settled = !upgrade
+            || (upgraded(&w)
+                && (0..CLIENTS.len()).all(|i| w.online(i))
+                && w.clients.iter().all(|c| !c.has_pending()));
+        if settled && w.in_flight.iter().all(VecDeque::is_empty) {
             break;
         }
     }
@@ -439,6 +594,32 @@ fn run(seed: u64) -> Stats {
             .doc;
     }
     assert_eq!(doc, head.doc, "seed {seed}: replay gives the head");
+    if upgrade {
+        let at = w.server.upgraded_at.expect("the upgrade landed");
+        assert_eq!(
+            head.doc.at(&["version"]),
+            Some(&Value::Int(3)),
+            "seed {seed}"
+        );
+        for ev in &w.server.log[at as usize..] {
+            assert_eq!(
+                &*ev.client_id, CLIENTS[NEW],
+                "seed {seed}: a client at the old format made change {} after the upgrade",
+                ev.seq
+            );
+        }
+        for (i, c) in w.clients.iter().enumerate() {
+            assert_eq!(c.engine.read_only(), i != NEW, "seed {seed}: {}", c.id());
+        }
+        let new = &w.clients[NEW];
+        stats.upgrades = new.upgrades.len();
+        stats.stale_upgrades = new
+            .upgrades
+            .iter()
+            .filter(|id| new.refusals.get(*id) == Some(&RejectCode::Stale))
+            .count();
+        stats.discarded = w.clients.iter().map(|c| c.discarded).sum();
+    }
 
     let names: Vec<Arc<str>> = features(&head.doc).into_iter().map(|(_, _, n)| n).collect();
     let distinct: HashSet<&Arc<str>> = names.iter().collect();
@@ -513,7 +694,10 @@ fn run(seed: u64) -> Stats {
 
 #[test]
 fn random_concurrent_editing_converges() {
-    let runs: Vec<(u64, Stats)> = seeds().into_iter().map(|seed| (seed, run(seed))).collect();
+    let runs: Vec<(u64, Stats)> = seeds()
+        .into_iter()
+        .map(|seed| (seed, run(seed, false)))
+        .collect();
     let total = |f: fn(&Stats) -> usize| runs.iter().map(|(_, st)| f(st)).sum::<usize>();
     for (seed, st) in &runs {
         assert!(
@@ -592,4 +776,39 @@ fn random_concurrent_editing_converges() {
         "at least half the restarts lose nothing: {clean} of {}",
         total(|s| s.restarts)
     );
+}
+
+#[test]
+fn an_upgrade_mid_run_converges() {
+    let runs: Vec<(u64, Stats)> = seeds()
+        .into_iter()
+        .map(|seed| (seed, run(seed, true)))
+        .collect();
+    let total = |f: fn(&Stats) -> usize| runs.iter().map(|(_, st)| f(st)).sum::<usize>();
+    eprintln!(
+        "{} runs with an upgrade: submitted {}, accepted {}, upgrades {} ({} stale), discarded {}, \
+         restarts {} ({} lossy), welcomes {} whole / {} catch-up",
+        runs.len(),
+        total(|s| s.submitted),
+        total(|s| s.accepted),
+        total(|s| s.upgrades),
+        total(|s| s.stale_upgrades),
+        total(|s| s.discarded),
+        total(|s| s.restarts),
+        total(|s| s.lossy_restarts),
+        total(|s| s.content_welcomes),
+        total(|s| s.catchup_welcomes),
+    );
+    let did = [
+        ("an upgrade was stale", total(|s| s.stale_upgrades)),
+        ("held changes were given up", total(|s| s.discarded)),
+        ("a client restarted", total(|s| s.restarts)),
+        (
+            "a client restarted from an older snapshot",
+            total(|s| s.lossy_restarts),
+        ),
+    ];
+    for (what, n) in did {
+        assert!(n > 0, "no run where {what}");
+    }
 }

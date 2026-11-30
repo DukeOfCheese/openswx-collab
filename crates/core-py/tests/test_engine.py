@@ -31,13 +31,13 @@ def peer(client_id, name="Ann"):
     return {"client_id": client_id, "user_id": user, "name": name, "colour": "#ff0000"}
 
 
-def welcome(seq, content=None, changes=None, read_only=False):
+def welcome(seq, content=None, changes=None, read_only=False, format_version=None, upgradable=False):
     msg = {
         "t": "welcome",
         "seq": seq,
         "project_id": "p1",
         "role": "editor",
-        "read_only": read_only,
+        "read_only": read_only or upgradable,
         "you": peer(CID),
         "peers": [peer(OTHER, "Bob")],
         "locks": [],
@@ -47,6 +47,10 @@ def welcome(seq, content=None, changes=None, read_only=False):
         msg["content"] = content
     if changes is not None:
         msg["changes"] = changes
+    if format_version is not None:
+        msg["format_version"] = format_version
+    if upgradable:
+        msg["upgradable"] = True
     return msgpack.packb(msg)
 
 
@@ -213,7 +217,9 @@ def test_too_old():
 def test_the_welcome_comes_back_without_its_content():
     e = Engine(CID, {}, 0)
     out = e.receive(welcome(4, content=DOC))
-    assert out["events"] == [{"kind": "welcome", "replaced": True, "read_only": False, "pending": 0}]
+    assert out["events"] == [
+        {"kind": "welcome", "replaced": True, "read_only": False, "upgradable": False, "pending": 0}
+    ]
     other = out["other"]
     assert other["t"] == "welcome"
     assert other["role"] == "editor"
@@ -764,7 +770,9 @@ def test_a_read_only_welcome_holds_the_changes():
     e.local_change(after_sketch(), [], "c1", "New sketch", True, 1)
     out = e.receive(welcome(0, content=DOC, read_only=True))
     assert out["send"] == []
-    assert out["events"] == [{"kind": "welcome", "replaced": True, "read_only": True, "pending": 1}]
+    assert out["events"] == [
+        {"kind": "welcome", "replaced": True, "read_only": True, "upgradable": False, "pending": 1}
+    ]
     more = after_sketch()
     more["properties"]["units"] = "in"
     sent, _ = e.local_change(more, [], "c2", "Units", False, 2)
@@ -858,3 +866,219 @@ def test_a_snapshot_with_a_bad_client_id_is_refused(bad):
     state["client_id"] = bad
     with pytest.raises(RuntimeError, match="malformed"):
         Engine.load(msgpack.packb(state), [])
+
+
+# ---------------------------------------------------------------- diff, can_undo, can_redo
+
+
+def apply_ops(doc, ops):
+    """What an app does with `receive`'s `apply` (and so with `diff`): plain lists, `index` places."""
+    doc = copy.deepcopy(doc)
+
+    def walk(path):
+        node = doc
+        for seg in path:
+            if isinstance(node, list):
+                node = next(i for i in node if i["id"] == seg)
+            else:
+                node = node[seg]
+        return node
+
+    for op in ops:
+        kind = op["op"]
+        if kind == "set":
+            *parent, key = op["path"]
+            container = walk(parent)
+            if isinstance(container, list):
+                member = next(i for i in container if i["id"] == key)
+                member.clear()
+                member.update(op["value"])
+            else:
+                container[key] = op["value"]
+        elif kind == "unset":
+            *parent, key = op["path"]
+            del walk(parent)[key]
+        elif kind == "insert":
+            walk(op["list"]).insert(op["index"], copy.deepcopy(op["item"]))
+        elif kind == "remove":
+            items = walk(op["list"])
+            items[:] = [i for i in items if i["id"] != op["id"]]
+        elif kind == "move":
+            items = walk(op["list"])
+            member = next(i for i in items if i["id"] == op["id"])
+            items.remove(member)
+            items.insert(op["index"], member)
+        else:
+            raise AssertionError(kind)
+    return doc
+
+
+def item(name, **extra):
+    return {"id": name, "name": name, **extra}
+
+
+def test_diff_takes_one_document_to_the_other():
+    old = {
+        "features": [item("a"), item("b"), item("c", params={"x": 1})],
+        "properties": {"units": "mm", "nested": {"deep": {"k": 1}}},
+    }
+    new = {
+        "features": [item("c", params={"x": 2}), item("a"), item("d")],
+        "properties": {"units": "in", "nested": {"deep": {"k": 2, "j": 3}}},
+    }
+    ops = core.diff(old, new)
+    assert {"insert", "remove"} <= {op["op"] for op in ops}
+    assert apply_ops(old, ops) == new
+
+
+def test_diff_moves_a_keyed_item():
+    old = {"features": [item("a"), item("b"), item("c")]}
+    new = {"features": [item("c"), item("a"), item("b")]}
+    ops = core.diff(old, new)
+    assert [op["op"] for op in ops] == ["move"]
+    assert ops[0]["id"] == "c" and ops[0]["index"] == 0
+    assert apply_ops(old, ops) == new
+
+
+def test_diff_of_equal_documents_is_empty():
+    assert core.diff(DOC, copy.deepcopy(DOC)) == []
+    assert core.diff(after_sketch(), after_sketch()) == []
+
+
+def test_diff_leaves_its_arguments_alone():
+    old, new = copy.deepcopy(DOC), after_sketch()
+    core.diff(old, new)
+    assert old == DOC and new == after_sketch()
+
+
+@pytest.mark.parametrize("name,bad", HOSTILE, ids=[h[0] for h in HOSTILE])
+def test_diff_refuses_what_local_change_refuses(name, bad):
+    with pytest.raises(ValueError):
+        core.diff(DOC, bad)
+    with pytest.raises(ValueError):
+        core.diff(bad, DOC)
+
+
+def test_can_undo_and_can_redo_follow_the_history():
+    e = welcomed()
+    assert (e.can_undo, e.can_redo) == (False, False)
+    e.local_change(after_sketch(), [], "c1", "New sketch", False, 0)
+    assert (e.can_undo, e.can_redo) == (True, False)
+    e.undo("u1", False, 1)
+    assert (e.can_undo, e.can_redo) == (False, True)
+    e.redo("r1", False, 2)
+    assert (e.can_undo, e.can_redo) == (True, False)
+
+
+def test_can_undo_is_false_once_what_the_change_touched_is_gone():
+    e = welcomed()
+    e.local_change({**DOC, "properties": {"units": "in"}}, [], "c1", "Units", False, 0)
+    e.receive(accepted("c1", 1))
+    assert e.can_undo
+    e.receive(
+        frame(
+            t="change",
+            seq=2,
+            client_id=OTHER,
+            author="u2",
+            author_name="Bob",
+            change_id="x1",
+            ops=[{"op": "unset", "path": ["properties"]}],
+            command="Clear",
+        )
+    )
+    assert e.live() == {"features": []}
+    assert not e.can_undo
+    assert e.undo("u2", False, 3) is None
+
+
+# ----------------------------------------------------------------------------------- upgrade
+
+V2 = {"version": 2, "features": [], "properties": {"units": "mm"}}
+V3 = {"version": 3, "features": [], "properties": {"units": "mm"}, "migrated": True}
+
+
+def offered():
+    """An engine welcomed read-only on V2 at seq 4, offered the upgrade."""
+    e = Engine(CID, V2, 4)
+    out = e.receive(welcome(4, content=V2, format_version=2, upgradable=True))
+    assert out["events"] == [
+        {"kind": "welcome", "replaced": True, "read_only": True, "upgradable": True, "pending": 0}
+    ]
+    assert out["other"]["format_version"] == 2 and out["other"]["upgradable"] is True
+    return e
+
+
+def test_an_upgrade_goes_out_and_its_acceptance_ends_read_only():
+    e = offered()
+    assert e.read_only and e.can_upgrade
+    sent, record = e.upgrade(V3, 3, "up1", "Upgrade")
+    msg = unpack(sent)
+    assert msg["t"] == "change" and msg["format_version"] == 3 and msg["base_seq"] == 4
+    assert isinstance(record, bytes) and record
+    assert e.live() == V3
+    assert not e.can_upgrade
+    out = e.receive(accepted("up1", 5))
+    assert out["events"] == [{"kind": "accepted", "change_id": "up1", "seq": 5}]
+    assert not e.read_only
+    assert e.confirmed() == V3
+    sent, _ = e.local_change({**V3, "properties": {"units": "in"}}, [], "c1", "Units", False, 0)
+    assert sent is not None
+
+
+def test_an_upgrade_is_refused_unless_offered_and_with_nothing_pending():
+    e = Engine(CID, V2, 4)
+    e.receive(welcome(4, content=V2))
+    assert not e.can_upgrade
+    with pytest.raises(ValueError, match="did not offer"):
+        e.upgrade(V3, 3, "up1", "Upgrade")
+    e = Engine(CID, V2, 4)
+    e.local_change({**V2, "properties": {"units": "in"}}, [], "c1", "Units", True, 0)
+    e.receive(welcome(4, content=V2, format_version=2, upgradable=True))
+    with pytest.raises(ValueError, match="wait for the server"):
+        e.upgrade(V3, 3, "up1", "Upgrade")
+    assert e.pending_count == 1
+
+
+def test_an_upgraded_document_must_carry_its_version():
+    e = offered()
+    for doc, version in [(V3, 4), ({**V3, "version": "3"}, 3), ({**V3, "version": 2}, 2), (V3, 0)]:
+        with pytest.raises(ValueError, match="version"):
+            e.upgrade(doc, version, "up1", "Upgrade")
+    with pytest.raises(ValueError):
+        e.upgrade(V3, 3, "", "Upgrade")
+    assert e.can_upgrade and e.live() == V2
+
+
+def test_an_upgrades_format_version_must_be_a_plain_int_in_range():
+    e = offered()
+    # A bool is an int in Python (True == 1); too big for 64 bits, or for the wire; not an int.
+    for version in [True, False, 2**63, -(2**63) - 1, 2**31, 3.0, "3", None]:
+        with pytest.raises(ValueError, match="format_version"):
+            e.upgrade({**V3, "version": 1}, version, "up1", "Upgrade")
+    assert e.can_upgrade and e.live() == V2
+    sent, _ = e.upgrade(V3, 3, "up1", "Upgrade")
+    assert sent is not None
+
+
+def test_a_stale_upgrade_is_rolled_back_and_may_be_made_again():
+    e = offered()
+    e.upgrade(V3, 3, "up1", "Upgrade")
+    out = e.receive(rejected("up1", "stale"))
+    assert out["events"][0]["kind"] == "refused" and out["events"][0]["code"] == "stale"
+    assert e.read_only and e.live() == V2
+    e.receive(welcome(4, changes=[], format_version=2, upgradable=True))
+    sent, _ = e.upgrade(V3, 3, "up2", "Upgrade")
+    assert unpack(sent)["change_id"] == "up2"
+
+
+def test_an_upgrade_survives_a_restart():
+    e = offered()
+    snapshot = e.save()
+    sent, record = e.upgrade(V3, 3, "up1", "Upgrade")
+    back = Engine.load(snapshot, [record])
+    assert back.pending_count == 1 and back.live() == V3
+    out = back.receive(welcome(4, changes=[], format_version=2, upgradable=True))
+    assert out["send"] == [sent]
+    back.receive(accepted("up1", 5))
+    assert not back.read_only

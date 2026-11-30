@@ -325,7 +325,7 @@ fn check(r: &Record) -> Result<(), String> {
         || zero_in(&r.client_id)
         || zero_in(&r.change_id)
         || r.extra.iter().any(|e| match e {
-            Extra::SetRevertedBy { .. } => false,
+            Extra::SetRevertedBy { .. } | Extra::SetFormatVersion { .. } => false,
             Extra::AssemblyRefs { rows, chosen } => {
                 rows.iter()
                     .any(|a| zero(&a.component_id) || zero(&a.part_id))
@@ -359,6 +359,7 @@ fn check(r: &Record) -> Result<(), String> {
         Some("created_at is not a time")
     } else if r.extra.iter().any(|e| match e {
         Extra::SetRevertedBy { seq } => !fits(*seq),
+        Extra::SetFormatVersion { version } => *version < 1,
         Extra::AssemblyRefs { rows, chosen } => {
             rows.len() > MAX_ASSEMBLY_ROWS
                 || chosen.len() > MAX_CHOSEN
@@ -813,6 +814,9 @@ async fn with_extra(
                     })
                     .collect();
                 sp.replace_assembly_refs(&r.document, &rows).await?;
+            }
+            Extra::SetFormatVersion { version } => {
+                sp.set_format_version(&r.document, *version).await?;
             }
         }
     }

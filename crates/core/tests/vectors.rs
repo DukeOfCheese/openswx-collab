@@ -138,7 +138,55 @@ fn vectors() -> Vec<(&'static str, &'static str, Vec<u8>)> {
                 depends: vec![Arc::from("c-0006")],
                 undo_of: None,
                 command: Arc::from("edit_feature"),
+                format_version: None,
             }),
+        ),
+        c2s(
+            "change.upgrade",
+            ClientMsg::Change(Change {
+                change_id: Arc::from("c-0001"),
+                base: 44,
+                ops: vec![
+                    Op::Set {
+                        path: path(&["version"]),
+                        value: load(json!(3)),
+                    },
+                    Op::Set {
+                        path: path(&["variables"]),
+                        value: load(json!({})),
+                    },
+                ],
+                reads: BTreeSet::new(),
+                depends: vec![],
+                undo_of: None,
+                command: Arc::from("upgrade"),
+                format_version: Some(3),
+            }),
+        ),
+        s2c(
+            "welcome.upgradable",
+            ServerMsg::Welcome {
+                seq: 44,
+                project_id: "p-0001".into(),
+                role: "editor".into(),
+                read_only: true,
+                read_only_reason: Some(
+                    "this file uses openswx file format 2 and this app uses 3; update openswx to \
+                     edit it"
+                        .into(),
+                ),
+                format_version: Some(2),
+                upgradable: true,
+                you: Peer {
+                    read_only: true,
+                    ..peer("client-0001")
+                },
+                peers: vec![],
+                locks: vec![],
+                broken: Default::default(),
+                content: Some(load(json!({"version": 2, "features": []}))),
+                changes: None,
+            },
         ),
         s2c(
             "change.rejected",
@@ -162,6 +210,8 @@ fn vectors() -> Vec<(&'static str, &'static str, Vec<u8>)> {
                 role: "editor".into(),
                 read_only: false,
                 read_only_reason: None,
+                format_version: None,
+                upgradable: false,
                 you: peer("client-0001"),
                 peers: vec![],
                 locks: vec![],

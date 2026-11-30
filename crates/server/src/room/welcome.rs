@@ -27,6 +27,10 @@ pub(super) struct Welcome {
     pub project: Id,
     pub role: ProjectRole,
     pub read_only: Option<String>,
+    /// The document's format version at the join.
+    pub format_version: Option<i64>,
+    /// The connection may upgrade the document to its newer format.
+    pub upgradable: bool,
     pub you: Peer,
     /// The other connections, in the order they joined (with their last presence and draft).
     pub peers: Vec<Peer>,
@@ -73,6 +77,8 @@ impl Welcome {
             role: self.role.as_str().to_owned(),
             read_only: self.read_only.is_some(),
             read_only_reason: self.read_only,
+            format_version: self.format_version,
+            upgradable: self.upgradable,
             you: self.you,
             peers: self.peers,
             locks: self.locks,

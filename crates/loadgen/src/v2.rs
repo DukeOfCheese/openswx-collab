@@ -217,6 +217,7 @@ fn depth_change(change_id: &str, base: u64, feature: usize, depth: u64) -> Chang
         depends: Vec::new(),
         undo_of: None,
         command: Arc::from("bench"),
+        format_version: None,
     }
 }
 

@@ -1345,6 +1345,10 @@ pub trait Tx: Send {
     /// Marks a document deleted at `now`; `false` if it was already deleted (or is gone).
     async fn mark_document_deleted(&mut self, id: &str, now: f64) -> anyhow::Result<bool>;
 
+    /// The ids of the documents, not deleted, directly inside any of these folders, by id. Read in
+    /// batches, however many folders.
+    async fn live_documents_in_folders(&mut self, folder_ids: &[Id]) -> anyhow::Result<Vec<Id>>;
+
     async fn insert_folder(&mut self, folder: &Folder) -> anyhow::Result<()>;
 
     /// [`Store::folder_by_id`], seeing this transaction's writes.
@@ -1394,6 +1398,9 @@ pub trait Tx: Send {
         head_seq: i64,
         updated_at: f64,
     ) -> anyhow::Result<()>;
+
+    /// Sets a document's `format_version` (an upgrade, written with its journal record).
+    async fn set_format_version(&mut self, id: &str, version: i64) -> anyhow::Result<()>;
 
     /// Marks the journal row `seq` as reverted by `by`; `false` if it is missing or already reverted.
     async fn set_reverted_by(

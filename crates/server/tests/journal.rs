@@ -814,6 +814,7 @@ async fn play_room(server: &TestServer, doc: &str, n: usize, seed: u64) -> (Vec<
             depends: Vec::new(),
             undo_of: None,
             command: Arc::from("edit"),
+            format_version: None,
         };
         let as_client: ClientId = Arc::from(if server_made { SERVER_CLIENT } else { client });
         let Ok(accepted) = decide(
@@ -1126,6 +1127,7 @@ async fn a_snapshot_of_a_head_the_journal_has_not_reached_is_refused() {
         depends: Vec::new(),
         undo_of: None,
         command: Arc::from("edit"),
+        format_version: None,
     };
     let a = decide(
         &durable,

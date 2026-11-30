@@ -139,6 +139,7 @@ fn client_messages() -> Vec<ClientMsg> {
             depends: vec![Arc::from("c0")],
             undo_of: Some(Arc::from("c0")),
             command: Arc::from("edit"),
+            format_version: Some(3),
         }),
         ClientMsg::Revert {
             request_id: "r".into(),
@@ -184,6 +185,8 @@ fn server_messages() -> Vec<ServerMsg> {
             role: "editor".into(),
             read_only: true,
             read_only_reason: Some("viewer".into()),
+            format_version: Some(2),
+            upgradable: true,
             you: peer(),
             peers: vec![peer()],
             locks: vec![lock()],
