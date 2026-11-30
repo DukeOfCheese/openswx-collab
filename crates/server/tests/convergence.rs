@@ -22,10 +22,12 @@ use std::time::Duration;
 use common::*;
 use oswx_core::{Change, ChangeEvent, RejectCode, Seq, ServerMsg};
 use oswx_server::room::Hooks;
-use sim::{Rng, SimClient, random_restart, random_turn};
+use sim::{Rng, SimClient, random_edit, random_restart, random_turn};
 
 /// The client that speaks the newer format, in a run with an upgrade.
 const NEW: usize = 0;
+/// In a run with an upgrade, the client at the old format that holds an offline edit through it.
+const HOLD: usize = 1;
 
 const ROUNDS: usize = 40;
 /// The server's `catchup_limit`, made small so that a long stretch offline ends with the whole
@@ -78,6 +80,8 @@ struct Client {
     token: String,
     in_flight: VecDeque<Change>,
     offline_for: usize,
+    /// Someone may upgrade the document during the run (and close its connection, 4403).
+    upgrades: bool,
 }
 
 impl Client {
@@ -142,12 +146,23 @@ impl Client {
     }
 
     /// Connects again: `hello` with the same client id and `last_seq`, the welcome, the resends.
+    /// An upgrade that lands while it joins closes it before its welcome (4403): it connects again,
+    /// as an app does.
     async fn reconnect(&mut self, server: &TestServer, doc: &str, stats: &mut Stats) {
         let mut hello = Hello::client(&self.hello).format_version(Some(self.format));
         if let Some(seq) = self.sim.last_seq() {
             hello = hello.last_seq(seq);
         }
-        let live = Live::connect_with(server, doc, &self.token, hello).await;
+        let mut tries = 0;
+        let live = loop {
+            match Live::try_connect(server, doc, &self.token, hello.clone()).await {
+                Ok(live) => break live,
+                Err(refused) if self.upgrades && refused.close == Some(4403) && tries < 5 => {
+                    tries += 1;
+                }
+                Err(refused) => panic!("the connection was refused: {refused:?}"),
+            }
+        };
         let w = live.welcome.clone();
         if w.content.is_some() {
             stats.content_welcomes += 1;
@@ -179,30 +194,40 @@ impl Client {
 /// (once everything else has settled), and the clients at the old format, closed by it, join
 /// again read-only and give up what they hold. Returns once every client is online, welcomed at
 /// the new format (but the upgrader, which was not closed) and holds nothing.
-async fn settle_upgrade(server: &TestServer, doc: &str, clients: &mut [Client], stats: &mut Stats) {
+async fn settle_upgrade(
+    server: &TestServer,
+    doc: &str,
+    clients: &mut [Client],
+    stats: &mut Stats,
+    rng: &mut Rng,
+) {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         assert!(std::time::Instant::now() < deadline, "the run settles");
         let upgraded = format_of(server, doc).await == Some(3);
+        if !upgraded && !clients[HOLD].sim.has_pending() {
+            // (Its edit went with a change it depended on: it makes another.)
+            hold(&mut clients[HOLD], rng).await;
+        }
         for (i, c) in clients.iter_mut().enumerate() {
-            if c.live.is_none() {
+            // The held client stays away until the upgrade is durable.
+            if c.live.is_none() && (upgraded || i != HOLD) {
                 c.reconnect(server, doc, stats).await;
             }
             if upgraded && i != NEW && c.sim.engine.read_only() {
                 c.sim.discard();
             }
         }
-        let others_settled = clients
-            .iter()
-            .enumerate()
-            .all(|(i, c)| i == NEW || (!c.sim.has_pending() && c.in_flight.is_empty()));
+        let others_settled = clients.iter().enumerate().all(|(i, c)| {
+            i == NEW || i == HOLD || (!c.sim.has_pending() && c.in_flight.is_empty())
+        });
         if !upgraded
             && others_settled
             && let Some(send) = clients[NEW].sim.upgrade(3)
         {
             clients[NEW].in_flight.extend(send);
         }
-        for c in clients.iter_mut() {
+        for c in clients.iter_mut().filter(|c| c.live.is_some()) {
             let n = c.in_flight.len();
             c.send(n).await;
         }
@@ -220,6 +245,20 @@ async fn settle_upgrade(server: &TestServer, doc: &str, clients: &mut [Client], 
         if done {
             return;
         }
+    }
+}
+
+/// Takes the client offline for the rest of the rounds (if it is not already), with an edit made
+/// offline.
+async fn hold(c: &mut Client, rng: &mut Rng) {
+    if c.live.is_some() {
+        c.go_offline(rng, ROUNDS).await;
+    } else {
+        c.offline_for = ROUNDS;
+    }
+    while !c.sim.has_pending() {
+        let (ops, reads) = random_edit(rng, &mut c.sim);
+        c.sim.edit(ops, reads, true);
     }
 }
 
@@ -257,6 +296,7 @@ async fn run(
             token: token.clone(),
             in_flight: VecDeque::new(),
             offline_for: 0,
+            upgrades: upgrade,
         };
         let hello = Hello::client(&c.hello).format_version(Some(format));
         let live = Live::connect_with(server, &doc, token, hello).await;
@@ -282,6 +322,12 @@ async fn run(
         // Until its upgrade is durable, the new client only looks: it makes no change of its own
         // but the upgrade, which it tries now and then from a quarter of the way in.
         let upgraded = upgrade && format_of(server, &doc).await == Some(3);
+        if upgrade && round == ROUNDS / 4 {
+            // Just before the upgrade may come, one client at the old format goes offline with an
+            // edit and stays away until the upgrade is durable: it comes back read-only and must
+            // give that edit up.
+            hold(&mut clients[HOLD], &mut rng).await;
+        }
         for (i, c) in clients.iter_mut().enumerate() {
             if c.live.is_some() {
                 if rng.chance(0.06) {
@@ -294,8 +340,9 @@ async fn run(
             } else {
                 c.offline_for -= 1;
             }
-            if rng.chance(0.04) {
-                // A restart: the connection goes with the app; back online soon after.
+            if rng.chance(0.04) && !(upgrade && i == HOLD && round >= ROUNDS / 4) {
+                // A restart: the connection goes with the app; back online soon after. (Not the
+                // held client: a restart that loses records could take its held edit.)
                 if c.live.is_some() {
                     let rounds = rng.below(3);
                     c.go_offline(&mut rng, rounds).await;
@@ -335,7 +382,7 @@ async fn run(
         }
     }
     if upgrade {
-        settle_upgrade(server, &doc, &mut clients, &mut stats).await;
+        settle_upgrade(server, &doc, &mut clients, &mut stats, &mut rng).await;
     }
     // Quiet: everyone comes back online and stops editing; everything in flight arrives and is
     // answered, and what the answers make (renames) too.

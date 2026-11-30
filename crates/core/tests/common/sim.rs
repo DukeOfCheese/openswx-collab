@@ -550,6 +550,11 @@ impl SimClient {
             .map(|(id, code)| (id, *code, true));
         let mut odd = (0, 0, 0);
         for (id, code, late) in pending.chain(late) {
+            if self.tainted.contains(id) && self.accepted.contains(id) {
+                // Refused, then pending again after a restart that lost the answer, and taken
+                // when it was sent again: judged again on a later head, as anything resent is.
+                continue;
+            }
             match code {
                 RejectCode::Stale
                 | RejectCode::Dependency
@@ -640,6 +645,18 @@ pub fn explained(me: &str, change: &Change, code: RejectCode, log: &[ChangeEvent
                 .iter()
                 .any(|op| matches!(op, Op::Set { path, .. } if path.len() == 1 && &*path[0] == "version"))
         }),
+        // A change remade after `name_taken` from the document as it was before the rollback: an
+        // undo among the rolled-back changes may have brought back an item another client made,
+        // and only an undo may insert an id that is not this client's.
+        RejectCode::Invalid
+            if change.undo_of.is_none()
+                && &*change.command == "rename"
+                && inserted(&change.ops)
+                    .iter()
+                    .any(|id| !id.starts_with(&format!("{me}."))) =>
+        {
+            true
+        }
         RejectCode::Invalid => {
             if let Some(target) = &change.undo_of {
                 let accepted = log
