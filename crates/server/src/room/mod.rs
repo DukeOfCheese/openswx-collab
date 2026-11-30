@@ -937,6 +937,12 @@ struct Conn {
     colour: String,
     /// Why the connection may only look, if it may.
     read_only: Option<String>,
+    /// Its hello's `format_version`.
+    format_version: Option<i64>,
+    /// It has the project's viewer role.
+    viewer: bool,
+    /// Its welcome said `upgradable`: it may send an upgrade (until its own upgrade is durable).
+    upgradable: bool,
     outbox: Arc<Outbox>,
     /// Answers not yet sent, in the order of the messages they answer.
     replies: VecDeque<Reply>,
@@ -1027,7 +1033,10 @@ struct Room {
     doc: Id,
     project: Id,
     org: Id,
+    /// The durable head's format version (the document's `format_version` column).
     format_version: Option<i64>,
+    /// The tentative head's: moved by an upgrade decided and not yet durable.
+    tentative_format: Option<i64>,
     assembly: bool,
     epoch: u64,
     durable: Head,
@@ -1159,6 +1168,7 @@ pub(crate) fn spawn(state: AppState, init: RoomInit) -> RoomHandle {
         project: init.project,
         org: init.org,
         format_version: init.format_version,
+        tentative_format: init.format_version,
         assembly: init.assembly,
         epoch: init.epoch,
         tentative: init.head.clone(),

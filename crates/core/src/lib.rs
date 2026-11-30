@@ -14,7 +14,8 @@ pub mod wire;
 
 pub use apply::{Applied, Rules, apply, apply_with};
 pub use client::{
-    Engine, Event, Outcome, PendingRecord, RecordKind, RolledBack, StateError, save_change,
+    Engine, Event, Outcome, PendingRecord, RecordKind, RolledBack, StateError, UpgradeError,
+    save_change,
 };
 pub use diff::diff;
 pub use index::{ClientId, Conflict, ConflictKind, Index, Seq};

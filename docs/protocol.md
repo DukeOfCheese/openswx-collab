@@ -158,7 +158,7 @@ swap two names). A clash is refused `name_taken`; the client renames and resends
 | `t` | fields | |
 |---|---|---|
 | `hello` | `protocol`, `token`, `client_id`, `format_version`?, `last_seq`?, `app`? | the first frame, within 15 s. `protocol` is 2; `token` 1 to 512 characters; `client_id` 8 to 64 characters of `[A-Za-z0-9_-]`; `app` at most 100 characters |
-| `change` | `change_id`, `base_seq`, `ops`, `reads`?, `depends`?, `undo_of`?, `command`? | `change_id` 1 to 64 characters; 1 to 10,000 `ops`; at most 1,000 `reads` (paths); at most 64 distinct `depends` (change ids); `command` at most 200 characters (history keeps 100) |
+| `change` | `change_id`, `base_seq`, `ops`, `reads`?, `depends`?, `undo_of`?, `command`?, `format_version`? | `change_id` 1 to 64 characters; 1 to 10,000 `ops`; at most 1,000 `reads` (paths); at most 64 distinct `depends` (change ids); `command` at most 200 characters (history keeps 100); `format_version`, an integer from 1 to 2^31 − 1, makes it an upgrade (see "Upgrading a document's format") |
 | `change.revert` | `request_id`, `seq` | revert anyone's change from history (editors); `request_id` at most 64 characters |
 | `lock.acquire` | `request_id`, `paths` | 1 to 256 paths |
 | `lock.release` | `paths` | 1 to 256 paths; no answer |
@@ -171,7 +171,7 @@ swap two names). A clash is refused `name_taken`; the client renames and resends
 
 | `t` | fields | |
 |---|---|---|
-| `welcome` | `seq`, `project_id`, `role`, `read_only`, `read_only_reason`?, `you`, `peers`, `locks`, `broken`, `content`?, `changes`? | see "Joining" |
+| `welcome` | `seq`, `project_id`, `role`, `read_only`, `read_only_reason`?, `format_version`?, `upgradable`?, `you`, `peers`, `locks`, `broken`, `content`?, `changes`? | see "Joining"; `format_version` is the document's (absent when it has none), `upgradable` only when true |
 | `error` | `code`, `message`, `request_id`? | a refusal that is not an answer to a change |
 | `change.accepted` | `change_id`, `seq` | your change is durable at `seq` |
 | `change.rejected` | `change_id`, `code`, `message`, `conflicts` | your change was not stored; `conflicts` lists what was in the way |
@@ -240,7 +240,10 @@ whether you are `read_only` and why (`read_only_reason`), `you`, the other `peer
 and draft), all `locks`, `broken` features, and either `content` (the whole document, in the wire form) or,
 when `last_seq` was within the last 500 changes (`catchup_limit`), `changes` since then (change events,
 including your own: `client_id` + `change_id` identify them). You are read-only when you are a viewer, or
-when your `format_version` differs from the document's.
+when your `format_version` differs from the document's. `format_version` is the document's format version
+(its top-level `version`), when it has one. `upgradable: true` (absent otherwise) says you may move the
+document to your newer format: your `hello`'s `format_version` is greater than the document's and you are
+an editor or the owner (you are then also `read_only`); see "Upgrading a document's format".
 
 After the `welcome`, a malformed frame is answered `error` (`bad_message`) and the connection kept; a second
 `hello` is ignored.
@@ -275,6 +278,9 @@ changes the server has not answered yet, in order).
 
 A change answered `server_error` is judged afresh when it is resent.
 
+Only an upgrade (below) may write the top-level `version`: any other change whose operations write it, or
+anything under it, is `invalid`; so is a revert or restore that would.
+
 Two changes conflict only if one writes a path that the other wrote, a prefix of it, or a path under it
 (after the other's base), or removes what the other reads. Edits to different features, or to different
 parameters of one feature, from the same base both go in. Accepted changes are applied to the current
@@ -289,6 +295,28 @@ resend after a reconnect, or one whose event you already applied) is a no-op: ne
 never move your seq backwards (an `accepted` whose `seq` is at or below the seq you have applied changes
 nothing in the document). If its change id is still pending, though (a whole-document `welcome` already
 holds the change), the change leaves the pending queue.
+
+### Upgrading a document's format
+
+A client whose app speaks a newer format than the document's (its `welcome` said `upgradable`) may move the
+document there, once it has no change waiting for an answer: it migrates the document locally and sends the
+whole difference as one `change` carrying `format_version`, its own (the one its `hello` gave), with the
+new `version` in the document. It may send this although it is read-only. The upgrade is accepted only when:
+
+- the connection's `welcome` said `upgradable` (a viewer is refused `read_only`, anyone else `invalid`);
+- `format_version` equals the `hello`'s and is greater than the document's format version (else `invalid`);
+- the document its operations make has that `format_version` as its top-level integer `version` (else
+  `invalid`);
+- nothing changed since its `base_seq` (else `stale`, whatever the other change wrote).
+
+Once it is durable, the document's format version is the new one (`GET /api/documents/{id}` says so), the
+upgrader's connection may edit, and every other connection of the document hears of the change and is then
+closed with 4403: each reconnects and is welcomed at the new format (read-only, if its app is older). A
+change of a client at the old format decided after the upgrade is refused `read_only` (as is a revert it
+asks for); one decided before it makes the upgrade `stale`. Of two upgrades made on the same seq, one is
+accepted and the other is `stale` (its connection is then closed with the others). A refused upgrade can
+be made again, on the document as it now is, while the connection's `welcome` offer stands (a reconnect
+asks again). An upgrade cannot be undone or reverted.
 
 ### Changes from others
 
@@ -427,8 +455,9 @@ connections, for a `seq` beyond the head, or not newer than the last one process
 The server closes a connection when its access ends: 4401 when the session ends or the account is
 deleted or disabled (a password change closes that account's connections at once, and a session that
 expires while connected is closed by the document's next sweep), 4403 when the account's role in the
-project went or changed (reconnect to get the new one), 4404 when the document, its project or its
-organisation was deleted. Sessions and roles are also checked against the database every 30 s.
+project went or changed (reconnect to get the new one) or another client upgraded the document's format,
+4404 when the document, its project or its organisation was deleted. Sessions and roles are also checked
+against the database every 30 s.
 
 ### Reconnecting
 
@@ -478,7 +507,7 @@ that assemblies use cannot be deleted (409 with the list).
 | 1011 | the server failed | reconnect and resend |
 | 4400 | bad hello | fix the client |
 | 4401 | sign in again | ask for a sign-in; locks were released |
-| 4403 | your access changed | reconnect to get the new role; locks were released |
+| 4403 | your access changed | reconnect to get the new role (or the new format, after another client upgraded the document); locks were released |
 | 4404 | the document is gone (or not yours) | close it; locks were released |
 | 4408 | too slow, or the server could not take you now | reconnect at once and resend |
 | 4409 | the same client id connected again | do not reconnect from this connection (another one of yours has the document) |

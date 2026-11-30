@@ -75,6 +75,9 @@ pub enum Extra {
         rows: Vec<AssemblyRef>,
         chosen: Vec<ChosenPart>,
     },
+    /// An upgrade: the document's `format_version` becomes `version`, in the record's own
+    /// transaction (so the column and the journal never disagree).
+    SetFormatVersion { version: i64 },
 }
 
 /// A component of an assembly, the part it refers to and the state of that part it is pinned to.

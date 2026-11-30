@@ -2107,6 +2107,10 @@ impl Tx for FlakyTx<'_> {
         self.inner.set_document_head(id, head_seq, updated_at).await
     }
 
+    async fn set_format_version(&mut self, id: &str, version: i64) -> anyhow::Result<()> {
+        self.inner.set_format_version(id, version).await
+    }
+
     async fn set_reverted_by(
         &mut self,
         document_id: &str,

@@ -86,6 +86,7 @@ impl Room {
         self.pending.clear();
         self.generation += 1;
         self.tentative = self.durable.clone();
+        self.tentative_format = self.format_version;
         self.state.hub.forget(&self.doc, self.id);
         match &mut self.closing {
             Some(c) => {

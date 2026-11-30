@@ -1399,6 +1399,9 @@ pub trait Tx: Send {
         updated_at: f64,
     ) -> anyhow::Result<()>;
 
+    /// Sets a document's `format_version` (an upgrade, written with its journal record).
+    async fn set_format_version(&mut self, id: &str, version: i64) -> anyhow::Result<()>;
+
     /// Marks the journal row `seq` as reverted by `by`; `false` if it is missing or already reverted.
     async fn set_reverted_by(
         &mut self,

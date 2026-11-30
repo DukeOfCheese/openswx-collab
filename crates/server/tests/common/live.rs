@@ -110,6 +110,8 @@ pub struct Welcome {
     pub role: String,
     pub read_only: bool,
     pub read_only_reason: Option<String>,
+    pub format_version: Option<i64>,
+    pub upgradable: bool,
     pub you: Peer,
     pub peers: Vec<Peer>,
     pub locks: Vec<Lock>,
@@ -562,6 +564,8 @@ impl Live {
                 role,
                 read_only,
                 read_only_reason,
+                format_version,
+                upgradable,
                 you,
                 peers,
                 locks,
@@ -577,6 +581,8 @@ impl Live {
                     role,
                     read_only,
                     read_only_reason,
+                    format_version,
+                    upgradable,
                     you,
                     peers,
                     locks,
@@ -753,6 +759,7 @@ impl Live {
             depends: Vec::new(),
             undo_of: None,
             command: Arc::from("edit"),
+            format_version: None,
         }
     }
 

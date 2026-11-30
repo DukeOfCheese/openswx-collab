@@ -1,0 +1,30 @@
+{
+  "direction": "c2s",
+  "hex": "88a174a66368616e6765a96368616e67655f6964a6632d30303031a8626173655f7365712ca36f70739283a26f70a3736574a47061746891a776657273696f6ea576616c75650383a26f70a3736574a47061746891a97661726961626c6573a576616c756580a5726561647390a7646570656e647390a7636f6d6d616e64a775706772616465ae666f726d61745f76657273696f6e03",
+  "json": {
+    "base_seq": 44,
+    "change_id": "c-0001",
+    "command": "upgrade",
+    "depends": [],
+    "format_version": 3,
+    "ops": [
+      {
+        "op": "set",
+        "path": [
+          "version"
+        ],
+        "value": 3
+      },
+      {
+        "op": "set",
+        "path": [
+          "variables"
+        ],
+        "value": {}
+      }
+    ],
+    "reads": [],
+    "t": "change"
+  },
+  "name": "change.upgrade"
+}

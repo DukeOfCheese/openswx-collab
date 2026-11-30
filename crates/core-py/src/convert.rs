@@ -335,11 +335,13 @@ fn event<'py>(py: Python<'py>, e: &Event) -> PyResult<Obj<'py>> {
         Event::Welcome {
             replaced,
             read_only,
+            upgradable,
             pending,
         } => {
             d.set_item("kind", "welcome")?;
             d.set_item("replaced", replaced)?;
             d.set_item("read_only", read_only)?;
+            d.set_item("upgradable", upgradable)?;
             d.set_item("pending", pending)?;
         }
         Event::Desync { reason } => {

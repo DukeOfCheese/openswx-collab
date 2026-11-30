@@ -263,6 +263,44 @@ impl PyEngine {
         })
     }
 
+    /// Moves the document to a newer format: `doc` is `live()` as the app migrated it, whose
+    /// top-level `version` is `format_version` (the one the app's `hello` gave). Allowed only while
+    /// `can_upgrade` (the last welcome said `upgradable` and nothing is pending), else
+    /// `ValueError`. Returns `(frame, record)` as `local_change` does; `frame` goes out although
+    /// the document is read-only, and its acceptance ends read-only. It clears the undo history.
+    fn upgrade<'py>(
+        &mut self,
+        py: Python<'py>,
+        doc: &Bound<'py, PyAny>,
+        format_version: i64,
+        change_id: &str,
+        command: &str,
+    ) -> PyResult<Made<'py>> {
+        self.with(|e| {
+            check_change_id(change_id)?;
+            length(command, "a command", 0, MAX_COMMAND)?;
+            let doc = Value::from_plain(&convert::document(doc)?).map_err(value_error)?;
+            let made = e
+                .upgrade(doc, format_version, change_id, command)
+                .map_err(value_error)?;
+            Ok(local(py, &made))
+        })
+    }
+
+    /// Whether `upgrade()` may be called now: the last welcome said `upgradable` and nothing of
+    /// this client waits for an answer.
+    #[getter]
+    fn can_upgrade(&self) -> PyResult<bool> {
+        self.read(|e| Ok(e.can_upgrade()))
+    }
+
+    /// Whether the last welcome said the client may only look (until its own upgrade, if any, is
+    /// accepted).
+    #[getter]
+    fn read_only(&self) -> PyResult<bool> {
+        self.read(|e| Ok(e.read_only()))
+    }
+
     /// Undoes the newest change nobody has undone: `None` when there is none, else
     /// `(ops, frame, record)`, `ops` to apply to the open document.
     fn undo<'py>(

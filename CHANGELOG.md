@@ -59,6 +59,13 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   answers to the changes it sent after the duplicate, not ahead of them.
 - Assemblies: `GET .../references` reports the versions at a pinned seq (`pinned.versions`, to be
   preferred over a component's own `ref.version` label).
+- Moving a document to a newer format: `welcome` carries the document's `format_version` and, for an
+  editor whose `hello.format_version` is newer, `upgradable: true`. Such a client sends an upgrade, a
+  `change` carrying `format_version` (1 to 2^31 - 1, its own) whose result has that top-level `version`,
+  made on the current head (`stale` otherwise). Once durable, the document's `format_version` is the new
+  one (written in the same transaction as the journal row) and every other connection is closed with
+  4403; clients at the old format then rejoin read-only, and a change of theirs decided after the
+  upgrade is refused `read_only`. Any other change, revert or restore that writes `version` is `invalid`.
 
 #### Added
 - The client engine, `oswx_core::client::Engine` in `oswx-core` (`crates/core/src/client/`): the sync rules
@@ -78,6 +85,9 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   `Engine.can_undo` and `Engine.can_redo` say whether an undo or redo would make a change now, and the
   module function `diff(old, new)` returns the operations taking one document to another, in the form
   `receive` returns them (for re-applying a refused edit).
+  `Engine::upgrade` (`Engine.upgrade` in Python) makes and sends an upgrade while the welcome offers one
+  and nothing is pending; its acceptance ends read-only, and it clears the undo history. The `welcome`
+  event carries `upgradable`; `can_upgrade` and `read_only` say what the engine may do now.
 - Folders in projects (`/api/projects/{id}/folders`, `/api/folders/{id}`; documents get `folder_id`).
   `DELETE /api/folders/{id}?contents=delete` (project owners, as for a single document) deletes the folder, the folders inside it and every
   document in any of them, for everyone in the project, in one transaction (409 as for a single document if

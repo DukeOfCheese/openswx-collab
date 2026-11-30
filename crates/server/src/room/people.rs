@@ -136,22 +136,18 @@ impl Room {
         }
         // Dead locks go before anyone's are taken up again (or handed to a replacement).
         self.expire_locks();
-        let read_only = if req.role == ProjectRole::Viewer {
+        let viewer = req.role == ProjectRole::Viewer;
+        let read_only = if viewer {
             Some("you have view access to this project".to_owned())
-        } else if let Some(theirs) = self
-            .format_version
-            .filter(|fv| req.format_version != Some(*fv))
-        {
-            let mine = req
-                .format_version
-                .map_or_else(|| "none".to_owned(), |v| v.to_string());
-            Some(format!(
-                "this file uses openswx file format {theirs} and this app uses {mine}; update \
-                 openswx to edit it"
-            ))
         } else {
-            None
+            other_format(self.format_version, req.format_version)
         };
+        // An editor whose app speaks a newer format than the document's may move it there.
+        let upgradable = !viewer
+            && matches!(
+                (self.format_version, req.format_version),
+                (Some(doc), Some(mine)) if mine > doc
+            );
         // A connection of the same client is replaced (4409); the newcomer inherits nothing of
         // it. What the old connection had not yet handed to the journal is dropped where it comes
         // back (`Room::live_conn`); what it had handed over completes. The client resends what it
@@ -182,6 +178,9 @@ impl Room {
             name: req.name,
             colour,
             read_only,
+            format_version: req.format_version,
+            viewer,
+            upgradable,
             outbox: req.outbox,
             replies: VecDeque::new(),
             parked: VecDeque::new(),
@@ -219,6 +218,8 @@ impl Room {
             project: self.project.clone(),
             role: req.role,
             read_only: conn.read_only.clone(),
+            format_version: self.format_version,
+            upgradable,
             you,
             peers,
             locks: self.all_locks(),
@@ -307,6 +308,26 @@ impl Room {
             self.locks_at_leave(&c.client);
         }
     }
+}
+
+/// Why a client whose hello said `mine` may only look at a document of format `theirs` (`None`: it
+/// may edit, the formats being the same or the document having none).
+pub(super) fn other_format(theirs: Option<i64>, mine: Option<i64>) -> Option<String> {
+    let theirs = theirs.filter(|fv| mine != Some(*fv))?;
+    Some(match mine {
+        // A newer app: it may move the document to its format first (`upgradable`).
+        Some(mine) if mine > theirs => format!(
+            "this file uses openswx file format {theirs} and this app uses {mine}; it is moved to \
+             format {mine} before this app edits it"
+        ),
+        _ => {
+            let mine = mine.map_or_else(|| "none".to_owned(), |v| v.to_string());
+            format!(
+                "this file uses openswx file format {theirs} and this app uses {mine}; update \
+                 openswx to edit it"
+            )
+        }
+    })
 }
 
 /// Where in a connection's waiting answers a broadcast goes, if it waits at all: behind a

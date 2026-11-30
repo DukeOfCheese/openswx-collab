@@ -104,6 +104,7 @@ async fn a_first_frame_that_is_not_a_hello_is_refused() {
         depends: Vec::new(),
         undo_of: None,
         command: Arc::from(""),
+        format_version: None,
     });
     let firsts = [
         Message::Binary(oswx_core::wire::encode_client(&change)),
@@ -348,6 +349,62 @@ async fn huge_or_pathological_ids_and_keys_cannot_break_a_document() {
         b.change(vec![set_depth(123)], vec![], vec![]).await.seq(),
         2
     );
+}
+
+#[tokio::test]
+async fn a_change_format_version_is_an_integer_in_range() {
+    let (server, world) = world().await;
+    let mut old = part();
+    old["version"] = json!(2);
+    let doc = world.document(&server, Some(old), None, None).await;
+    // At format 2^31 - 1, the largest a change may name: offered the upgrade.
+    let top = (1i64 << 31) - 1;
+    let hello = Hello::default().format_version(Some(top));
+    let mut a = Live::connect_with(&server, &doc, &world.admin, hello).await;
+    assert!(a.welcome.upgradable);
+    let upgrade = |id: &str, version: Plain, value: Plain| {
+        let mut frame = map(vec![
+            ("t", s("change")),
+            ("change_id", s(id)),
+            ("base_seq", Plain::from(0)),
+            ("ops", Plain::Array(vec![raw_set(&["version"], value)])),
+        ]);
+        if let Plain::Map(pairs) = &mut frame {
+            pairs.push((s("format_version"), version));
+        }
+        pack(&frame)
+    };
+    let bad = [
+        Plain::from(0),
+        Plain::from(-3),
+        Plain::from(1i64 << 31),
+        Plain::from(u64::MAX),
+        Plain::F64(3.0),
+        s("3"),
+        Plain::from(true),
+        Plain::Array(vec![Plain::from(3)]),
+    ];
+    for (n, version) in bad.into_iter().enumerate() {
+        let frame = upgrade(&format!("bad{n}"), version.clone(), Plain::from(3));
+        a.send_raw(frame).await;
+        assert_eq!(
+            a.expect::<ErrorMsg>().await.code,
+            "bad_message",
+            "{version:?}"
+        );
+    }
+    assert_eq!(head_seq(&server, &doc).await, 0);
+    // `nil` is no format_version: an ordinary change, which a read-only connection may not make.
+    a.send_raw(upgrade("nil", Plain::Nil, Plain::from(3))).await;
+    assert_eq!(a.outcome("nil").await.code(), RejectCode::ReadOnly);
+    // The largest is read, and upgrades.
+    a.send_raw(upgrade("top", Plain::from(top), Plain::from(top)))
+        .await;
+    assert_eq!(a.outcome("top").await.seq(), 1);
+    let (_, body) = server
+        .get(&format!("/api/documents/{doc}"), Some(&world.admin))
+        .await;
+    assert_eq!(body["format_version"], top);
 }
 
 #[tokio::test]

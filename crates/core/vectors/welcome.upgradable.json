@@ -1,0 +1,29 @@
+{
+  "direction": "s2c",
+  "hex": "8da174a777656c636f6d65a37365712caa70726f6a6563745f6964a6702d30303031a4726f6c65a6656469746f72a9726561645f6f6e6c79c3b0726561645f6f6e6c795f726561736f6ed953746869732066696c652075736573206f70656e7377782066696c6520666f726d6174203220616e64207468697320617070207573657320333b20757064617465206f70656e73777820746f2065646974206974ae666f726d61745f76657273696f6e02aa75706772616461626c65c3a3796f7585a9636c69656e745f6964ae75312e636c69656e742d30303031a7757365725f6964a27531a46e616d65a3416461a6636f6c6f7572a723333336366363a9726561645f6f6e6c79c3a5706565727390a56c6f636b7390a662726f6b656e80a7636f6e74656e7482a8666561747572657390a776657273696f6e02",
+  "json": {
+    "broken": {},
+    "content": {
+      "features": [],
+      "version": 2
+    },
+    "format_version": 2,
+    "locks": [],
+    "peers": [],
+    "project_id": "p-0001",
+    "read_only": true,
+    "read_only_reason": "this file uses openswx file format 2 and this app uses 3; update openswx to edit it",
+    "role": "editor",
+    "seq": 44,
+    "t": "welcome",
+    "upgradable": true,
+    "you": {
+      "client_id": "u1.client-0001",
+      "colour": "#3366cc",
+      "name": "Ada",
+      "read_only": true,
+      "user_id": "u1"
+    }
+  },
+  "name": "welcome.upgradable"
+}

@@ -89,7 +89,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::{ConnId, Internal, Reply, Room, ServerChange, ServerChangeError, close};
 use crate::assemblies::{self, Pin, RefChange};
 use crate::blobs::{is_sha256, missing_blobs};
-use crate::content::ops_blob_refs;
+use crate::content::{format_version, ops_blob_refs, writes_format_version};
 use crate::journal::{Extra, JournalError, JournalWriter, Receipt, Record, RefusedWhy};
 use crate::metrics;
 use crate::record::{encode_ops, encode_paths, encode_reads};
@@ -119,6 +119,16 @@ const MAX_COMMAND: usize = 100;
 const MAX_MESSAGE: usize = 300;
 /// What the sender of a change that could not be written is told.
 const NOT_STORED: &str = "the server could not store the change; try again";
+/// What the sender of an ordinary change that writes the format version is told.
+const VERSION_WRITTEN: &str = "only an upgrade (a change with format_version) may change version";
+/// What the sender of an upgrade to a format no newer than the document's is told.
+const NOT_NEWER: &str = "an upgrade must move the document to a newer format version";
+/// What the sender of an upgrade that leaves another version in the document is told.
+const NOT_ITS_VERSION: &str = "an upgrade must leave its format_version as the document's version";
+/// What the sender of an upgrade it may not make is told.
+const NOT_UPGRADABLE: &str = "this connection was not offered an upgrade to that format version";
+/// What the connections of a document another client upgraded are closed with.
+const UPGRADED: &str = "the document moved to a newer format version; reconnect";
 /// What the sender of a change whose parts could not be checked is told.
 const NOT_CHECKED: &str = "the server could not check the parts this change uses; try again";
 
@@ -590,6 +600,8 @@ pub(super) struct Kind {
     /// The change brings back an earlier state with the server's own operations
     /// ([`Item::trusted_history`]).
     trusted_history: bool,
+    /// The format version of the head it is judged against.
+    format: Option<i64>,
 }
 
 /// Judges a change against `head` and, if it is accepted, makes everything its record and broadcast
@@ -626,6 +638,19 @@ fn judge(
             &restore
         }
     };
+    // Only an upgrade writes the format version, and only on the head it was made on, to a newer
+    // format than that head's.
+    match change.format_version {
+        None if writes_format_version(&change.ops) => {
+            return Err(Refusal::Invalid(VERSION_WRITTEN.to_owned()).into());
+        }
+        None => {}
+        Some(_) if change.base < head.seq => return Err(Refusal::Stale(Vec::new()).into()),
+        Some(version) if kind.format.is_none_or(|now| version <= now) => {
+            return Err(Refusal::Invalid(NOT_NEWER.to_owned()).into());
+        }
+        Some(_) => {}
+    }
     let blobs = ops_blob_refs(&change.ops);
     if blobs.len() > MAX_BLOB_REFS {
         return Err(Refusal::Invalid(format!(
@@ -658,6 +683,11 @@ fn judge(
         }
         other => other,
     })?;
+    if let Some(version) = change.format_version
+        && format_version(&accepted.doc) != Some(version)
+    {
+        return Err(Refusal::Invalid(NOT_ITS_VERSION.to_owned()).into());
+    }
     // A reference that is not a SHA-256 names no blob: missing, without asking storage (and
     // without the room remembering it: only well-formed hashes reach `check_blobs`).
     let malformed: Vec<String> = blobs.iter().filter(|b| !is_sha256(b)).cloned().collect();
@@ -790,7 +820,16 @@ impl Room {
             }
             None => {}
         }
-        if let Some(reason) = c.read_only.clone() {
+        if change.format_version.is_some() {
+            // An upgrade: only from a connection whose welcome offered it, to its own format.
+            if c.viewer {
+                let reason = c.read_only.clone().unwrap_or_default();
+                return self.reject(conn, &change.change_id, RejectCode::ReadOnly, &reason);
+            }
+            if !c.upgradable || change.format_version != c.format_version {
+                return self.reject(conn, &change.change_id, RejectCode::Invalid, NOT_UPGRADABLE);
+            }
+        } else if let Some(reason) = c.read_only.clone() {
             return self.reject(conn, &change.change_id, RejectCode::ReadOnly, &reason);
         }
         let change = Arc::new(change);
@@ -874,6 +913,7 @@ impl Room {
             depends: Vec::new(),
             undo_of: None,
             command: Arc::from(sc.command.as_str()),
+            format_version: None,
         };
         self.server_queue.push_back(Item {
             origin: Origin::Server {
@@ -913,6 +953,7 @@ impl Room {
         Kind {
             assembly: self.assembly,
             trusted_history: item.trusted_history(),
+            format: self.tentative_format,
         }
     }
 
@@ -1021,6 +1062,9 @@ impl Room {
 
     /// Judges a change (off the task when it is big) and goes on with the decision.
     pub(super) fn judge_item(&mut self, item: Item) {
+        if let Some(reason) = self.other_format_now(&item) {
+            return self.answer_refused(item, RejectCode::ReadOnly, &reason, Vec::new(), None);
+        }
         let Some(mut item) = self.unless_locked(item) else {
             return;
         };
@@ -1366,6 +1410,8 @@ impl Room {
         let client = item.key().map(|_| item.author.client.to_string());
         let reverts = item.reverts.as_ref().map(|r| r.seq);
         let references = d.references;
+        // (Only a client's change is an upgrade: the server's own never carry one.)
+        let upgrade = item.change.format_version.filter(|_| item.key().is_some());
         let record = Record {
             document: self.doc.clone(),
             seq,
@@ -1393,8 +1439,12 @@ impl Room {
                     let chosen = r.chosen_parts();
                     r.rows.map(|rows| Extra::AssemblyRefs { rows, chosen })
                 }))
+                .chain(upgrade.map(|version| Extra::SetFormatVersion { version }))
                 .collect(),
         };
+        if upgrade.is_some() {
+            self.tentative_format = upgrade;
+        }
         self.tentative = Head {
             seq,
             doc: d.accepted.doc.clone(),
@@ -1704,10 +1754,66 @@ impl Room {
             &p.item.author.name,
             &p.item.change.command,
         );
+        let upgrade = p
+            .item
+            .change
+            .format_version
+            .filter(|_| p.item.key().is_some());
+        let waiters = p.item.waiters.clone();
         self.answer_accepted(p.item, seq);
+        if let Some(version) = upgrade {
+            self.upgraded(version, &waiters);
+        }
         self.release_unchanged();
         metrics::change_accepted();
         self.maybe_snapshot();
+    }
+
+    /// An upgrade to `version` is durable (and answered): the document is at that format now. The
+    /// connections that waited for its answer may edit; every other connection is closed (4403,
+    /// its access changed), so that it joins again and is told the new format. Nothing here can
+    /// fail.
+    fn upgraded(&mut self, version: i64, waiters: &[ConnId]) {
+        self.format_version = Some(version);
+        if self.pending.is_empty() {
+            self.tentative_format = self.format_version;
+        }
+        for w in waiters {
+            if let Some(c) = self.conns.get_mut(w)
+                && !c.viewer
+                && c.format_version == Some(version)
+            {
+                c.read_only = None;
+                c.upgradable = false;
+            }
+        }
+        let others: Vec<ConnId> = self
+            .conns
+            .keys()
+            .filter(|c| !waiters.contains(c))
+            .copied()
+            .collect();
+        for conn in others {
+            // Closed first, so that it is removed as one whose access ended (its locks released
+            // at once); its queued frames (the upgrade's event among them) go out before the close.
+            if let Some(c) = self.conns.get(&conn) {
+                c.outbox.close(close::ACCESS_CHANGED, UPGRADED);
+            }
+            self.remove_conn(conn, None, true);
+        }
+    }
+
+    /// Why a client's change, or a revert it asked for, must be refused `read_only` now although
+    /// its connection joined able to edit: an upgrade decided since moved the head to a format
+    /// other than its own. (An upgrade itself is judged on its own terms.)
+    fn other_format_now(&self, item: &Item) -> Option<String> {
+        let conn = match item.origin {
+            Origin::Conn(conn) if item.change.format_version.is_none() => conn,
+            Origin::Revert { conn, .. } => conn,
+            Origin::Conn(_) | Origin::Server { .. } => return None,
+        };
+        let c = self.conns.get(&conn)?;
+        super::people::other_format(self.tentative_format, c.format_version)
     }
 
     /// The journal refused the first pending record for a cause of its own: answer it, and judge
@@ -1725,6 +1831,7 @@ impl Room {
         let held = std::mem::take(&mut self.held_unchanged);
         self.generation += 1;
         self.tentative = self.durable.clone();
+        self.tentative_format = self.format_version;
         self.tentative_version += 1;
         for p in &rest {
             if let Some(key) = p.item.key() {
@@ -1840,6 +1947,10 @@ impl Room {
                     continue;
                 }
                 item.rejudged += 1;
+            }
+            if let Some(reason) = self.other_format_now(&item) {
+                self.answer_refused(item, RejectCode::ReadOnly, &reason, Vec::new(), None);
+                continue;
             }
             let Some(mut item) = self.unless_locked(item) else {
                 continue;

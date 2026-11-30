@@ -32,6 +32,8 @@
 //! waits too, and goes out in some later `Outcome::send` as answers free room. Nothing counts as
 //! sent before a welcome on the current connection (none after `disconnected`, a load or a
 //! desync), nor while the last welcome said `read_only`; the welcome's resends send the first ones.
+//! The one exception is an upgrade (`upgrade`, a change carrying `format_version`): it goes out on a
+//! read-only connection whose welcome said `upgradable`, and its acceptance ends read-only.
 //!
 //! A server frame the engine cannot follow (operations that do not apply to `confirmed`, or a seq
 //! that skips one) gives `Event::Desync`: the engine keeps its pending changes, forgets where it
@@ -157,8 +159,10 @@ pub struct Engine {
     /// Whether the current connection has been welcomed: changes go out only then. Not saved; a
     /// load, `disconnected` and a desync clear it.
     online: bool,
-    /// Whether the last welcome said `read_only`: nothing is sent meanwhile.
+    /// Whether the last welcome said `read_only`: nothing is sent meanwhile (but an upgrade).
     read_only: bool,
+    /// Whether the last welcome said `upgradable`: an upgrade may be made and sent. Not saved.
+    upgradable: bool,
     /// A server frame could not be followed: the server's changes and answers are ignored until
     /// the next welcome.
     desynced: bool,
@@ -189,6 +193,7 @@ impl Engine {
             welcomed: false,
             online: false,
             read_only: false,
+            upgradable: false,
             desynced: false,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -217,6 +222,18 @@ impl Engine {
         self.seq
     }
 
+    /// Whether the last welcome said the client may only look (until its own upgrade, if it makes
+    /// one, is accepted).
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Whether `upgrade` may be called now: the last welcome said `upgradable` (so it also said
+    /// `read_only`), the connection is up and nothing of this client waits for an answer.
+    pub fn can_upgrade(&self) -> bool {
+        self.online && !self.desynced && self.read_only && self.upgradable && !self.has_pending()
+    }
+
     /// How many of the client's own changes wait for the server's answer.
     pub fn pending_count(&self) -> usize {
         self.pending.len()
@@ -241,7 +258,8 @@ impl Engine {
         change_id: &str,
         command: &str,
     ) -> Change {
-        let Ok((change, inverse)) = self.record(ops, reads, change_id, command, None, false, 0)
+        let Ok((change, inverse)) =
+            self.record(ops, reads, change_id, command, None, None, false, 0)
         else {
             panic!("an edit is made against the live document, and is small enough");
         };
@@ -279,7 +297,7 @@ impl Engine {
                 return Err(ValueError::TooManyOps);
             }
         }
-        let made = self.record(ops, reads, change_id, command, None, offline, at_ms);
+        let made = self.record(ops, reads, change_id, command, None, None, offline, at_ms);
         let (change, inverse) = match made {
             Ok(made) => made,
             Err(Unmade::TooLarge(e)) => return Err(e),
@@ -342,6 +360,76 @@ impl Engine {
         cap(&mut self.undo);
         let at = PendingRecord::new(RecordKind::Redo, &change, offline, at_ms, inverse);
         Ok(Some((ops, self.local(change, at))))
+    }
+
+    /// Moves the document to a newer format: `doc` is `live` as the app migrated it, whose top-level
+    /// `version` is `format_version` (the app's own, as its `hello` said). Allowed only while
+    /// `can_upgrade`: the welcome said `upgradable` and nothing waits for an answer. Returns the
+    /// change (the whole difference, as for `local_change`, carrying `format_version`), applied to
+    /// `live` and sent at once although the document is read-only. Its acceptance ends read-only;
+    /// a refusal (`stale` when anything changed since, say) rolls it back and leaves the document
+    /// read-only, and the app may try again after the next welcome that says `upgradable`. The
+    /// upgrade cannot be undone, and it clears the undo history: what came before was made in the
+    /// old format.
+    pub fn upgrade(
+        &mut self,
+        doc: Value,
+        format_version: i64,
+        change_id: &str,
+        command: &str,
+    ) -> Result<LocalChange, UpgradeError> {
+        if !self.can_upgrade() {
+            return Err(if self.has_pending() {
+                UpgradeError::Pending
+            } else {
+                UpgradeError::NotUpgradable
+            });
+        }
+        if !(1..=crate::wire::MAX_FORMAT_VERSION).contains(&format_version)
+            || doc.at(&["version"]) != Some(&Value::Int(format_version))
+            || matches!(self.live.at(&["version"]), Some(Value::Int(now)) if *now >= format_version)
+        {
+            return Err(UpgradeError::Version);
+        }
+        let after = doc.to_plain();
+        let mut ops = diff(&self.live, &after)?;
+        if ops.is_empty() {
+            return Err(UpgradeError::Version);
+        }
+        if ops.len() > MAX_OPS {
+            ops = whole_keys(&ops, &after)?;
+            if ops.len() > MAX_OPS {
+                return Err(ValueError::TooManyOps.into());
+            }
+        }
+        let made = self.record(
+            ops,
+            BTreeSet::new(),
+            change_id,
+            command,
+            None,
+            Some(format_version),
+            false,
+            0,
+        );
+        let (change, inverse) = match made {
+            Ok(made) => made,
+            Err(Unmade::TooLarge(e)) => return Err(e.into()),
+            Err(Unmade::Apply(e)) => {
+                panic!("a difference applies to the document it was made against: {e}")
+            }
+        };
+        // What came before was made in the old format: none of it is undone on the new one.
+        self.undo.clear();
+        self.redo.clear();
+        let at = PendingRecord::new(RecordKind::Upgrade, &change, false, 0, inverse);
+        Ok(self.local(change, at))
+    }
+
+    /// Whether `change` may go out now: the connection is welcomed and not read-only, or the
+    /// change is an upgrade and the welcome said `upgradable`.
+    fn may_send(&self, change: &Change) -> bool {
+        self.online && (!self.read_only || (self.upgradable && change.format_version.is_some()))
     }
 
     /// Whether `undo` would make a change now: an entry waits in the history whose inverse still
@@ -464,6 +552,7 @@ impl Engine {
                 change_id,
                 command,
                 undone,
+                None,
                 offline,
                 at_ms,
             );
@@ -493,6 +582,7 @@ impl Engine {
         change_id: &str,
         command: &str,
         undo_of: Option<Arc<str>>,
+        format_version: Option<i64>,
         offline: bool,
         at_ms: i64,
     ) -> Result<(Change, Vec<Op>), Unmade> {
@@ -515,14 +605,14 @@ impl Engine {
             depends,
             undo_of,
             command: Arc::from(command),
+            format_version,
         };
         check_size(&change).map_err(Unmade::TooLarge)?;
         self.live = applied.doc;
         self.last_made = Some(change.change_id.clone());
-        // It goes out now if the connection is welcomed and not read-only, nothing waits before
-        // it, and there is room.
-        let sent = self.online
-            && !self.read_only
+        // It goes out now if the connection is welcomed and may send it, nothing waits before it,
+        // and there is room.
+        let sent = self.may_send(&change)
             && self.pending.back().is_none_or(|p| p.sent)
             && self.pending.len() + self.dropped.len() < MAX_IN_FLIGHT;
         self.pending.push_back(Pending {
@@ -590,6 +680,24 @@ impl Engine {
         }
         doc
     }
+}
+
+/// Why `Engine::upgrade` made no change.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum UpgradeError {
+    /// The last welcome did not say `upgradable`, or the connection is not up.
+    #[error("the document cannot be upgraded now: the server did not offer it")]
+    NotUpgradable,
+    /// Changes of this client still wait for their answers.
+    #[error("the document cannot be upgraded while changes wait for the server")]
+    Pending,
+    /// The document's top-level `version` is not the format version given (an integer from 1 to
+    /// 2^31 - 1), or not newer than the version of `live`.
+    #[error("the upgraded document must have the new format version as its version")]
+    Version,
+    /// The change would be too large to send.
+    #[error(transparent)]
+    Value(#[from] ValueError),
 }
 
 /// Why `record` made no change.

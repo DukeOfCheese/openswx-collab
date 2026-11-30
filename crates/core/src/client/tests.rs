@@ -84,6 +84,8 @@ fn welcome(seq: Seq, content: Option<Value>, changes: Option<Vec<ChangeEvent>>) 
         role: "editor".to_owned(),
         read_only: false,
         read_only_reason: None,
+        format_version: None,
+        upgradable: false,
         you: Peer {
             client_id: Arc::from("u1.c1"),
             user_id: "u1".to_owned(),
@@ -441,6 +443,7 @@ fn welcome_with_content_replaces_and_resends_pending() {
         vec![Event::Welcome {
             replaced: true,
             read_only: false,
+            upgradable: false,
             pending: 2
         }]
     );
@@ -830,6 +833,7 @@ fn an_own_event_in_a_catch_up_for_a_dropped_change_brings_it_in() {
             Event::Welcome {
                 replaced: false,
                 read_only: false,
+                upgradable: false,
                 pending: 0
             },
             Event::Accepted {
@@ -1511,6 +1515,8 @@ fn read_only(msg: ServerMsg) -> ServerMsg {
             role,
             read_only: true,
             read_only_reason,
+            format_version: None,
+            upgradable: false,
             you,
             peers,
             locks,
@@ -1534,6 +1540,7 @@ fn a_read_only_welcome_holds_the_pending_changes() {
         vec![Event::Welcome {
             replaced: true,
             read_only: true,
+            upgradable: false,
             pending: 2
         }]
     );
@@ -1689,4 +1696,240 @@ fn can_undo_is_false_when_the_inverse_no_longer_applies() {
     e.receive(remote(2, ops));
     assert!(!e.can_undo());
     assert!(e.undo("u.c#2", false, 0).unwrap().is_none());
+}
+
+// --------------------------------------------------------------------------------- upgrade
+
+/// A welcome that says the document is read-only (at format version 2) and that this client, at a
+/// newer one, may upgrade it.
+fn upgradable(msg: ServerMsg) -> ServerMsg {
+    match read_only(msg) {
+        ServerMsg::Welcome {
+            seq,
+            project_id,
+            role,
+            read_only,
+            you,
+            peers,
+            locks,
+            broken,
+            content,
+            changes,
+            ..
+        } => ServerMsg::Welcome {
+            seq,
+            project_id,
+            role,
+            read_only,
+            read_only_reason: Some("this file uses an older format".to_owned()),
+            format_version: Some(2),
+            upgradable: true,
+            you,
+            peers,
+            locks,
+            broken,
+            content,
+            changes,
+        },
+        other => other,
+    }
+}
+
+fn v2() -> Value {
+    map(&[("version", 2), ("a", 0)])
+}
+
+/// `v2()` as a client at format 3 migrated it.
+fn v3() -> Value {
+    map(&[("version", 3), ("a", 0), ("b", 0)])
+}
+
+/// An engine welcomed read-only and upgradable on `v2()` at seq 4.
+fn old_document() -> Engine {
+    let mut e = Engine::new("u1.c1", v2(), 4);
+    let out = e.receive(upgradable(welcome(4, Some(v2()), None)));
+    assert_eq!(
+        out.events,
+        vec![Event::Welcome {
+            replaced: true,
+            read_only: true,
+            upgradable: true,
+            pending: 0
+        }]
+    );
+    e
+}
+
+#[test]
+fn an_upgrade_goes_out_although_the_document_is_read_only() {
+    let mut e = old_document();
+    assert!(e.read_only());
+    assert!(e.can_upgrade());
+    let made = e.upgrade(v3(), 3, "u1.c1#1", "upgrade").unwrap();
+    assert_eq!(made.change.format_version, Some(3));
+    assert_eq!(made.change.base, 4);
+    assert_eq!(made.frame, Some(ClientMsg::Change(made.change.clone())));
+    assert_eq!(e.live(), &v3());
+    assert_eq!(e.confirmed(), &v2());
+    assert!(!e.can_upgrade(), "one at a time");
+    // Nothing else goes out meanwhile: the document is still read-only.
+    let held = e
+        .local_change(
+            &map(&[("version", 3), ("a", 5), ("b", 0)]).to_plain(),
+            BTreeSet::new(),
+            "u1.c1#2",
+            "edit",
+            false,
+            0,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.frame, None);
+    // Its acceptance ends read-only, and what waited goes out.
+    let out = e.receive(accepted("u1.c1#1", 5));
+    assert!(!e.read_only());
+    assert!(!e.can_upgrade());
+    assert_eq!(out.send, vec![ClientMsg::Change(held.change)]);
+    assert_eq!(e.confirmed(), &v3());
+}
+
+#[test]
+fn an_upgrade_is_refused_unless_the_welcome_offered_it() {
+    // An editor of a document in its own format.
+    let mut e = engine("u1.c1", v2(), 4);
+    assert!(!e.can_upgrade());
+    assert_eq!(
+        e.upgrade(v3(), 3, "u1.c1#1", "upgrade"),
+        Err(super::UpgradeError::NotUpgradable)
+    );
+    // Read-only without the offer (a viewer, or a client at an older format).
+    let mut e = Engine::new("u1.c1", v2(), 4);
+    e.receive(read_only(welcome(4, Some(v2()), None)));
+    assert_eq!(
+        e.upgrade(v3(), 3, "u1.c1#1", "upgrade"),
+        Err(super::UpgradeError::NotUpgradable)
+    );
+    // Before any welcome on this connection.
+    let mut e = old_document();
+    e.disconnected();
+    assert_eq!(
+        e.upgrade(v3(), 3, "u1.c1#1", "upgrade"),
+        Err(super::UpgradeError::NotUpgradable)
+    );
+    assert_eq!(e.live(), &v2(), "nothing changed");
+    assert!(!e.has_pending());
+}
+
+#[test]
+fn an_upgrade_is_refused_while_changes_are_pending() {
+    let mut e = Engine::new("u1.c1", v2(), 4);
+    e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    e.receive(upgradable(welcome(4, Some(v2()), None)));
+    assert!(!e.can_upgrade());
+    assert_eq!(
+        e.upgrade(v3(), 3, "u1.c1#2", "upgrade"),
+        Err(super::UpgradeError::Pending)
+    );
+    assert_eq!(e.pending_count(), 1);
+}
+
+#[test]
+fn an_upgraded_document_must_carry_the_new_version() {
+    let mut e = old_document();
+    for (doc, version) in [
+        (v3(), 4),
+        (map(&[("version", 2), ("a", 0), ("b", 0)]), 2),
+        (map(&[("a", 0), ("b", 0)]), 3),
+        (v3(), 0),
+        (v3(), 1 << 31),
+    ] {
+        assert_eq!(
+            e.upgrade(doc, version, "u1.c1#1", "upgrade"),
+            Err(super::UpgradeError::Version)
+        );
+    }
+    assert!(e.can_upgrade(), "nothing changed");
+}
+
+#[test]
+fn a_stale_upgrade_stays_read_only_and_may_be_made_again_after_the_next_welcome() {
+    let mut e = old_document();
+    let made = e.upgrade(v3(), 3, "u1.c1#1", "upgrade").unwrap();
+    // An old client's change landed first.
+    e.receive(remote(5, set("a", 7)));
+    let out = e.receive(rejected(&made.change.change_id, RejectCode::Stale));
+    assert!(matches!(
+        out.events.as_slice(),
+        [Event::Refused {
+            code: RejectCode::Stale,
+            ..
+        }]
+    ));
+    assert!(e.read_only());
+    assert!(!e.has_pending());
+    assert_eq!(e.live(), &map(&[("version", 2), ("a", 7)]));
+    // The next welcome offers it again: made on the document as it is now.
+    let now = e.live().clone();
+    e.receive(upgradable(welcome(5, Some(now), None)));
+    assert!(e.can_upgrade());
+    let again = e
+        .upgrade(
+            map(&[("version", 3), ("a", 7), ("b", 0)]),
+            3,
+            "u1.c1#2",
+            "upgrade",
+        )
+        .unwrap();
+    assert_eq!(again.change.base, 5);
+    assert!(again.frame.is_some());
+}
+
+#[test]
+fn an_upgrade_in_flight_is_resent_by_a_welcome_that_offers_it_again() {
+    let mut e = old_document();
+    let made = e.upgrade(v3(), 3, "u1.c1#1", "upgrade").unwrap();
+    e.disconnected();
+    let out = e.receive(upgradable(welcome(4, None, Some(Vec::new()))));
+    assert_eq!(out.send, vec![ClientMsg::Change(made.change.clone())]);
+    // A welcome that does not offer it (someone else moved the document on) holds it.
+    e.disconnected();
+    let out = e.receive(read_only(welcome(4, None, Some(Vec::new()))));
+    assert_eq!(out.send, Vec::new());
+    // A server error is sent again at once while the offer stands.
+    let mut e = old_document();
+    e.upgrade(v3(), 3, "u1.c1#1", "upgrade").unwrap();
+    let out = e.receive(rejected("u1.c1#1", RejectCode::ServerError));
+    assert_eq!(out.send, vec![ClientMsg::Change(made.change)]);
+}
+
+#[test]
+fn an_upgrade_clears_the_history_and_survives_a_restart() {
+    let mut e = Engine::new("u1.c1", v2(), 4);
+    e.receive(welcome(4, Some(v2()), None));
+    let a = e.edit(set("a", 1), BTreeSet::new(), "u1.c1#1", "edit");
+    e.receive(accepted(&a.change_id, 5));
+    assert!(e.can_undo());
+    let now = e.live().clone();
+    e.receive(upgradable(welcome(5, Some(now), None)));
+    let snapshot = e.save();
+    let made = e
+        .upgrade(
+            map(&[("version", 3), ("a", 1), ("b", 0)]),
+            3,
+            "u1.c1#2",
+            "upgrade",
+        )
+        .unwrap();
+    assert!(!e.can_undo(), "the history of the old format is gone");
+    // From the snapshot before it and its record: the same upgrade, waiting for the welcome.
+    let mut back = Engine::load_with_tail(&snapshot, &[&made.record]).unwrap();
+    assert_eq!(back.resends(), vec![ClientMsg::Change(made.change.clone())]);
+    assert!(!back.can_undo());
+    let out = back.receive(upgradable(welcome(5, None, Some(Vec::new()))));
+    assert_eq!(out.send, vec![ClientMsg::Change(made.change.clone())]);
+    back.receive(accepted("u1.c1#2", 6));
+    assert!(!back.read_only());
+    // And from a snapshot taken while it was pending.
+    let back = Engine::load(&e.save()).unwrap();
+    assert_eq!(back.resends(), vec![ClientMsg::Change(made.change)]);
 }

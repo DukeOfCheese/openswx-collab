@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use oswx_core::{Plain, Value};
+use oswx_core::{Op, Plain, Value};
 
 use crate::error::ApiError;
 
@@ -215,6 +215,18 @@ pub fn format_version(v: &Value) -> Option<i64> {
     }
 }
 
+/// Whether `ops` write the top-level `version` (or the whole document): what only an upgrade may
+/// do. Reads the operations' paths, not the content.
+pub fn writes_format_version(ops: &[Op]) -> bool {
+    ops.iter().any(|op| {
+        let path = match op {
+            Op::Set { path, .. } | Op::Unset { path } => path,
+            Op::Insert { list, .. } | Op::Remove { list, .. } | Op::Move { list, .. } => list,
+        };
+        path.first().is_none_or(|key| &**key == "version")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +300,22 @@ mod tests {
         assert_eq!(format_version(&value(json!({"version": 3.0}))), None);
         assert_eq!(format_version(&value(json!({"version": "3"}))), None);
         assert_eq!(format_version(&value(json!({}))), None);
+    }
+
+    #[test]
+    fn only_writes_at_or_under_the_top_level_version_write_the_format_version() {
+        let set = |path: &[&str]| Op::Set {
+            path: path.iter().map(|s| std::sync::Arc::from(*s)).collect(),
+            value: Value::Int(3),
+        };
+        assert!(writes_format_version(&[set(&["version"])]));
+        assert!(writes_format_version(&[
+            set(&["a"]),
+            set(&["version", "x"])
+        ]));
+        assert!(writes_format_version(&[set(&[])]));
+        assert!(!writes_format_version(&[set(&["variables", "version"])]));
+        assert!(!writes_format_version(&[set(&["versions"])]));
+        assert!(!writes_format_version(&[]));
     }
 }

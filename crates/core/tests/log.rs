@@ -43,6 +43,7 @@ fn change(id: &str, base: Seq, ops: Vec<Op>) -> Change {
         depends: Vec::new(),
         undo_of: None,
         command: Arc::from("test"),
+        format_version: None,
     }
 }
 

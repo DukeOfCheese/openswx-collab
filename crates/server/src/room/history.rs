@@ -312,6 +312,7 @@ impl Room {
             depends: Vec::new(),
             undo_of: None,
             command: Arc::from(command.trim()),
+            format_version: None,
         };
         let item = Item::revert(conn, request_id, client, user, name, change, seq);
         // Judged before anything the requester sent after it (the server's queue goes first).

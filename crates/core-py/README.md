@@ -102,6 +102,15 @@ user was told they were undone.
    needs no engine and raises `ValueError` for what `local_change` refuses. `engine.can_undo` and
    `engine.can_redo` say whether `undo()` or `redo()` would make a change now; read them under the same
    lock to enable or disable the commands.
+9. **Upgrading a cloud document's format.** A `welcome` event with `upgradable: true` (it comes with
+   `read_only: true`) means the app speaks a newer format than the document. When `engine.can_upgrade`
+   (nothing pending), migrate `live()` to the new format and call
+   `upgrade(doc, format_version, change_id, command)`, `format_version` being the one the `hello` gave
+   and `doc`'s top-level `version`; it returns `(frame, record)` as `local_change` does, and the frame goes
+   out although the document is read-only. Its `accepted` event ends read-only. A refusal (`stale`, when
+   someone changed the document meanwhile) rolls it back like any change; make it again on the document
+   as it now is. Other clients are closed by the server (4403) when an upgrade lands: reconnect, and a
+   client whose format is now older is welcomed read-only. The upgrade clears the undo history.
 
 ## Threads
 

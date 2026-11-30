@@ -23,13 +23,39 @@ pub fn welcome(
     content: Option<Value>,
     changes: Option<Vec<ChangeEvent>>,
 ) -> ServerMsg {
+    welcome_at(id, seq, content, changes, Format::default())
+}
+
+/// What a welcome says about the document's format and the client's.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Format {
+    /// The document's format version.
+    pub version: Option<i64>,
+    /// The client may only look (its format is another).
+    pub read_only: bool,
+    /// The client may upgrade the document to its own, newer format.
+    pub upgradable: bool,
+}
+
+/// [`welcome`], saying `format`.
+pub fn welcome_at(
+    id: &str,
+    seq: Seq,
+    content: Option<Value>,
+    changes: Option<Vec<ChangeEvent>>,
+    format: Format,
+) -> ServerMsg {
     let user = id.split('.').next().unwrap();
     ServerMsg::Welcome {
         seq,
         project_id: "p".to_owned(),
         role: "editor".to_owned(),
-        read_only: false,
-        read_only_reason: None,
+        read_only: format.read_only,
+        read_only_reason: format
+            .read_only
+            .then(|| "this file uses another format".to_owned()),
+        format_version: format.version,
+        upgradable: format.upgradable,
         you: Peer {
             client_id: Arc::from(id),
             user_id: user.to_owned(),
@@ -108,6 +134,13 @@ pub struct SimClient {
     answered_since_snapshot: HashSet<Arc<str>>,
     /// The changes whose frames were handed to the caller to send (on some connection).
     handed_out: HashSet<Arc<str>>,
+    /// The server may refuse this client's changes `read_only`: it speaks an older format than a
+    /// document someone upgraded, and some of its changes were on their way then.
+    pub may_be_read_only: bool,
+    /// Upgrades it made.
+    pub upgrades: Vec<Arc<str>>,
+    /// Changes it gave up (`discard_pending`) because the document became read-only for it.
+    pub discarded: usize,
 }
 
 impl SimClient {
@@ -141,7 +174,53 @@ impl SimClient {
             received_since_snapshot: false,
             answered_since_snapshot: HashSet::new(),
             handed_out: HashSet::new(),
+            may_be_read_only: false,
+            upgrades: Vec::new(),
+            discarded: 0,
         }
+    }
+
+    /// Moves the document to format `version`, as an app at that format does when its welcome
+    /// offered it and nothing is pending: `live` with the new `version` and a key the migration
+    /// adds. The frames to send; `None` when the engine does not allow it now.
+    pub fn upgrade(&mut self, version: i64) -> Option<Vec<Change>> {
+        if !self.engine.can_upgrade() {
+            return None;
+        }
+        let ops = vec![
+            Op::Set {
+                path: path(&["version"]),
+                value: Value::Int(version),
+            },
+            Op::Set {
+                path: path(&["variables", "migrated"]),
+                value: Value::Int(version),
+            },
+        ];
+        let doc = apply(self.live(), &ops, &Rules::default(), None)
+            .expect("a migration applies to live")
+            .doc;
+        let id = self.new_change_id();
+        let lc = self
+            .engine
+            .upgrade(doc.clone(), version, &id, "upgrade")
+            .expect("the engine allows the upgrade it said it would");
+        assert_eq!(self.live(), &doc, "the upgrade shows at once");
+        assert!(!self.engine.can_undo(), "an upgrade clears the history");
+        self.upgrades.push(lc.change.change_id.clone());
+        Some(self.made(lc))
+    }
+
+    /// What the app does with changes held on a document it may only look at: gives them up
+    /// (keeping copies, which this simulation does not model). How many it gave up.
+    pub fn discard(&mut self) -> usize {
+        let Some((_, rolled_back)) = self.engine.discard_pending() else {
+            return 0;
+        };
+        let n = rolled_back.len();
+        self.rolled_back_now(rolled_back);
+        self.discarded += n;
+        n
     }
 
     /// `<user>.<client>`.
@@ -476,6 +555,7 @@ impl SimClient {
                 | RejectCode::Dependency
                 | RejectCode::NameTaken
                 | RejectCode::TooOld => {}
+                RejectCode::ReadOnly if self.may_be_read_only => {}
                 RejectCode::Invalid if undo_too_old(self.id(), &self.changes[id], log, keep) => {
                     odd.2 += 1;
                 }
@@ -544,6 +624,8 @@ impl SimClient {
 ///   again after a restart, or one remade from it);
 /// - `invalid`, for an undo: the undone change was never accepted (it was refused, and the undo
 ///   went with it), or another undo of it was accepted (an undo judged again after a restart);
+/// - `invalid`, for an upgrade: an upgrade was accepted already (one judged again after a
+///   restart);
 /// - `invalid`, otherwise: it touches an item an accepted change removed (one taken after being
 ///   rolled back with a `too_old` change, or one the client showed again after a restart).
 pub fn explained(me: &str, change: &Change, code: RejectCode, log: &[ChangeEvent]) -> bool {
@@ -551,6 +633,13 @@ pub fn explained(me: &str, change: &Change, code: RejectCode, log: &[ChangeEvent
         RejectCode::IdTaken => inserted(&change.ops)
             .iter()
             .any(|id| log.iter().any(|e| inserted(&e.ops).contains(id))),
+        // An upgrade judged again (after a restart) once an upgrade landed: there is no format
+        // left to move to.
+        RejectCode::Invalid if change.format_version.is_some() => log.iter().any(|e| {
+            e.ops
+                .iter()
+                .any(|op| matches!(op, Op::Set { path, .. } if path.len() == 1 && &*path[0] == "version"))
+        }),
         RejectCode::Invalid => {
             if let Some(target) = &change.undo_of {
                 let accepted = log

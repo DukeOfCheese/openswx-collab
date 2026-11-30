@@ -899,6 +899,10 @@ macro_rules! store_impl {
                 q::set_document_head(self.conn(), id, head_seq, updated_at).await
             }
 
+            async fn set_format_version(&mut self, id: &str, version: i64) -> Result<()> {
+                q::set_format_version(self.conn(), id, version).await
+            }
+
             async fn set_reverted_by(
                 &mut self,
                 document_id: &str,
@@ -2208,6 +2212,15 @@ macro_rules! store_impl {
                     .bind(id)
                     .bind(head_seq)
                     .bind(updated_at)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn set_format_version(c: &mut $Conn, id: &str, version: i64) -> Result<()> {
+                sqlx::query(sql::SET_FORMAT_VERSION)
+                    .bind(id)
+                    .bind(version)
                     .execute(c)
                     .await?;
                 Ok(())

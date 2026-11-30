@@ -576,6 +576,9 @@ pub const RECENT_CHANGE_IDS: &str = "SELECT change_id, seq FROM changes \
 pub const SET_DOCUMENT_HEAD: &str =
     "UPDATE documents SET head_seq = $2, updated_at = $3 WHERE id = $1";
 
+/// [`super::Tx::set_format_version`].
+pub const SET_FORMAT_VERSION: &str = "UPDATE documents SET format_version = $2 WHERE id = $1";
+
 /// [`super::Tx::set_reverted_by`]: only a row not yet reverted.
 pub const SET_REVERTED_BY: &str = "UPDATE changes SET reverted_by = $3 \
      WHERE document_id = $1 AND seq = $2 AND reverted_by IS NULL";

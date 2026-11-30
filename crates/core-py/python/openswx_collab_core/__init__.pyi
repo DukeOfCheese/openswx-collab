@@ -86,6 +86,9 @@ class WelcomeEvent(TypedDict):
     read_only: bool
     """The client may only look. Nothing is sent until a welcome says otherwise: the pending
     changes are held. Show that; ``Engine.discard_pending`` gives them up."""
+    upgradable: bool
+    """The client may move the document to its newer format (``Engine.upgrade``), once nothing
+    is pending. Only with ``read_only``."""
     pending: int
     """How many of this client's changes are pending once the welcome is handled."""
 
@@ -197,6 +200,15 @@ class Engine:
         """Whether any change of this client still waits for its answer."""
 
     @property
+    def read_only(self) -> bool:
+        """Whether the last welcome said the client may only look (until its own upgrade, if it
+        makes one, is accepted)."""
+    @property
+    def can_upgrade(self) -> bool:
+        """Whether ``upgrade`` may be called now: the last welcome said ``upgradable`` and nothing
+        of this client waits for an answer."""
+
+    @property
     def can_undo(self) -> bool:
         """Whether ``undo`` would make a change now (an entry whose inverse still applies)."""
     @property
@@ -246,6 +258,18 @@ class Engine:
         self, change_id: str, offline: bool, at_ms: int
     ) -> tuple[list[Op], bytes | None, bytes] | None:
         """Takes back the newest undo; the same shape as ``undo``."""
+
+    def upgrade(
+        self, doc: Document, format_version: int, change_id: str, command: str
+    ) -> tuple[bytes | None, bytes]:
+        """Moves the document to a newer format: ``doc`` is ``live()`` as the app migrated it,
+        whose top-level ``version`` is ``format_version`` (the one the app's ``hello`` gave).
+        Allowed only while ``can_upgrade``, else ``ValueError``; ``ValueError`` too when ``doc``'s
+        version is not ``format_version`` or not newer than ``live()``'s. ``(frame, record)`` as
+        for ``local_change``: the frame goes out although the document is read-only, and its
+        acceptance ends read-only. A refusal rolls it back (an event as for any change) and the
+        document stays read-only; it may be made again on the document as it now is while the
+        offer stands. It cannot be undone, and it clears the undo history."""
 
     def receive(self, frame: bytes) -> Outcome:
         """Handles one frame from the server. ``ValueError`` when it is not a server message.

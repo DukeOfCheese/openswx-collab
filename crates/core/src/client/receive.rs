@@ -49,10 +49,12 @@ pub enum Event {
     /// A connection is ready. `replaced`: the welcome carried the whole document. `read_only`:
     /// the client may only look; nothing is sent until a welcome says otherwise, and the
     /// `pending` changes (how many there are once the welcome is handled) are held: the app shows
-    /// that, and may give them up with `Engine::discard_pending`.
+    /// that, and may give them up with `Engine::discard_pending`. `upgradable`: the client may move
+    /// the document to its newer format (`Engine::upgrade`), when nothing is pending.
     Welcome {
         replaced: bool,
         read_only: bool,
+        upgradable: bool,
         pending: usize,
     },
     /// A change of this client is durable at `seq`.
@@ -155,6 +157,8 @@ impl Engine {
                 role,
                 read_only,
                 read_only_reason,
+                format_version,
+                upgradable,
                 you,
                 peers,
                 locks,
@@ -162,13 +166,15 @@ impl Engine {
                 content,
                 changes,
             } => {
-                let shown = self.welcome(seq, read_only, content, changes, &mut out);
+                let shown = self.welcome(seq, read_only, upgradable, content, changes, &mut out);
                 out.other = Some(ServerMsg::Welcome {
                     seq,
                     project_id,
                     role,
                     read_only,
                     read_only_reason,
+                    format_version,
+                    upgradable,
                     you,
                     peers,
                     locks,
@@ -247,9 +253,22 @@ impl Engine {
     }
 
     /// Sends waiting changes, in order, while fewer than `MAX_IN_FLIGHT` are in flight. Nothing
-    /// goes out before a welcome on this connection, nor while it is read-only.
+    /// goes out before a welcome on this connection, nor while it is read-only, but for an upgrade
+    /// (first in line) that the welcome said `upgradable` to.
     fn fill(&mut self, send: &mut Vec<ClientMsg>) {
-        if !self.online || self.read_only {
+        if !self.online {
+            return;
+        }
+        if self.read_only {
+            if self.upgradable
+                && self.dropped.is_empty()
+                && let Some(p) = self.pending.front_mut()
+                && p.change.format_version.is_some()
+                && !p.sent
+            {
+                p.sent = true;
+                send.push(ClientMsg::Change(p.change.clone()));
+            }
             return;
         }
         let sent = self.pending.iter().take_while(|p| p.sent).count();
@@ -264,6 +283,7 @@ impl Engine {
         &mut self,
         seq: Seq,
         read_only: bool,
+        upgradable: bool,
         content: Option<Value>,
         changes: Option<Vec<ChangeEvent>>,
         out: &mut Outcome,
@@ -271,11 +291,13 @@ impl Engine {
         self.welcomed = true;
         self.online = true;
         self.read_only = read_only;
+        self.upgradable = upgradable;
         self.desynced = false;
         let at = out.events.len();
         out.events.push(Event::Welcome {
             replaced: content.is_some(),
             read_only,
+            upgradable,
             pending: 0,
         });
         if content
@@ -442,7 +464,7 @@ impl Engine {
         };
         if code == RejectCode::ServerError {
             // Sent again at once, unless nothing may go out now (the next welcome resends it).
-            if self.online && !self.read_only {
+            if self.may_send(&self.pending[at].change) {
                 out.send
                     .push(ClientMsg::Change(self.pending[at].change.clone()));
             }
@@ -504,6 +526,11 @@ impl Engine {
         let p = self.pending.remove(at).expect("a pending change");
         self.taken
             .retain(|(made, _, _)| *made != p.change.change_id);
+        if p.change.format_version.is_some() {
+            // The document is in this client's format now: it may edit.
+            self.read_only = false;
+            self.upgradable = false;
+        }
         p
     }
 

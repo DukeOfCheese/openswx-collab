@@ -31,13 +31,13 @@ def peer(client_id, name="Ann"):
     return {"client_id": client_id, "user_id": user, "name": name, "colour": "#ff0000"}
 
 
-def welcome(seq, content=None, changes=None, read_only=False):
+def welcome(seq, content=None, changes=None, read_only=False, format_version=None, upgradable=False):
     msg = {
         "t": "welcome",
         "seq": seq,
         "project_id": "p1",
         "role": "editor",
-        "read_only": read_only,
+        "read_only": read_only or upgradable,
         "you": peer(CID),
         "peers": [peer(OTHER, "Bob")],
         "locks": [],
@@ -47,6 +47,10 @@ def welcome(seq, content=None, changes=None, read_only=False):
         msg["content"] = content
     if changes is not None:
         msg["changes"] = changes
+    if format_version is not None:
+        msg["format_version"] = format_version
+    if upgradable:
+        msg["upgradable"] = True
     return msgpack.packb(msg)
 
 
@@ -213,7 +217,9 @@ def test_too_old():
 def test_the_welcome_comes_back_without_its_content():
     e = Engine(CID, {}, 0)
     out = e.receive(welcome(4, content=DOC))
-    assert out["events"] == [{"kind": "welcome", "replaced": True, "read_only": False, "pending": 0}]
+    assert out["events"] == [
+        {"kind": "welcome", "replaced": True, "read_only": False, "upgradable": False, "pending": 0}
+    ]
     other = out["other"]
     assert other["t"] == "welcome"
     assert other["role"] == "editor"
@@ -764,7 +770,9 @@ def test_a_read_only_welcome_holds_the_changes():
     e.local_change(after_sketch(), [], "c1", "New sketch", True, 1)
     out = e.receive(welcome(0, content=DOC, read_only=True))
     assert out["send"] == []
-    assert out["events"] == [{"kind": "welcome", "replaced": True, "read_only": True, "pending": 1}]
+    assert out["events"] == [
+        {"kind": "welcome", "replaced": True, "read_only": True, "upgradable": False, "pending": 1}
+    ]
     more = after_sketch()
     more["properties"]["units"] = "in"
     sent, _ = e.local_change(more, [], "c2", "Units", False, 2)
@@ -982,3 +990,84 @@ def test_can_undo_is_false_once_what_the_change_touched_is_gone():
     assert e.live() == {"features": []}
     assert not e.can_undo
     assert e.undo("u2", False, 3) is None
+
+
+# ----------------------------------------------------------------------------------- upgrade
+
+V2 = {"version": 2, "features": [], "properties": {"units": "mm"}}
+V3 = {"version": 3, "features": [], "properties": {"units": "mm"}, "migrated": True}
+
+
+def offered():
+    """An engine welcomed read-only on V2 at seq 4, offered the upgrade."""
+    e = Engine(CID, V2, 4)
+    out = e.receive(welcome(4, content=V2, format_version=2, upgradable=True))
+    assert out["events"] == [
+        {"kind": "welcome", "replaced": True, "read_only": True, "upgradable": True, "pending": 0}
+    ]
+    assert out["other"]["format_version"] == 2 and out["other"]["upgradable"] is True
+    return e
+
+
+def test_an_upgrade_goes_out_and_its_acceptance_ends_read_only():
+    e = offered()
+    assert e.read_only and e.can_upgrade
+    sent, record = e.upgrade(V3, 3, "up1", "Upgrade")
+    msg = unpack(sent)
+    assert msg["t"] == "change" and msg["format_version"] == 3 and msg["base_seq"] == 4
+    assert isinstance(record, bytes) and record
+    assert e.live() == V3
+    assert not e.can_upgrade
+    out = e.receive(accepted("up1", 5))
+    assert out["events"] == [{"kind": "accepted", "change_id": "up1", "seq": 5}]
+    assert not e.read_only
+    assert e.confirmed() == V3
+    sent, _ = e.local_change({**V3, "properties": {"units": "in"}}, [], "c1", "Units", False, 0)
+    assert sent is not None
+
+
+def test_an_upgrade_is_refused_unless_offered_and_with_nothing_pending():
+    e = Engine(CID, V2, 4)
+    e.receive(welcome(4, content=V2))
+    assert not e.can_upgrade
+    with pytest.raises(ValueError, match="did not offer"):
+        e.upgrade(V3, 3, "up1", "Upgrade")
+    e = Engine(CID, V2, 4)
+    e.local_change({**V2, "properties": {"units": "in"}}, [], "c1", "Units", True, 0)
+    e.receive(welcome(4, content=V2, format_version=2, upgradable=True))
+    with pytest.raises(ValueError, match="wait for the server"):
+        e.upgrade(V3, 3, "up1", "Upgrade")
+    assert e.pending_count == 1
+
+
+def test_an_upgraded_document_must_carry_its_version():
+    e = offered()
+    for doc, version in [(V3, 4), ({**V3, "version": "3"}, 3), ({**V3, "version": 2}, 2), (V3, 0)]:
+        with pytest.raises(ValueError, match="version"):
+            e.upgrade(doc, version, "up1", "Upgrade")
+    with pytest.raises(ValueError):
+        e.upgrade(V3, 3, "", "Upgrade")
+    assert e.can_upgrade and e.live() == V2
+
+
+def test_a_stale_upgrade_is_rolled_back_and_may_be_made_again():
+    e = offered()
+    e.upgrade(V3, 3, "up1", "Upgrade")
+    out = e.receive(rejected("up1", "stale"))
+    assert out["events"][0]["kind"] == "refused" and out["events"][0]["code"] == "stale"
+    assert e.read_only and e.live() == V2
+    e.receive(welcome(4, changes=[], format_version=2, upgradable=True))
+    sent, _ = e.upgrade(V3, 3, "up2", "Upgrade")
+    assert unpack(sent)["change_id"] == "up2"
+
+
+def test_an_upgrade_survives_a_restart():
+    e = offered()
+    snapshot = e.save()
+    sent, record = e.upgrade(V3, 3, "up1", "Upgrade")
+    back = Engine.load(snapshot, [record])
+    assert back.pending_count == 1 and back.live() == V3
+    out = back.receive(welcome(4, changes=[], format_version=2, upgradable=True))
+    assert out["send"] == [sent]
+    back.receive(accepted("up1", 5))
+    assert not back.read_only

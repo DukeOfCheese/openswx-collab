@@ -30,6 +30,9 @@ pub struct Change {
     pub undo_of: Option<Arc<str>>,
     /// What the user did, for history.
     pub command: Arc<str>,
+    /// Set on an upgrade: the change moves the document to this format version (its top-level
+    /// `version`). Carried, not judged here: the server decides who may upgrade.
+    pub format_version: Option<i64>,
 }
 
 /// An accepted change: the head it makes, once the caller adopts it.
