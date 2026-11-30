@@ -67,7 +67,8 @@ jobs:
           for v in 3.11 3.13; do
             uv venv --python "$v" "venv-$v"
             if [ -d "venv-$v/Scripts" ]; then py="venv-$v/Scripts/python.exe"; else py="venv-$v/bin/python"; fi
-            uv pip install --python "$py" --no-index --find-links dist openswx-collab-core
+            # --no-cache: the version stays 0.2.0.dev0 between commits, so a cached wheel would be used instead
+            uv pip install --python "$py" --no-cache --no-index --find-links dist openswx-collab-core
             uv pip install --python "$py" pytest msgpack
             # Out of the source tree, so the installed wheel is what imports (not python/).
             (cd crates/core-py/tests && "../../../$py" -I -m pytest -q --rootdir=. -p no:cacheprovider .)
