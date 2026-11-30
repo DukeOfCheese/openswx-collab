@@ -347,8 +347,8 @@ pub enum ServerMsg {
         /// The document's format version (its top-level `version`), when it has one.
         format_version: Option<i64>,
         /// The client may move the document to its newer format (an upgrade): its hello's
-        /// `format_version` is greater than the document's and it may edit. On the wire only when
-        /// true.
+        /// `format_version` is greater than the document's (and at most [`MAX_FORMAT_VERSION`]) and
+        /// it may edit. On the wire only when true.
         upgradable: bool,
         you: Peer,
         peers: Vec<Peer>,

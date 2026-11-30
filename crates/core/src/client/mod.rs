@@ -368,7 +368,8 @@ impl Engine {
     /// change (the whole difference, as for `local_change`, carrying `format_version`), applied to
     /// `live` and sent at once although the document is read-only. Its acceptance ends read-only;
     /// a refusal (`stale` when anything changed since, say) rolls it back and leaves the document
-    /// read-only, and the app may try again after the next welcome that says `upgradable`. The
+    /// read-only, and the app may make it again, on the document as it now is, while the welcome's
+    /// `upgradable` offer stands (a welcome that does not say it withdraws the offer). The
     /// upgrade cannot be undone, and it clears the undo history: what came before was made in the
     /// old format.
     pub fn upgrade(

@@ -45,7 +45,7 @@ Times are float seconds since the epoch; ids are 32 lower-case hex characters.
 | `GET /api/documents/{id}/content?seq=\|version=` | `{document, seq, content}`: the document at any point (backups, pinned versions) |
 | `GET /api/documents/{id}/history?before=&after=&limit=` | newest first, at most `limit` and 16 MiB of operations a page; page on with `before=<the last seq>` until a page is empty |
 | `GET/POST /api/documents/{id}/versions` · `DELETE …/versions/{id}` | named versions |
-| `POST /api/documents/{id}/restore` `{seq \| version}` | one new change that makes the document what it was; 409 `{code: "locked", message, conflicts}` while someone else holds a lock |
+| `POST /api/documents/{id}/restore` `{seq \| version}` | one new change that makes the document what it was; 409 `{code: "locked", message, conflicts}` while someone else holds a lock; 409 `{code: "invalid", ...}` for a state from before the document's format was upgraded |
 | `GET /api/documents/{id}/references` | assembly: what each component is pinned to and whether its part has moved on |
 | `GET /api/documents/{id}/used-in` | part: the assemblies that use it |
 | `WS /api/documents/{id}/ws` | live editing (below) |
@@ -242,8 +242,9 @@ when `last_seq` was within the last 500 changes (`catchup_limit`), `changes` sin
 including your own: `client_id` + `change_id` identify them). You are read-only when you are a viewer, or
 when your `format_version` differs from the document's. `format_version` is the document's format version
 (its top-level `version`), when it has one. `upgradable: true` (absent otherwise) says you may move the
-document to your newer format: your `hello`'s `format_version` is greater than the document's and you are
-an editor or the owner (you are then also `read_only`); see "Upgrading a document's format".
+document to your newer format: your `hello`'s `format_version` is greater than the document's (and at most
+2^31 − 1, the most an upgrade can name) and you are an editor or the owner (you are then also `read_only`);
+see "Upgrading a document's format".
 
 After the `welcome`, a malformed frame is answered `error` (`bad_message`) and the connection kept; a second
 `hello` is ignored.
@@ -310,13 +311,15 @@ new `version` in the document. It may send this although it is read-only. The up
 - nothing changed since its `base_seq` (else `stale`, whatever the other change wrote).
 
 Once it is durable, the document's format version is the new one (`GET /api/documents/{id}` says so), the
-upgrader's connection may edit, and every other connection of the document hears of the change and is then
-closed with 4403: each reconnects and is welcomed at the new format (read-only, if its app is older). A
+upgrader's connection may edit, and every other connection of the document is closed with 4403 (it usually
+hears of the change first, but may not): each reconnects, catches up, and is welcomed at the new format
+(read-only, if its app is older). A
 change of a client at the old format decided after the upgrade is refused `read_only` (as is a revert it
 asks for); one decided before it makes the upgrade `stale`. Of two upgrades made on the same seq, one is
 accepted and the other is `stale` (its connection is then closed with the others). A refused upgrade can
 be made again, on the document as it now is, while the connection's `welcome` offer stands (a reconnect
-asks again). An upgrade cannot be undone or reverted.
+asks again). An upgrade resent after it was accepted is answered like any resend (`change.accepted` with
+its seq), whatever the new `welcome` offers. An upgrade cannot be undone or reverted.
 
 ### Changes from others
 

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use oswx_core::wire::{ChangeEvent, RejectCode};
 use oswx_core::{Change, Op, Seq, Value};
+use oswx_server::room::Hooks;
 use serde_json::json;
 
 /// The test part at format version `version`.
@@ -67,6 +68,17 @@ async fn content(server: &TestServer, doc: &str, token: &str) -> serde_json::Val
         .await;
     assert_eq!(status, 200, "{body}");
     body
+}
+
+/// A server whose rooms remember one change id, and its world.
+async fn forgetful() -> (TestServer, World) {
+    let hooks = Arc::new(Hooks {
+        max_remembered: 1,
+        ..Hooks::default()
+    });
+    let server = TestServer::start_custom(|_| {}, move |s| s.room_hooks = hooks).await;
+    let world = World::new(&server).await.unwrap();
+    (server, world)
 }
 
 /// Waits until the room holds `n` changes decided and not yet durable.
@@ -169,13 +181,74 @@ async fn an_upgrade_resent_after_a_reconnect_is_answered_once() {
     new.send_change(&change).await;
     assert_eq!(new.outcome(&change.change_id).await.seq(), 1);
     new.close().await;
-    // The same client again: its resend is answered from memory, whatever the welcome now says.
+    // The same client again, the room still open: its resend is answered from the room's memory
+    // of recent ids, though the welcome no longer offers an upgrade.
     let mut again =
         Live::connect_with(&server, &doc, &world.admin, Hello::client("new-client-1")).await;
     assert!(!again.welcome.read_only);
     assert!(!again.welcome.upgradable);
     assert_eq!(again.resend(&change).await.seq(), 1);
     assert_eq!(rest_format_version(&server, &doc, &world.admin).await, 3);
+}
+
+#[tokio::test]
+async fn an_upgrade_resent_after_the_room_forgot_it_is_answered_once() {
+    // (The room remembers one id, so that the upgrade's is forgotten and the resend is looked up.)
+    let (server, world) = forgetful().await;
+    let doc = old_document(&server, &world).await;
+    let desk = || Hello::client("new-client-1");
+    let mut new = Live::connect_with(&server, &doc, &world.admin, desk()).await;
+    assert!(new.welcome.upgradable);
+    let change = upgrade(&mut new, 0, 3, migrate());
+    new.send_change(&change).await;
+    assert_eq!(new.outcome(&change.change_id).await.seq(), 1);
+    new.close().await;
+    // The room unloads; the next one loads the client's ids again ...
+    server
+        .room(&doc)
+        .close(oswx_server::room::close::GOING_AWAY, "test", true)
+        .await;
+    let mut again = Live::connect_with(&server, &doc, &world.admin, desk().last_seq(0)).await;
+    assert!(!again.welcome.read_only);
+    assert!(!again.welcome.upgradable);
+    assert_eq!(again.welcome.format_version, Some(3));
+    // ... and forgets the upgrade's when someone else's change is remembered.
+    let mut other = Live::connect_with(&server, &doc, &world.admin, hello(3)).await;
+    assert_eq!(
+        other
+            .change(vec![set_depth(12)], vec![], vec![])
+            .await
+            .seq(),
+        2
+    );
+    // The resend is answered with its seq: the journal holds it, whatever the welcome now says.
+    assert_eq!(again.resend(&change).await.seq(), 1);
+    assert_eq!(rest_format_version(&server, &doc, &world.admin).await, 3);
+    assert_eq!(content(&server, &doc, &world.admin).await["seq"], 2);
+}
+
+#[tokio::test]
+async fn an_old_clients_change_resent_after_the_upgrade_is_answered_once() {
+    // (The room remembers one id, so that the change's is forgotten and the resend is looked up.)
+    let (server, world) = forgetful().await;
+    let doc = old_document(&server, &world).await;
+    let desk = || Hello::client("old-client-1").format_version(Some(2));
+    let mut old = Live::connect_with(&server, &doc, &world.admin, desk()).await;
+    let change = old.make_change(0, vec![set_depth(20)]);
+    assert_eq!(old.resend(&change).await.seq(), 1);
+    old.close().await;
+    let mut new = Live::connect_with(&server, &doc, &world.admin, hello(3)).await;
+    assert_eq!(send_upgrade(&mut new, 1, 3, migrate()).await.seq(), 2);
+    // The old client comes back read-only; the room forgets its change's id ...
+    let mut back = Live::connect_with(&server, &doc, &world.admin, desk().last_seq(0)).await;
+    assert!(back.welcome.read_only);
+    assert_eq!(
+        new.change(vec![set_depth(12)], vec![], vec![]).await.seq(),
+        3
+    );
+    // ... and its resend is answered with its seq, not refused as read-only.
+    assert_eq!(back.resend(&change).await.seq(), 1);
+    assert_eq!(content(&server, &doc, &world.admin).await["seq"], 3);
 }
 
 // ------------------------------------------------------------------ hostile
@@ -292,6 +365,29 @@ async fn an_ordinary_change_may_not_write_the_version() {
         rest_format_version(&server, &doc, &world.admin).await,
         json!(null)
     );
+}
+
+#[tokio::test]
+async fn an_app_past_the_largest_format_an_upgrade_can_name_is_not_offered_one() {
+    let (server, world) = world().await;
+    let doc = old_document(&server, &world).await;
+    let max = oswx_core::wire::MAX_FORMAT_VERSION;
+    let at_max = Live::connect_with(&server, &doc, &world.admin, hello(max)).await;
+    assert!(at_max.welcome.read_only);
+    assert!(at_max.welcome.upgradable);
+    let mut past = Live::connect_with(&server, &doc, &world.admin, hello(max + 1)).await;
+    assert!(past.welcome.read_only);
+    assert!(!past.welcome.upgradable);
+    let reason = past.welcome.read_only_reason.clone().unwrap();
+    assert!(!reason.contains("moved to format"), "{reason}");
+    // (An upgrade naming it cannot be sent: the wire refuses it; one naming the limit is refused
+    // as not its own.)
+    let ops = vec![set(&["version"], json!(max))];
+    assert_eq!(
+        send_upgrade(&mut past, 0, max, ops).await.code(),
+        RejectCode::Invalid
+    );
+    assert_eq!(rest_format_version(&server, &doc, &world.admin).await, 2);
 }
 
 #[tokio::test]
@@ -458,4 +554,40 @@ async fn a_revert_of_the_upgrade_is_refused() {
     let reverted = new.revert(1).await;
     assert_eq!(reverted.code.as_deref(), Some("invalid"), "{reverted:?}");
     assert_eq!(rest_format_version(&server, &doc, &world.admin).await, 3);
+}
+
+#[tokio::test]
+async fn a_restore_to_a_state_before_the_upgrade_is_refused() {
+    let (server, world) = world().await;
+    let doc = old_document(&server, &world).await;
+    let mut new = Live::connect_with(&server, &doc, &world.admin, hello(3)).await;
+    assert_eq!(send_upgrade(&mut new, 0, 3, migrate()).await.seq(), 1);
+    assert_eq!(
+        new.change(vec![set_depth(12)], vec![], vec![]).await.seq(),
+        2
+    );
+    // Seq 0 is the document at format 2: restoring it would put the old version back.
+    let (status, body) = server
+        .post(
+            &format!("/api/documents/{doc}/restore"),
+            Some(&world.admin),
+            json!({"seq": 0}),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["detail"]["code"], "invalid", "{body}");
+    let message = body["detail"]["message"].as_str().unwrap();
+    assert!(message.contains("older file format"), "{message}");
+    assert_eq!(rest_format_version(&server, &doc, &world.admin).await, 3);
+    assert_eq!(content(&server, &doc, &world.admin).await["seq"], 2);
+    // A state after it restores.
+    let (status, body) = server
+        .post(
+            &format!("/api/documents/{doc}/restore"),
+            Some(&world.admin),
+            json!({"seq": 1}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["seq"], 3);
 }

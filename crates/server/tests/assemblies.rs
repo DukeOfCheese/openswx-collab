@@ -1844,13 +1844,25 @@ async fn a_folder_with_a_part_that_assemblies_use_is_not_deleted_with_its_conten
         .await;
     assert_eq!(folders.as_array().unwrap().len(), 1);
     // An assembly inside the folder goes with it, so it does not stop the delete.
-    let (status, _) = delete(&server, &format!("/api/documents/{rover}"), &world.admin).await;
-    assert_eq!(status, 204);
-    let (status, _) = delete(
+    let (status, body) = server
+        .patch(
+            &format!("/api/documents/{rover}"),
+            Some(&world.admin),
+            json!({"folder_id": folder}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = delete(
         &server,
         &format!("/api/folders/{folder}?contents=delete"),
         &world.admin,
     )
     .await;
-    assert_eq!(status, 204);
+    assert_eq!(status, 204, "{body}");
+    for gone in [&bolt, &rover] {
+        let (status, _) = server
+            .get(&format!("/api/documents/{gone}"), Some(&world.admin))
+            .await;
+        assert_eq!(status, 404);
+    }
 }

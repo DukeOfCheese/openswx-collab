@@ -5,13 +5,13 @@
 //! - `POST /api/projects/{project}/folders` (editor): `{name, parent_id?}`; 201 with the folder.
 //! - `PATCH /api/folders/{folder}` (editor): `name` and/or `parent_id` (`null`: the top). A folder
 //!   cannot be moved into itself or a folder inside it (422).
-//! - `DELETE /api/folders/{folder}` (editor; owner with `?contents=delete`): 204. What was inside it (documents and folders) moves
-//!   to its parent, in the same transaction; nothing else is deleted. With `?contents=delete` the
-//!   folder, every folder inside it and every document in any of them are deleted instead, for
-//!   everyone in the project, in one transaction and only for a project owner, the role a single
-//!   document delete takes, (all or nothing: assemblies elsewhere that still
-//!   use a part in it make the whole request a 409, as for a single document); each document is
-//!   deleted as `DELETE /api/documents/{id}` does it (its connections close 4404, a
+//! - `DELETE /api/folders/{folder}` (editor; owner with `?contents=delete`): 204. What was inside
+//!   it (documents and folders) moves to its parent, in the same transaction; nothing else is
+//!   deleted. With `?contents=delete` the folder, every folder inside it and every document in any
+//!   of them are deleted instead, for everyone in the project, in one transaction and only for a
+//!   project owner, the role a single document delete takes (all or nothing: assemblies elsewhere
+//!   that still use a part in it make the whole request a 409, as for a single document); each
+//!   document is deleted as `DELETE /api/documents/{id}` does it (its connections close 4404, a
 //!   `document_deleted` event each, then `folder_deleted`). `?contents=move` is the default; any
 //!   other value is 400.
 //!

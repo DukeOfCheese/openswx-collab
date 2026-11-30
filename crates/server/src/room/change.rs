@@ -15,8 +15,11 @@
 //!    ([`super::MAX_REMEMBERED`]), and their clients stop being complete; a client also stops being
 //!    complete when it leaves (worked out again at its next join) and whenever the journal refuses
 //!    one of its changes as a duplicate.
-//! 2. **Read-only** connections are refused (`read_only`), after the memory check, and are never
-//!    looked up in the journal. Then **locks** (the `locks` module): a change touching what another
+//! 2. **Read-only**: a viewer is refused (`read_only`) after the memory check, and its ids are
+//!    never looked up in the journal. Any other connection that may only look (its app's format is
+//!    not the document's) is refused `read_only`, and an upgrade it was not offered `invalid`, only
+//!    once the id is known to be new (after the lookup, if there is one): a resend of a change
+//!    already stored is answered with its seq whatever the connection may do now. Then **locks** (the `locks` module): a change touching what another
 //!    client holds a lock on is refused (`locked`), against the lock table of the moment it is
 //!    judged (and again whenever it is judged again).
 //!    An **undo** (`undo_of`) has its target resolved before it is judged, from memory or the
@@ -121,6 +124,10 @@ const MAX_MESSAGE: usize = 300;
 const NOT_STORED: &str = "the server could not store the change; try again";
 /// What the sender of an ordinary change that writes the format version is told.
 const VERSION_WRITTEN: &str = "only an upgrade (a change with format_version) may change version";
+/// What a restore whose target would change the format version (a state from before an upgrade)
+/// is refused with.
+const OLDER_FORMAT_RESTORE: &str =
+    "that state is in an older file format than the document now; it cannot be restored";
 /// What the sender of an upgrade to a format no newer than the document's is told.
 const NOT_NEWER: &str = "an upgrade must move the document to a newer format version";
 /// What the sender of an upgrade that leaves another version in the document is told.
@@ -642,7 +649,12 @@ fn judge(
     // format than that head's.
     match change.format_version {
         None if writes_format_version(&change.ops) => {
-            return Err(Refusal::Invalid(VERSION_WRITTEN.to_owned()).into());
+            let why = if target.is_some() {
+                OLDER_FORMAT_RESTORE
+            } else {
+                VERSION_WRITTEN
+            };
+            return Err(Refusal::Invalid(why.to_owned()).into());
         }
         None => {}
         Some(_) if change.base < head.seq => return Err(Refusal::Stale(Vec::new()).into()),
@@ -820,16 +832,9 @@ impl Room {
             }
             None => {}
         }
-        if change.format_version.is_some() {
-            // An upgrade: only from a connection whose welcome offered it, to its own format.
-            if c.viewer {
-                let reason = c.read_only.clone().unwrap_or_default();
-                return self.reject(conn, &change.change_id, RejectCode::ReadOnly, &reason);
-            }
-            if !c.upgradable || change.format_version != c.format_version {
-                return self.reject(conn, &change.change_id, RejectCode::Invalid, NOT_UPGRADABLE);
-            }
-        } else if let Some(reason) = c.read_only.clone() {
+        if c.viewer {
+            // A viewer sends nothing (and its ids are never looked up).
+            let reason = c.read_only.clone().unwrap_or_default();
             return self.reject(conn, &change.change_id, RejectCode::ReadOnly, &reason);
         }
         let change = Arc::new(change);
@@ -852,7 +857,34 @@ impl Room {
             });
             return;
         }
-        self.judge_conn_change(conn, change, size, None);
+        if self.admits(conn, &change) {
+            self.judge_conn_change(conn, change, size, None);
+        }
+    }
+
+    /// Whether a change known to be new (not a resend of one already journaled, which is answered
+    /// whatever the connection may now do) may be judged; if not, it is refused. An upgrade only
+    /// from a connection whose welcome offered it, to its own format; anything else only from a
+    /// connection that may edit.
+    fn admits(&mut self, conn: ConnId, change: &Change) -> bool {
+        let Some(c) = self.conns.get(&conn) else {
+            return false;
+        };
+        let refusal = if change.format_version.is_some() {
+            (!c.upgradable || change.format_version != c.format_version)
+                .then(|| (RejectCode::Invalid, NOT_UPGRADABLE.to_owned()))
+        } else {
+            c.read_only
+                .clone()
+                .map(|reason| (RejectCode::ReadOnly, reason))
+        };
+        match refusal {
+            Some((code, reason)) => {
+                self.reject(conn, &change.change_id, code, &reason);
+                false
+            }
+            None => true,
+        }
     }
 
     pub(super) fn on_lookup(&mut self, lookup: Lookup) {
@@ -880,6 +912,7 @@ impl Room {
                 }
                 self.accept_again(conn, &change.change_id, seq);
             }
+            Ok(None) if !self.admits(conn, &change) => {}
             Ok(None) if self.paused > 0 => {
                 self.park_first(conn, Incoming::Judge(change, size, None));
             }
@@ -1771,8 +1804,8 @@ impl Room {
 
     /// An upgrade to `version` is durable (and answered): the document is at that format now. The
     /// connections that waited for its answer may edit; every other connection is closed (4403,
-    /// its access changed), so that it joins again and is told the new format. Nothing here can
-    /// fail.
+    /// its access changed; it may not hear the change first), so that it joins again and is told
+    /// the new format. Nothing here can fail.
     fn upgraded(&mut self, version: i64, waiters: &[ConnId]) {
         self.format_version = Some(version);
         if self.pending.is_empty() {
@@ -1795,7 +1828,9 @@ impl Room {
             .collect();
         for conn in others {
             // Closed first, so that it is removed as one whose access ended (its locks released
-            // at once); its queued frames (the upgrade's event among them) go out before the close.
+            // at once); its queued frames go out before the close. It may not hear the upgrade
+            // first: a connection holding a resend's answer back has the event in its replies,
+            // which are dropped with it (it catches up when it joins again).
             if let Some(c) = self.conns.get(&conn) {
                 c.outbox.close(close::ACCESS_CHANGED, UPGRADED);
             }

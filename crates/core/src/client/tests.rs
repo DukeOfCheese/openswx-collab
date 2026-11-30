@@ -1852,7 +1852,7 @@ fn an_upgraded_document_must_carry_the_new_version() {
 }
 
 #[test]
-fn a_stale_upgrade_stays_read_only_and_may_be_made_again_after_the_next_welcome() {
+fn a_stale_upgrade_stays_read_only_and_may_be_made_again_while_the_offer_stands() {
     let mut e = old_document();
     let made = e.upgrade(v3(), 3, "u1.c1#1", "upgrade").unwrap();
     // An old client's change landed first.
@@ -1868,7 +1868,10 @@ fn a_stale_upgrade_stays_read_only_and_may_be_made_again_after_the_next_welcome(
     assert!(e.read_only());
     assert!(!e.has_pending());
     assert_eq!(e.live(), &map(&[("version", 2), ("a", 7)]));
-    // The next welcome offers it again: made on the document as it is now.
+    // The offer stands: it may be made again at once, on the document as it is now ...
+    assert!(e.can_upgrade());
+    // ... and after a reconnect whose welcome offers it again.
+    e.disconnected();
     let now = e.live().clone();
     e.receive(upgradable(welcome(5, Some(now), None)));
     assert!(e.can_upgrade());

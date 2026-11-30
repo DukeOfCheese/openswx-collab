@@ -264,7 +264,8 @@ class Engine:
     ) -> tuple[bytes | None, bytes]:
         """Moves the document to a newer format: ``doc`` is ``live()`` as the app migrated it,
         whose top-level ``version`` is ``format_version`` (the one the app's ``hello`` gave).
-        Allowed only while ``can_upgrade``, else ``ValueError``; ``ValueError`` too when ``doc``'s
+        Allowed only while ``can_upgrade``, else ``ValueError``; ``ValueError`` too when
+        ``format_version`` is not an ``int`` (a ``bool`` is not) from 1 to 2**31 - 1, or ``doc``'s
         version is not ``format_version`` or not newer than ``live()``'s. ``(frame, record)`` as
         for ``local_change``: the frame goes out although the document is read-only, and its
         acceptance ends read-only. A refusal rolls it back (an event as for any change) and the

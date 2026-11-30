@@ -1050,6 +1050,17 @@ def test_an_upgraded_document_must_carry_its_version():
     assert e.can_upgrade and e.live() == V2
 
 
+def test_an_upgrades_format_version_must_be_a_plain_int_in_range():
+    e = offered()
+    # A bool is an int in Python (True == 1); too big for 64 bits, or for the wire; not an int.
+    for version in [True, False, 2**63, -(2**63) - 1, 2**31, 3.0, "3", None]:
+        with pytest.raises(ValueError, match="format_version"):
+            e.upgrade({**V3, "version": 1}, version, "up1", "Upgrade")
+    assert e.can_upgrade and e.live() == V2
+    sent, _ = e.upgrade(V3, 3, "up1", "Upgrade")
+    assert sent is not None
+
+
 def test_a_stale_upgrade_is_rolled_back_and_may_be_made_again():
     e = offered()
     e.upgrade(V3, 3, "up1", "Upgrade")

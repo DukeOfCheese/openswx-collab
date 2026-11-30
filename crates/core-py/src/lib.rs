@@ -21,14 +21,14 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use oswx_core::client::{LocalChange, StateError};
 use oswx_core::limits::MAX_CHANGE_ID;
 use oswx_core::wire::{
-    MAX_APP, MAX_CLIENT_ID, MAX_COMMAND, MAX_READS, MAX_TOKEN, MAX_USER_ID, MIN_CLIENT_ID,
-    SMALL_FRAME,
+    MAX_APP, MAX_CLIENT_ID, MAX_COMMAND, MAX_FORMAT_VERSION, MAX_READS, MAX_TOKEN, MAX_USER_ID,
+    MIN_CLIENT_ID, SMALL_FRAME,
 };
 use oswx_core::{ClientMsg, Engine, Op, PROTOCOL_VERSION, Value, decode_client, decode_server};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyList, PyString};
+use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PyString};
 
 mod convert;
 
@@ -102,6 +102,24 @@ fn length(s: &str, what: &str, min: usize, max: usize) -> PyResult<()> {
         )));
     }
     no_zero(s)
+}
+
+/// A `format_version` argument: an `int` (not a `bool`) from 1 to `MAX_FORMAT_VERSION`, else
+/// `ValueError` (never `OverflowError` or `TypeError`).
+fn format_version_arg(obj: &Bound<'_, PyAny>) -> PyResult<i64> {
+    let refused = || {
+        value_error(format!(
+            "format_version must be an integer from 1 to {MAX_FORMAT_VERSION}"
+        ))
+    };
+    if obj.is_instance_of::<PyBool>() || !obj.is_instance_of::<PyInt>() {
+        return Err(refused());
+    }
+    let n: i64 = obj.extract().map_err(|_| refused())?;
+    if !(1..=MAX_FORMAT_VERSION).contains(&n) {
+        return Err(refused());
+    }
+    Ok(n)
 }
 
 /// A change id the server reads: 1 to `MAX_CHANGE_ID` characters.
@@ -272,10 +290,11 @@ impl PyEngine {
         &mut self,
         py: Python<'py>,
         doc: &Bound<'py, PyAny>,
-        format_version: i64,
+        format_version: &Bound<'py, PyAny>,
         change_id: &str,
         command: &str,
     ) -> PyResult<Made<'py>> {
+        let format_version = format_version_arg(format_version)?;
         self.with(|e| {
             check_change_id(change_id)?;
             length(command, "a command", 0, MAX_COMMAND)?;
