@@ -410,6 +410,10 @@ pub const SET_DOCUMENT_FOLDER: &str = "UPDATE documents SET folder_id = $2 WHERE
 pub const MARK_DOCUMENT_DELETED: &str =
     "UPDATE documents SET deleted_at = $2 WHERE id = $1 AND deleted_at IS NULL";
 
+/// [`super::Tx::live_documents_in_folders`], completed by [`in_list`].
+pub const LIVE_DOCUMENTS_IN_FOLDERS: &str =
+    "SELECT id FROM documents WHERE deleted_at IS NULL AND folder_id IN ";
+
 /// [`super::Tx::insert_snapshot`].
 pub const INSERT_SNAPSHOT: &str = "INSERT INTO snapshots (document_id, epoch, seq, key, size, \
      created_at) VALUES ($1, $2, $3, $4, $5, $6)";

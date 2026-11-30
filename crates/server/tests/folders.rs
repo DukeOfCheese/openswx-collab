@@ -378,3 +378,284 @@ async fn two_moves_that_together_would_form_a_cycle_cannot_both_succeed() {
         assert!(pa == Some(b.clone()) || pb == Some(a.clone()));
     }
 }
+
+/// Keeps every event, as JSON.
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<Value>>);
+
+#[async_trait::async_trait]
+impl oswx_server::ext::Extensions for Recorder {
+    async fn on_event(&self, event: &oswx_server::ext::Event) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(serde_json::to_value(event).unwrap());
+    }
+}
+
+async fn doc_in(server: &TestServer, w: &World, name: &str, folder: Option<&str>) -> Id {
+    let doc = w.document(server, None, Some(name), None).await;
+    if let Some(folder) = folder {
+        let (status, body) = server
+            .patch(
+                &format!("/api/documents/{doc}"),
+                Some(&w.admin),
+                json!({"folder_id": folder}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    doc
+}
+
+#[tokio::test]
+async fn deleting_a_folder_with_its_contents_deletes_all_of_it() {
+    let recorder = std::sync::Arc::new(Recorder::default());
+    let ext = recorder.clone();
+    let server = TestServer::start_custom(|_| {}, move |s| s.ext = ext).await;
+    let w = World::new(&server).await.unwrap();
+    let top = folder(&server, &w, "Top", None).await;
+    let sub = folder(&server, &w, "Sub", Some(&top)).await;
+    let keep_folder = folder(&server, &w, "Keep", None).await;
+    let a = doc_in(&server, &w, "A", Some(&top)).await;
+    let b = doc_in(&server, &w, "B", Some(&sub)).await;
+    let c = doc_in(&server, &w, "C", Some(&sub)).await;
+    let keep = doc_in(&server, &w, "Keep", Some(&keep_folder)).await;
+    let loose = doc_in(&server, &w, "Loose", None).await;
+    let (bob, _) = w.editor(&server, "bob@example.com").await;
+    let mut live = common::Live::connect(&server, &c, &bob).await;
+
+    let (status, body) = server
+        .delete(
+            &format!("/api/folders/{top}?contents=delete"),
+            Some(&w.admin),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(live.closed().await.0, 4404);
+
+    for doc in [&a, &b, &c] {
+        let (status, _) = server
+            .get(&format!("/api/documents/{doc}"), Some(&w.admin))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{doc}");
+    }
+    for f in [&top, &sub] {
+        let (status, _) = server
+            .patch(
+                &format!("/api/folders/{f}"),
+                Some(&w.admin),
+                json!({"name": "x"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{f}");
+    }
+    let (_, listed) = server
+        .get(
+            &format!("/api/projects/{}/documents", w.project),
+            Some(&w.admin),
+        )
+        .await;
+    let mut ids: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
+    ids.sort();
+    let mut want = vec![keep.as_str(), loose.as_str()];
+    want.sort();
+    assert_eq!(ids, want);
+    let (_, folders) = server
+        .get(
+            &format!("/api/projects/{}/folders", w.project),
+            Some(&w.admin),
+        )
+        .await;
+    assert_eq!(folders.as_array().unwrap().len(), 1);
+
+    // After the commit: a document_deleted per document, and folder_deleted.
+    let events = recorder.0.lock().unwrap().clone();
+    let deleted: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "document_deleted" || e["type"] == "folder_deleted")
+        .collect();
+    assert_eq!(deleted.len(), 4, "{deleted:?}");
+    let mut docs: Vec<&str> = deleted
+        .iter()
+        .filter(|e| e["type"] == "document_deleted")
+        .map(|e| e["document"].as_str().unwrap())
+        .collect();
+    docs.sort();
+    let mut want = vec![a.as_str(), b.as_str(), c.as_str()];
+    want.sort();
+    assert_eq!(docs, want);
+    let folder_event = deleted.iter().find(|e| e["type"] == "folder_deleted");
+    assert_eq!(
+        *folder_event.unwrap(),
+        &json!({"type": "folder_deleted", "org": w.org, "project": w.project,
+                "folder": top, "by": w.admin_id})
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_folder_without_the_parameter_still_moves_its_contents_up() {
+    let (server, w) = world().await;
+    let top = folder(&server, &w, "Top", None).await;
+    let a = doc_in(&server, &w, "A", Some(&top)).await;
+    let (status, _) = server
+        .delete(&format!("/api/folders/{top}"), Some(&w.admin))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = server
+        .get(&format!("/api/documents/{a}"), Some(&w.admin))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // `contents=move` is the same as leaving it out.
+    let top = folder(&server, &w, "Top2", None).await;
+    let b = doc_in(&server, &w, "B", Some(&top)).await;
+    let (status, _) = server
+        .delete(&format!("/api/folders/{top}?contents=move"), Some(&w.admin))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = server
+        .get(&format!("/api/documents/{b}"), Some(&w.admin))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// An editor of `project` only (a member of the organisation with no role in the world's).
+async fn loner(server: &TestServer, w: &World, project: &str) -> Token {
+    let (_, inv) = server
+        .post(
+            &format!("/api/orgs/{}/invites", w.org),
+            Some(&w.admin),
+            json!({"email": "lone@example.com", "role": "member",
+                   "projects": [{"project_id": project, "role": "editor"}]}),
+        )
+        .await;
+    server
+        .register_invited("lone@example.com", None, inv["token"].as_str().unwrap())
+        .await
+        .0
+}
+
+#[tokio::test]
+async fn deleting_a_folder_with_its_contents_hostile_requests() {
+    let (server, w) = world().await;
+    let (val, _) = w
+        .invite(&server, "val@example.com", None, Some("viewer"), "member")
+        .await;
+    let eve = outsider(&server, &w).await;
+    let mine = folder(&server, &w, "Mine", None).await;
+    let inside = doc_in(&server, &w, "In", Some(&mine)).await;
+    let url = format!("/api/folders/{mine}?contents=delete");
+
+    // A viewer who can see the project: 403, and nothing deleted.
+    assert_eq!(
+        server.delete(&url, Some(&val)).await,
+        (
+            StatusCode::FORBIDDEN,
+            json!({"detail": "needs the project role editor"})
+        )
+    );
+    // Someone who cannot open the project: 404, as for any folder.
+    assert_eq!(
+        server.delete(&url, Some(&eve)).await,
+        (StatusCode::NOT_FOUND, json!({"detail": "no such folder"}))
+    );
+    // Anything but `move` or `delete` is refused, whatever the case or the number of them.
+    for bad in [
+        "contents=",
+        "contents=all",
+        "contents=DELETE",
+        "contents=delete,delete",
+        "contents=delete&contents=delete",
+        "contents=%00",
+        "contents=1",
+        "contents=delete%20",
+    ] {
+        let (status, _) = server
+            .delete(&format!("/api/folders/{mine}?{bad}"), Some(&w.admin))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let (status, _) = server
+        .get(&format!("/api/documents/{inside}"), Some(&w.admin))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // A folder of another project is judged by its own project: a caller with no role there gets
+    // 404 though they can open another project of the organisation.
+    let (_, other) = server
+        .post(
+            &format!("/api/orgs/{}/projects", w.org),
+            Some(&w.admin),
+            json!({"name": "Other"}),
+        )
+        .await;
+    let other = other["id"].as_str().unwrap().to_owned();
+    let (_, theirs) = server
+        .post(
+            &format!("/api/projects/{other}/folders"),
+            Some(&w.admin),
+            json!({"name": "Theirs"}),
+        )
+        .await;
+    let theirs = theirs["id"].as_str().unwrap().to_owned();
+    let lone = loner(&server, &w, &other).await;
+    assert_eq!(
+        server
+            .delete(&format!("/api/folders/{mine}?contents=delete"), Some(&lone))
+            .await,
+        (StatusCode::NOT_FOUND, json!({"detail": "no such folder"}))
+    );
+    // The loner may delete their own project's folder; that touches nothing of this project.
+    let (status, _) = server
+        .delete(
+            &format!("/api/folders/{theirs}?contents=delete"),
+            Some(&lone),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, listed) = server
+        .get(
+            &format!("/api/projects/{}/folders", w.project),
+            Some(&w.admin),
+        )
+        .await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let (status, _) = server
+        .get(&format!("/api/documents/{inside}"), Some(&w.admin))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_32_deep_tree_is_deleted_whole() {
+    let (server, w) = world().await;
+    let mut chain = vec![folder(&server, &w, "1", None).await];
+    for i in 2..=32 {
+        let parent = chain.last().unwrap().clone();
+        chain.push(folder(&server, &w, &i.to_string(), Some(&parent)).await);
+    }
+    let deep = doc_in(&server, &w, "Deep", chain.last().map(String::as_str)).await;
+    let (status, body) = server
+        .delete(
+            &format!("/api/folders/{}?contents=delete", chain[0]),
+            Some(&w.admin),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (_, folders) = server
+        .get(
+            &format!("/api/projects/{}/folders", w.project),
+            Some(&w.admin),
+        )
+        .await;
+    assert_eq!(folders, json!([]));
+    let (status, _) = server
+        .get(&format!("/api/documents/{deep}"), Some(&w.admin))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

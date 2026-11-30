@@ -838,6 +838,10 @@ macro_rules! store_impl {
                 q::mark_document_deleted(self.conn(), id, now).await
             }
 
+            async fn live_documents_in_folders(&mut self, folder_ids: &[Id]) -> Result<Vec<Id>> {
+                q::live_documents_in_folders(self.conn(), folder_ids).await
+            }
+
             async fn insert_folder(&mut self, folder: &Folder) -> Result<()> {
                 q::insert_folder(self.conn(), folder).await
             }
@@ -1924,6 +1928,23 @@ macro_rules! store_impl {
                     .execute(c)
                     .await?;
                 Ok(done.rows_affected() == 1)
+            }
+
+            pub async fn live_documents_in_folders(
+                c: &mut $Conn,
+                folder_ids: &[Id],
+            ) -> Result<Vec<Id>> {
+                let mut out = Vec::new();
+                for chunk in folder_ids.chunks(IDS_PER_QUERY) {
+                    let text = sql::in_list(sql::LIVE_DOCUMENTS_IN_FOLDERS, chunk.len());
+                    let mut query = sqlx::query_scalar::<_, Id>(&text).persistent(false);
+                    for id in chunk {
+                        query = query.bind(id);
+                    }
+                    out.extend(query.fetch_all(&mut *c).await?);
+                }
+                out.sort_unstable();
+                Ok(out)
             }
 
             pub async fn insert_snapshot(c: &mut $Conn, s: &SnapshotRow) -> Result<()> {

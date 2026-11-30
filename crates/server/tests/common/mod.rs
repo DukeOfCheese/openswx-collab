@@ -2044,6 +2044,10 @@ impl Tx for FlakyTx<'_> {
         self.inner.move_child_folders(folder_id, parent_id).await
     }
 
+    async fn live_documents_in_folders(&mut self, folder_ids: &[Id]) -> anyhow::Result<Vec<Id>> {
+        self.inner.live_documents_in_folders(folder_ids).await
+    }
+
     async fn move_folder_documents(
         &mut self,
         folder_id: &str,

@@ -79,6 +79,11 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   module function `diff(old, new)` returns the operations taking one document to another, in the form
   `receive` returns them (for re-applying a refused edit).
 - Folders in projects (`/api/projects/{id}/folders`, `/api/folders/{id}`; documents get `folder_id`).
+  `DELETE /api/folders/{id}?contents=delete` (editors) deletes the folder, the folders inside it and every
+  document in any of them, for everyone in the project, in one transaction (409 as for a single document if
+  assemblies elsewhere still use a part in it); open connections close 4404 and a `document_deleted` event
+  is emitted per document. Without the parameter (or with `contents=move`) the contents move to the
+  parent as before; any other value is 400.
 - `GET /api/ready` (database, storage and journal), `GET /metrics` (Prometheus, behind
   `OSWX_COLLAB_METRICS_TOKEN`), JSON logs (`OSWX_COLLAB_LOG=json`), `OSWX_COLLAB_LOG_LEVEL`.
 - `GET /api/me/providers`, `POST /api/me/providers/{name}/unlink`, `POST /api/auth/oauth/link/finish`.

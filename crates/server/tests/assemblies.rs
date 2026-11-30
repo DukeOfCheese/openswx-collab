@@ -1791,3 +1791,66 @@ async fn a_project_deletion_and_an_assembly_change_never_wait_for_each_other() {
         assert_eq!(status, 204, "round {round}: {body}");
     }
 }
+
+#[tokio::test]
+async fn a_folder_with_a_part_that_assemblies_use_is_not_deleted_with_its_contents() {
+    let (server, world) = world().await;
+    let (_, folder) = server
+        .post(
+            &format!("/api/projects/{}/folders", world.project),
+            Some(&world.admin),
+            json!({"name": "Parts"}),
+        )
+        .await;
+    let folder = folder["id"].as_str().unwrap().to_owned();
+    let bolt = part_in(&server, &world.admin, &world.project, "Bolt").await;
+    server
+        .patch(
+            &format!("/api/documents/{bolt}"),
+            Some(&world.admin),
+            json!({"folder_id": folder}),
+        )
+        .await;
+    let rover = make_ok(
+        &server,
+        &world,
+        assembly(vec![component("c1", &bolt, 0, None)], vec![]),
+        "Rover",
+    )
+    .await;
+    let (status, body) = delete(
+        &server,
+        &format!("/api/folders/{folder}?contents=delete"),
+        &world.admin,
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(
+        body["detail"],
+        json!({"message": "assemblies use parts in this folder; remove them from them first",
+               "assemblies": [{"id": rover, "name": "Rover"}],
+               "in_projects_you_cannot_open": false})
+    );
+    // All or nothing: the folder and the part are still there.
+    let (status, _) = server
+        .get(&format!("/api/documents/{bolt}"), Some(&world.admin))
+        .await;
+    assert_eq!(status, 200);
+    let (_, folders) = server
+        .get(
+            &format!("/api/projects/{}/folders", world.project),
+            Some(&world.admin),
+        )
+        .await;
+    assert_eq!(folders.as_array().unwrap().len(), 1);
+    // An assembly inside the folder goes with it, so it does not stop the delete.
+    let (status, _) = delete(&server, &format!("/api/documents/{rover}"), &world.admin).await;
+    assert_eq!(status, 204);
+    let (status, _) = delete(
+        &server,
+        &format!("/api/folders/{folder}?contents=delete"),
+        &world.admin,
+    )
+    .await;
+    assert_eq!(status, 204);
+}
