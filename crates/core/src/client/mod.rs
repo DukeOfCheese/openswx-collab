@@ -344,6 +344,25 @@ impl Engine {
         Ok(Some((ops, self.local(change, at))))
     }
 
+    /// Whether `undo` would make a change now: an entry waits in the history whose inverse still
+    /// applies to `live` (entries waiting for an answer are not counted, as `undo` passes over them
+    /// too).
+    pub fn can_undo(&self) -> bool {
+        self.can_take_back(&self.undo)
+    }
+
+    /// Whether `redo` would make a change now; see `can_undo`.
+    pub fn can_redo(&self) -> bool {
+        self.can_take_back(&self.redo)
+    }
+
+    fn can_take_back(&self, stack: &[Entry]) -> bool {
+        stack.iter().any(|e| {
+            !self.dropped.contains_key(&e.change_id)
+                && apply(&self.live, &e.inverse, &Rules::default(), None).is_ok()
+        })
+    }
+
     /// The connection dropped: nothing counts as sent from now until the next welcome, so a change
     /// made meanwhile comes back with `frame: None` and goes out with that welcome's resends. The
     /// seq reached is kept, so the next `hello` still catches up from it.

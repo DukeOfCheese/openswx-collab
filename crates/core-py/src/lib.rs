@@ -296,6 +296,18 @@ impl PyEngine {
         })
     }
 
+    /// Whether `undo()` would make a change now.
+    #[getter]
+    fn can_undo(&self) -> PyResult<bool> {
+        self.read(|e| Ok(e.can_undo()))
+    }
+
+    /// Whether `redo()` would make a change now.
+    #[getter]
+    fn can_redo(&self) -> PyResult<bool> {
+        self.read(|e| Ok(e.can_redo()))
+    }
+
     /// The connection dropped: a change made from now on comes back with `frame` `None` and goes
     /// out with the next welcome's `send`. The next `hello` still catches up from the seq reached.
     fn disconnected(&mut self) -> PyResult<()> {
@@ -410,6 +422,23 @@ fn encode_client<'py>(py: Python<'py>, msg: &Bound<'py, PyAny>) -> PyResult<Boun
     })
 }
 
+/// The operations that take the document `old` to `new`, in the form `Engine.receive` returns for
+/// remote operations (so an app applies them as it applies those). `ValueError` for a value the
+/// server would refuse, in either document.
+#[pyfunction]
+fn diff<'py>(
+    py: Python<'py>,
+    old: &Bound<'py, PyAny>,
+    new: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyList>> {
+    guarded(|| {
+        let before = Value::from_plain(&convert::document(old)?).map_err(value_error)?;
+        let after = convert::document(new)?;
+        let ops = oswx_core::diff(&before, &after).map_err(value_error)?;
+        convert::ops(py, &before, &ops)
+    })
+}
+
 /// A server frame as a dict with its `t`; `ValueError` when it is not a server message. (Document
 /// values in it are in their wire form.)
 #[pyfunction]
@@ -429,5 +458,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEngine>()?;
     m.add_function(wrap_pyfunction!(encode_client, m)?)?;
     m.add_function(wrap_pyfunction!(decode_server_frame, m)?)?;
+    m.add_function(wrap_pyfunction!(diff, m)?)?;
     Ok(())
 }

@@ -196,6 +196,13 @@ class Engine:
     def has_pending(self) -> bool:
         """Whether any change of this client still waits for its answer."""
 
+    @property
+    def can_undo(self) -> bool:
+        """Whether ``undo`` would make a change now (an entry whose inverse still applies)."""
+    @property
+    def can_redo(self) -> bool:
+        """Whether ``redo`` would make a change now."""
+
     def live(self) -> Document:
         """What the user sees: the confirmed document with the pending changes applied."""
 
@@ -275,3 +282,8 @@ def encode_client(msg: dict[str, Any]) -> bytes:
 
 def decode_server(frame: bytes) -> dict[str, Any]:
     """A server frame as a dict with its ``t`` (document values in their wire form)."""
+
+def diff(old: Document, new: Document) -> list[Op]:
+    """The operations that take ``old`` to ``new``, in the form ``Engine.receive`` returns for remote
+    operations (apply them in order, as for ``Outcome["apply"]``). ``ValueError`` for a value the
+    server would refuse (NaN, bytes, ...) in either document."""

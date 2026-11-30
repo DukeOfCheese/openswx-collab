@@ -71,6 +71,9 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   makes changes made offline wait for the next welcome. In Python, `EngineStopped` and
   `StateVersionError` (both `RuntimeError`) tell an engine stopped by an internal error and saved state
   from a newer version apart; the package README states the app's side of the contract.
+  `Engine.can_undo` and `Engine.can_redo` say whether an undo or redo would make a change now, and the
+  module function `diff(old, new)` returns the operations taking one document to another, in the form
+  `receive` returns them (for re-applying a refused edit).
 - Folders in projects (`/api/projects/{id}/folders`, `/api/folders/{id}`; documents get `folder_id`).
 - `GET /api/ready` (database, storage and journal), `GET /metrics` (Prometheus, behind
   `OSWX_COLLAB_METRICS_TOKEN`), JSON logs (`OSWX_COLLAB_LOG=json`), `OSWX_COLLAB_LOG_LEVEL`.

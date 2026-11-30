@@ -96,6 +96,13 @@ user was told they were undone.
    of these exceptions carry no document content, but Rust's default panic hook prints a panic's message
    and location to stderr when one happens.
 
+8. **Re-applying an edit, and the undo buttons.** `diff(old, new)` returns the operations that take one
+   document to another, in the same plain form `receive` returns in `apply`, so the app applies them with
+   the code that applies those (for example to bring a refused edit back onto the open document). It
+   needs no engine and raises `ValueError` for what `local_change` refuses. `engine.can_undo` and
+   `engine.can_redo` say whether `undo()` or `redo()` would make a change now; read them under the same
+   lock to enable or disable the commands.
+
 ## Threads
 
 An `Engine` can be called from several threads, but never from two at once: hold one lock around each

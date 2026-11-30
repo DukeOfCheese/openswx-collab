@@ -1661,3 +1661,32 @@ fn a_welcome_whose_document_is_not_a_map_is_a_desync() {
     assert_desynced(&mut e, &out.events, &live, 1);
     assert_recovers(&mut e, 3, map(&[("a", 0), ("b", 0)]));
 }
+
+#[test]
+fn can_undo_and_can_redo_follow_the_history() {
+    let mut e = feature_engine(&[("u.c.1", 1)]);
+    assert!(!e.can_undo());
+    assert!(!e.can_redo());
+    change(&mut e, &[("u.c.1", 2)], "u.c#1");
+    assert!(e.can_undo());
+    assert!(!e.can_redo());
+    e.undo("u.c#2", false, 0).unwrap().unwrap();
+    assert!(!e.can_undo());
+    assert!(e.can_redo());
+    e.redo("u.c#3", false, 0).unwrap().unwrap();
+    assert!(e.can_undo());
+    assert!(!e.can_redo());
+}
+
+#[test]
+fn can_undo_is_false_when_the_inverse_no_longer_applies() {
+    let mut e = feature_engine(&[("u.c.1", 1)]);
+    let a = change(&mut e, &[("u.c.1", 2)], "u.c#1");
+    accept(&mut e, &a, 1);
+    assert!(e.can_undo());
+    // Another client removes the feature the change touched.
+    let ops = crate::diff(e.confirmed(), &plain_doc(&[])).unwrap();
+    e.receive(remote(2, ops));
+    assert!(!e.can_undo());
+    assert!(e.undo("u.c#2", false, 0).unwrap().is_none());
+}

@@ -858,3 +858,127 @@ def test_a_snapshot_with_a_bad_client_id_is_refused(bad):
     state["client_id"] = bad
     with pytest.raises(RuntimeError, match="malformed"):
         Engine.load(msgpack.packb(state), [])
+
+
+# ---------------------------------------------------------------- diff, can_undo, can_redo
+
+
+def apply_ops(doc, ops):
+    """What an app does with `receive`'s `apply` (and so with `diff`): plain lists, `index` places."""
+    doc = copy.deepcopy(doc)
+
+    def walk(path):
+        node = doc
+        for seg in path:
+            if isinstance(node, list):
+                node = next(i for i in node if i["id"] == seg)
+            else:
+                node = node[seg]
+        return node
+
+    for op in ops:
+        kind = op["op"]
+        if kind == "set":
+            *parent, key = op["path"]
+            container = walk(parent)
+            if isinstance(container, list):
+                member = next(i for i in container if i["id"] == key)
+                member.clear()
+                member.update(op["value"])
+            else:
+                container[key] = op["value"]
+        elif kind == "unset":
+            *parent, key = op["path"]
+            del walk(parent)[key]
+        elif kind == "insert":
+            walk(op["list"]).insert(op["index"], copy.deepcopy(op["item"]))
+        elif kind == "remove":
+            items = walk(op["list"])
+            items[:] = [i for i in items if i["id"] != op["id"]]
+        elif kind == "move":
+            items = walk(op["list"])
+            member = next(i for i in items if i["id"] == op["id"])
+            items.remove(member)
+            items.insert(op["index"], member)
+        else:
+            raise AssertionError(kind)
+    return doc
+
+
+def item(name, **extra):
+    return {"id": name, "name": name, **extra}
+
+
+def test_diff_takes_one_document_to_the_other():
+    old = {
+        "features": [item("a"), item("b"), item("c", params={"x": 1})],
+        "properties": {"units": "mm", "nested": {"deep": {"k": 1}}},
+    }
+    new = {
+        "features": [item("c", params={"x": 2}), item("a"), item("d")],
+        "properties": {"units": "in", "nested": {"deep": {"k": 2, "j": 3}}},
+    }
+    ops = core.diff(old, new)
+    assert {"insert", "remove"} <= {op["op"] for op in ops}
+    assert apply_ops(old, ops) == new
+
+
+def test_diff_moves_a_keyed_item():
+    old = {"features": [item("a"), item("b"), item("c")]}
+    new = {"features": [item("c"), item("a"), item("b")]}
+    ops = core.diff(old, new)
+    assert [op["op"] for op in ops] == ["move"]
+    assert ops[0]["id"] == "c" and ops[0]["index"] == 0
+    assert apply_ops(old, ops) == new
+
+
+def test_diff_of_equal_documents_is_empty():
+    assert core.diff(DOC, copy.deepcopy(DOC)) == []
+    assert core.diff(after_sketch(), after_sketch()) == []
+
+
+def test_diff_leaves_its_arguments_alone():
+    old, new = copy.deepcopy(DOC), after_sketch()
+    core.diff(old, new)
+    assert old == DOC and new == after_sketch()
+
+
+@pytest.mark.parametrize("name,bad", HOSTILE, ids=[h[0] for h in HOSTILE])
+def test_diff_refuses_what_local_change_refuses(name, bad):
+    with pytest.raises(ValueError):
+        core.diff(DOC, bad)
+    with pytest.raises(ValueError):
+        core.diff(bad, DOC)
+
+
+def test_can_undo_and_can_redo_follow_the_history():
+    e = welcomed()
+    assert (e.can_undo, e.can_redo) == (False, False)
+    e.local_change(after_sketch(), [], "c1", "New sketch", False, 0)
+    assert (e.can_undo, e.can_redo) == (True, False)
+    e.undo("u1", False, 1)
+    assert (e.can_undo, e.can_redo) == (False, True)
+    e.redo("r1", False, 2)
+    assert (e.can_undo, e.can_redo) == (True, False)
+
+
+def test_can_undo_is_false_once_what_the_change_touched_is_gone():
+    e = welcomed()
+    e.local_change({**DOC, "properties": {"units": "in"}}, [], "c1", "Units", False, 0)
+    e.receive(accepted("c1", 1))
+    assert e.can_undo
+    e.receive(
+        frame(
+            t="change",
+            seq=2,
+            client_id=OTHER,
+            author="u2",
+            author_name="Bob",
+            change_id="x1",
+            ops=[{"op": "unset", "path": ["properties"]}],
+            command="Clear",
+        )
+    )
+    assert e.live() == {"features": []}
+    assert not e.can_undo
+    assert e.undo("u2", False, 3) is None
