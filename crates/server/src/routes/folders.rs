@@ -5,10 +5,11 @@
 //! - `POST /api/projects/{project}/folders` (editor): `{name, parent_id?}`; 201 with the folder.
 //! - `PATCH /api/folders/{folder}` (editor): `name` and/or `parent_id` (`null`: the top). A folder
 //!   cannot be moved into itself or a folder inside it (422).
-//! - `DELETE /api/folders/{folder}` (editor): 204. What was inside it (documents and folders) moves
+//! - `DELETE /api/folders/{folder}` (editor; owner with `?contents=delete`): 204. What was inside it (documents and folders) moves
 //!   to its parent, in the same transaction; nothing else is deleted. With `?contents=delete` the
 //!   folder, every folder inside it and every document in any of them are deleted instead, for
-//!   everyone in the project, in one transaction (all or nothing: assemblies elsewhere that still
+//!   everyone in the project, in one transaction and only for a project owner, the role a single
+//!   document delete takes, (all or nothing: assemblies elsewhere that still
 //!   use a part in it make the whole request a 409, as for a single document); each document is
 //!   deleted as `DELETE /api/documents/{id}` does it (its connections close 4404, a
 //!   `document_deleted` event each, then `folder_deleted`). `?contents=move` is the default; any
@@ -360,13 +361,19 @@ async fn delete_folder(
     ApiPath(folder_id): ApiPath<String>,
     ApiQuery(query): ApiQuery<DeleteQuery>,
 ) -> Result<StatusCode, ApiError> {
-    let (folder, project) =
-        require_folder(&state, &user.id, &folder_id, ProjectRole::Editor).await?;
+    // Deleting the documents too takes the role a single document delete takes.
+    let delete_contents = matches!(query.contents.unwrap_or_default(), Contents::Delete);
+    let need = if delete_contents {
+        ProjectRole::Owner
+    } else {
+        ProjectRole::Editor
+    };
+    let (folder, project) = require_folder(&state, &user.id, &folder_id, need).await?;
     let turn = state.org_turn(&project.org_id).await?;
     let mut tx = state.store.begin().await?;
-    let folder = recheck_folder(&mut *tx, &user.id, &folder.id, ProjectRole::Editor).await?;
+    let folder = recheck_folder(&mut *tx, &user.id, &folder.id, need).await?;
     let mut deleted_documents: Vec<String> = Vec::new();
-    if matches!(query.contents.unwrap_or_default(), Contents::Delete) {
+    if delete_contents {
         // The folder and the ones inside it, read with the organisation locked, so no folder
         // moves in or out meanwhile. The folders inside go with it (the database deletes them
         // with their parent).

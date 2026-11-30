@@ -551,14 +551,18 @@ async fn deleting_a_folder_with_its_contents_hostile_requests() {
     let inside = doc_in(&server, &w, "In", Some(&mine)).await;
     let url = format!("/api/folders/{mine}?contents=delete");
 
-    // A viewer who can see the project: 403, and nothing deleted.
-    assert_eq!(
-        server.delete(&url, Some(&val)).await,
-        (
-            StatusCode::FORBIDDEN,
-            json!({"detail": "needs the project role editor"})
-        )
-    );
+    // A viewer who can see the project: 403, and nothing deleted; so is an editor (the role a
+    // single document delete takes is needed to delete documents).
+    let (bob, _) = w.editor(&server, "bob@example.com").await;
+    for who in [&val, &bob] {
+        assert_eq!(
+            server.delete(&url, Some(who)).await,
+            (
+                StatusCode::FORBIDDEN,
+                json!({"detail": "needs the project role owner"})
+            )
+        );
+    }
     // Someone who cannot open the project: 404, as for any folder.
     assert_eq!(
         server.delete(&url, Some(&eve)).await,
@@ -610,12 +614,16 @@ async fn deleting_a_folder_with_its_contents_hostile_requests() {
             .await,
         (StatusCode::NOT_FOUND, json!({"detail": "no such folder"}))
     );
-    // The loner may delete their own project's folder; that touches nothing of this project.
+    // The loner is only an editor there: 403 for contents=delete, 204 for the plain delete.
     let (status, _) = server
         .delete(
             &format!("/api/folders/{theirs}?contents=delete"),
             Some(&lone),
         )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = server
+        .delete(&format!("/api/folders/{theirs}"), Some(&lone))
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, listed) = server

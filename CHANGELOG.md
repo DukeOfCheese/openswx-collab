@@ -79,7 +79,7 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   module function `diff(old, new)` returns the operations taking one document to another, in the form
   `receive` returns them (for re-applying a refused edit).
 - Folders in projects (`/api/projects/{id}/folders`, `/api/folders/{id}`; documents get `folder_id`).
-  `DELETE /api/folders/{id}?contents=delete` (editors) deletes the folder, the folders inside it and every
+  `DELETE /api/folders/{id}?contents=delete` (project owners, as for a single document) deletes the folder, the folders inside it and every
   document in any of them, for everyone in the project, in one transaction (409 as for a single document if
   assemblies elsewhere still use a part in it); open connections close 4404 and a `document_deleted` event
   is emitted per document. Without the parameter (or with `contents=move`) the contents move to the
