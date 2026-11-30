@@ -5,7 +5,7 @@
 //! Used by the core's `tests/convergence.rs` and, through `#[path]`, by the server's socket-driven
 //! convergence test.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use oswx_core::client::{Engine, Event, LocalChange, RolledBack};
@@ -85,6 +85,9 @@ fn change_of(msg: ClientMsg) -> Change {
 /// state (a snapshot and the records of the local changes made since), to restart from.
 pub struct SimClient {
     pub engine: Engine,
+    /// The last frames it heard and what it did (newest last), for the message when the engine
+    /// loses track of the server.
+    heard: VecDeque<String>,
     next_change: u64,
     next_item: u64,
     /// The caller's clock, in milliseconds: one tick per local change.
@@ -169,6 +172,7 @@ impl SimClient {
             lossy_restarts: 0,
             tainted: HashSet::new(),
             uncertain: HashSet::new(),
+            heard: VecDeque::new(),
             too_old_rolled_back: HashSet::new(),
             records: Vec::new(),
             received_since_snapshot: false,
@@ -320,6 +324,7 @@ impl SimClient {
     /// showed into its new live document, and answers a `name_taken` by renaming. Returns the
     /// frames to send: the engine's (resends after a welcome), then any new change.
     pub fn receive(&mut self, msg: ServerMsg) -> Vec<Change> {
+        self.hear(heard(&msg));
         let rejected = match &msg {
             ServerMsg::Rejected {
                 change_id, code, ..
@@ -356,6 +361,10 @@ impl SimClient {
         }
         let shown = self.live().clone();
         let out = self.engine.receive(msg);
+        let now = self.engine.seq();
+        if let Some(note) = self.heard.back_mut() {
+            note.push_str(&format!(" (now at {now})"));
+        }
         let shown = apply(&shown, &out.apply, &Rules::default(), None)
             .expect("what to apply applies to what was shown")
             .doc;
@@ -401,9 +410,13 @@ impl SimClient {
                     send.extend(self.rename(&name, &before));
                 }
                 Event::Desync { reason } => {
+                    let heard: Vec<&str> = self.heard.iter().map(String::as_str).collect();
                     panic!(
-                        "{}: the engine lost track of the server: {reason}",
-                        self.id()
+                        "{}: the engine lost track of the server: {reason}; it heard, oldest                          first:
+{}",
+                        self.id(),
+                        heard.join("
+")
                     )
                 }
                 _ => {}
@@ -477,6 +490,7 @@ impl SimClient {
     /// The app restarts: the engine comes back from the snapshot and the records since. With
     /// nothing received since the snapshot, it comes back exactly as it was.
     pub fn restart(&mut self) {
+        self.hear("(restarted)".to_owned());
         let tail: Vec<&[u8]> = self.records.iter().map(Vec::as_slice).collect();
         let loaded = Engine::load_with_tail(&self.snapshot, &tail).expect("the saved state loads");
         assert_eq!(
@@ -612,7 +626,16 @@ impl SimClient {
     }
 
     /// The connection dropped: what the client makes now waits for the next welcome.
+    /// Notes what happened, keeping the last [`HEARD`] notes.
+    fn hear(&mut self, note: String) {
+        if self.heard.len() == HEARD {
+            self.heard.pop_front();
+        }
+        self.heard.push_back(note);
+    }
+
     pub fn disconnected(&mut self) {
+        self.hear("(disconnected)".to_owned());
         self.engine.disconnected();
     }
 
@@ -724,6 +747,33 @@ fn touched(ops: &[Op]) -> Vec<Arc<str>> {
 
 /// A restart: half the time the app wrote a snapshot just before (nothing is lost), otherwise it
 /// comes back from whatever snapshot it last wrote.
+/// How many notes of what it heard a client keeps.
+const HEARD: usize = 40;
+
+/// A frame, briefly: its kind, and the seq and change id it carries.
+fn heard(msg: &ServerMsg) -> String {
+    match msg {
+        ServerMsg::Welcome {
+            seq,
+            content,
+            changes,
+            ..
+        } => {
+            let changes: Vec<Seq> = changes.iter().flatten().map(|e| e.seq).collect();
+            format!(
+                "welcome seq {seq} content {} changes {changes:?}",
+                content.is_some()
+            )
+        }
+        ServerMsg::Accepted { change_id, seq } => format!("accepted {change_id} seq {seq}"),
+        ServerMsg::Rejected {
+            change_id, code, ..
+        } => format!("rejected {change_id} {code:?}"),
+        ServerMsg::Change(e) => format!("change seq {} {} by {}", e.seq, e.change_id, e.client_id),
+        other => format!("{:?}", std::mem::discriminant(other)),
+    }
+}
+
 pub fn random_restart(rng: &mut Rng, client: &mut SimClient) {
     if rng.chance(0.5) {
         client.save(rng.chance(0.3));
