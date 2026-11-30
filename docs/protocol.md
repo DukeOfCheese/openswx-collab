@@ -313,9 +313,8 @@ new `version` in the document. It may send this although it is read-only. The up
 Once it is durable, the document's format version is the new one (`GET /api/documents/{id}` says so), the
 upgrader's connection may edit, and every other connection of the document is closed with 4403 (it usually
 hears of the change first, but may not): each reconnects, catches up, and is welcomed at the new format
-(read-only, if its app is older). A
-change of a client at the old format decided after the upgrade is refused `read_only` (as is a revert it
-asks for); one decided before it makes the upgrade `stale`. Of two upgrades made on the same seq, one is
+(read-only, if its app is older). A change of a client at the old format decided after the upgrade is
+refused `read_only` (as is a revert it asks for); one decided before it makes the upgrade `stale`. Of two upgrades made on the same seq, one is
 accepted and the other is `stale` (its connection is then closed with the others). A refused upgrade can
 be made again, on the document as it now is, while the connection's `welcome` offer stands (a reconnect
 asks again). An upgrade resent after it was accepted is answered like any resend (`change.accepted` with

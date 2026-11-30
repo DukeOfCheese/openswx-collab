@@ -19,9 +19,10 @@
 //!    never looked up in the journal. Any other connection that may only look (its app's format is
 //!    not the document's) is refused `read_only`, and an upgrade it was not offered `invalid`, only
 //!    once the id is known to be new (after the lookup, if there is one): a resend of a change
-//!    already stored is answered with its seq whatever the connection may do now. Then **locks** (the `locks` module): a change touching what another
-//!    client holds a lock on is refused (`locked`), against the lock table of the moment it is
-//!    judged (and again whenever it is judged again).
+//!    already stored is answered with its seq whatever the connection may do now. Then **locks**
+//!    (the `locks` module): a change touching what another client holds a lock on is refused
+//!    (`locked`), against the lock table of the moment it is judged (and again whenever it is
+//!    judged again).
 //!    An **undo** (`undo_of`) has its target resolved before it is judged, from memory or the
 //!    journal (off the task, the sender's later messages waiting): see the `history` module.
 //! 3. **Judged** by [`oswx_core::decide`] against the tentative head, under the sender's client id,
