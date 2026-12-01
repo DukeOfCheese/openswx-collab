@@ -814,14 +814,28 @@ impl Room {
         match seen {
             Some(Seen::Durable(seq)) => return self.accept_again(conn, &change.change_id, seq),
             Some(Seen::Tentative(ticket)) => {
-                // Still being written: answered with the change itself, when it is.
-                if let Some(p) = self
+                // Still being written: answered with the change itself, when it is. The answer
+                // goes ahead of those waiting for changes written after it (this connection may
+                // have sent new changes before resending this one): it is excluded from this
+                // change's broadcast, so its answer must reach it in seq order.
+                if let Some(at) = self
                     .pending
-                    .iter_mut()
-                    .find(|p| p.item.ticket == Some(ticket))
+                    .iter()
+                    .position(|p| p.item.ticket == Some(ticket))
                 {
-                    p.item.waiters.push(conn);
-                    c.replies.push_back(Reply::Waiting(ticket));
+                    let later: HashSet<Ticket> = self
+                        .pending
+                        .iter()
+                        .skip(at + 1)
+                        .filter_map(|p| p.item.ticket)
+                        .collect();
+                    self.pending[at].item.waiters.push(conn);
+                    let place = c
+                        .replies
+                        .iter()
+                        .position(|r| matches!(r, Reply::Waiting(t) if later.contains(t)))
+                        .unwrap_or(c.replies.len());
+                    c.replies.insert(place, Reply::Waiting(ticket));
                     return;
                 }
             }
