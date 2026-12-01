@@ -2542,6 +2542,75 @@ async fn a_successor_that_had_not_resent_gets_its_clients_change_as_an_event_in_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successor_that_sends_new_changes_before_its_resend_hears_every_seq_in_order() {
+    let (server, flaky) = TestServer::start_flaky(|_| {}).await;
+    let world = World::new(&server).await.unwrap();
+    let (bob, _) = editor(&server, &world, "bob@example.com").await;
+    let doc = world.document(&server, None, None, None).await;
+    let mut other = Live::connect(&server, &doc, &bob).await;
+    let desk = Hello::client("late-resend");
+    let mut p = Live::connect_with(&server, &doc, &world.admin, desk.clone()).await;
+    // C is held at the journal's commit (pending as seq 1).
+    flaky.commit_gate.shut();
+    let c = p.make_change(0, vec![set_depth(8)]);
+    p.send_change(&c).await;
+    tokio::time::timeout(WAIT, flaky.commit_gate.until_waiting(1))
+        .await
+        .expect("C is being written");
+    // S replaces P and sends a new change (seq 2) before it resends C (an app may: a change
+    // answered `server_error` is sent again after later ones). Another client's change is seq 3.
+    let mut s = Live::connect_with(&server, &doc, &world.admin, desk).await;
+    assert_eq!(p.closed().await.0, 4409);
+    let y = s.make_change(0, vec![set(&["variables", "y"], json!(1))]);
+    s.send_change(&y).await;
+    s.send_change(&c).await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let status = server.room_status(&doc).await;
+        let waits = status
+            .connections
+            .iter()
+            .find(|w| w.client_id == s.client_id)
+            .map_or(0, |w| w.waiting_answers);
+        if waits >= 2 && status.tentative >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "S's changes did not reach the room"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let e = other.make_change(0, vec![set(&["variables", "e"], json!(2))]);
+    other.send_change(&e).await;
+    let deadline = Instant::now() + WAIT;
+    while server.room_status(&doc).await.tentative < 3 {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    flaky.commit_gate.open();
+    assert_eq!(other.outcome(&e.change_id).await.seq(), 3);
+    // S hears seqs 1, 2 and 3 in that order: C's answer, Y's answer, E's event.
+    let mut heard = Vec::new();
+    while heard.len() < 3 {
+        match s.recv().await {
+            ServerMsg::Change(ev) => heard.push((ev.seq, ev.change_id.clone())),
+            ServerMsg::Accepted { change_id, seq } => heard.push((seq, change_id)),
+            ServerMsg::Rejected { change_id, .. } => panic!("{change_id} was refused"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        heard,
+        vec![
+            (1, c.change_id.clone()),
+            (2, y.change_id.clone()),
+            (3, e.change_id.clone())
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_a_takeover_revoking_the_new_one_writes_nothing_and_the_old_one_changes_nothing() {
     let hooks = Arc::new(Hooks::default());
     let h = hooks.clone();
