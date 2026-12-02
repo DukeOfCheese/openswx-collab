@@ -152,10 +152,12 @@ fn rows_of(content: &Json) -> Vec<Row> {
     rows
 }
 
-/// Asserts the table holds exactly what the assembly's content says.
+/// Asserts the table holds exactly what the assembly's content says, and its open history rows
+/// exactly what the table holds.
 async fn table_matches(server: &TestServer, asm: &str, token: &str) {
     let content = content(server, asm, token).await;
     assert_eq!(table(server, asm).await, rows_of(&content));
+    history_matches(server, asm).await;
 }
 
 async fn bob(server: &TestServer, world: &World) -> (Token, Id) {
@@ -716,6 +718,42 @@ async fn an_assembly_survives_a_restart_with_its_references() {
     );
     assert_eq!(refs(&server, &asm, &world.admin).await.len(), 3);
     table_matches(&server, &asm, &world.admin).await;
+}
+
+#[tokio::test]
+async fn history_survives_a_restart_and_the_next_repin() {
+    let (server, world) = world().await;
+    let first = world.document(&server, None, Some("First"), None).await;
+    let second = world.document(&server, None, Some("Second"), None).await;
+    let asm = make_ok(
+        &server,
+        &world,
+        assembly(
+            vec![
+                component("c1", &first, 0, None),
+                component("c2", &first, 0, None),
+            ],
+            vec![],
+        ),
+        "Rover",
+    )
+    .await;
+    let mut a = Live::connect(&server, &asm, &world.admin).await;
+    assert_eq!(a.change_on(0, vec![repin("c1", &second, 0)]).await.seq(), 1);
+    assert_eq!(a.change_on(1, vec![repin("c1", &first, 0)]).await.seq(), 2);
+    a.close().await;
+    table_matches(&server, &asm, &world.admin).await;
+
+    let server = server.restart().await;
+    let mut a = Live::connect(&server, &asm, &world.admin).await;
+    assert_eq!(a.change_on(2, vec![repin("c1", &second, 0)]).await.seq(), 3);
+    a.close().await;
+    table_matches(&server, &asm, &world.admin).await;
+    let rows = history(&server, &asm).await;
+    let closed: Vec<Option<i64>> = rows.iter().filter(|h| h.4.is_some()).map(|h| h.4).collect();
+    assert_eq!(closed, [Some(1), Some(2), Some(3)], "{rows:?}");
+    // c2 was never re-pinned: one row, from the assembly's creation.
+    assert_eq!(rows.iter().filter(|h| h.0 == "c2").count(), 1, "{rows:?}");
 }
 
 #[tokio::test]

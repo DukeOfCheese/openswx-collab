@@ -156,6 +156,9 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   the server like SIGTERM.
 - Two uploads of one blob at once both succeed on stores (Garage) that answer the later completion with
   `NoSuchUpload`: the blob's key names its content, so the one already stored is kept.
+- A second migration, `0002_assembly_ref_history`: the history of every assembly's component references
+  (which document and state each component pointed at, for which states of the assembly), written with
+  the references themselves; references already there start at the assembly's state 0.
 
 #### Removed
 - `OSWX_COLLAB_MAX_BLOB_UPLOADS`: replaced by `UPLOAD_MEMORY`; the server refuses to start while it is set.

@@ -557,7 +557,7 @@ async fn insert_document(
                 seq: i64::try_from(r.seq).unwrap_or(i64::MAX),
             })
             .collect();
-        tx.replace_assembly_refs(&document.id, &rows).await?;
+        tx.replace_assembly_refs(&document.id, &rows, 0).await?;
     }
     if let Err(err) = tx.commit().await {
         return Err(InsertError::Commit(err, role));
