@@ -325,6 +325,7 @@ fn server_samples() -> Vec<ServerMsg> {
             change_id: Arc::from("c1"),
             code: RejectCode::Stale,
             message: "stale".into(),
+            list: None,
             conflicts: vec![
                 Conflict {
                     path: path(&["a", "b"]),
@@ -350,12 +351,20 @@ fn server_samples() -> Vec<ServerMsg> {
             change_id: Arc::from("c2"),
             code: RejectCode::Locked,
             message: "being edited by Ada".into(),
+            list: None,
             conflicts: vec![Conflict {
                 path: path(&["features", "f1"]),
                 seq: 0,
                 by: Arc::from("u1.client-01"),
                 kind: ConflictKind::Locked,
             }],
+        },
+        ServerMsg::Rejected {
+            change_id: Arc::from("c3"),
+            code: RejectCode::NameTaken,
+            message: "the name Bracket1 is taken".into(),
+            conflicts: vec![],
+            list: Some(Arc::from("components")),
         },
         ServerMsg::Change(event(9)),
         ServerMsg::Change(revert_event(9)),
@@ -1259,6 +1268,35 @@ fn decode_server_is_strict_about_types() {
             decode_server(&rejected(code, conflicts)),
             Err(WireError::Invalid(_))
         ),);
+    }
+    // `list`: absent or nil is `None`; otherwise a string of 1 to 200 characters.
+    let named = |list: Json| {
+        with_server(
+            json!({"t": "change.rejected", "change_id": "c", "code": "name_taken",
+                   "message": "", "conflicts": []}),
+            "list",
+            list,
+        )
+    };
+    let list_of = |bytes: &[u8]| match decode_server(bytes) {
+        Ok(ServerMsg::Rejected { list, .. }) => list,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(list_of(&rejected(json!("name_taken"), json!([]))), None);
+    assert_eq!(list_of(&named(Json::Null)), None);
+    assert_eq!(list_of(&named(json!("mates"))).as_deref(), Some("mates"));
+    assert_eq!(
+        list_of(&named(json!(chars(200)))).map(|l| l.len()),
+        Some(200)
+    );
+    for list in [json!(""), json!(chars(201)), json!(1), json!(["mates"])] {
+        assert!(
+            matches!(
+                decode_server(&named(list.clone())),
+                Err(WireError::Invalid(_))
+            ),
+            "{list}"
+        );
     }
     // Client messages are not server messages.
     for msg in client_samples() {

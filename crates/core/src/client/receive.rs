@@ -193,6 +193,7 @@ impl Engine {
                 code,
                 message,
                 conflicts,
+                list: _,
             } => self.rejected(change_id, code, message, conflicts, &mut out),
             ServerMsg::RevertResult {
                 request_id,
@@ -503,7 +504,7 @@ impl Engine {
     /// the server's rules meets the same name. Failing that (after a desync, say), the name from the
     /// server's message ("the name X is taken"), or the message itself.
     fn taken_name(&self, change: &Change, message: &str) -> Arc<str> {
-        if let Err(OpError::NameTaken(name)) =
+        if let Err(OpError::NameTaken { name, .. }) =
             apply(&self.confirmed, &change.ops, &Rules::openswx(), None)
         {
             return name;

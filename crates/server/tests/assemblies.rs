@@ -8,8 +8,8 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::*;
-use oswx_core::Op;
 use oswx_core::wire::{ChangeEvent, RejectCode, ServerMsg};
+use oswx_core::{Op, Pos};
 use oswx_server::assemblies::{no_part, uses_this};
 use oswx_server::store::Id;
 use serde_json::{Value as Json, json};
@@ -1894,4 +1894,101 @@ async fn a_folder_with_a_part_that_assemblies_use_is_not_deleted_with_its_conten
             .await;
         assert_eq!(status, 404);
     }
+}
+
+// ------------------------------------------------------------------ names
+
+/// The `list` of a refusal (panics unless it was refused `name_taken`).
+fn taken_list(outcome: &Outcome) -> &str {
+    match outcome {
+        Outcome::Rejected {
+            code: RejectCode::NameTaken,
+            message,
+            list: Some(list),
+            ..
+        } => {
+            assert!(message.starts_with("the name "), "{message}");
+            list
+        }
+        other => panic!("expected name_taken with a list, got {other:?}"),
+    }
+}
+
+/// Two clients insert into `list` of `doc` an item named `name` at once, from base 0: the first
+/// goes in, the second is refused; returns the second's outcome.
+async fn insert_twice(
+    server: &TestServer,
+    doc: &str,
+    tokens: [&str; 2],
+    list: &str,
+    item: impl Fn(&str) -> Json,
+) -> Outcome {
+    let mut a = Live::connect(server, doc, tokens[0]).await;
+    let mut b = Live::connect(server, doc, tokens[1]).await;
+    let (ia, ib) = (a.new_id(), b.new_id());
+    let first = insert(&[list], item(&ia), Pos::between(None, None));
+    assert_eq!(a.change_on(0, vec![first]).await.seq(), 1);
+    let second = insert(&[list], item(&ib), Pos::between(None, None));
+    b.change_on(0, vec![second]).await
+}
+
+#[tokio::test]
+async fn two_components_with_one_name_clash() {
+    let (server, world) = world().await;
+    let (bob, _) = bob(&server, &world).await;
+    let part = world.document(&server, None, None, None).await;
+    let asm = make_ok(&server, &world, assembly(vec![], vec![]), "Rover").await;
+    let named = |id: &str| {
+        let mut c = component(id, &part, 0, None);
+        c["name"] = json!("Bracket1");
+        c
+    };
+    let refused = insert_twice(&server, &asm, [&world.admin, &bob], "components", named).await;
+    assert_eq!(taken_list(&refused), "components");
+    assert_eq!(rejected_message(&refused), "the name Bracket1 is taken");
+    table_matches(&server, &asm, &world.admin).await;
+}
+
+#[tokio::test]
+async fn two_mates_with_one_name_clash() {
+    let (server, world) = world().await;
+    let (bob, _) = bob(&server, &world).await;
+    let asm = make_ok(&server, &world, assembly(vec![], vec![]), "Rover").await;
+    let named = |id: &str| json!({"id": id, "name": "Coincident1", "type": "coincident"});
+    let refused = insert_twice(&server, &asm, [&world.admin, &bob], "mates", named).await;
+    assert_eq!(taken_list(&refused), "mates");
+}
+
+#[tokio::test]
+async fn two_features_with_one_name_clash() {
+    let (server, world) = world().await;
+    let (bob, _) = bob(&server, &world).await;
+    let part = world.document(&server, None, None, None).await;
+    let named = |id: &str| feature(id, "Fillet9");
+    let refused = insert_twice(&server, &part, [&world.admin, &bob], "features", named).await;
+    assert_eq!(taken_list(&refused), "features");
+}
+
+#[tokio::test]
+async fn a_component_and_a_mate_may_share_a_name() {
+    let (server, world) = world().await;
+    let (bob, _) = bob(&server, &world).await;
+    let part = world.document(&server, None, None, None).await;
+    let asm = make_ok(
+        &server,
+        &world,
+        json!({"format": "openswx-assembly", "version": 3, "components": [], "mates": [],
+               "features": [{"id": "f1", "name": "Sketch1"}], "display_states": {}}),
+        "Rover",
+    )
+    .await;
+    let mut a = Live::connect(&server, &asm, &world.admin).await;
+    let mut b = Live::connect(&server, &asm, &bob).await;
+    let mut c = component(&a.new_id(), &part, 0, None);
+    c["name"] = json!("Bracket1");
+    assert_eq!(a.change_on(0, vec![add_component(c)]).await.seq(), 1);
+    let m = json!({"id": b.new_id(), "name": "Bracket1", "type": "coincident"});
+    assert_eq!(b.change_on(0, vec![add_mate(m)]).await.seq(), 2);
+    let rename = set(&["features", "f1", "name"], json!("Bracket1"));
+    assert_eq!(b.change_on(2, vec![rename]).await.seq(), 3);
 }

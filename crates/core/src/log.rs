@@ -69,8 +69,9 @@ pub enum Refusal {
     Stale(Vec<Conflict>),
     /// It builds on this earlier change of the sender's, which was refused.
     Dependency(Arc<str>),
-    /// It would give a feature a name another one has.
-    NameTaken(Arc<str>),
+    /// It would give an item of `list` (`features`, `components` or `mates`) a name another
+    /// item of that list has.
+    NameTaken { list: Arc<str>, name: Arc<str> },
     /// It inserts an item under an id the list already has.
     IdTaken(Id),
     /// It is malformed or does not apply.
@@ -85,7 +86,7 @@ impl Refusal {
         match self {
             Refusal::Stale(_) => RejectCode::Stale,
             Refusal::Dependency(_) => RejectCode::Dependency,
-            Refusal::NameTaken(_) => RejectCode::NameTaken,
+            Refusal::NameTaken { .. } => RejectCode::NameTaken,
             Refusal::IdTaken(_) => RejectCode::IdTaken,
             Refusal::Invalid(_) => RejectCode::Invalid,
             Refusal::TooOld => RejectCode::TooOld,
@@ -104,7 +105,7 @@ pub struct Head {
 impl From<OpError> for Refusal {
     fn from(e: OpError) -> Refusal {
         match e {
-            OpError::NameTaken(name) => Refusal::NameTaken(name),
+            OpError::NameTaken { list, name } => Refusal::NameTaken { list, name },
             OpError::IdTaken(id) => Refusal::IdTaken(id),
             other => Refusal::Invalid(other.to_string()),
         }

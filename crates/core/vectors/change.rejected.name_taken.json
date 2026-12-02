@@ -1,0 +1,13 @@
+{
+  "direction": "s2c",
+  "hex": "86a174af6368616e67652e72656a6563746564a96368616e67655f6964a6632d30303038a4636f6465aa6e616d655f74616b656ea76d657373616765ba746865206e616d6520427261636b6574312069732074616b656ea9636f6e666c6963747390a46c697374aa636f6d706f6e656e7473",
+  "json": {
+    "change_id": "c-0008",
+    "code": "name_taken",
+    "conflicts": [],
+    "list": "components",
+    "message": "the name Bracket1 is taken",
+    "t": "change.rejected"
+  },
+  "name": "change.rejected.name_taken"
+}

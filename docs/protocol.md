@@ -150,8 +150,11 @@ initial content. An id may be put back by anyone at the path where its removal i
 a removal, restoring someone's deleted item); an item moved to another list by `remove` and `insert` needs
 new ids at every depth; ids already under a `set`'s path may be rearranged within that `set`.
 
-**Names.** Feature names must be unique at the end of a change (not after each operation, so one change can
-swap two names). A clash is refused `name_taken`; the client renames and resends.
+**Names.** Feature, component and mate names must each be unique within their list at the end of a change
+(not after each operation, so one change can swap two names). Only two features, two components or two
+mates clash: a component and a mate may both be called `Bracket1`. Duplicates a document already holds are
+left alone until a change gives one of them a new name. A clash is refused `name_taken` with `list` naming
+the list; the client renames and resends.
 
 ### Messages a client sends
 
@@ -174,7 +177,7 @@ swap two names). A clash is refused `name_taken`; the client renames and resends
 | `welcome` | `seq`, `project_id`, `role`, `read_only`, `read_only_reason`?, `format_version`?, `upgradable`?, `you`, `peers`, `locks`, `broken`, `content`?, `changes`? | see "Joining"; `format_version` is the document's (absent when it has none), `upgradable` only when true |
 | `error` | `code`, `message`, `request_id`? | a refusal that is not an answer to a change |
 | `change.accepted` | `change_id`, `seq` | your change is durable at `seq` |
-| `change.rejected` | `change_id`, `code`, `message`, `conflicts` | your change was not stored; `conflicts` lists what was in the way |
+| `change.rejected` | `change_id`, `code`, `message`, `conflicts`, `list`? | your change was not stored; `conflicts` lists what was in the way; `list` only with `name_taken`: the list whose names clashed, `features`, `components` or `mates` (1 to 200 characters) |
 | `change` | `seq`, `client_id`, `author`, `author_name`, `change_id`, `ops`, `command`, `undo_of`?, `reverts`? | a durable change (see "Changes from others") |
 | `change.revert.result` | `request_id`, `ok`, `seq`?, `ops`, `code`?, `message`? | the answer to `change.revert` |
 | `lock.result` | `request_id`, `granted`, `denied` | the answer to `lock.acquire`, path by path |
@@ -262,13 +265,15 @@ changes the server has not answered yet, in order).
    - `depends`: your own unanswered changes whose writes or removals overlap this change's writes,
      removals or reads (or which created something it touches).
 3. `change.accepted {change_id, seq}` → apply the ops to `confirmed`, set your seq.
-4. `change.rejected {change_id, code, message, conflicts}` → the change was not stored. Roll it back
+4. `change.rejected {change_id, code, message, conflicts, list?}` → the change was not stored. Roll it back
    together with every pending change that depends on it, newest first, using the inverses you kept. Codes:
    - `stale` — another client wrote what this change writes (or removed something it reads) after its
      `base_seq`; `conflicts` says what and who
    - `locked` — another client holds a lock on it; `conflicts` names the locks
    - `dependency` — a change in `depends` was refused (or answered `server_error`)
-   - `name_taken`, `id_taken` — a feature name or an item id would repeat
+   - `name_taken` — a name in `features`, `components` or `mates` would repeat; `list` says which list,
+     the message is `the name <name> is taken`
+   - `id_taken` — an item id would repeat
    - `invalid` — it does not apply, breaks a rule (an id not yours, a protected key, `base_seq` ahead of
      the server, a component pinned to a part or state you cannot use, …), or is too large for the server
    - `missing_blob` — upload the blob first, then resend
@@ -506,10 +511,10 @@ refused (`invalid`, or 422 when creating the assembly) with, for the component t
 - `component <id>: that assembly is too large to check` when the tree holds more than **4,096** distinct
   assembly states.
 
-These three come only after the access check passed, so they say nothing of documents the person cannot
-open beyond what the tree of an assembly they can open implies. A component that an undo, a revert or a
-restore brings back as it was is not checked again (its state was checked when it was first chosen in this
-assembly, and that answer cannot change). A deleted assembly's tree is still walked until its rows are
+These three come only after the access check passed, so a caller learns only the depth, size and cycle
+status of an assembly they can open. A component that an undo, a revert or a restore brings back as it was
+is not checked again (its state was checked when it was first chosen in this assembly, and that answer
+cannot change). A deleted assembly's tree is still walked until its rows are
 purged with its project.
 
 Editing a part or a subassembly never changes an assembly. When one gets a new named version, everyone in

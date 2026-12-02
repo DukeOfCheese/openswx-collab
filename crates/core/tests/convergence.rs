@@ -178,6 +178,7 @@ impl Server {
                 code: RejectCode::ReadOnly,
                 message: "this file uses another format".to_owned(),
                 conflicts: Vec::new(),
+                list: None,
             });
             return;
         } else if change.ops.iter().any(|op| match op {
@@ -297,16 +298,19 @@ impl Server {
 /// The `change.rejected` frame the server sends for `refusal` (a name as the server words it).
 fn rejected(change_id: Arc<str>, refusal: Refusal) -> ServerMsg {
     let code = refusal.code();
-    let (message, conflicts) = match refusal {
-        Refusal::Stale(conflicts) => ("someone else changed this".to_owned(), conflicts),
-        Refusal::NameTaken(name) => (format!("the name {name} is taken"), Vec::new()),
-        other => (format!("{other:?}"), Vec::new()),
+    let (message, conflicts, list) = match refusal {
+        Refusal::Stale(conflicts) => ("someone else changed this".to_owned(), conflicts, None),
+        Refusal::NameTaken { list, name } => {
+            (format!("the name {name} is taken"), Vec::new(), Some(list))
+        }
+        other => (format!("{other:?}"), Vec::new(), None),
     };
     ServerMsg::Rejected {
         change_id,
         code,
         message,
         conflicts,
+        list,
     }
 }
 

@@ -42,6 +42,8 @@ pub const MAX_DRAFT: usize = 128 * 1024;
 pub const MAX_REBUILD_ENTRIES: usize = 500;
 pub const MAX_REBUILD_KEY: usize = 200;
 pub const MAX_REBUILD_MESSAGE: usize = 500;
+/// Longest `list` a `change.rejected` may name.
+pub const MAX_LIST_NAME: usize = 200;
 /// Most entries (presence and drafts together) a `presence.batch` may carry.
 pub const MAX_BATCH_ENTRIES: usize = 256;
 /// Longest user id a client takes from the server (the server's ids are 32 hex characters; this
@@ -371,6 +373,9 @@ pub enum ServerMsg {
         code: RejectCode,
         message: String,
         conflicts: Vec<Conflict>,
+        /// Only with `name_taken`: the list whose names clashed (`features`, `components` or
+        /// `mates`), 1 to 200 characters.
+        list: Option<Arc<str>>,
     },
     Change(ChangeEvent),
     /// The answer to a `change.revert`: `seq` and the applied `ops` when `ok`, otherwise `code` (one
@@ -1571,11 +1576,13 @@ pub fn encode_server(msg: &ServerMsg) -> Bytes {
             code,
             message,
             conflicts,
+            list,
         } => Out::new("change.rejected")
             .put("change_id", s(change_id))
             .put("code", s(code.as_str()))
             .put("message", s(message))
             .put("conflicts", arr(conflicts, conflict_to_wire))
+            .put_opt("list", opt_s(list))
             .bytes(),
         ServerMsg::Change(e) => {
             let mut out = Out::new("change");
@@ -1734,6 +1741,10 @@ pub fn decode_server(frame: &[u8]) -> Result<ServerMsg, WireError> {
                     .iter()
                     .map(conflict_from_wire)
                     .collect::<Result<_, _>>()?,
+                list: f
+                    .opt("list")?
+                    .map(|p| shared(p, "list", 1, MAX_LIST_NAME))
+                    .transpose()?,
             })
         }
         "change" => Ok(ServerMsg::Change(event_from_fields(&f)?)),

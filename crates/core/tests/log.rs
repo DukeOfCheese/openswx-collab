@@ -47,6 +47,14 @@ fn change(id: &str, base: Seq, ops: Vec<Op>) -> Change {
     }
 }
 
+/// The `NameTaken` refusal for `name` in the list at `list`.
+fn name_taken(list: &str, name: &str) -> Refusal {
+    Refusal::NameTaken {
+        list: Arc::from(list),
+        name: Arc::from(name),
+    }
+}
+
 /// Every earlier change was accepted.
 fn never(_: &str) -> Known {
     Known::Accepted
@@ -248,7 +256,28 @@ fn name_clash_is_name_taken() {
     );
     assert_eq!(
         decide_for(&head(), "u1.c1", &ch, &never).unwrap_err(),
-        Refusal::NameTaken(Arc::from("Sketch1"))
+        name_taken("features", "Sketch1")
+    );
+}
+
+#[test]
+fn concurrent_component_inserts_with_one_name_clash() {
+    let h = Head {
+        seq: 0,
+        doc: load(json!({"components": [{"id": "c0", "name": "Base"}]})),
+        index: Index::default(),
+    };
+    let insert = |id: &str| Op::Insert {
+        list: path(&["components"]),
+        item: load(json!({"id": id, "name": "Bracket1"})),
+        pos: Pos::parse("m").unwrap(),
+    };
+    let first = change("a", 0, vec![insert("u1.c1.1")]);
+    let h1 = adopt(decide_for(&h, "u1.c1", &first, &never).unwrap());
+    let second = change("b", 0, vec![insert("u2.c1.1")]);
+    assert_eq!(
+        decide_for(&h1, "u2.c1", &second, &never).unwrap_err(),
+        name_taken("components", "Bracket1")
     );
 }
 
@@ -526,7 +555,7 @@ fn every_refusal_has_a_reject_code() {
             "dependency",
         ),
         (
-            Refusal::NameTaken(Arc::from("n")),
+            name_taken("features", "n"),
             RejectCode::NameTaken,
             "name_taken",
         ),
@@ -795,7 +824,7 @@ fn the_servers_changes_still_keep_names_unique_and_staleness_is_asked_for() {
     );
     assert_eq!(
         decide_server(&h, &clash, &Rules::openswx(), false).err(),
-        Some(Refusal::NameTaken(Arc::from("Sketch1")))
+        Some(name_taken("features", "Sketch1"))
     );
     // Someone writes f1's depth at seq 1; a server change on base 0 writing it too is stale only
     // when the caller asks.

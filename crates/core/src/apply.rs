@@ -17,10 +17,15 @@ pub struct Rules {
 }
 
 impl Rules {
-    /// The rules of an openswx part: feature names are unique.
+    /// The rules of an openswx document: names are unique within `features`, within
+    /// `components` and within `mates` (a component and a mate may share a name).
     pub fn openswx() -> Rules {
+        let name = || Arc::from("name");
         Rules {
-            unique: vec![(vec![Arc::from("features")], Arc::from("name"))],
+            unique: ["features", "components", "mates"]
+                .into_iter()
+                .map(|list| (vec![Arc::from(list)], name()))
+                .collect(),
         }
     }
 }
@@ -565,8 +570,9 @@ impl Touched {
     /// A change may not give a touched item a value of `field` that another item of the list
     /// has, unless the item had that same value before the change (same id, same list). So
     /// duplicates already in the document are left alone, and an item put back exactly as it was
-    /// passes. The first offending value in list order is `NameTaken`; items without the field,
-    /// or with a value that is not a string, are ignored. Free when nothing is touched; otherwise
+    /// passes. The first offending value in list order is `NameTaken`, with `list` the list's
+    /// path joined by `/`; items without the field, or with a value that is not a string, are
+    /// ignored. Free when nothing is touched; otherwise
     /// O(touched) to find the items to judge and, if there are any, one O(n) pass over the list.
     fn check(
         &self,
@@ -626,7 +632,10 @@ impl Touched {
                 && let Some(v) = value_of(item)
                 && counts[&v] > 1
             {
-                return Err(OpError::NameTaken(v));
+                return Err(OpError::NameTaken {
+                    list: Arc::from(list.join("/")),
+                    name: v,
+                });
             }
         }
         Ok(())

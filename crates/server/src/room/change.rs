@@ -789,7 +789,7 @@ fn refusal_message(refusal: &Refusal) -> String {
     let message = match refusal {
         Refusal::Stale(_) => "someone else changed this since your base".to_owned(),
         Refusal::Dependency(id) => format!("it builds on {id}, which was refused"),
-        Refusal::NameTaken(name) => format!("the name {name} is taken"),
+        Refusal::NameTaken { name, .. } => format!("the name {name} is taken"),
         Refusal::IdTaken(id) => format!("the id {id} is taken"),
         Refusal::Invalid(why) => why.clone(),
         Refusal::TooOld => {
@@ -1538,6 +1538,7 @@ impl Room {
             code,
             message: message.to_owned(),
             conflicts: Vec::new(),
+            list: None,
         });
         self.reply(conn, frame);
     }
@@ -1611,6 +1612,11 @@ impl Room {
         refusal: Option<Refusal>,
     ) {
         metrics::change_rejected(code);
+        // Only a name clash says which list it was in.
+        let list = match &refusal {
+            Some(Refusal::NameTaken { list, .. }) => Some(list.clone()),
+            _ => None,
+        };
         match item.origin {
             Origin::Server { reply, .. } => {
                 let err = refusal.map_or(ServerChangeError::NotWritten, ServerChangeError::Refused);
@@ -1623,6 +1629,7 @@ impl Room {
                     code,
                     message: message.to_owned(),
                     conflicts,
+                    list,
                 });
                 self.deliver(conn, item.ticket, &item.waiters, frame);
             }

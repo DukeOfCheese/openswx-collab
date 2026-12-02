@@ -25,8 +25,9 @@ pub enum OpError {
     Invalid(String),
     #[error("nothing at {0:?}")]
     Missing(Path),
-    #[error("name {0} is taken")]
-    NameTaken(Arc<str>),
+    /// A name the rules want unique in `list` (its path joined by `/`) is already there.
+    #[error("name {name} is taken")]
+    NameTaken { list: Arc<str>, name: Arc<str> },
     #[error("id {0} is taken")]
     IdTaken(Id),
     #[error("id {0} was not made by this client")]

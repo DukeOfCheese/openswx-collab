@@ -54,6 +54,7 @@ fn rejected_with(change_id: &str, code: RejectCode, message: &str) -> ServerMsg 
         code,
         message: message.to_owned(),
         conflicts: Vec::new(),
+        list: None,
     }
 }
 

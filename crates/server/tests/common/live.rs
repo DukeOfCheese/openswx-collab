@@ -229,6 +229,8 @@ pub enum Outcome {
         code: RejectCode,
         message: String,
         conflicts: Vec<Conflict>,
+        /// The frame's `list` (only with `name_taken`).
+        list: Option<Arc<str>>,
     },
 }
 
@@ -443,12 +445,14 @@ impl FromServer for Answer {
                 code,
                 message,
                 conflicts,
+                list,
             } => Ok(Answer {
                 change_id: change_id.to_string(),
                 outcome: Outcome::Rejected {
                     code,
                     message,
                     conflicts,
+                    list,
                 },
             }),
             other => Err(other),
@@ -907,11 +911,13 @@ fn answer_msg(a: Answer) -> ServerMsg {
             code,
             message,
             conflicts,
+            list,
         } => ServerMsg::Rejected {
             change_id: Arc::from(a.change_id),
             code,
             message,
             conflicts,
+            list,
         },
     }
 }
