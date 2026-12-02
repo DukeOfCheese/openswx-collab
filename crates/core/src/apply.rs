@@ -51,8 +51,8 @@ impl Rules {
             .collect()
     }
 
-    /// The length of the atomic path `p` lies at or under, if any.
-    fn atomic_prefix(&self, p: &[Arc<str>]) -> Option<usize> {
+    /// The length of the atomic path `p` lies at or under, if any (`p[..n]` is that path).
+    pub fn atomic_prefix(&self, p: &[Arc<str>]) -> Option<usize> {
         self.atomic
             .iter()
             .filter(|a| a.len() <= p.len() && a.iter().zip(p).all(|(s, q)| &**s == "*" || s == q))

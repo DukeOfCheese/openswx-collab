@@ -90,6 +90,13 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   second is `stale`) whichever of `document`, `seq` and `version` each writes, so they can no longer mix
   into a pin neither chose. `Rules` gains `atomic` paths (`Rules::openswx()` declares `components/*/ref`)
   and `Rules::conflict_writes`; `decide` checks and records a write under an atomic path as a write of it.
+  The client engine never shows a pending re-pin's fields merged over someone else's re-pin of the same
+  component: when another client's change writes at, under or above an atomic path that a pending change
+  writes in, that change (certain to be refused `stale`) is rolled back at once with what depends on it,
+  with a `Refused` event (`stale`, the conflict on the atomic path) after the `Remote` one; if it went
+  out, the server's later `stale` is taken quietly. A welcome carrying the whole document does the same
+  for a pending change writing in an atomic path whose value there is neither the confirmed one nor one
+  the client's own pending changes gave it.
 - An assembly's per-user keys are protected like a part's: `large_assembly_mode`, `mate_counter` and
   `active_alternate_position` join `rollback`, `active_config`, `display_state`, `journal` and `name`, and
   so does the nested `explode.active` (`PROTECTED_PATHS`; `is_protected(path)`). They are stripped when a

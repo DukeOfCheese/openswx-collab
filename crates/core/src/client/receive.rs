@@ -20,8 +20,8 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::{
-    Change, ChangeEvent, ClientMsg, Conflict, Op, OpError, RejectCode, Rules, Seq, ServerMsg,
-    Value, apply, diff,
+    Change, ChangeEvent, ClientMsg, Conflict, ConflictKind, Op, OpError, Path, RejectCode, Rules,
+    Seq, ServerMsg, Value, Write, apply, diff, removed, writes,
 };
 
 use super::{Engine, MAX_IN_FLIGHT};
@@ -315,6 +315,8 @@ impl Engine {
         }
         let mut shown = Shown::Same;
         if let Some(content) = content {
+            let refused = self.doomed_at_welcome(&content);
+            out.events.extend(refused);
             self.confirmed = content;
             self.seq = seq;
             self.rebuild();
@@ -390,6 +392,14 @@ impl Engine {
                 return self.advance(doc, ev.ops, ev.seq);
             }
         }
+        // Pending changes that write a value this change also writes, as one value for
+        // conflicts (a component's `ref`), are certain to be refused `stale`: taken out now, so
+        // that `live` never shows their fields merged over this change's value.
+        let refused = if *ev.client_id == *self.id {
+            Vec::new()
+        } else {
+            self.doomed_by(&ev)
+        };
         events.push(Event::Remote {
             seq: ev.seq,
             client_id: ev.client_id,
@@ -399,7 +409,115 @@ impl Engine {
             undo_of: ev.undo_of,
             reverts: ev.reverts,
         });
-        self.advance(doc, ev.ops, ev.seq)
+        let rolled = !refused.is_empty();
+        events.extend(refused);
+        match self.advance(doc, ev.ops, ev.seq) {
+            Shown::Ops(_) if rolled => Shown::Rebuilt,
+            shown => shown,
+        }
+    }
+
+    /// Rolls back, as if refused `stale`, every pending change that writes at or under an atomic
+    /// path (`Rules::openswx().atomic`: a component's `ref`) that `ev`, another client's change,
+    /// writes at, under or above (or removes). The server judges such a change after `ev`, on a
+    /// base before it, and refuses it: it would have been accepted, and its answer received,
+    /// before `ev` otherwise. The `Refused` events, oldest change first.
+    fn doomed_by(&mut self, ev: &ChangeEvent) -> Vec<Event> {
+        let theirs: Vec<Path> = writes(&ev.ops)
+            .into_iter()
+            .filter_map(|w| match w {
+                Write::At(p) => Some(p),
+                Write::Position(..) => None,
+            })
+            .chain(removed(&ev.ops))
+            .collect();
+        self.roll_back_doomed(
+            |_, _, atomic| {
+                theirs
+                    .iter()
+                    .any(|q| q.starts_with(atomic) || atomic.starts_with(q))
+            },
+            Some((ev.seq, ev.client_id.clone())),
+        )
+    }
+
+    /// At a welcome carrying the whole document, `content`: rolls back, as if refused `stale`,
+    /// every pending change that writes in an atomic path whose value in `content` is neither the
+    /// one in `confirmed` nor one that this client's pending changes, applied in order on
+    /// `confirmed`, gave it. Someone else wrote it after those changes were made (one of them
+    /// taken since would have left its own value, unless someone else overwrote it after: the
+    /// document then shows that, and the change, rolled back here, is only reported refused).
+    fn doomed_at_welcome(&mut self, content: &Value) -> Vec<Event> {
+        let at = |doc: &Value, path: &[Arc<str>]| {
+            let path: Vec<&str> = path.iter().map(|s| &**s).collect();
+            doc.at(&path).cloned()
+        };
+        self.roll_back_doomed(
+            |confirmed, pending, atomic| {
+                let now = at(content, atomic);
+                if now == at(confirmed, atomic) {
+                    return false;
+                }
+                let mut doc = confirmed.clone();
+                for p in pending {
+                    if let Ok(applied) = apply(&doc, &p.change.ops, &Rules::default(), None) {
+                        doc = applied.doc;
+                        if now == at(&doc, atomic) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            },
+            None,
+        )
+    }
+
+    /// Rolls back, as if refused `stale`, the first pending change (with what depends on it) that
+    /// writes at or under an atomic path for which `doomed(confirmed, pending, path)` holds, and
+    /// so on until none does. One that went out stays dropped until the server's answer, which
+    /// then adds nothing. `by`: the seq and client of the change that dooms them, for the
+    /// conflict. The `Refused` events, oldest change first.
+    fn roll_back_doomed(
+        &mut self,
+        doomed: impl Fn(&Value, &VecDeque<super::Pending>, &Path) -> bool,
+        by: Option<(Seq, Arc<str>)>,
+    ) -> Vec<Event> {
+        let rules = Rules::openswx();
+        let mut events = Vec::new();
+        loop {
+            let found = self.pending.iter().enumerate().find_map(|(at, p)| {
+                writes(&p.change.ops).into_iter().find_map(|w| {
+                    let Write::At(path) = w else { return None };
+                    let atomic = path[..rules.atomic_prefix(&path)?].to_vec();
+                    doomed(&self.confirmed, &self.pending, &atomic).then_some((at, atomic))
+                })
+            });
+            let Some((at, atomic)) = found else {
+                return events;
+            };
+            let before = self.live.clone();
+            let change_id = self.pending[at].change.change_id.clone();
+            let rolled_back = self.roll_back(at, false, false);
+            let message = format!("{} was changed by someone else meanwhile", atomic.join("/"));
+            let conflicts = by
+                .iter()
+                .map(|(seq, client)| Conflict {
+                    path: atomic.clone(),
+                    seq: *seq,
+                    by: client.clone(),
+                    kind: ConflictKind::Written,
+                })
+                .collect();
+            events.push(Event::Refused {
+                change_id,
+                code: RejectCode::Stale,
+                message,
+                conflicts,
+                rolled_back,
+                before,
+            });
+        }
     }
 
     fn accepted(&mut self, change_id: Arc<str>, seq: Seq, events: &mut Vec<Event>) -> Shown {
@@ -477,7 +595,7 @@ impl Engine {
         let before = self.live.clone();
         let name = (code == RejectCode::NameTaken)
             .then(|| self.taken_name(&self.pending[at].change, &message, list.as_ref()));
-        let rolled_back = self.roll_back(at, code == RejectCode::TooOld);
+        let rolled_back = self.roll_back(at, code == RejectCode::TooOld, true);
         out.events.push(match (code, name) {
             (_, Some((list, name))) => Event::NameTaken {
                 list,
@@ -578,8 +696,10 @@ impl Engine {
     /// through others (or, `to_the_end`, every later one): undoes them from the newest back with
     /// their inverses, drops them, and applies the survivors again. Those besides the refused one
     /// that were sent are kept as dropped, with their place in the history, until the server
-    /// answers them; the others leave the history now. Returns what was taken out, oldest first.
-    fn roll_back(&mut self, at: usize, to_the_end: bool) -> Vec<RolledBack> {
+    /// answers them; the others leave the history now. `answered`: the server refused
+    /// `pending[at]`; otherwise it is certain to (`doomed_by`), and is kept as dropped too if it
+    /// went out. Returns what was taken out, oldest first.
+    fn roll_back(&mut self, at: usize, to_the_end: bool, answered: bool) -> Vec<RolledBack> {
         let refused = self.pending[at].change.change_id.clone();
         for p in self.pending.iter().skip(at).rev() {
             if let Some(inverse) = &p.inverse {
@@ -607,7 +727,7 @@ impl Engine {
                 offline: p.offline,
                 at_ms: p.at_ms,
             });
-            if p.sent && p.change.change_id != refused {
+            if p.sent && (p.change.change_id != refused || !answered) {
                 doomed.remove(&p.change.change_id);
                 self.dropped.insert(p.change.change_id, p.change.ops);
             }

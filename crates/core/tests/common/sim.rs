@@ -129,8 +129,6 @@ pub struct SimClient {
     /// For each `rename` change, the components whose positions the changes rolled back with the
     /// refused one wrote.
     rename_may_move: HashMap<Arc<str>, HashSet<Arc<str>>>,
-    /// The changes made while `live` showed a pin not in the catalogue ([`check_pins`]).
-    pub made_showing_mixed: HashSet<Arc<str>>,
     pub patterns: usize,
     pub undos: usize,
     pub redos: usize,
@@ -199,7 +197,6 @@ impl SimClient {
             repins: 0,
             stale_repins: 0,
             rename_may_move: HashMap::new(),
-            made_showing_mixed: HashSet::new(),
             patterns: 0,
             undos: 0,
             redos: 0,
@@ -287,13 +284,6 @@ impl SimClient {
             .any(|m| matches!(m, ClientMsg::Change(c) if self.tainted.contains(&c.change_id)));
         if tainted_pending || !self.uncertain.is_empty() {
             self.tainted.insert(lc.change.change_id.clone());
-        }
-        let shows_mixed = !self.catalogue.is_empty()
-            && pins(self.live())
-                .iter()
-                .any(|(_, pin)| !pin.as_ref().is_some_and(|p| self.catalogue.contains(p)));
-        if shows_mixed {
-            self.made_showing_mixed.insert(lc.change.change_id.clone());
         }
         self.made.push(lc.change.change_id.clone());
         self.changes
@@ -455,9 +445,20 @@ impl SimClient {
                         self.rolled_back.insert(r.change_id);
                     }
                 }
-                Event::Refused { rolled_back, .. } => {
+                Event::Refused {
+                    change_id,
+                    code,
+                    rolled_back,
+                    ..
+                } => {
                     rolled = true;
                     self.rolled_back_now(rolled_back);
+                    if rejected.is_none() {
+                        // Rolled back on someone else's change, ahead of the server's answer
+                        // (which then comes as a late refusal).
+                        self.count_stale(&change_id, code);
+                        self.refusals.insert(change_id, code);
+                    }
                 }
                 Event::NameTaken {
                     list,
@@ -489,13 +490,7 @@ impl SimClient {
         }
         if let Some((change_id, code)) = rejected {
             if rolled {
-                if code == RejectCode::Stale {
-                    match &*self.changes[&change_id].command {
-                        "drag" => self.stale_drags += 1,
-                        "repin" => self.stale_repins += 1,
-                        _ => {}
-                    }
-                }
+                self.count_stale(&change_id, code);
                 self.refusals.insert(change_id, code);
             } else {
                 self.late_refusals.push((change_id, code));
@@ -503,6 +498,17 @@ impl SimClient {
         }
         self.hand_out(&send);
         send
+    }
+
+    /// Counts a drag or a re-pin refused `stale`.
+    fn count_stale(&mut self, change_id: &Arc<str>, code: RejectCode) {
+        if code == RejectCode::Stale {
+            match &*self.changes[change_id].command {
+                "drag" => self.stale_drags += 1,
+                "repin" => self.stale_repins += 1,
+                _ => {}
+            }
+        }
     }
 
     fn rolled_back_now(&mut self, rolled_back: Vec<RolledBack>) {
@@ -1261,48 +1267,16 @@ pub fn pins(doc: &Value) -> Vec<(Arc<str>, Option<Pin>)> {
     components(doc).into_iter().map(|c| (c.id, c.pin)).collect()
 }
 
-/// Every pin of `doc` is one a client chose, a state in `catalogue`, never one made of two
-/// re-pins. With one exception, a known engine gap: while a re-pin is pending, the engine applies
-/// its fields over another client's re-pin of the same component, so `live` shows a pin neither
-/// chose. The pending re-pin is refused `stale`, but a change made from that `live` meanwhile (a
-/// pattern copying the pin, or a `rename` remade after the re-pin was rolled back with a change
-/// refused `name_taken`) carries the mixed pin, and the server takes it. Such a pin is allowed only
-/// when the last change in `log` that wrote the component's `ref` (or the whole component) is in
-/// `showing_mixed` ([`SimClient::made_showing_mixed`] of every client). Returns how many there
-/// were.
-pub fn check_pins(
-    doc: &Value,
-    catalogue: &Catalogue,
-    log: &[ChangeEvent],
-    showing_mixed: &HashSet<Arc<str>>,
-    ctx: &str,
-) -> usize {
-    let mut mixed = 0;
+/// Every pin of `doc` is one a client chose: a state in `catalogue`, never one made of two
+/// re-pins (the conflict rule takes a component's `ref` whole, and the engine never shows a pending
+/// re-pin's fields over someone else's re-pin of the same component).
+pub fn check_pins(doc: &Value, catalogue: &Catalogue, ctx: &str) {
     for (id, pin) in pins(doc) {
-        if pin.as_ref().is_some_and(|p| catalogue.contains(p)) {
-            continue;
-        }
-        let writes_ref = |op: &Op| match op {
-            Op::Set { path, .. } | Op::Unset { path } => {
-                path.len() >= 2
-                    && is_components(&path[..1])
-                    && path[1] == id
-                    && path.get(2).is_none_or(|k| &**k == "ref")
-            }
-            Op::Insert { list, item, .. } => {
-                is_components(list) && str_at(item, &["id"]).as_ref() == Some(&id)
-            }
-            _ => false,
-        };
-        let last = log.iter().rev().find(|e| e.ops.iter().any(writes_ref));
         assert!(
-            last.is_some_and(|e| showing_mixed.contains(&e.change_id)),
-            "{ctx}: component {id} has the pin {pin:?}, last written by {:?}",
-            last.map(|e| (e.seq, &e.client_id, &e.command, &e.change_id))
+            pin.as_ref().is_some_and(|p| catalogue.contains(p)),
+            "{ctx}: component {id} has the pin {pin:?}"
         );
-        mixed += 1;
     }
-    mixed
 }
 
 /// A mate of an assembly: its id, position and the two components it names.

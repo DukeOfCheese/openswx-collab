@@ -358,8 +358,6 @@ struct Stats {
     /// accepted component patterns.
     repins: usize,
     same_document_repins: usize,
-    /// Pins made of two re-pins, sent by a change made while `live` showed one (a known engine gap).
-    mixed_pins: usize,
     stale_repins: usize,
     patterns: usize,
     /// Names taken and renamed, by list.
@@ -685,19 +683,8 @@ fn run(seed: u64, mode: Mode) -> Stats {
     }
 
     check_unique_names(&head.doc, &format!("seed {seed}"));
-    // Every pin is one a client chose (but for the known engine gap `check_pins` describes).
-    let showing_mixed: HashSet<Arc<str>> = w
-        .clients
-        .iter()
-        .flat_map(|c| c.made_showing_mixed.iter().cloned())
-        .collect();
-    stats.mixed_pins = check_pins(
-        &head.doc,
-        &catalogue,
-        &w.server.log,
-        &showing_mixed,
-        &format!("seed {seed}"),
-    );
+    // Every pin is one a client chose.
+    check_pins(&head.doc, &catalogue, &format!("seed {seed}"));
     // No change is lost: each was heard accepted or rolled back; what a client heard accepted the
     // server took, and what the server took its client heard of.
     let ctx = format!("seed {seed}");
@@ -921,7 +908,7 @@ fn an_assembly_with_nested_pins_converges() {
     }
     eprintln!(
         "{} assembly runs: submitted {}, accepted {}, stale {}, name_taken {}, drags {} ({} stale), \
-         re-pins accepted {} ({} same document, {} stale refused), patterns accepted {}, mixed pins (engine gap) {}, renames {} ({} components, {} mates), \
+         re-pins accepted {} ({} same document, {} stale refused), patterns accepted {}, renames {} ({} components, {} mates), \
          undos {}, restarts {} ({} lossy)",
         runs.len(),
         total(|s| s.submitted),
@@ -934,7 +921,6 @@ fn an_assembly_with_nested_pins_converges() {
         total(|s| s.same_document_repins),
         total(|s| s.stale_repins),
         total(|s| s.patterns),
-        total(|s| s.mixed_pins),
         total(|s| s.renames),
         total(|s| s.component_renames),
         total(|s| s.mate_renames),

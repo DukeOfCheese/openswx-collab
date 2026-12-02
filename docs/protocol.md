@@ -339,6 +339,15 @@ its seq), whatever the new `welcome` offers. An upgrade cannot be undone or reve
 `author` is the user id; a change the server made (a restore, a revert from history) has `client_id`
 `~server` and an empty `change_id`.
 
+A change from someone else that writes a component's `ref` (or anything under it, or the component
+itself, or removes it) dooms every pending change of yours that writes in that `ref`: the server judges
+yours later, on an older base, and refuses it `stale` (a `ref` is one value for conflicts). Take such a
+change, and what depends on it, out of the live document at once, as if refused, rather than show its
+fields merged over the other change's pin (a pin nobody chose); the later `stale` then settles nothing
+more. The reference engine does this, with a `Refused` event (`stale`) after the `Remote` one; and at a
+welcome carrying the whole document, for a pending change writing in a `ref` whose value there is neither
+the one it had confirmed nor one its own pending changes gave it.
+
 You do not receive your own change back while you wait for its answer: you get `change.accepted`. Every seq
 reaches you, as a `change` event or a `change.accepted`, before any later seq does, whatever order you sent
 or resent your changes in (an answer to a resend may repeat a seq you have already had). You do

@@ -2087,3 +2087,241 @@ fn undo_and_redo_never_carry_a_legacy_explode_active() {
     let (_, redone) = e.redo("u.c#3", false, 3).unwrap().expect("a redo");
     assert_codec_accepts_without_active(&redone.frame);
 }
+
+/// An assembly with one component, `k2`, named `name` and pinned to `document` at `seq`.
+fn pinned_doc(name: &str, document: &str, seq: i64) -> Plain {
+    let reference = Plain::Map(vec![
+        (Plain::from("document"), Plain::from(document)),
+        (Plain::from("seq"), Plain::from(seq)),
+    ]);
+    let k2 = Plain::Map(vec![
+        (Plain::from("id"), Plain::from("k2")),
+        (Plain::from("name"), Plain::from(name)),
+        (Plain::from("ref"), reference),
+    ]);
+    Plain::Map(vec![(Plain::from("components"), Plain::Array(vec![k2]))])
+}
+
+/// The paths `ops` set or unset.
+fn set_paths(ops: &[Op]) -> Vec<Path> {
+    ops.iter()
+        .filter_map(|op| match op {
+            Op::Set { path, .. } | Op::Unset { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_pending_re_pin_under_someone_elses_re_pin_of_the_same_component_is_rolled_back() {
+    let start = pinned_doc("Bracket1", "p1", 2);
+    let mut e = engine("u1.c1", Value::from_plain(&start).unwrap(), 0);
+    // Mine: another state of the same part, so only `ref/seq`.
+    let mine = e
+        .local_change(
+            &pinned_doc("Bracket1", "p1", 3),
+            BTreeSet::new(),
+            "u1.c1#1",
+            "repin",
+            false,
+            1,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        set_paths(&mine.change.ops),
+        vec![path(&["components", "k2", "ref", "seq"])]
+    );
+    // Theirs, first at the server: the same seq of another part, so only `ref/document`.
+    let theirs = pinned_doc("Bracket1", "p2", 2);
+    let ops = crate::diff(e.confirmed(), &theirs).unwrap();
+    assert_eq!(
+        set_paths(&ops),
+        vec![path(&["components", "k2", "ref", "document"])]
+    );
+    let before = e.live().clone();
+    let out = e.receive(remote(1, ops));
+
+    // `live` shows their pin, not p2 at 3 (which nobody chose): mine is rolled back as `stale`.
+    assert_eq!(e.live().to_plain(), theirs);
+    assert_eq!(e.confirmed().to_plain(), theirs);
+    assert_eq!(e.pending_count(), 0);
+    assert_turns_into(&before, &out.apply, e.live());
+    let [
+        Event::Remote { .. },
+        Event::Refused {
+            change_id,
+            code: RejectCode::Stale,
+            conflicts,
+            rolled_back,
+            before: shown,
+            ..
+        },
+    ] = &out.events[..]
+    else {
+        panic!("{:?}", out.events)
+    };
+    assert_eq!(&**change_id, "u1.c1#1");
+    assert_eq!(conflicts[0].path, path(&["components", "k2", "ref"]));
+    assert_eq!((conflicts[0].seq, &*conflicts[0].by), (1, "u2.c1"));
+    assert_eq!(rolled_back.len(), 1);
+    assert_eq!(shown.to_plain(), pinned_doc("Bracket1", "p1", 3));
+
+    // The server's `stale` comes later: nothing more to do.
+    let out = e.receive(rejected(&mine.change.change_id, RejectCode::Stale));
+    assert_eq!(out, super::Outcome::default());
+    assert_eq!(e.live().to_plain(), e.confirmed().to_plain());
+    assert!(!e.can_undo());
+
+    // A change made from `live` carries their pin as it is.
+    let renamed = e
+        .local_change(
+            &pinned_doc("Bracket9", "p2", 2),
+            BTreeSet::new(),
+            "u1.c1#2",
+            "rename",
+            false,
+            2,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        set_paths(&renamed.change.ops),
+        vec![path(&["components", "k2", "name"])]
+    );
+}
+
+#[test]
+fn a_pending_edit_beside_someone_elses_re_pin_stays() {
+    let start = pinned_doc("Bracket1", "p1", 2);
+    let mut e = engine("u1.c1", Value::from_plain(&start).unwrap(), 0);
+    e.local_change(
+        &pinned_doc("Bracket9", "p1", 2),
+        BTreeSet::new(),
+        "u1.c1#1",
+        "rename",
+        false,
+        1,
+    )
+    .unwrap()
+    .unwrap();
+    let ops = crate::diff(e.confirmed(), &pinned_doc("Bracket1", "p2", 2)).unwrap();
+    let out = e.receive(remote(1, ops));
+    assert!(
+        matches!(&out.events[..], [Event::Remote { .. }]),
+        "{:?}",
+        out.events
+    );
+    assert_eq!(e.pending_count(), 1);
+    assert_eq!(e.live().to_plain(), pinned_doc("Bracket9", "p2", 2));
+}
+
+#[test]
+fn a_pending_re_pin_that_went_out_is_dropped_until_its_answer() {
+    // Sent, then rolled back by someone else's re-pin: an `accepted` cannot follow, but the
+    // `stale` that does follow is taken quietly, and a dependant waits for its own answer.
+    let start = pinned_doc("Bracket1", "p1", 2);
+    let mut e = engine("u1.c1", Value::from_plain(&start).unwrap(), 0);
+    let first = e
+        .local_change(
+            &pinned_doc("Bracket1", "p1", 3),
+            BTreeSet::new(),
+            "u1.c1#1",
+            "repin",
+            false,
+            1,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(first.frame.is_some());
+    let second = e
+        .local_change(
+            &pinned_doc("Bracket1", "p1", 4),
+            BTreeSet::new(),
+            "u1.c1#2",
+            "repin",
+            false,
+            2,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(&*second.change.depends, &[Arc::from("u1.c1#1")]);
+    let ops = crate::diff(e.confirmed(), &pinned_doc("Bracket1", "p2", 2)).unwrap();
+    let out = e.receive(remote(1, ops));
+    let [Event::Remote { .. }, Event::Refused { rolled_back, .. }] = &out.events[..] else {
+        panic!("{:?}", out.events)
+    };
+    assert_eq!(rolled_back.len(), 2);
+    assert_eq!(e.live().to_plain(), pinned_doc("Bracket1", "p2", 2));
+    for (id, code) in [
+        ("u1.c1#2", RejectCode::Dependency),
+        ("u1.c1#1", RejectCode::Stale),
+    ] {
+        let out = e.receive(rejected(id, code));
+        assert!(out.events.is_empty(), "{:?}", out.events);
+    }
+    assert_eq!(e.live().to_plain(), e.confirmed().to_plain());
+}
+
+#[test]
+fn a_welcome_with_the_whole_document_rolls_back_a_re_pin_someone_else_overwrote() {
+    let start = pinned_doc("Bracket1", "p1", 2);
+    let mut e = engine("u1.c1", Value::from_plain(&start).unwrap(), 0);
+    e.local_change(
+        &pinned_doc("Bracket1", "p1", 3),
+        BTreeSet::new(),
+        "u1.c1#1",
+        "repin",
+        false,
+        1,
+    )
+    .unwrap()
+    .unwrap();
+    e.disconnected();
+    // Meanwhile someone re-pinned it to p2 at 2: merged, mine would show p2 at 3.
+    let theirs = pinned_doc("Bracket1", "p2", 2);
+    let content = Value::from_plain(&theirs).unwrap();
+    let out = e.receive(welcome(1, Some(content), None));
+    let [
+        Event::Welcome { pending: 0, .. },
+        Event::Refused {
+            code: RejectCode::Stale,
+            rolled_back,
+            ..
+        },
+    ] = &out.events[..]
+    else {
+        panic!("{:?}", out.events)
+    };
+    assert_eq!(&*rolled_back[0].change_id, "u1.c1#1");
+    assert!(out.send.is_empty());
+    assert_eq!(e.live().to_plain(), theirs);
+}
+
+#[test]
+fn a_welcome_with_the_whole_document_keeps_a_re_pin_it_may_hold() {
+    // The content shows my own pin (taken, its answer lost; or someone chose the same): the
+    // change is resent and answered as usual.
+    let start = pinned_doc("Bracket1", "p1", 2);
+    let mut e = engine("u1.c1", Value::from_plain(&start).unwrap(), 0);
+    e.local_change(
+        &pinned_doc("Bracket1", "p1", 3),
+        BTreeSet::new(),
+        "u1.c1#1",
+        "repin",
+        false,
+        1,
+    )
+    .unwrap()
+    .unwrap();
+    e.disconnected();
+    let mine = pinned_doc("Bracket9", "p1", 3);
+    let out = e.receive(welcome(2, Some(Value::from_plain(&mine).unwrap()), None));
+    assert!(
+        matches!(&out.events[..], [Event::Welcome { pending: 1, .. }]),
+        "{:?}",
+        out.events
+    );
+    assert_eq!(out.send.len(), 1);
+    assert_eq!(e.live().to_plain(), mine);
+}

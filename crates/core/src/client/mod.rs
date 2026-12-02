@@ -17,6 +17,15 @@
 //! the client's own changes that was refused) stays queued without effect: the server judges it
 //! against the same history and will refuse it.
 //!
+//! One kind of pending change is known to be refused before the answer comes: one writing in an
+//! atomic path (`Rules::openswx().atomic`, a component's `ref`) that someone else's change has
+//! since written at, under or above. Merged field by field over that change, it would show a value
+//! nobody chose (one re-pin's document with the other's seq), so it is rolled back at once with
+//! what depends on it, as if refused `stale` (`Event::Refused`); if it went out, it is kept as
+//! dropped until the server's `stale`, which then adds nothing. A welcome carrying the whole
+//! document does the same for a pending change writing in an atomic path whose value there is
+//! neither the confirmed one nor one the client's own pending changes gave it.
+//!
 //! The engine also keeps the client's undo history: its own changes, accepted or pending, newest
 //! last, each with the inverse it got when it was made. Undoing a change sends that inverse as a new
 //! change with `undo_of` set; the undo can itself be undone, which is redo. A change made after an

@@ -78,8 +78,6 @@ struct Stats {
     same_document_repins: usize,
     stale_repins: usize,
     patterns: usize,
-    /// Pins made of two re-pins, sent by a change made while `live` showed one (a known engine gap).
-    mixed_pins: usize,
     /// Names taken in `components` or `mates` and renamed.
     component_renames: usize,
     mate_renames: usize,
@@ -550,11 +548,7 @@ async fn run(
     }
     if let Mode::Assembly(catalogue) = mode {
         history_matches(server, &doc).await;
-        let showing_mixed: HashSet<Arc<str>> = clients
-            .iter()
-            .flat_map(|c| c.sim.made_showing_mixed.iter().cloned())
-            .collect();
-        stats.mixed_pins = sim::check_pins(&head.doc, catalogue, &log, &showing_mixed, &ctx);
+        sim::check_pins(&head.doc, catalogue, &ctx);
         let accepted = |command: &str| log.iter().filter(|e| &*e.command == command).count();
         stats.repins = accepted("repin");
         stats.same_document_repins = log
