@@ -443,6 +443,19 @@ edit, update) and **B2** (Tasks 12–15: edit in context, the drive, end to end)
     Sync issue, Not on this computer, Partly on this computer, View only, the waiting ones, Up to date.
     `AsmClient.sync_status()` is partly when a shown state is missing `"not_here"`.
 
+**Known case (requirement on this task): a rename remade after a refused undo loses the undo.** An
+undo that restores another client's item (the user removes Bob's `Bracket1`, then undoes it) is refused
+`name_taken` when someone has since taken the name (Carol adds a new `Bracket1`). The remade change (ours
+renamed to `Bracket-2`) carries Bob's item id, a foreign id that a plain change may not create, so the
+server refuses it `invalid` and the undo is lost, silently from the user's side. This is an engine gap,
+not an app one. Before this task is done, one of these must hold, with a test that reproduces the
+sequence above (`test_a_renamed_undo_that_restores_someone_elses_component_is_kept`):
+(a) the engine is fixed first (in openswx-collab: for example, a remake of a refused undo keeps `undo_of`,
+so the server judges it as the undo it is), and this task consumes that fix; or (b) `AsmClient` handles
+it explicitly: it recognises a `name_taken` on a change that is an undo restoring a foreign id, does not
+remake it as a plain change, and tells the user the undo could not be applied (a Sync issue naming the
+component), never a silent `invalid`.
+
 - [ ] **Step 1: Failing tests** (`tests/test_collab_asm_doc.py`):
   - `test_name_taken_on_components_renames_and_rewrites_my_references` (two clients' `Bracket-2`; a
     `change.rejected` with `code: name_taken, list: components` → ours becomes `Bracket-3`, our mate naming
