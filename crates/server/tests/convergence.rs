@@ -7,7 +7,10 @@
 //! port of `tests/test_convergence.py`, each client an `oswx_core::client::Engine`.) In a second
 //! test one client speaks a newer format than the document and upgrades it mid-run: the others are
 //! closed (4403), join again read-only and give up what they hold; none of their changes lands
-//! after the upgrade.
+//! after the upgrade. In a third the document is an assembly pinned to real states of parts and of
+//! nested subassemblies: clients drag, re-pin, insert and remove components and mates and make
+//! component patterns, the room checking every pin they choose; the assembly's reference history
+//! still matches its references at the end, and a restart serves it at the same seq.
 
 mod common;
 
@@ -20,9 +23,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use oswx_core::{Change, ChangeEvent, RejectCode, Seq, ServerMsg};
+use oswx_core::{Change, ChangeEvent, Op, RejectCode, Seq, ServerMsg};
 use oswx_server::room::Hooks;
-use sim::{Rng, SimClient, random_edit, random_restart, random_turn};
+use serde_json::json;
+use sim::{Catalogue, LISTS, Rng, SimClient, items, random_edit, random_restart, random_turn};
 
 /// The client that speaks the newer format, in a run with an upgrade.
 const NEW: usize = 0;
@@ -65,6 +69,25 @@ struct Stats {
     read_only: usize,
     /// Changes held on a document made read-only by the upgrade, given up.
     discarded: usize,
+    /// Drags made, and those refused `stale`.
+    drags: usize,
+    stale_drags: usize,
+    /// Accepted re-pins and component patterns.
+    repins: usize,
+    patterns: usize,
+    /// Names taken in `components` or `mates` and renamed.
+    component_renames: usize,
+    mate_renames: usize,
+}
+
+/// What a run edits.
+enum Mode {
+    /// A part.
+    Part,
+    /// A part, upgraded to a newer format mid-run by one client.
+    Upgrade,
+    /// An assembly whose components are pinned to the states of the catalogue.
+    Assembly(Catalogue),
 }
 
 /// One client: its engine, its connection (none while offline), and what it sent on that
@@ -257,8 +280,8 @@ async fn hold(c: &mut Client, rng: &mut Rng) {
         c.offline_for = ROUNDS;
     }
     while !c.sim.has_pending() {
-        let (ops, reads) = random_edit(rng, &mut c.sim);
-        c.sim.edit(ops, reads, true);
+        let (ops, reads, command) = random_edit(rng, &mut c.sim);
+        c.sim.edit(ops, reads, command, true);
     }
 }
 
@@ -272,17 +295,26 @@ async fn run(
     world: &World,
     tokens: &[String; 4],
     seed: u64,
-    upgrade: bool,
+    mode: &Mode,
 ) -> Stats {
-    let name = format!("Sim{seed}{}", if upgrade { "-upgrade" } else { "" });
-    let mut content = sim::initial_json();
-    if upgrade {
-        // The document is at format 2; one client speaks 3, the others 2.
-        content["version"] = serde_json::json!(2);
-    }
-    let doc = world
-        .document(server, Some(content), Some(&name), None)
-        .await;
+    let upgrade = matches!(mode, Mode::Upgrade);
+    let doc = match mode {
+        Mode::Part | Mode::Upgrade => {
+            let name = format!("Sim{seed}{}", if upgrade { "-upgrade" } else { "" });
+            let mut content = sim::initial_json();
+            if upgrade {
+                // The document is at format 2; one client speaks 3, the others 2.
+                content["version"] = serde_json::json!(2);
+            }
+            world
+                .document(server, Some(content), Some(&name), None)
+                .await
+        }
+        Mode::Assembly(catalogue) => {
+            let content = sim::initial_assembly_json(catalogue);
+            create(server, world, content, &format!("SimAsm{seed}"), "assembly").await
+        }
+    };
     let mut clients = Vec::new();
     let mut stats = Stats::default();
     for (i, token) in tokens.iter().enumerate() {
@@ -303,6 +335,9 @@ async fn run(
         let content = live.welcome.content.clone().expect("the document");
         c.sim = SimClient::new(&live.client_id, content, live.welcome.seq);
         c.sim.may_be_read_only = upgrade && i != NEW;
+        if let Mode::Assembly(catalogue) = mode {
+            c.sim.catalogue = catalogue.clone();
+        }
         if upgrade {
             // Its own welcome, to say what it may do.
             live.close().await;
@@ -504,6 +539,41 @@ async fn run(
     }
     assert!(taken.is_empty(), "{ctx}: changes of unknown clients");
     assert_eq!(stats.accepted as u64, head.seq, "{ctx}");
+    for list in LISTS {
+        let names: Vec<Arc<str>> = items(&head.doc, list)
+            .into_iter()
+            .map(|(_, _, n)| n)
+            .collect();
+        let distinct: HashSet<&Arc<str>> = names.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            names.len(),
+            "{ctx}: names in {list} are unique: {names:?}"
+        );
+    }
+    // A client writes positions only when it drags, never in reply to others' changes.
+    for e in log.iter().filter(|e| &*e.command == "rename") {
+        assert!(
+            !e.ops.iter().any(writes_position),
+            "{ctx}: rename at seq {} writes a position: {:?}",
+            e.seq,
+            e.ops
+        );
+    }
+    if let Mode::Assembly(_) = mode {
+        history_matches(server, &doc).await;
+        let accepted = |command: &str| log.iter().filter(|e| &*e.command == command).count();
+        stats.repins = accepted("repin");
+        stats.patterns = accepted("pattern");
+        for c in &clients {
+            let s = &c.sim;
+            stats.drags += s.drags;
+            stats.stale_drags += s.stale_drags;
+            let renamed = |list: &str| s.renames_by_list.get(list).copied().unwrap_or(0);
+            stats.component_renames += renamed("components");
+            stats.mate_renames += renamed("mates");
+        }
+    }
     if upgrade {
         // The upgrade landed once; after it, only the client at the new format changed anything.
         let writes_version = |e: &ChangeEvent| {
@@ -560,20 +630,101 @@ async fn run(
     stats
 }
 
-#[tokio::test]
-async fn random_concurrent_editing_over_sockets_converges() {
+/// Whether `op` writes a component's position (`components/<id>/x`, or the whole component).
+fn writes_position(op: &Op) -> bool {
+    match op {
+        Op::Set { path, .. } | Op::Unset { path } => {
+            path.first().is_some_and(|k| &**k == "components")
+                && (path.len() == 2 || path.get(2).is_some_and(|k| &**k == "x"))
+        }
+        _ => false,
+    }
+}
+
+/// Creates a document of `kind` with `content`, named `name`, in the world's project, by the admin.
+async fn create(
+    server: &TestServer,
+    world: &World,
+    content: serde_json::Value,
+    name: &str,
+    kind: &str,
+) -> String {
+    let (status, body) = server
+        .post(
+            &format!("/api/projects/{}/documents", world.project),
+            Some(&world.admin),
+            json!({"name": name, "kind": kind, "content": content}),
+        )
+        .await;
+    assert_eq!(status.as_u16(), 201, "{body}");
+    body["id"].as_str().unwrap().to_owned()
+}
+
+/// Restarts the server and checks that it serves every document of the world's project at the seq
+/// and with the content it had.
+async fn restart_serves_the_same(server: TestServer, world: &World) -> TestServer {
+    let mut heads = Vec::new();
+    for doc in server
+        .state
+        .store
+        .documents_in_project(&world.project)
+        .await
+        .unwrap()
+    {
+        // A document whose room has closed (the parts and subassemblies made before the runs)
+        // has its head in the store.
+        let head = match server.state.hub.loaded(&doc.id) {
+            Some(room) => room.durable_head().await.unwrap(),
+            None => {
+                oswx_server::snapshot::load_head(
+                    server.state.store.as_ref(),
+                    server.state.blobs.as_ref(),
+                    &doc.id,
+                )
+                .await
+                .unwrap()
+                .0
+            }
+        };
+        heads.push((doc.id, head));
+    }
+    let server = server.restart().await;
+    for (doc, head) in heads {
+        let (loaded, _) = oswx_server::snapshot::load_head(
+            server.state.store.as_ref(),
+            server.state.blobs.as_ref(),
+            &doc,
+        )
+        .await
+        .unwrap();
+        assert_eq!((loaded.seq, &loaded.doc), (head.seq, &head.doc));
+        let live = Live::connect(&server, &doc, &world.admin).await;
+        assert_eq!(live.welcome.seq, head.seq);
+        assert_eq!(live.welcome.content, Some(head.doc));
+        live.close().await;
+    }
+    server
+}
+
+/// The server the socket runs use: a small catch-up limit, index and snapshot interval.
+async fn sim_server() -> TestServer {
     let hooks = Hooks {
         index_keep: INDEX_KEEP,
         ..Hooks::default()
     };
-    let server = TestServer::start_custom(
+    TestServer::start_custom(
         |s| {
             s.catchup_limit = CATCHUP;
             s.snapshot_every = SNAPSHOT_EVERY;
         },
         |s| s.room_hooks = Arc::new(hooks),
     )
-    .await;
+    .await
+}
+
+#[tokio::test]
+async fn random_concurrent_editing_over_sockets_converges() {
+    let server = sim_server().await;
     let world = World::new(&server).await.expect("the world is made");
     let (bob, _) = world.editor(&server, "bob@example.com").await;
     let (cy, _) = world.editor(&server, "cy@example.com").await;
@@ -581,7 +732,7 @@ async fn random_concurrent_editing_over_sockets_converges() {
     let tokens = [world.admin.clone(), bob, cy, world.admin.clone()];
     let mut runs = Vec::new();
     for seed in 1..=5 {
-        runs.push((seed, run(&server, &world, &tokens, seed, false).await));
+        runs.push((seed, run(&server, &world, &tokens, seed, &Mode::Part).await));
     }
     eprintln!("{runs:#?}");
     for (seed, st) in &runs {
@@ -603,47 +754,12 @@ async fn random_concurrent_editing_over_sockets_converges() {
         assert!(n > 0, "no run where {what}: {runs:?}");
     }
     // A restart serves every document at the same seq.
-    let mut heads = Vec::new();
-    for doc in server
-        .state
-        .store
-        .documents_in_project(&world.project)
-        .await
-        .unwrap()
-    {
-        let head = server.room(&doc.id).durable_head().await.unwrap();
-        heads.push((doc.id, head));
-    }
-    let server = server.restart().await;
-    for (doc, head) in heads {
-        let (loaded, _) = oswx_server::snapshot::load_head(
-            server.state.store.as_ref(),
-            server.state.blobs.as_ref(),
-            &doc,
-        )
-        .await
-        .unwrap();
-        assert_eq!((loaded.seq, &loaded.doc), (head.seq, &head.doc));
-        let live = Live::connect(&server, &doc, &world.admin).await;
-        assert_eq!(live.welcome.seq, head.seq);
-        assert_eq!(live.welcome.content, Some(head.doc));
-    }
+    restart_serves_the_same(server, &world).await;
 }
 
 #[tokio::test]
 async fn an_upgrade_mid_run_over_sockets_converges() {
-    let hooks = Hooks {
-        index_keep: INDEX_KEEP,
-        ..Hooks::default()
-    };
-    let server = TestServer::start_custom(
-        |s| {
-            s.catchup_limit = CATCHUP;
-            s.snapshot_every = SNAPSHOT_EVERY;
-        },
-        |s| s.room_hooks = Arc::new(hooks),
-    )
-    .await;
+    let server = sim_server().await;
     let world = World::new(&server).await.expect("the world is made");
     let (bob, _) = world.editor(&server, "bob@example.com").await;
     let (cy, _) = world.editor(&server, "cy@example.com").await;
@@ -651,7 +767,10 @@ async fn an_upgrade_mid_run_over_sockets_converges() {
     let tokens = [world.admin.clone(), bob, cy, world.admin.clone()];
     let mut runs = Vec::new();
     for seed in 1..=4 {
-        runs.push((seed, run(&server, &world, &tokens, seed, true).await));
+        runs.push((
+            seed,
+            run(&server, &world, &tokens, seed, &Mode::Upgrade).await,
+        ));
     }
     eprintln!("{runs:#?}");
     let total = |f: fn(&Stats) -> usize| runs.iter().map(|(_, st)| f(st)).sum::<usize>();
@@ -688,5 +807,93 @@ async fn an_upgrade_mid_run_over_sockets_converges() {
         let at_old = Hello::default().format_version(Some(2));
         let old = Live::connect_with(&server, &doc, &world.admin, at_old).await;
         assert!(old.welcome.read_only);
+    }
+}
+
+/// A part edited to state `head`, through a live client: its id.
+async fn part_at(server: &TestServer, world: &World, name: &str, head: Seq) -> String {
+    let doc = world.document(server, None, Some(name), None).await;
+    let mut live = Live::connect(server, &doc, &world.admin).await;
+    for n in 1..=head {
+        let (op, _) = live.add_feature(&format!("Fillet-{n}"));
+        assert_eq!(live.change(vec![op], vec![], vec![]).await.seq(), n);
+    }
+    live.close().await;
+    doc
+}
+
+#[tokio::test]
+async fn an_assembly_over_sockets_converges() {
+    let server = sim_server().await;
+    let world = World::new(&server).await.expect("the world is made");
+    let (bob, _) = world.editor(&server, "bob@example.com").await;
+    let (cy, _) = world.editor(&server, "cy@example.com").await;
+    let tokens = [world.admin.clone(), bob, cy, world.admin.clone()];
+    // Two parts at heads 2 and 3; a subassembly S1 on the first, re-pinned once (states 0 and 1);
+    // and S2 on S1 at 1, so that pins nest two deep.
+    let p1 = part_at(&server, &world, "P1", 2).await;
+    let p2 = part_at(&server, &world, "P2", 3).await;
+    let s1 = create(
+        &server,
+        &world,
+        assembly(vec![component("c1", &p1, 0, None)], vec![]),
+        "S1",
+        "assembly",
+    )
+    .await;
+    let mut live = Live::connect(&server, &s1, &world.admin).await;
+    let outcome = live.change(vec![repin("c1", &p1, 1)], vec![], vec![]).await;
+    assert_eq!(outcome.seq(), 1);
+    live.close().await;
+    let s2 = create(
+        &server,
+        &world,
+        assembly(vec![component("c1", &s1, 1, None)], vec![]),
+        "S2",
+        "assembly",
+    )
+    .await;
+    let states = |doc: &str, last: Seq| {
+        let doc: Arc<str> = Arc::from(doc);
+        (0..=last).map(move |s| (doc.clone(), s))
+    };
+    let catalogue: Catalogue = states(&p1, 2)
+        .chain(states(&p2, 3))
+        .chain(states(&s1, 1))
+        .chain(states(&s2, 0))
+        .collect();
+    let mode = Mode::Assembly(catalogue);
+    let mut runs = Vec::new();
+    for seed in 1..=5 {
+        runs.push((seed, run(&server, &world, &tokens, seed, &mode).await));
+    }
+    eprintln!("{runs:#?}");
+    for (seed, st) in &runs {
+        assert!(st.accepted > 0, "seed {seed}: {st:?}");
+    }
+    let total = |f: fn(&Stats) -> usize| runs.iter().map(|(_, st)| f(st)).sum::<usize>();
+    let did = [
+        ("a drag was stale", total(|s| s.stale_drags)),
+        ("a re-pin was accepted", total(|s| s.repins)),
+        (
+            "a name was taken in components or mates",
+            total(|s| s.component_renames + s.mate_renames),
+        ),
+    ];
+    for (what, n) in did {
+        assert!(n > 0, "no run where {what}: {runs:?}");
+    }
+    // A restart serves the assembly (and the documents it uses) at the same seq.
+    let server = restart_serves_the_same(server, &world).await;
+    for doc in server
+        .state
+        .store
+        .documents_in_project(&world.project)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.kind == "assembly")
+    {
+        history_matches(&server, &doc.id).await;
     }
 }
