@@ -180,7 +180,8 @@ impl fmt::Debug for ClientMsg {
 /// - `locked`: another client holds a lock on what it writes;
 /// - `invalid`: it no longer applies, it has nothing to take back, or the change is older than the
 ///   history the server keeps (it can never be reverted);
-/// - `name_taken`, `id_taken`: putting it back would repeat a name (of a feature, a component or a mate) or an item id;
+/// - `name_taken`, `id_taken`: putting it back would repeat a name (of a feature, a component or a
+///   mate) or an item id;
 /// - `server_error`: the server could not read or write the history; try again.
 pub const REVERT_CODES: [&str; 9] = [
     "read_only",

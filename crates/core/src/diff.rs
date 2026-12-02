@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 
-use crate::op::{Op, PROTECTED};
+use crate::op::{Op, is_protected, without_protected_paths};
 use crate::path::Path;
 use crate::pos::Pos;
 use crate::value::{Id, KeyedList, Map, Plain, Value, ValueError};
@@ -32,15 +32,16 @@ use crate::value::{Id, KeyedList, Map, Plain, Value, ValueError};
 /// Ops that turn `before` into a document whose plain form equals `after`.
 /// New positions are chosen between surviving neighbours of `before`.
 ///
-/// Both sides must be maps (a document is). Top-level keys in `PROTECTED` are left alone on both
-/// sides. `after` is checked with the limits of `Value::from_plain`, whose error is returned.
+/// Both sides must be maps (a document is). Every key whose path from the root `is_protected` (a
+/// top-level `PROTECTED` key or a `PROTECTED_PATHS` entry) is left alone on both sides, and no value
+/// sent holds one. `after` is checked with the limits of `Value::from_plain`, whose error is returned.
 pub fn diff(before: &Value, after: &Plain) -> Result<Vec<Op>, ValueError> {
     let after = Value::from_plain(after)?;
     let (Value::Map(b), Value::Map(a)) = (before, &after) else {
         return Err(ValueError::Unsupported);
     };
     let mut ops = Vec::new();
-    diff_maps(b, a, &mut Vec::new(), true, &mut ops);
+    diff_maps(b, a, &mut Vec::new(), &mut ops);
     Ok(ops)
 }
 
@@ -50,24 +51,24 @@ fn child(path: &Path, seg: &Id) -> Path {
     p
 }
 
-fn diff_maps(before: &Map, after: &Map, path: &mut Path, top: bool, ops: &mut Vec<Op>) {
-    let skip = |k: &str| top && PROTECTED.contains(&k);
+fn diff_maps(before: &Map, after: &Map, path: &mut Path, ops: &mut Vec<Op>) {
+    let skip = |path: &Path, k: &Id| is_protected(&child(path, k));
     for k in before.keys() {
-        if !skip(k) && !after.contains_key(k) {
+        if !skip(path, k) && !after.contains_key(k) {
             ops.push(Op::Unset {
                 path: child(path, k),
             });
         }
     }
     for (k, a) in after.iter() {
-        if skip(k) {
+        if skip(path, k) {
             continue;
         }
         path.push(k.clone());
         match before.get(k) {
             None => ops.push(Op::Set {
                 path: path.clone(),
-                value: a.clone(),
+                value: without_protected_paths(path, a.clone()),
             }),
             Some(b) => diff_value(b, a, path, ops),
         }
@@ -77,7 +78,7 @@ fn diff_maps(before: &Map, after: &Map, path: &mut Path, top: bool, ops: &mut Ve
 
 fn diff_value(before: &Value, after: &Value, path: &mut Path, ops: &mut Vec<Op>) {
     match (before, after) {
-        (Value::Map(b), Value::Map(a)) => diff_maps(b, a, path, false, ops),
+        (Value::Map(b), Value::Map(a)) => diff_maps(b, a, path, ops),
         (Value::Keyed(b), Value::Keyed(a)) => diff_keyed(b, a, path, ops),
         // An empty plain list is an empty keyed list: the first items are inserted and the last
         // ones removed, never set (`apply` inserts into an empty plain list).
@@ -93,7 +94,7 @@ fn diff_value(before: &Value, after: &Value, path: &mut Path, ops: &mut Vec<Op>)
             if !same(before, after) {
                 ops.push(Op::Set {
                     path: path.clone(),
-                    value: after.clone(),
+                    value: without_protected_paths(path, after.clone()),
                 });
             }
         }
@@ -156,7 +157,7 @@ fn diff_keyed(before: &KeyedList, after: &KeyedList, path: &mut Path, ops: &mut 
     if has_empty_id(before) || has_empty_id(after) {
         ops.push(Op::Set {
             path: path.clone(),
-            value: Value::Keyed(after.clone()),
+            value: without_protected_paths(path, Value::Keyed(after.clone())),
         });
         return;
     }
@@ -201,7 +202,7 @@ fn diff_keyed(before: &KeyedList, after: &KeyedList, path: &mut Path, ops: &mut 
         } else {
             Op::Insert {
                 list: path.clone(),
-                item: item.clone(),
+                item: without_protected_paths(&child(path, id), item.clone()),
                 pos,
             }
         }
@@ -256,7 +257,7 @@ fn diff_keyed(before: &KeyedList, after: &KeyedList, path: &mut Path, ops: &mut 
     for (id, _, a) in after.iter() {
         if let (Some(Value::Map(b)), Value::Map(a)) = (before.get(id), a) {
             path.push(id.clone());
-            diff_maps(b, a, path, false, ops);
+            diff_maps(b, a, path, ops);
             path.pop();
         }
     }

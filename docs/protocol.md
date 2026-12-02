@@ -101,8 +101,12 @@ afterwards.
    lists or absent (missing ones are filled in as empty).
 3. Open the WebSocket.
 
-Per-user keys (`rollback`, `active_config`, `display_state`, `journal`, `name`) are stripped when a document
-is created; clients never write them, nor `next_id` and `counters` (all seven are refused in operations).
+Per-user keys are `rollback`, `active_config`, `display_state`, `journal`, `name`, `large_assembly_mode`,
+`mate_counter`, `active_alternate_position` and the nested `explode.active`. They are stripped when a
+document is created, and clients keep them locally and never write them (nor `next_id` and `counters`).
+An operation that writes one is refused, and so is a `set` (or `insert`) above `explode.active` whose value
+holds it (`set ["explode"] {"steps": [], "active": true}`): the frame is answered `error`
+`bad_message` (`explode.active cannot be changed`) and nothing is written. They cannot be locked either.
 REST shows content as plain JSON: keyed lists come back as ordinary lists in their order.
 
 ## The WebSocket
@@ -274,7 +278,7 @@ changes the server has not answered yet, in order).
    - `name_taken` — a name in `features`, `components` or `mates` would repeat; `list` says which list,
      the message is `the name <name> is taken`
    - `id_taken` — an item id would repeat
-   - `invalid` — it does not apply, breaks a rule (an id not yours, a protected key, `base_seq` ahead of
+   - `invalid` — it does not apply, breaks a rule (an id not yours, `base_seq` ahead of
      the server, a component pinned to a part or state you cannot use, …), or is too large for the server
    - `missing_blob` — upload the blob first, then resend
    - `read_only` — you may only look
@@ -516,6 +520,13 @@ status of an assembly they can open. A component that an undo, a revert or a res
 is not checked again (its state was checked when it was first chosen in this assembly, and that answer
 cannot change). A deleted assembly's tree is still walked until its rows are
 purged with its project.
+
+**What is shared.** `configurations`, `display_states`, explode steps (`explode.steps`) and
+`alternate_positions` are shared content. So are the positions in `components` (`x`) and the instance
+components a pattern or a mirror makes: they are written by the client that solved them, and other clients
+take them as given, without solving again. What is one person's own (large-assembly mode, the mate counter,
+the active alternate position, whether the explode is shown) is a per-user key and never travels (see
+"Turning collaboration on").
 
 Editing a part or a subassembly never changes an assembly. When one gets a new named version, everyone in
 an assembly that uses an older state of it receives `reference.update {document, components}` (nothing

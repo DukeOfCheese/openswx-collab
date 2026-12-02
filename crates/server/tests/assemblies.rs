@@ -1992,3 +1992,33 @@ async fn a_component_and_a_mate_may_share_a_name() {
     let rename = set(&["features", "f1", "name"], json!("Bracket1"));
     assert_eq!(b.change_on(2, vec![rename]).await.seq(), 3);
 }
+
+const PER_USER: [&str; 3] = [
+    "large_assembly_mode",
+    "mate_counter",
+    "active_alternate_position",
+];
+
+#[tokio::test]
+async fn per_user_assembly_keys_are_dropped_at_creation() {
+    let (server, world) = world().await;
+    let id = make_ok(
+        &server,
+        &world,
+        json!({
+            "units": "mm",
+            "components": [], "mates": [],
+            "large_assembly_mode": true,
+            "mate_counter": 7,
+            "active_alternate_position": "p1",
+            "explode": {"steps": [{"id": "s1", "dist": 5}], "active": true},
+        }),
+        "A",
+    )
+    .await;
+    let got = content(&server, &id, &world.admin).await;
+    for key in PER_USER {
+        assert!(got.get(key).is_none(), "{key}: {got}");
+    }
+    assert_eq!(got["explode"], json!({"steps": [{"id": "s1", "dist": 5}]}));
+}

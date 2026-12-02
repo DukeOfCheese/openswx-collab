@@ -76,7 +76,7 @@ use std::sync::Arc;
 use crate::wire::{MAX_NODES, MAX_OPS, encode_client, scan};
 use crate::{
     Change, ClientId, ClientMsg, Op, OpError, Path, Plain, Rules, Seq, Value, ValueError, Write,
-    apply, diff, removed, writes,
+    apply, diff, removed, without_protected_paths, writes,
 };
 
 mod receive;
@@ -742,7 +742,7 @@ fn whole_keys(ops: &[Op], after: &Plain) -> Result<Vec<Op>, ValueError> {
         .map(|key| match after.get(key) {
             Some(value) => Op::Set {
                 path: vec![key.clone()],
-                value: value.clone(),
+                value: without_protected_paths(std::slice::from_ref(key), value.clone()),
             },
             None => Op::Unset {
                 path: vec![key.clone()],

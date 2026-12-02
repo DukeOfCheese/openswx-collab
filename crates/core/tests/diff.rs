@@ -535,3 +535,61 @@ fn reorder_generator_reaches_moves_and_mid_list_inserts() {
         "only {hits} of {cases} cases had a move and a mid-list insert"
     );
 }
+
+#[test]
+fn per_user_assembly_keys_are_left_alone_at_any_depth() {
+    let step = json!({"id": "s1", "dist": 5});
+    let before = json!({
+        "explode": {"steps": [], "active": false},
+        "mate_counter": 1,
+        "large_assembly_mode": false,
+    });
+    let after = json!({
+        "explode": {"steps": [step], "active": true},
+        "mate_counter": 9,
+        "large_assembly_mode": true,
+    });
+    let b = load(before);
+    let ops = diff(&b, &to_plain(after)).unwrap();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    let Op::Insert { list, .. } = &ops[0] else {
+        panic!("{ops:?}")
+    };
+    assert_eq!(list, &path(&["explode", "steps"]));
+}
+
+#[test]
+fn a_new_explode_is_sent_without_active() {
+    let b = load(json!({"units": "mm"}));
+    let after = json!({"units": "mm", "explode": {"steps": [{"id": "s1"}], "active": true}});
+    let ops = diff(&b, &to_plain(after)).unwrap();
+    assert_eq!(ops.len(), 1);
+    let want = load(json!({"steps": [{"id": "s1"}]}));
+    assert_eq!(
+        ops[0],
+        Op::Set {
+            path: path(&["explode"]),
+            value: want
+        }
+    );
+}
+
+#[test]
+fn per_user_keys_missing_from_after_are_not_unset() {
+    let b =
+        load(json!({"units": "mm", "mate_counter": 3, "explode": {"steps": [], "active": true}}));
+    let ops = diff(
+        &b,
+        &to_plain(json!({"units": "mm", "explode": {"steps": []}})),
+    )
+    .unwrap();
+    assert!(ops.is_empty(), "{ops:?}");
+}
+
+#[test]
+fn a_protected_name_inside_a_list_item_is_ordinary() {
+    let b = load(json!({"features": [{"id": "f1", "name": "a", "explode": {"active": false}}]}));
+    let after = json!({"features": [{"id": "f1", "name": "b", "explode": {"active": true}}]});
+    let ops = diff(&b, &to_plain(after)).unwrap();
+    assert_eq!(ops.len(), 2, "{ops:?}");
+}

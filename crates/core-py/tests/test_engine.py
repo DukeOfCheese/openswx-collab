@@ -980,6 +980,27 @@ def test_diff_refuses_what_local_change_refuses(name, bad):
         core.diff(bad, DOC)
 
 
+def test_protected_lists_the_per_user_paths():
+    assert ("mate_counter",) in core.PROTECTED
+    assert ("large_assembly_mode",) in core.PROTECTED
+    assert ("active_alternate_position",) in core.PROTECTED
+    assert ("rollback",) in core.PROTECTED
+    assert ("explode", "active") in core.PROTECTED
+
+
+def test_diff_leaves_per_user_paths_alone():
+    old = {"explode": {"steps": [], "active": False}, "mate_counter": 1}
+    new = {"explode": {"steps": [], "active": True}, "mate_counter": 9}
+    assert core.diff(old, new) == []
+
+
+def test_a_change_of_only_per_user_keys_makes_no_change():
+    e = welcomed()
+    after = {**e.live(), "large_assembly_mode": True, "mate_counter": 3}
+    assert e.local_change(after, [], "c1", "edit", False, 1) is None
+    assert e.pending_count == 0
+
+
 def test_can_undo_and_can_redo_follow_the_history():
     e = welcomed()
     assert (e.can_undo, e.can_redo) == (False, False)

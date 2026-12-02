@@ -24,10 +24,14 @@ use oswx_core::wire::{
     MAX_APP, MAX_CLIENT_ID, MAX_COMMAND, MAX_FORMAT_VERSION, MAX_READS, MAX_TOKEN, MAX_USER_ID,
     MIN_CLIENT_ID, SMALL_FRAME,
 };
-use oswx_core::{ClientMsg, Engine, Op, PROTOCOL_VERSION, Value, decode_client, decode_server};
+use oswx_core::{
+    ClientMsg, Engine, Op, PROTECTED, PROTECTED_PATHS, PROTOCOL_VERSION, Value, decode_client,
+    decode_server,
+};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyTuple;
 use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PyString};
 
 mod convert;
@@ -510,6 +514,14 @@ fn decode_server_frame<'py>(py: Python<'py>, frame: &[u8]) -> PyResult<Bound<'py
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("PROTOCOL_VERSION", PROTOCOL_VERSION)?;
+    // Each protected key as a one-segment path, then the nested paths.
+    let paths = PROTECTED
+        .iter()
+        .map(|k| vec![*k])
+        .chain(PROTECTED_PATHS.iter().map(|p| p.to_vec()))
+        .map(|p| PyTuple::new(m.py(), p))
+        .collect::<PyResult<Vec<_>>>()?;
+    m.add("PROTECTED", PyTuple::new(m.py(), paths)?)?;
     m.add("EngineStopped", m.py().get_type::<EngineStopped>())?;
     m.add("StateVersionError", m.py().get_type::<StateVersionError>())?;
     m.add_class::<PyEngine>()?;

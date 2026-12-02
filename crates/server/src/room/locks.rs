@@ -7,7 +7,7 @@
 //! A path is lockable when it resolves in the durable document (a map key or a keyed-list item at
 //! any depth, or a list itself), or when it is a single top-level key, which need not exist yet (a
 //! client may lock a key it is about to create). Not lockable: a path with a segment starting `~`
-//! (derived data), one under a key the server owns (`oswx_core::PROTECTED`), one of more than
+//! (derived data), one under a key the server owns (`oswx_core::PROTECTED`, or a `PROTECTED_PATHS` entry such as `explode.active`), one of more than
 //! `MAX_DEPTH` segments.
 //!
 //! # Acquiring
@@ -62,7 +62,7 @@ use std::time::Duration;
 
 use oswx_core::wire::{DenyReason, Lock, LockDenied, ServerMsg};
 use oswx_core::{
-    ClientId, Conflict, ConflictKind, MAX_DEPTH, PROTECTED, Path, Value, Write, writes,
+    ClientId, Conflict, ConflictKind, MAX_DEPTH, Path, Value, Write, is_protected, writes,
 };
 
 use super::change::Item;
@@ -115,11 +115,8 @@ pub(super) struct Locks {
 
 /// Whether `path` may be locked in `doc`: `Some(is a list)`, or `None`.
 pub(super) fn lockable(doc: &Value, path: &Path) -> Option<bool> {
-    let first = path.first()?;
-    if path.len() > MAX_DEPTH
-        || PROTECTED.contains(&&**first)
-        || path.iter().any(|s| s.starts_with('~'))
-    {
+    path.first()?;
+    if path.len() > MAX_DEPTH || is_protected(path) || path.iter().any(|s| s.starts_with('~')) {
         return None;
     }
     let segments: Vec<&str> = path.iter().map(|s| &**s).collect();
@@ -657,7 +654,7 @@ impl Room {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oswx_core::{Op, Pos};
+    use oswx_core::{Op, PROTECTED, Pos};
 
     fn p(s: &str) -> Path {
         s.split('/').map(Arc::from).collect()
@@ -672,6 +669,8 @@ mod tests {
             ],
             "points": [1, 2],
             "rollback": null,
+            "mate_counter": 3,
+            "explode": {"steps": [], "active": false},
         });
         Value::from_plain(&crate::content::plain_from_json(&j)).unwrap()
     }
@@ -744,6 +743,10 @@ mod tests {
         for key in PROTECTED {
             assert_eq!(lockable(&d, &vec![Arc::from(key)]), None, "{key}");
         }
+        assert_eq!(lockable(&d, &p("mate_counter")), None);
+        assert_eq!(lockable(&d, &p("explode/active")), None);
+        assert_eq!(lockable(&d, &p("explode/active/x")), None);
+        assert_eq!(lockable(&d, &p("explode/steps")), Some(true));
         let deep: Path = (0..=MAX_DEPTH).map(|_| Arc::from("a")).collect();
         assert_eq!(lockable(&d, &deep), None);
     }

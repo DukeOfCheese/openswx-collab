@@ -20,7 +20,10 @@ pub use client::{
 pub use diff::diff;
 pub use index::{ClientId, Conflict, ConflictKind, Index, Seq};
 pub use log::{Accepted, Change, Head, Known, Refusal, SERVER_CLIENT, decide, decide_server};
-pub use op::{MAX_DEPTH, MAX_NAME, Op, OpError, PROTECTED, Write, removed, writes};
+pub use op::{
+    MAX_DEPTH, MAX_NAME, Op, OpError, PROTECTED, PROTECTED_PATHS, Write, is_protected, removed,
+    without_protected_paths, writes,
+};
 pub use path::Path;
 pub use pos::Pos;
 pub use value::{Id, KeyedList, Map, Plain, Value, ValueError};

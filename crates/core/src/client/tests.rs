@@ -238,6 +238,27 @@ fn an_unchanged_document_makes_no_change() {
 }
 
 #[test]
+fn a_change_of_only_per_user_keys_makes_no_change() {
+    let mut e = feature_engine(&[]);
+    let mut after = e.live().to_plain();
+    let Plain::Map(pairs) = &mut after else {
+        panic!("a map")
+    };
+    for (k, v) in [
+        ("mate_counter", Plain::from(4)),
+        ("large_assembly_mode", Plain::Boolean(true)),
+        ("active_alternate_position", Plain::from("p")),
+    ] {
+        pairs.push((Plain::from(k), v));
+    }
+    let out = e
+        .local_change(&after, BTreeSet::new(), "u.c#1", "edit", false, 0)
+        .unwrap();
+    assert!(out.is_none(), "{out:?}");
+    assert_eq!(e.pending_count(), 0);
+}
+
+#[test]
 fn a_second_change_depends_on_the_first_it_overlaps() {
     let mut e = feature_engine(&[("u.c.1", 1), ("u.c.2", 1)]);
     let first = change(&mut e, &[("u.c.1", 2), ("u.c.2", 1)], "u.c#1");
