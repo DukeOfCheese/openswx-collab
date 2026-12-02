@@ -531,7 +531,7 @@ async fn where_a_part_is_used_and_why_it_cannot_be_deleted() {
     assert_eq!(status, 409);
     assert_eq!(
         body["detail"],
-        json!({"message": "assemblies use this part; remove it from them first",
+        json!({"message": "assemblies use this part or subassembly; remove it from them first",
                "assemblies": [{"id": two, "name": "Arm"}, {"id": one, "name": "Rover"}],
                "in_projects_you_cannot_open": false})
     );
@@ -898,7 +898,7 @@ async fn a_project_cannot_be_deleted_from_under_other_projects_assemblies() {
     assert_eq!(status, 409);
     assert_eq!(
         body["detail"],
-        json!({"message": "assemblies in other projects use parts of this project",
+        json!({"message": "assemblies in other projects use parts or subassemblies of this project",
                "assemblies": [{"id": rover, "name": "Rover"}],
                "in_projects_you_cannot_open": false})
     );
@@ -1856,7 +1856,7 @@ async fn a_folder_with_a_part_that_assemblies_use_is_not_deleted_with_its_conten
     assert_eq!(status, 409);
     assert_eq!(
         body["detail"],
-        json!({"message": "assemblies use parts in this folder; remove them from them first",
+        json!({"message": "assemblies use parts or subassemblies in this folder; remove them from them first",
                "assemblies": [{"id": rover, "name": "Rover"}],
                "in_projects_you_cannot_open": false})
     );

@@ -71,6 +71,15 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   with its seq whatever the new `welcome` allows, also when the room has to look the id up in the journal.
 
 #### Added
+- Subassemblies: a component may point at another assembly of the same organisation, pinned to a state of
+  it as to a part's. Choosing an assembly state is refused when its tree holds a state of the assembly
+  itself (`that assembly uses this one`; an older state of it may be inside another assembly), would nest
+  more than 16 levels (`that assembly is nested too deeply to use here`), or holds more than 4,096
+  distinct assembly states (`that assembly is too large to check`); the access failures all say `there is
+  no part or assembly you can use at that state`. The trees are read from `assembly_ref_history`. `GET
+  .../references` gives each document the caller can open its `kind` (`part` or `assembly`); `GET
+  .../used-in`, `reference.update` and the 409 on deleting what assemblies use (now "part or
+  subassembly") work for subassemblies as for parts. Direct components only.
 - The client engine, `oswx_core::client::Engine` in `oswx-core` (`crates/core/src/client/`): the sync rules
   of protocol 2 for a client, with its offline queue, resends, undo and revert, and restart from saved
   state. The wheel `openswx-collab-core` (`crates/core-py`, Python 3.11 and later, module

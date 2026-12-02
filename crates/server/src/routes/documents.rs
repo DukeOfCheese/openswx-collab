@@ -695,7 +695,7 @@ async fn delete_document(
             &state,
             &user.id,
             &project.org_id,
-            "assemblies use this part; remove it from them first",
+            "assemblies use this part or subassembly; remove it from them first",
             users,
         )
         .await?);

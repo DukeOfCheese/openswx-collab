@@ -46,8 +46,8 @@ Times are float seconds since the epoch; ids are 32 lower-case hex characters.
 | `GET /api/documents/{id}/history?before=&after=&limit=` | newest first, at most `limit` and 16 MiB of operations a page; page on with `before=<the last seq>` until a page is empty |
 | `GET/POST /api/documents/{id}/versions` · `DELETE …/versions/{id}` | named versions |
 | `POST /api/documents/{id}/restore` `{seq \| version}` | one new change that makes the document what it was; 409 `{code: "locked", message, conflicts}` while someone else holds a lock; 409 `{code: "invalid", ...}` for a state from before the document's format was upgraded |
-| `GET /api/documents/{id}/references` | assembly: what each component is pinned to and whether its part has moved on |
-| `GET /api/documents/{id}/used-in` | part: the assemblies that use it |
+| `GET /api/documents/{id}/references` | assembly: what each component is pinned to (a part or a subassembly, with its `kind`) and whether it has moved on |
+| `GET /api/documents/{id}/used-in` | part or assembly: the assemblies that use it directly |
 | `WS /api/documents/{id}/ws` | live editing (below) |
 
 Browser sign-in: the app makes up a random `code_verifier` (43+ characters), sends its SHA-256 in lower-case
@@ -477,27 +477,57 @@ Create one with `kind: "assembly"`. Besides `features`, an assembly has two more
 and `mates`, edited and locked like any other (`["components", "<id>"]`). Every entry needs an `id` the
 client makes (in the id form above). In a part, a change that writes `components` or `mates` is `invalid`.
 
-A component does not carry a copy of its part. It points at one:
+A component does not carry a copy of what it uses. It points at a part or at another assembly of the same
+organisation (a subassembly), the same way:
 
 ```
-{"id": "...", ..., "ref": {"document": "<part document id>", "seq": 42, "version": "Rev A"}}
+{"id": "...", ..., "ref": {"document": "<part or assembly document id>", "seq": 42, "version": "Rev A"}}
 ```
 
 `seq` is what counts; `version` is a label for display that the server does not check (`GET
 .../references` reports the real versions, in `pinned.versions`: **prefer `pinned.versions` over
-`ref.version`**). The part must be in the same organisation, the person making the change must be able to
-open it, and it must have that state; otherwise the change is `invalid`, with one message whatever failed.
-To show the assembly, load each part with `GET /api/documents/{part}/content?seq=<seq>`.
+`ref.version`**). The document must be a part or an assembly in the same organisation, the person making
+the change must be able to open it, and it must have that state; otherwise the change is `invalid`, with
+one message whatever failed: `component <id>: there is no part or assembly you can use at that state`. To
+show the assembly, load each document with `GET /api/documents/{document}/content?seq=<seq>` (a subassembly
+state's own components point further down).
 
-Editing a part never changes an assembly. When a part gets a new named version, everyone in an assembly
-that uses an older state receives `reference.update {document, components}` (nothing more: not everyone in
-the assembly may be allowed to know about the part), and `GET .../references` reports `update_available`,
-`latest_version`, `newer_edits` and `changes_since_pinned` per component. To update, change the component's
-`ref` like any other edit (it can be undone); choosing a part, or another state of one, needs access to that
-part, while moving, removing or restoring a component that already uses it does not. Before doing so the
-client should load the newer part, check which mates still resolve, and show the result;
-`GET /api/documents/{part}/history?after=<pinned>&before=<newer + 1>` lists what changed in between. A part
-that assemblies use cannot be deleted (409 with the list).
+**Subassemblies and cycles.** A state of a document never changes, so neither does the tree under an
+assembly state: its components at their pinned states, theirs, and so on down to parts. Choosing the
+assembly state `Y@s` in the assembly `X` (a new component, or another pin) is checked on that tree, and
+refused (`invalid`, or 422 when creating the assembly) with, for the component that chose it:
+
+- `component <id>: that assembly uses this one` when `Y` is `X`, or `Y@s`'s tree holds any state of `X`.
+  The rule is on pinned states: an older state of `X` may well be inside `Y` (it holds nothing of `Y`
+  then); `X` just cannot use a state of `Y` that holds `X`. So two changes made at once in two
+  assemblies cannot close a cycle;
+- `component <id>: that assembly is nested too deeply to use here` when nesting would pass **16 levels**
+  (an assembly holding only parts is one level, so `Y@s`'s tree may be at most 15 deep);
+- `component <id>: that assembly is too large to check` when the tree holds more than **4,096** distinct
+  assembly states.
+
+These three come only after the access check passed, so they say nothing of documents the person cannot
+open beyond what the tree of an assembly they can open implies. A component that an undo, a revert or a
+restore brings back as it was is not checked again (its state was checked when it was first chosen in this
+assembly, and that answer cannot change). A deleted assembly's tree is still walked until its rows are
+purged with its project.
+
+Editing a part or a subassembly never changes an assembly. When one gets a new named version, everyone in
+an assembly that uses an older state of it receives `reference.update {document, components}` (nothing
+more: not everyone in the assembly may be allowed to know about the document), and `GET .../references`
+reports `update_available`, `latest_version`, `newer_edits` and `changes_since_pinned` per component, and
+the document's `kind` (`part` or `assembly`) for each one the caller can open (a document the caller
+cannot open, or that does not exist, is `{"id", "accessible": false}`, with no `kind`). Only direct
+components are reported, and `GET .../used-in` lists only the assemblies that use a document directly: a
+client walks further itself if it needs to. To update, change the component's `ref` like any other edit
+(it can be undone); choosing a document, or another state of one, needs access to that document, while
+moving, removing or restoring a component that already uses it does not. Before doing so the client should
+load the newer state, check which mates still resolve, and show the result;
+`GET /api/documents/{document}/history?after=<pinned>&before=<newer + 1>` lists what changed in between. A
+part or subassembly that assemblies use cannot be deleted (409 with the list: `assemblies use this part or
+subassembly; remove it from them first`); nor can a folder holding one (unless the assemblies using it are
+in the folder too and go with it), nor a project whose parts or subassemblies assemblies of other projects
+use.
 
 ## Close codes
 

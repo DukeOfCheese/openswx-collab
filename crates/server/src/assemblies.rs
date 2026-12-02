@@ -431,6 +431,7 @@ pub async fn check_choices(
     for (id, pin) in chosen {
         let usable = found.get(&*pin.part).is_some_and(|p| {
             p.deleted_at.is_none()
+                // Named, not negated: a document kind added later is refused until allowed here.
                 && (p.kind == "part" || p.kind == "assembly")
                 && access.opens(&p.org_id, &p.project_id)
                 && pin.seq <= p.head_seq
@@ -778,6 +779,19 @@ mod tests {
         let max = i64::try_from(MAX_WALK_STATES).unwrap();
         assert_eq!(walk("X", &start, &rows(max - 1)), Ok(()));
         assert_eq!(walk("X", &start, &rows(max)), Err(too_large_to_check("c1")));
+    }
+
+    #[test]
+    fn more_than_4096_chosen_states_are_too_large_before_any_read() {
+        let start = |n: i64| -> Vec<(Arc<str>, Pin)> {
+            (0..n).map(|s| chosen(&format!("c{s}"), "Y", s)).collect()
+        };
+        let max = i64::try_from(MAX_WALK_STATES).unwrap();
+        assert!(Walk::new("X", &start(max)).is_ok());
+        assert_eq!(
+            Walk::new("X", &start(max + 1)).err(),
+            Some(too_large_to_check(&format!("c{max}")))
+        );
     }
 
     #[test]

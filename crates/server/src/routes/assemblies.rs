@@ -1,24 +1,26 @@
-//! Assemblies: what an assembly's components use, and where a part is used (see
-//! [`crate::assemblies`] for how references are checked and recorded).
+//! Assemblies: what an assembly's components use, and where a part or an assembly is used (see
+//! [`crate::assemblies`] for how references are checked and recorded). A component uses a part or
+//! a subassembly (another assembly) alike; only direct components are told, never the trees below.
 //!
 //! - `GET /api/documents/{assembly}/references` (viewer; 422 `only assemblies have references`
-//!   for a part): per component, by component id, what it is pinned to and whether its part has
-//!   moved on. A part the caller cannot open (or that no longer exists) is told as
+//!   for a part): per component, by component id, what it is pinned to and whether that document
+//!   has moved on. A document the caller cannot open (or that no longer exists) is told as
 //!   `{"component", "document": {"id", "accessible": false}, "pinned": {"seq"}}`: nothing the
-//!   assembly does not already say. Otherwise `{"component", "document": {"id", "name",
-//!   "project_id", "accessible": true, "deleted"}, "pinned": {"seq", "versions": [names of the
-//!   part's versions at that seq]}, "head_seq", "latest_version": {"id", "name", "seq"} | null,
-//!   "update_available"` (a named version newer than the pin), `"newer_edits"` (edited since the
-//!   pin), `"changes_since_pinned"` (changes after the pin up to the latest version if that is
-//!   newer, else up to the head)`}`.
-//! - `GET /api/documents/{part}/used-in` (viewer): `[{"document": {"id", "name", "project_id"},
-//!   "components": [{"component", "seq"}]}]` for the assemblies (not deleted) that use it, by name;
-//!   only those the caller can open: the others are neither listed nor counted.
+//!   assembly does not already say (not even its kind). Otherwise `{"component", "document":
+//!   {"id", "name", "project_id", "kind" (`part` or `assembly`), "accessible": true, "deleted"},
+//!   "pinned": {"seq", "versions": [names of the document's versions at that seq]}, "head_seq",
+//!   "latest_version": {"id", "name", "seq"} | null, "update_available"` (a named version newer
+//!   than the pin), `"newer_edits"` (edited since the pin), `"changes_since_pinned"` (changes
+//!   after the pin up to the latest version if that is newer, else up to the head)`}`.
+//! - `GET /api/documents/{part or assembly}/used-in` (viewer): `[{"document": {"id", "name",
+//!   "project_id"}, "components": [{"component", "seq"}]}]` for the assemblies (not deleted) that
+//!   use it directly, by name; only those the caller can open: the others are neither listed nor
+//!   counted.
 //!
-//! Deleting a part that assemblies use, or a project whose parts assemblies of other projects use,
-//! is a 409 made by `in_use`: `{"message", "assemblies": [{"id", "name"} of those the caller can
-//! open], "in_projects_you_cannot_open": whether there are others}`, never naming or counting the
-//! others.
+//! Deleting a part or subassembly that assemblies use, a folder holding one (unless its users go
+//! with it), or a project whose parts or subassemblies assemblies of other projects use, is a 409
+//! made by `in_use`: `{"message", "assemblies": [{"id", "name"} of those the caller can open],
+//! "in_projects_you_cannot_open": whether there are others}`, never naming or counting the others.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -40,7 +42,7 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/documents/{document_id}/used-in", get(used_in))
 }
 
-/// A part as `references` shows it to someone who can open it.
+/// A part or subassembly as `references` shows it to someone who can open it.
 struct Shown {
     part: PartRow,
     /// Newest seq first.
@@ -104,7 +106,8 @@ async fn references(
             json!({
                 "component": r.component_id,
                 "document": {"id": part.id, "name": part.name, "project_id": part.project_id,
-                             "accessible": true, "deleted": part.deleted_at.is_some()},
+                             "kind": part.kind, "accessible": true,
+                             "deleted": part.deleted_at.is_some()},
                 "pinned": {"seq": r.seq,
                            "versions": versions.iter().filter(|v| v.seq == r.seq)
                                .map(|v| v.name.as_str()).collect::<Vec<_>>()},
