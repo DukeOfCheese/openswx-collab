@@ -104,6 +104,17 @@ class AcceptedEvent(TypedDict):
     seq: int
 
 class RefusedEvent(TypedDict):
+    """A change of this client was refused; it and what depended on it are rolled back.
+
+    Usually the server's answer. It can also come with no answer yet, ``code`` ``stale``, right
+    after a ``remote`` event in the same outcome (or after a ``welcome`` event carrying the whole
+    document): another client's change made the refusal certain (it wrote a value this change
+    also writes, as one value: a component's ``ref``). ``before`` is then ``live`` before that
+    other change was applied, so it does not hold it: never remake the change wholesale from
+    ``before`` (diffing the current document against it would revert the other change; see the
+    README's rule 3). Re-apply the user's intent to ``live()`` as it now is. The server's own
+    answer, when it comes, adds nothing."""
+
     kind: Literal["refused"]
     change_id: str
     code: str
@@ -111,6 +122,8 @@ class RefusedEvent(TypedDict):
     conflicts: list[Conflict]
     rolled_back: list[RolledBack]
     before: Document
+    """``live`` just before the rollback (before the other client's change, for an early
+    ``stale``)."""
 
 class NameTakenEvent(TypedDict):
     kind: Literal["name_taken"]

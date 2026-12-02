@@ -283,6 +283,52 @@ def test_someone_elses_change():
     assert e.seq == 1
 
 
+def pinned(name, document, seq):
+    """An assembly with one component, k2, named `name` and pinned to `document` at `seq`."""
+    ref = {"document": document, "seq": seq}
+    return {"components": [{"id": "k2", "name": name, "ref": ref}]}
+
+
+def test_a_re_pin_doomed_by_someone_elses_is_refused_before_the_server_answers():
+    start = pinned("Bracket1", "p1", 2)
+    e = Engine(CID, start, 0)
+    e.receive(welcome(0))
+    # Mine: another state of the same part (only ref/seq). Theirs, first at the server: the
+    # same seq of another part (only ref/document). The server will refuse mine `stale`.
+    mine = pinned("Bracket1", "p1", 3)
+    e.local_change(mine, [], "c1", "Re-pin", False, 1000)
+    theirs = pinned("Bracket1", "p2", 2)
+    ops = core.diff(start, theirs)
+    assert ops == [{"op": "set", "path": ["components", "k2", "ref", "document"], "value": "p2"}]
+    out = e.receive(remote(1, ops))
+
+    # `remote`, then `refused` with no server answer; `before` is `live` before their change.
+    assert [ev["kind"] for ev in out["events"]] == ["remote", "refused"]
+    assert out["events"][0]["change_id"] == "x1"
+    ev = out["events"][1]
+    assert ev["change_id"] == "c1"
+    assert ev["code"] == "stale"
+    assert ev["conflicts"] == [
+        {"path": ["components", "k2", "ref"], "seq": 1, "by": OTHER, "kind": "written"}
+    ]
+    assert [r["change_id"] for r in ev["rolled_back"]] == ["c1"]
+    assert ev["before"] == mine
+    # `live` shows their pin, never p2 at 3, which nobody chose.
+    assert e.live() == theirs
+    assert e.pending_count == 0
+    # Remade wholesale from `before`, the change would revert theirs (rule 3): re-apply the
+    # intent to the document as it is instead.
+    assert core.diff(e.live(), ev["before"]) == [
+        {"op": "set", "path": ["components", "k2", "ref", "document"], "value": "p1"},
+        {"op": "set", "path": ["components", "k2", "ref", "seq"], "value": 3},
+    ]
+
+    # The server's own `stale` comes later and adds nothing.
+    later = e.receive(rejected("c1", "stale"))
+    assert later["events"] == [] and later["apply"] == []
+    assert e.live() == theirs
+
+
 def test_presence_is_handed_back():
     e = welcomed()
     out = e.receive(frame(t="presence", client_id=OTHER, data={"sel": ["f1"]}))
