@@ -4,7 +4,11 @@
 //! online and quiet everyone must have the server's document, no change may be lost or left
 //! unanswered, and replaying the accepted changes from the start must give the document again. (A
 //! port of `tests/test_convergence.py`, extended.) In a second test one client speaks a newer format
-//! than the document and upgrades it mid-run: the others are closed and may then only look.
+//! than the document and upgrades it mid-run: the others are closed and may then only look. In a
+//! third the document is an assembly whose components are pinned to states of parts and of
+//! subassemblies: clients drag components (and those mated to them), re-pin them, insert and remove
+//! components and mates, and make component patterns; positions, instances and pins converge with
+//! the rest, and a name taken in `components` or `mates` is renamed in that list.
 
 mod common;
 
@@ -12,7 +16,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use common::sim::{
-    Format, Rng, SimClient, features, initial, random_restart, random_turn, welcome_at,
+    Catalogue, Format, Rng, SimClient, check_pins, check_unique_names, initial, initial_assembly,
+    random_restart, random_turn, same_document_repin, welcome_at,
 };
 use oswx_core::{
     Change, ChangeEvent, ClientId, Head, Index, Known, Op, Refusal, RejectCode, Rules, Seq,
@@ -178,6 +183,7 @@ impl Server {
                 code: RejectCode::ReadOnly,
                 message: "this file uses another format".to_owned(),
                 conflicts: Vec::new(),
+                list: None,
             });
             return;
         } else if change.ops.iter().any(|op| match op {
@@ -297,16 +303,19 @@ impl Server {
 /// The `change.rejected` frame the server sends for `refusal` (a name as the server words it).
 fn rejected(change_id: Arc<str>, refusal: Refusal) -> ServerMsg {
     let code = refusal.code();
-    let (message, conflicts) = match refusal {
-        Refusal::Stale(conflicts) => ("someone else changed this".to_owned(), conflicts),
-        Refusal::NameTaken(name) => (format!("the name {name} is taken"), Vec::new()),
-        other => (format!("{other:?}"), Vec::new()),
+    let (message, conflicts, list) = match refusal {
+        Refusal::Stale(conflicts) => ("someone else changed this".to_owned(), conflicts, None),
+        Refusal::NameTaken { list, name } => {
+            (format!("the name {name} is taken"), Vec::new(), Some(list))
+        }
+        other => (format!("{other:?}"), Vec::new(), None),
     };
     ServerMsg::Rejected {
         change_id,
         code,
         message,
         conflicts,
+        list,
     }
 }
 
@@ -342,6 +351,18 @@ struct Stats {
     stale_upgrades: usize,
     /// Changes held on a document made read-only by the upgrade, given up.
     discarded: usize,
+    /// Drags made, and those refused `stale`.
+    drags: usize,
+    stale_drags: usize,
+    /// Accepted re-pins (those keeping each pin's document too), re-pins refused `stale`, and
+    /// accepted component patterns.
+    repins: usize,
+    same_document_repins: usize,
+    stale_repins: usize,
+    patterns: usize,
+    /// Names taken and renamed, by list.
+    component_renames: usize,
+    mate_renames: usize,
 }
 
 /// The world of one run: the server, the clients, and the frames on their way to the server.
@@ -435,8 +456,44 @@ impl World {
 /// The client that speaks the newer format, in a run with an upgrade.
 const NEW: usize = 0;
 
-fn run(seed: u64, upgrade: bool) -> Stats {
-    let mut start = initial();
+/// What a run edits.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// A part.
+    Part,
+    /// A part, upgraded to a newer format mid-run by one client.
+    Upgrade,
+    /// An assembly whose components are pinned to the states of [`catalogue`].
+    Assembly,
+}
+
+/// The pins an assembly's components may choose: parts `p1` (states 0 to 3) and `p2` (10 to 12), and
+/// subassemblies `s1` (20 to 22) and `s2` (30). No two documents share a seq, so a pin made of two
+/// re-pins (one's document, the other's seq) is never in the catalogue. The simulated server checks
+/// no references.
+fn catalogue() -> Catalogue {
+    let states = |doc: &'static str, seqs: std::ops::RangeInclusive<u64>| {
+        seqs.map(move |s| (Arc::from(doc), s))
+    };
+    states("p1", 0..=3)
+        .chain(states("p2", 10..=12))
+        .chain(states("s1", 20..=22))
+        .chain(states("s2", 30..=30))
+        .collect()
+}
+
+fn run(seed: u64, mode: Mode) -> Stats {
+    let upgrade = mode == Mode::Upgrade;
+    let catalogue = if mode == Mode::Assembly {
+        catalogue()
+    } else {
+        Catalogue::new()
+    };
+    let mut start = if mode == Mode::Assembly {
+        initial_assembly(&catalogue)
+    } else {
+        initial()
+    };
     if upgrade {
         let version = Op::Set {
             path: vec![Arc::from("version")],
@@ -451,7 +508,11 @@ fn run(seed: u64, upgrade: bool) -> Stats {
         server: Server::new(start.clone()),
         clients: CLIENTS
             .iter()
-            .map(|id| SimClient::new(id, start.clone(), 0))
+            .map(|id| {
+                let mut c = SimClient::new(id, start.clone(), 0);
+                c.catalogue = catalogue.clone();
+                c
+            })
             .collect(),
         in_flight: vec![VecDeque::new(); CLIENTS.len()],
         offline_for: vec![0; CLIENTS.len()],
@@ -621,19 +682,15 @@ fn run(seed: u64, upgrade: bool) -> Stats {
         stats.discarded = w.clients.iter().map(|c| c.discarded).sum();
     }
 
-    let names: Vec<Arc<str>> = features(&head.doc).into_iter().map(|(_, _, n)| n).collect();
-    let distinct: HashSet<&Arc<str>> = names.iter().collect();
-    assert_eq!(
-        distinct.len(),
-        names.len(),
-        "seed {seed}: feature names are unique: {names:?}"
-    );
-
+    check_unique_names(&head.doc, &format!("seed {seed}"));
+    // Every pin is one a client chose.
+    check_pins(&head.doc, &catalogue, &format!("seed {seed}"));
     // No change is lost: each was heard accepted or rolled back; what a client heard accepted the
     // server took, and what the server took its client heard of.
     let ctx = format!("seed {seed}");
     for (i, c) in w.clients.iter().enumerate() {
         c.check_settled(&ctx);
+        c.check_rename_positions(&ctx);
         let (judged_again, late_odd, undo_too_old) =
             c.check_refusals(&ctx, &w.server.log, INDEX_KEEP);
         stats.judged_again += judged_again;
@@ -679,6 +736,12 @@ fn run(seed: u64, upgrade: bool) -> Stats {
             }
         }
         stats.submitted += c.made.len();
+        stats.drags += c.drags;
+        stats.stale_drags += c.stale_drags;
+        stats.stale_repins += c.stale_repins;
+        let renamed = |list: &str| c.renames_by_list.get(list).copied().unwrap_or(0);
+        stats.component_renames += renamed("components");
+        stats.mate_renames += renamed("mates");
         stats.renames += c.renames;
         stats.undos += c.undos;
         stats.redos += c.redos;
@@ -686,6 +749,21 @@ fn run(seed: u64, upgrade: bool) -> Stats {
         stats.lossy_restarts += c.lossy_restarts;
     }
     stats.accepted = w.server.log.len();
+    let accepted = |command: &str| {
+        w.server
+            .log
+            .iter()
+            .filter(|e| &*e.command == command)
+            .count()
+    };
+    stats.repins = accepted("repin");
+    stats.same_document_repins = w
+        .server
+        .log
+        .iter()
+        .filter(|e| &*e.command == "repin" && same_document_repin(&e.ops))
+        .count();
+    stats.patterns = accepted("pattern");
     stats.undos_accepted = w.server.log.iter().filter(|e| e.undo_of.is_some()).count();
     stats.content_welcomes = w.server.content_welcomes;
     stats.catchup_welcomes = w.server.catchup_welcomes;
@@ -696,7 +774,7 @@ fn run(seed: u64, upgrade: bool) -> Stats {
 fn random_concurrent_editing_converges() {
     let runs: Vec<(u64, Stats)> = seeds()
         .into_iter()
-        .map(|seed| (seed, run(seed, false)))
+        .map(|seed| (seed, run(seed, Mode::Part)))
         .collect();
     let total = |f: fn(&Stats) -> usize| runs.iter().map(|(_, st)| f(st)).sum::<usize>();
     for (seed, st) in &runs {
@@ -782,7 +860,7 @@ fn random_concurrent_editing_converges() {
 fn an_upgrade_mid_run_converges() {
     let runs: Vec<(u64, Stats)> = seeds()
         .into_iter()
-        .map(|seed| (seed, run(seed, true)))
+        .map(|seed| (seed, run(seed, Mode::Upgrade)))
         .collect();
     let total = |f: fn(&Stats) -> usize| runs.iter().map(|(_, st)| f(st)).sum::<usize>();
     eprintln!(
@@ -807,6 +885,66 @@ fn an_upgrade_mid_run_converges() {
             "a client restarted from an older snapshot",
             total(|s| s.lossy_restarts),
         ),
+    ];
+    for (what, n) in did {
+        assert!(n > 0, "no run where {what}");
+    }
+}
+
+#[test]
+fn an_assembly_with_nested_pins_converges() {
+    let runs: Vec<(u64, Stats)> = seeds()
+        .into_iter()
+        .map(|seed| (seed, run(seed, Mode::Assembly)))
+        .collect();
+    let total = |f: fn(&Stats) -> usize| runs.iter().map(|(_, st)| f(st)).sum::<usize>();
+    for (seed, st) in &runs {
+        assert!(
+            st.accepted * 3 >= st.submitted,
+            "seed {seed}: only {} of {} changes accepted: {st:?}",
+            st.accepted,
+            st.submitted
+        );
+    }
+    eprintln!(
+        "{} assembly runs: submitted {}, accepted {}, stale {}, name_taken {}, drags {} ({} stale), \
+         re-pins accepted {} ({} same document, {} stale refused), patterns accepted {}, renames {} ({} components, {} mates), \
+         undos {}, restarts {} ({} lossy)",
+        runs.len(),
+        total(|s| s.submitted),
+        total(|s| s.accepted),
+        total(|s| s.stale),
+        total(|s| s.name_taken),
+        total(|s| s.drags),
+        total(|s| s.stale_drags),
+        total(|s| s.repins),
+        total(|s| s.same_document_repins),
+        total(|s| s.stale_repins),
+        total(|s| s.patterns),
+        total(|s| s.renames),
+        total(|s| s.component_renames),
+        total(|s| s.mate_renames),
+        total(|s| s.undos),
+        total(|s| s.restarts),
+        total(|s| s.lossy_restarts),
+    );
+    let did = [
+        ("a drag was stale", total(|s| s.stale_drags)),
+        ("a component was re-pinned", total(|s| s.repins)),
+        (
+            "a re-pin to another state of the same document was accepted",
+            total(|s| s.same_document_repins),
+        ),
+        ("a re-pin was refused stale", total(|s| s.stale_repins)),
+        (
+            "a component name was taken and renamed",
+            total(|s| s.component_renames),
+        ),
+        (
+            "a mate name was taken and renamed",
+            total(|s| s.mate_renames),
+        ),
+        ("a pattern was made", total(|s| s.patterns)),
     ];
     for (what, n) in did {
         assert!(n > 0, "no run where {what}");

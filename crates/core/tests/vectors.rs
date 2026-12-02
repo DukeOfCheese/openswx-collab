@@ -200,6 +200,17 @@ fn vectors() -> Vec<(&'static str, &'static str, Vec<u8>)> {
                     by: Arc::from("u2.client-0002"),
                     kind: ConflictKind::Written,
                 }],
+                list: None,
+            },
+        ),
+        s2c(
+            "change.rejected.name_taken",
+            ServerMsg::Rejected {
+                change_id: Arc::from("c-0008"),
+                code: RejectCode::NameTaken,
+                message: "the name Bracket1 is taken".into(),
+                conflicts: vec![],
+                list: Some(Arc::from("components")),
             },
         ),
         s2c(

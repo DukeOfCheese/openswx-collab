@@ -739,6 +739,18 @@ pub struct AssemblyRefRow {
     pub seq: i64,
 }
 
+/// A row of `assembly_ref_history` that pins an assembly ([`Store::nested_states`]): a component
+/// of `assembly_id` points at `document_id` (an assembly) at `document_seq` in the assembly's
+/// states `from_seq <= s < to_seq` (`to_seq` `None`: still current).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, sqlx::FromRow)]
+pub struct NestedRef {
+    pub assembly_id: Id,
+    pub from_seq: i64,
+    pub to_seq: Option<i64>,
+    pub document_id: Id,
+    pub document_seq: i64,
+}
+
 /// A document as an assembly's references need it, with its project's organisation
 /// ([`Store::parts_by_ids`]).
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
@@ -1038,6 +1050,12 @@ pub trait Store: Send + Sync + 'static {
 
     /// An assembly's component references, by component id.
     async fn assembly_refs(&self, assembly_id: &str) -> anyhow::Result<Vec<AssemblyRefRow>>;
+
+    /// The history rows valid at any of these `(assembly, seq)` states that pin an assembly
+    /// (deleted ones included), each once, in no particular order. Read in batches, however many
+    /// states (the caller bounds them). The rows carry no component: two components pinning the
+    /// same state over the same range come back as one row, which is all a walk needs.
+    async fn nested_states(&self, states: &[(Id, i64)]) -> anyhow::Result<Vec<NestedRef>>;
 
     /// The documents with these ids (deleted ones included) with their organisations, in no
     /// particular order; ids that name no document are left out. Read in batches, however many
@@ -1432,11 +1450,16 @@ pub trait Tx: Send {
     /// Deletes a document's version; `false` if it has none with that id.
     async fn delete_version(&mut self, document_id: &str, id: &str) -> anyhow::Result<bool>;
 
-    /// Replaces every component reference of an assembly with `rows`.
+    /// Replaces every component reference of an assembly with `rows`, as of the assembly's state
+    /// `at_seq`, and keeps their history: each old row (by component, document and seq) that
+    /// `rows` no longer has ends at `at_seq`, and each row of `rows` that is new starts there.
+    /// `at_seq` must grow strictly from one call to the next for an assembly: a second rewrite at
+    /// the same seq would open a history row whose key is already taken.
     async fn replace_assembly_refs(
         &mut self,
         assembly_id: &str,
         rows: &[AssemblyRefRow],
+        at_seq: i64,
     ) -> anyhow::Result<()>;
 
     /// Locks a document's row until the transaction ends (PostgreSQL; SQLite's write transaction

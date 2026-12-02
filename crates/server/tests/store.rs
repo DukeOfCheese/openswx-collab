@@ -7,9 +7,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::FlakyStore;
+use common::{FlakyStore, RefHistory, TestServer, World, history, history_matches, world};
 use oswx_server::store::{
-    PasswordReset, SchemaError, SchemaStatus, Session, SqliteStore, Store, Tx as _, User, new_id,
+    AssemblyRefRow, NestedRef, PasswordReset, SchemaError, SchemaStatus, Session, SqliteStore,
+    Store, Tx as _, User, new_id,
 };
 use sqlx::migrate::Migrator;
 use tempfile::TempDir;
@@ -57,8 +58,8 @@ async fn applied(store: &SqliteStore) -> Vec<i64> {
 }
 
 const CURRENT: SchemaStatus = SchemaStatus {
-    current: Some(1),
-    latest: 1,
+    current: Some(2),
+    latest: 2,
     pending: Vec::new(),
     unknown: Vec::new(),
 };
@@ -99,7 +100,7 @@ async fn reopening_is_a_no_op_and_keeps_the_data() {
     for auto_migrate in [true, false] {
         let store = SqliteStore::open(&url, auto_migrate).await.unwrap();
         assert_eq!(store.schema_status().await.unwrap(), CURRENT);
-        assert_eq!(applied(&store).await, vec![1]);
+        assert_eq!(applied(&store).await, vec![1, 2]);
         assert_eq!(count(&store, "orgs").await, 1);
         store.close().await;
     }
@@ -114,14 +115,22 @@ async fn auto_migrate_off_still_builds_an_empty_file() {
     assert_eq!(store.schema_status().await.unwrap(), CURRENT);
 }
 
-/// Migrations of a "newer binary": the real ones plus `0002_extra.sql`.
+/// The real SQLite migrations, copied into `to`.
+fn copy_migrations(to: &Path) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/sqlite");
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::copy(&path, to.join(path.file_name().unwrap())).unwrap();
+    }
+}
+
+/// Migrations of a "newer binary": the real ones plus `0003_extra.sql`.
 async fn newer_migrator(dir: &TempDir) -> &'static Migrator {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/sqlite/0001_init.sql");
     let to = dir.path().join("migrations");
-    std::fs::create_dir_all(&to).unwrap();
-    std::fs::copy(src, to.join("0001_init.sql")).unwrap();
+    copy_migrations(&to);
     std::fs::write(
-        to.join("0002_extra.sql"),
+        to.join("0003_extra.sql"),
         "CREATE TABLE extra (id BIGINT);\n",
     )
     .unwrap();
@@ -140,8 +149,8 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         err,
         SchemaError::Outdated {
-            current: Some(1),
-            latest: 2
+            current: Some(2),
+            latest: 3
         }
     );
     assert!(err.to_string().contains("migrate"), "{err}");
@@ -152,8 +161,8 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         store.schema_status().await.unwrap(),
         SchemaStatus {
-            current: Some(2),
-            latest: 2,
+            current: Some(3),
+            latest: 3,
             pending: vec![],
             unknown: vec![],
         }
@@ -161,13 +170,13 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(count(&store, "extra").await, 0);
     store.close().await;
 
-    // Now this binary (which knows only 0001) meets a database written by the newer one.
+    // Now this binary (which knows only 0001 and 0002) meets a database written by the newer one.
     let err = schema_error(SqliteStore::open(&url, true).await);
     assert_eq!(
         err,
         SchemaError::Newer {
-            unknown: vec![2],
-            latest: 1
+            unknown: vec![3],
+            latest: 2
         }
     );
     assert!(err.to_string().contains("newer version"), "{err}");
@@ -184,14 +193,14 @@ async fn connect_then_migrate_builds_the_schema() {
         store.schema_status().await.unwrap(),
         SchemaStatus {
             current: None,
-            latest: 1,
-            pending: vec![1],
+            latest: 2,
+            pending: vec![1, 2],
             unknown: vec![],
         }
     );
     assert_eq!(store.migrate().await.unwrap(), CURRENT);
     assert_eq!(store.migrate().await.unwrap(), CURRENT);
-    assert_eq!(applied(&store).await, vec![1]);
+    assert_eq!(applied(&store).await, vec![1, 2]);
 }
 
 #[tokio::test]
@@ -217,7 +226,7 @@ async fn a_migration_version_this_binary_does_not_know_is_refused() {
             err,
             SchemaError::Newer {
                 unknown: vec![9999],
-                latest: 1
+                latest: 2
             }
         );
     }
@@ -317,6 +326,13 @@ async fn deleting_an_org_deletes_everything_under_it() {
     let dir = TempDir::new().unwrap();
     let store = open(&url_in(&dir, "collab.db")).await;
     fill(&store).await;
+    exec(
+        &store,
+        "INSERT INTO assembly_ref_history (assembly_id, component_id, document_id, document_seq, \
+         from_seq) VALUES ('d2', 'c1', 'd1', 1, 0)",
+    )
+    .await
+    .unwrap();
     exec(&store, "DELETE FROM orgs WHERE id = 'o1'")
         .await
         .unwrap();
@@ -331,6 +347,7 @@ async fn deleting_an_org_deletes_everything_under_it() {
         "snapshots",
         "versions",
         "assembly_refs",
+        "assembly_ref_history",
         "room_leases",
     ] {
         assert_eq!(count(&store, table).await, 0, "{table}");
@@ -864,10 +881,9 @@ async fn an_applied_migration_that_was_edited_is_refused_at_open() {
     let url = url_in(&dir, "collab.db");
     open(&url).await.close().await;
 
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/sqlite/0001_init.sql");
     let to = dir.path().join("edited");
-    std::fs::create_dir_all(&to).unwrap();
-    let mut text = std::fs::read_to_string(src).unwrap();
+    copy_migrations(&to);
+    let mut text = std::fs::read_to_string(to.join("0001_init.sql")).unwrap();
     text.push_str("\n-- edited after release\n");
     std::fs::write(to.join("0001_init.sql"), text).unwrap();
     let edited: &'static Migrator = Box::leak(Box::new(Migrator::new(to).await.unwrap()));
@@ -934,6 +950,266 @@ async fn twenty_concurrent_writers_and_readers_never_see_database_is_locked() {
         }
     }
     assert_eq!(store.user_count().await.unwrap(), 100);
+}
+
+// ------------------------------------------------------------------ the references' history
+//
+// These run through a test server's store, so on PostgreSQL too (`tools/test_postgres_rust.py`).
+
+/// A document of `kind` in the world's project, written directly (its content plays no part).
+async fn document_row(server: &TestServer, w: &World, kind: &str) -> String {
+    let id = new_id();
+    server
+        .sql(&format!(
+            "INSERT INTO documents (id, project_id, name, kind, created_by, created_at, updated_at) \
+             VALUES ('{id}', '{}', '{id}', '{kind}', '{}', 0, 0)",
+            w.project, w.admin_id
+        ))
+        .await;
+    id
+}
+
+fn pin(asm: &str, component: &str, document: &str, seq: i64) -> AssemblyRefRow {
+    AssemblyRefRow {
+        assembly_id: asm.to_owned(),
+        component_id: component.to_owned(),
+        part_id: document.to_owned(),
+        seq,
+    }
+}
+
+/// Rewrites an assembly's references at `at_seq`, in a transaction of its own.
+async fn rewrite(server: &TestServer, asm: &str, rows: &[AssemblyRefRow], at_seq: i64) {
+    let mut tx = server.state.store.begin().await.unwrap();
+    tx.replace_assembly_refs(asm, rows, at_seq).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+fn h(c: &str, d: &str, seq: i64, from: i64, to: Option<i64>) -> RefHistory {
+    (c.to_owned(), d.to_owned(), seq, from, to)
+}
+
+#[tokio::test]
+async fn history_follows_every_rewrite_of_the_references() {
+    let (server, w) = world().await;
+    let a = document_row(&server, &w, "assembly").await;
+    let (p, q) = (
+        document_row(&server, &w, "part").await,
+        document_row(&server, &w, "part").await,
+    );
+    rewrite(
+        &server,
+        &a,
+        &[pin(&a, "c1", &p, 0), pin(&a, "c2", &p, 0)],
+        0,
+    )
+    .await;
+    rewrite(
+        &server,
+        &a,
+        &[
+            pin(&a, "c1", &p, 3),
+            pin(&a, "c2", &p, 0),
+            pin(&a, "c3", &q, 1),
+        ],
+        5,
+    )
+    .await;
+    let last = [pin(&a, "c3", &q, 1)];
+    rewrite(&server, &a, &last, 9).await;
+    let expected = vec![
+        h("c1", &p, 0, 0, Some(5)),
+        h("c1", &p, 3, 5, Some(9)),
+        h("c2", &p, 0, 0, Some(9)),
+        h("c3", &q, 1, 5, None),
+    ];
+    assert_eq!(history(&server, &a).await, expected);
+    history_matches(&server, &a).await;
+    // The same rows again change nothing.
+    rewrite(&server, &a, &last, 12).await;
+    assert_eq!(history(&server, &a).await, expected);
+}
+
+#[tokio::test]
+async fn nested_states_reads_only_assemblies_valid_at_the_state() {
+    let (server, w) = world().await;
+    let a = document_row(&server, &w, "assembly").await;
+    let s = document_row(&server, &w, "assembly").await;
+    let p = document_row(&server, &w, "part").await;
+    rewrite(
+        &server,
+        &a,
+        &[pin(&a, "c1", &s, 2), pin(&a, "c2", &p, 0)],
+        0,
+    )
+    .await;
+    rewrite(
+        &server,
+        &a,
+        &[pin(&a, "c1", &s, 4), pin(&a, "c2", &p, 0)],
+        5,
+    )
+    .await;
+    let at4 = NestedRef {
+        assembly_id: a.clone(),
+        from_seq: 0,
+        to_seq: Some(5),
+        document_id: s.clone(),
+        document_seq: 2,
+    };
+    let at5 = NestedRef {
+        assembly_id: a.clone(),
+        from_seq: 5,
+        to_seq: None,
+        document_id: s.clone(),
+        document_seq: 4,
+    };
+    let store = &server.state.store;
+    assert_eq!(
+        store.nested_states(&[(a.clone(), 4)]).await.unwrap(),
+        vec![at4.clone()]
+    );
+    assert_eq!(
+        store.nested_states(&[(a.clone(), 5)]).await.unwrap(),
+        vec![at5.clone()]
+    );
+    assert!(store.nested_states(&[]).await.unwrap().is_empty());
+    assert!(
+        store
+            .nested_states(&[(p.clone(), 0)])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A deleted subassembly still counts.
+    server
+        .sql(&format!(
+            "UPDATE documents SET deleted_at = 1 WHERE id = '{s}'"
+        ))
+        .await;
+    assert_eq!(
+        store.nested_states(&[(a.clone(), 9)]).await.unwrap(),
+        vec![at5.clone()]
+    );
+
+    // More states than one statement takes: the two that match come last.
+    let b = document_row(&server, &w, "assembly").await;
+    let mut states: Vec<(String, i64)> = (0..298).map(|i| (b.clone(), i)).collect();
+    states.push((a.clone(), 4));
+    states.push((a.clone(), 5));
+    let mut found = store.nested_states(&states).await.unwrap();
+    found.sort_by_key(|n| n.from_seq);
+    assert_eq!(found, [at4, at5]);
+}
+
+#[tokio::test]
+async fn a_rolled_back_savepoint_leaves_no_history() {
+    let (server, w) = world().await;
+    let a = document_row(&server, &w, "assembly").await;
+    let p = document_row(&server, &w, "part").await;
+    rewrite(&server, &a, &[pin(&a, "c1", &p, 0)], 0).await;
+    let before = history(&server, &a).await;
+
+    let mut tx = server.state.store.begin().await.unwrap();
+    {
+        let mut sp = tx.savepoint().await.unwrap();
+        sp.replace_assembly_refs(&a, &[pin(&a, "c1", &p, 2), pin(&a, "c2", &p, 1)], 3)
+            .await
+            .unwrap();
+        sp.rollback().await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(history(&server, &a).await, before);
+    history_matches(&server, &a).await;
+}
+
+#[tokio::test]
+async fn purging_an_assembly_removes_its_history() {
+    let (server, w) = world().await;
+    let a = document_row(&server, &w, "assembly").await;
+    let p = document_row(&server, &w, "part").await;
+    rewrite(
+        &server,
+        &a,
+        &[pin(&a, "c1", &p, 0), pin(&a, "c2", &p, 0)],
+        0,
+    )
+    .await;
+    rewrite(
+        &server,
+        &a,
+        &[pin(&a, "c1", &p, 1), pin(&a, "c2", &p, 1)],
+        4,
+    )
+    .await;
+    assert_eq!(history(&server, &a).await.len(), 4);
+    server
+        .sql(&format!(
+            "UPDATE documents SET deleted_at = 1 WHERE id = '{a}'"
+        ))
+        .await;
+    let mut tx = server.state.store.begin().await.unwrap();
+    while tx.purge_document_rows(&a, 1).await.unwrap() > 0 {}
+    tx.commit().await.unwrap();
+    assert!(history(&server, &a).await.is_empty());
+    assert!(
+        server
+            .state
+            .store
+            .assembly_refs(&a)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Migrations as the first release shipped them: `0001_init.sql` only.
+async fn first_release_migrator(dir: &TempDir) -> &'static Migrator {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/sqlite/0001_init.sql");
+    let to = dir.path().join("first");
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::copy(src, to.join("0001_init.sql")).unwrap();
+    Box::leak(Box::new(Migrator::new(to).await.unwrap()))
+}
+
+#[tokio::test]
+async fn the_backfill_gives_every_existing_reference_a_row_from_zero() {
+    let dir = TempDir::new().unwrap();
+    let url = url_in(&dir, "collab.db");
+    let first = first_release_migrator(&dir).await;
+    let old = SqliteStore::open_with_migrations(&url, true, first)
+        .await
+        .unwrap();
+    fill(&old).await;
+    for statement in [
+        "INSERT INTO documents (id, project_id, name, kind, created_by, created_at, updated_at) \
+         VALUES ('d3', 'p1', 'Asm2', 'assembly', 'u1', 0, 0)",
+        "INSERT INTO assembly_refs (assembly_id, component_id, part_id, seq) VALUES ('d2', 'c2', 'd3', 4)",
+        "INSERT INTO assembly_refs (assembly_id, component_id, part_id, seq) VALUES ('d3', 'c1', 'd1', 7)",
+    ] {
+        exec(&old, statement).await.unwrap();
+    }
+    old.close().await;
+
+    let store = open(&url).await;
+    assert_eq!(store.schema_status().await.unwrap(), CURRENT);
+    let rows: Vec<(String, String, String, i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT assembly_id, component_id, document_id, document_seq, from_seq, to_seq \
+         FROM assembly_ref_history ORDER BY assembly_id, component_id",
+    )
+    .fetch_all(&mut *store.reader().await.unwrap())
+    .await
+    .unwrap();
+    let row = |a: &str, c: &str, d: &str, s: i64| (a.into(), c.into(), d.into(), s, 0, None);
+    assert_eq!(
+        rows,
+        [
+            row("d2", "c1", "d1", 1),
+            row("d2", "c2", "d3", 4),
+            row("d3", "c1", "d1", 7)
+        ]
+    );
 }
 
 #[test]
@@ -1037,6 +1313,7 @@ async fn the_schema_is_exactly_as_expected() {
 
     let expected_tables = [
         "_sqlx_migrations",
+        "assembly_ref_history",
         "assembly_refs",
         "changes",
         "documents",
@@ -1060,6 +1337,12 @@ async fn the_schema_is_exactly_as_expected() {
     assert_eq!(tables, expected_tables);
 
     let expected_columns = "\
+assembly_ref_history.assembly_id VARCHAR(32) NN pk1
+assembly_ref_history.component_id VARCHAR(200) NN pk2
+assembly_ref_history.document_id VARCHAR(32) NN
+assembly_ref_history.document_seq BIGINT NN
+assembly_ref_history.from_seq BIGINT NN pk3
+assembly_ref_history.to_seq BIGINT
 assembly_refs.assembly_id VARCHAR(32) NN pk1
 assembly_refs.component_id VARCHAR(200) NN pk2
 assembly_refs.part_id VARCHAR(32) NN
@@ -1181,6 +1464,8 @@ versions.created_at DOUBLE PRECISION NN";
     assert_eq!(columns.join("\n"), expected_columns);
 
     let mut expected_indexes = vec![
+        "assembly_ref_history (assembly_id, from_seq) ix_assembly_ref_history_from",
+        "assembly_ref_history unique (assembly_id, component_id, from_seq) pk",
         "assembly_refs (part_id) ix_assembly_refs_part_id",
         "assembly_refs unique (assembly_id, component_id) pk",
         "changes (author_id, document_id, seq) ix_changes_author",
@@ -1226,6 +1511,7 @@ versions.created_at DOUBLE PRECISION NN";
     assert_eq!(indexes, expected_indexes);
 
     let mut expected_keys = vec![
+        "assembly_ref_history.assembly_id -> documents.id CASCADE",
         "assembly_refs.assembly_id -> documents.id CASCADE",
         "changes.document_id -> documents.id CASCADE",
         "documents.folder_id -> folders.id SET NULL",

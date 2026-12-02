@@ -154,6 +154,7 @@ async fn locks_block_others_until_released() {
         code,
         message,
         conflicts,
+        ..
     } = refused
     else {
         panic!("refused")

@@ -374,11 +374,13 @@ fn event<'py>(py: Python<'py>, e: &Event) -> PyResult<Obj<'py>> {
             d.set_item("before", value(py, before)?)?;
         }
         Event::NameTaken {
+            list,
             name,
             rolled_back: back,
             before,
         } => {
             d.set_item("kind", "name_taken")?;
+            d.set_item("list", &**list)?;
             d.set_item("name", &**name)?;
             d.set_item("rolled_back", rolled_back(py, back)?)?;
             d.set_item("before", value(py, before)?)?;

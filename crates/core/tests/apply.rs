@@ -78,6 +78,97 @@ fn client(doc: &Value, ops: &[Op]) -> Result<Applied, OpError> {
     apply(doc, ops, &rules(), Some("u1.c1."))
 }
 
+/// The `NameTaken` refusal for `name` in the list at `list`.
+fn taken(list: &str, name: &str) -> OpError {
+    OpError::NameTaken {
+        list: Arc::from(list),
+        name: Arc::from(name),
+    }
+}
+
+/// An assembly with one component `Bracket1`, one mate `Coincident1` and one feature `Sketch1`.
+fn assembly() -> Value {
+    load(json!({
+        "features": [{"id": "f1", "name": "Sketch1"}],
+        "components": [{"id": "c1", "name": "Bracket1", "ref": {"document": "d", "seq": 0}}],
+        "mates": [{"id": "m1", "name": "Coincident1", "type": "coincident"}],
+    }))
+}
+
+fn named(list: &[&str], id: &str, name: &str) -> Op {
+    Op::Insert {
+        list: path(list),
+        item: load(json!({"id": id, "name": name})),
+        pos: pos("z"),
+    }
+}
+
+#[test]
+fn component_and_mate_names_are_unique_under_openswx_rules() {
+    let doc = assembly();
+    assert_eq!(
+        run(&doc, &[named(&["components"], "c2", "Bracket1")]).err(),
+        Some(taken("components", "Bracket1"))
+    );
+    assert_eq!(
+        run(&doc, &[named(&["mates"], "m2", "Coincident1")]).err(),
+        Some(taken("mates", "Coincident1"))
+    );
+    assert_eq!(
+        run(&doc, &[named(&["features"], "f2", "Sketch1")]).err(),
+        Some(taken("features", "Sketch1"))
+    );
+    // Renaming into a taken name is refused as well.
+    let doc = run(&doc, &[named(&["components"], "c2", "Bracket2")])
+        .unwrap()
+        .doc;
+    assert_eq!(
+        run(&doc, &[set(&["components", "c2", "name"], "Bracket1")]).err(),
+        Some(taken("components", "Bracket1"))
+    );
+    assert_eq!(
+        taken("components", "Bracket1").to_string(),
+        "name Bracket1 is taken"
+    );
+}
+
+#[test]
+fn names_are_unique_per_list_only() {
+    let doc = assembly();
+    run(
+        &doc,
+        &[
+            set(&["components", "c1", "name"], "Bracket1"),
+            set(&["mates", "m1", "name"], "Bracket1"),
+            set(&["features", "f1", "name"], "Bracket1"),
+        ],
+    )
+    .unwrap();
+    run(
+        &doc,
+        &[
+            named(&["mates"], "m2", "Bracket1"),
+            named(&["features"], "f2", "Bracket1"),
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn legacy_duplicate_components_are_left_alone() {
+    let doc = load(json!({"components": [
+        {"id": "c1", "name": "Bracket1", "ref": {"document": "d", "seq": 0}},
+        {"id": "c2", "name": "Bracket1", "ref": {"document": "d", "seq": 0}},
+    ]}));
+    run(&doc, &[mv(&["components"], "c1", "z")]).unwrap();
+    run(&doc, &[set(&["components", "c1", "ref", "seq"], 1)]).unwrap();
+    run(&doc, &[set(&["components", "c2", "name"], "Bracket1")]).unwrap();
+    assert_eq!(
+        run(&doc, &[named(&["components"], "c3", "Bracket1")]).err(),
+        Some(taken("components", "Bracket1"))
+    );
+}
+
 /// Applies `ops`, checks that the inverse restores `doc` exactly, and returns the result.
 fn round_trip(doc: &Value, ops: &[Op]) -> Value {
     let a = run(doc, ops).unwrap();
@@ -238,7 +329,7 @@ fn swap_two_names_in_one_change() {
 fn duplicate_name_is_refused() {
     let doc = part();
     let r = run(&doc, &[set(&["features", "f2", "name"], "Sketch1")]);
-    assert_eq!(r.err(), Some(OpError::NameTaken(Arc::from("Sketch1"))));
+    assert_eq!(r.err(), Some(taken("features", "Sketch1")));
     assert_eq!(doc, part());
     // An inserted item's name counts too.
     let clash = Op::Insert {
@@ -248,7 +339,7 @@ fn duplicate_name_is_refused() {
     };
     assert_eq!(
         run(&doc, &[clash]).err(),
-        Some(OpError::NameTaken(Arc::from("Sketch1")))
+        Some(taken("features", "Sketch1"))
     );
     // Non-string names and items without one are ignored.
     run(
@@ -280,7 +371,7 @@ fn duplicate_name_is_refused() {
     let dup = json!([{"id": "a", "name": "x"}, {"id": "b", "name": "x"}]);
     assert_eq!(
         run(&doc, &[set(&["features"], dup)]).err(),
-        Some(OpError::NameTaken(Arc::from("x")))
+        Some(taken("features", "x"))
     );
 }
 
@@ -306,17 +397,14 @@ fn legacy_duplicates_are_left_alone() {
     // Giving an item a taken name is still refused.
     assert_eq!(
         run(&doc, &[set(&["features", "f3", "name"], "A")]).err(),
-        Some(OpError::NameTaken(Arc::from("A")))
+        Some(taken("features", "A"))
     );
     let clash = Op::Insert {
         list: path(&["features"]),
         item: load(json!({"id": "u1.c1.1", "name": "A"})),
         pos: pos("z"),
     };
-    assert_eq!(
-        run(&doc, &[clash]).err(),
-        Some(OpError::NameTaken(Arc::from("A")))
-    );
+    assert_eq!(run(&doc, &[clash]).err(), Some(taken("features", "A")));
 }
 
 #[test]
@@ -333,7 +421,7 @@ fn undo_restoring_legacy_duplicates_needs_no_rules() {
         let a = run(&doc, std::slice::from_ref(&op)).unwrap();
         assert_eq!(
             run(&a.doc, &a.inverse).err(),
-            Some(OpError::NameTaken(Arc::from("A"))),
+            Some(taken("features", "A")),
             "{op:?}"
         );
         let back = apply(&a.doc, &a.inverse, &Rules::default(), None).unwrap();

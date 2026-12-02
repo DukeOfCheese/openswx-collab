@@ -365,6 +365,7 @@ mod tests {
                 code: RejectCode::Stale,
                 message: "someone else changed it".into(),
                 conflicts: Vec::new(),
+                list: None,
             }),
         );
         assert_eq!(accepted.try_recv().unwrap(), Outcome::Accepted);

@@ -340,11 +340,13 @@ async fn create(
             "content refers to more than {MAX_BLOB_REFS} blobs"
         )));
     }
-    // Each part must be one the caller can use, at that state (one answer for every failure, so a
-    // part in a project the caller cannot open is told apart from nothing); the transaction below
-    // finds each still there and records the references.
+    // Each part or assembly must be one the caller can use, at that state (one answer for every
+    // failure, so a document in a project the caller cannot open is told apart from nothing), and
+    // each assembly's tree must pass the walk (for its depth and size: no tree can hold the new
+    // id); the transaction below finds each still there and records the references.
+    let id = new_id();
     if let Err(message) =
-        assemblies::check_choices(state.store.as_ref(), &org_id, &user.id, &chosen).await?
+        assemblies::check_choices(state.store.as_ref(), &id, &org_id, &user.id, &chosen).await?
     {
         return Err(ApiError::Unprocessable(message));
     }
@@ -361,7 +363,7 @@ async fn create(
 
     let now = state.clock.now();
     let document = Document {
-        id: new_id(),
+        id,
         project_id: project_id.clone(),
         folder_id: body.folder_id,
         name,
@@ -557,7 +559,7 @@ async fn insert_document(
                 seq: i64::try_from(r.seq).unwrap_or(i64::MAX),
             })
             .collect();
-        tx.replace_assembly_refs(&document.id, &rows).await?;
+        tx.replace_assembly_refs(&document.id, &rows, 0).await?;
     }
     if let Err(err) = tx.commit().await {
         return Err(InsertError::Commit(err, role));
@@ -693,7 +695,7 @@ async fn delete_document(
             &state,
             &user.id,
             &project.org_id,
-            "assemblies use this part; remove it from them first",
+            "assemblies use this part or subassembly; remove it from them first",
             users,
         )
         .await?);

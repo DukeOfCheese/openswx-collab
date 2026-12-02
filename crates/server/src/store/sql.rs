@@ -345,10 +345,15 @@ pub const PURGE_SNAPSHOTS: &str = "DELETE FROM snapshots WHERE document_id = $1 
 pub const PURGE_VERSIONS: &str = "DELETE FROM versions WHERE document_id = $1 AND id IN \
      (SELECT id FROM versions WHERE document_id = $1 LIMIT $2)";
 
-/// ... and an assembly's references.
+/// ... an assembly's references ...
 pub const PURGE_ASSEMBLY_REFS: &str = "DELETE FROM assembly_refs WHERE assembly_id = $1 \
      AND component_id IN \
      (SELECT component_id FROM assembly_refs WHERE assembly_id = $1 LIMIT $2)";
+
+/// ... and their history.
+pub const PURGE_ASSEMBLY_REF_HISTORY: &str = "DELETE FROM assembly_ref_history \
+     WHERE assembly_id = $1 AND (component_id, from_seq) IN \
+     (SELECT component_id, from_seq FROM assembly_ref_history WHERE assembly_id = $1 LIMIT $2)";
 
 /// [`super::Tx::purge_document`]: the row of a document whose project is marked deleted (and, by
 /// the schema, the little that still refers to it: its lease).
@@ -590,6 +595,21 @@ pub const DELETE_ASSEMBLY_REFS: &str = "DELETE FROM assembly_refs WHERE assembly
 pub const INSERT_ASSEMBLY_REF: &str = "INSERT INTO assembly_refs (assembly_id, component_id, \
      part_id, seq) VALUES ($1, $2, $3, $4)";
 
+/// [`super::Tx::replace_assembly_refs`], once per old row the new ones no longer have: its open
+/// history row ends at `$3`.
+pub const CLOSE_ASSEMBLY_REF_HISTORY: &str = "UPDATE assembly_ref_history SET to_seq = $3 \
+     WHERE assembly_id = $1 AND component_id = $2 AND to_seq IS NULL";
+
+/// [`super::Tx::replace_assembly_refs`], once per new row the old ones did not have.
+pub const OPEN_ASSEMBLY_REF_HISTORY: &str = "INSERT INTO assembly_ref_history (assembly_id, \
+     component_id, document_id, document_seq, from_seq, to_seq) VALUES ($1, $2, $3, $4, $5, NULL)";
+
+/// [`super::Store::nested_states`], completed by [`states_list`]: the history rows that pin an
+/// assembly (deleted ones included).
+pub const NESTED_STATES: &str = "SELECT h.assembly_id, h.from_seq, h.to_seq, h.document_id, \
+     h.document_seq FROM assembly_ref_history h JOIN documents d ON d.id = h.document_id \
+     WHERE d.kind = 'assembly' AND ";
+
 /// [`super::Store::assembly_refs`].
 pub const ASSEMBLY_REFS: &str = "SELECT assembly_id, component_id, part_id, seq FROM assembly_refs \
      WHERE assembly_id = $1 ORDER BY component_id";
@@ -607,6 +627,22 @@ pub const PARTS_BY_IDS: &str = "SELECT d.id, d.project_id, p.org_id, d.name, d.k
 pub fn in_list(prefix: &str, n: usize) -> String {
     let marks: Vec<String> = (1..=n.max(1)).map(|i| format!("${i}")).collect();
     format!("{prefix}({})", marks.join(", "))
+}
+
+/// `prefix` followed by `(c1 OR c2 ... OR cn)`: one condition per `(assembly, seq)` state
+/// (`n >= 1`), true of the history rows valid at that state; `$1` and `$2` for the first state,
+/// `$3` and `$4` for the second, and so on.
+pub fn states_list(prefix: &str, n: usize) -> String {
+    let conditions: Vec<String> = (0..n.max(1))
+        .map(|i| {
+            let (a, s) = (2 * i + 1, 2 * i + 2);
+            format!(
+                "(h.assembly_id = ${a} AND h.from_seq <= ${s} \
+                 AND (h.to_seq IS NULL OR h.to_seq > ${s}))"
+            )
+        })
+        .collect();
+    format!("{prefix}({})", conditions.join(" OR "))
 }
 
 /// [`super::Store::assemblies_using`], [`super::Tx::assemblies_using`].

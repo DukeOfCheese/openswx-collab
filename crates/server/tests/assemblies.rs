@@ -8,9 +8,9 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::*;
-use oswx_core::Op;
 use oswx_core::wire::{ChangeEvent, RejectCode, ServerMsg};
-use oswx_server::assemblies::no_part;
+use oswx_core::{Op, Pos};
+use oswx_server::assemblies::{no_part, uses_this};
 use oswx_server::store::Id;
 use serde_json::{Value as Json, json};
 
@@ -152,10 +152,12 @@ fn rows_of(content: &Json) -> Vec<Row> {
     rows
 }
 
-/// Asserts the table holds exactly what the assembly's content says.
+/// Asserts the table holds exactly what the assembly's content says, and its open history rows
+/// exactly what the table holds.
 async fn table_matches(server: &TestServer, asm: &str, token: &str) {
     let content = content(server, asm, token).await;
     assert_eq!(table(server, asm).await, rows_of(&content));
+    history_matches(server, asm).await;
 }
 
 async fn bob(server: &TestServer, world: &World) -> (Token, Id) {
@@ -185,7 +187,6 @@ async fn an_assembly_pins_parts_and_checks_what_it_points_at() {
     let part = world.document(&server, None, None, None).await;
     let mut a = Live::connect(&server, &part, &world.admin).await;
     assert_eq!(a.change(vec![set_depth(20)], vec![], vec![]).await.seq(), 1);
-    let other_kind = make_ok(&server, &world, assembly(vec![], vec![]), "Other").await;
     let cases = [
         (
             assembly(vec![component("c1", "nope", 0, None)], vec![]),
@@ -193,10 +194,6 @@ async fn an_assembly_pins_parts_and_checks_what_it_points_at() {
         ),
         (
             assembly(vec![component("c1", &part, 9, None)], vec![]),
-            "there is no part",
-        ),
-        (
-            assembly(vec![component("c1", &other_kind, 0, None)], vec![]),
             "there is no part",
         ),
         (
@@ -236,7 +233,7 @@ async fn an_assembly_pins_parts_and_checks_what_it_points_at() {
             "{why}: {body}"
         );
     }
-    // The three failures that depend on the part say exactly the same.
+    // The failures that depend on the part say exactly the same.
     let message = |part: &str, seq: i64| {
         let server = &server;
         let world = &world;
@@ -249,7 +246,6 @@ async fn an_assembly_pins_parts_and_checks_what_it_points_at() {
     };
     let nope = message("nope", 0).await;
     assert_eq!(message(&part, 9).await, nope);
-    assert_eq!(message(&other_kind, 0).await, nope);
     assert_eq!(nope["detail"], no_part("c1"));
 
     let asm = make_ok(
@@ -485,6 +481,54 @@ async fn components_mates_and_positions_are_edited_live() {
 }
 
 #[tokio::test]
+async fn two_re_pins_of_one_component_conflict_whatever_fields_they_write() {
+    let (server, world) = world().await;
+    let (bob, _) = bob(&server, &world).await;
+    let bolt = world.document(&server, None, Some("Bolt"), None).await;
+    let nut = world.document(&server, None, Some("Nut"), None).await;
+    // Both parts get a state 1 (a feature added).
+    for part in [&bolt, &nut] {
+        let mut editor = Live::connect(&server, part, &world.admin).await;
+        let (op, _) = editor.add_feature("Fillet-1");
+        assert_eq!(editor.change(vec![op], vec![], vec![]).await.seq(), 1);
+        editor.close().await;
+    }
+    let asm = make_ok(
+        &server,
+        &world,
+        assembly(vec![component("c1", &bolt, 1, None)], vec![]),
+        "Pins",
+    )
+    .await;
+    let mut a = Live::connect(&server, &asm, &world.admin).await;
+    let mut b = Live::connect(&server, &asm, &bob).await;
+    // From the same base, Ada re-pins c1 to Nut (at the same seq, so only `ref/document` is
+    // written) and Bob to Bolt@0 (only `ref/seq`). Together they would make Nut@0, a state that
+    // exists but that neither chose.
+    let to_nut = set(&["components", "c1", "ref", "document"], json!(nut));
+    let to_zero = set(&["components", "c1", "ref", "seq"], json!(0));
+    assert_eq!(a.change_on(0, vec![to_nut]).await.seq(), 1);
+    let refused = b.change_on(0, vec![to_zero.clone()]).await;
+    assert_eq!(refused.code(), RejectCode::Stale, "{refused:?}");
+    // The same re-pin made on the new head goes in.
+    b.drain().await;
+    let to_bolt = vec![
+        set(&["components", "c1", "ref", "document"], json!(bolt)),
+        to_zero,
+    ];
+    assert_eq!(b.change_on(1, to_bolt).await.seq(), 2);
+    // A re-pin and a move of the same component do not conflict.
+    assert_eq!(
+        a.change_on(1, vec![move_component("c1", 4.0)]).await.seq(),
+        3
+    );
+    let got = content(&server, &asm, &bob).await;
+    assert_eq!(got["components"][0]["ref"]["document"], json!(bolt));
+    assert_eq!(got["components"][0]["ref"]["seq"], json!(0));
+    table_matches(&server, &asm, &bob).await;
+}
+
+#[tokio::test]
 async fn where_a_part_is_used_and_why_it_cannot_be_deleted() {
     let (server, world) = world().await;
     let part = world.document(&server, None, Some("Bracket"), None).await;
@@ -535,7 +579,7 @@ async fn where_a_part_is_used_and_why_it_cannot_be_deleted() {
     assert_eq!(status, 409);
     assert_eq!(
         body["detail"],
-        json!({"message": "assemblies use this part; remove it from them first",
+        json!({"message": "assemblies use this part or subassembly; remove it from them first",
                "assemblies": [{"id": two, "name": "Arm"}, {"id": one, "name": "Rover"}],
                "in_projects_you_cannot_open": false})
     );
@@ -719,6 +763,42 @@ async fn an_assembly_survives_a_restart_with_its_references() {
 }
 
 #[tokio::test]
+async fn history_survives_a_restart_and_the_next_repin() {
+    let (server, world) = world().await;
+    let first = world.document(&server, None, Some("First"), None).await;
+    let second = world.document(&server, None, Some("Second"), None).await;
+    let asm = make_ok(
+        &server,
+        &world,
+        assembly(
+            vec![
+                component("c1", &first, 0, None),
+                component("c2", &first, 0, None),
+            ],
+            vec![],
+        ),
+        "Rover",
+    )
+    .await;
+    let mut a = Live::connect(&server, &asm, &world.admin).await;
+    assert_eq!(a.change_on(0, vec![repin("c1", &second, 0)]).await.seq(), 1);
+    assert_eq!(a.change_on(1, vec![repin("c1", &first, 0)]).await.seq(), 2);
+    a.close().await;
+    table_matches(&server, &asm, &world.admin).await;
+
+    let server = server.restart().await;
+    let mut a = Live::connect(&server, &asm, &world.admin).await;
+    assert_eq!(a.change_on(2, vec![repin("c1", &second, 0)]).await.seq(), 3);
+    a.close().await;
+    table_matches(&server, &asm, &world.admin).await;
+    let rows = history(&server, &asm).await;
+    let closed: Vec<Option<i64>> = rows.iter().filter(|h| h.4.is_some()).map(|h| h.4).collect();
+    assert_eq!(closed, [Some(1), Some(2), Some(3)], "{rows:?}");
+    // c2 was never re-pinned: one row, from the assembly's creation.
+    assert_eq!(rows.iter().filter(|h| h.0 == "c2").count(), 1, "{rows:?}");
+}
+
+#[tokio::test]
 async fn parts_have_no_components() {
     let (server, world) = world().await;
     let part = world.document(&server, None, None, None).await;
@@ -866,7 +946,7 @@ async fn a_project_cannot_be_deleted_from_under_other_projects_assemblies() {
     assert_eq!(status, 409);
     assert_eq!(
         body["detail"],
-        json!({"message": "assemblies in other projects use parts of this project",
+        json!({"message": "assemblies in other projects use parts or subassemblies of this project",
                "assemblies": [{"id": rover, "name": "Rover"}],
                "in_projects_you_cannot_open": false})
     );
@@ -1038,7 +1118,6 @@ async fn every_part_one_cannot_use_is_refused_with_the_same_message() {
     )
     .await;
     let asm = make_ok(&server, &world, assembly(vec![], vec![]), "Rover").await;
-    let other_asm = make_ok(&server, &world, assembly(vec![], vec![]), "Arm").await;
     let mut b = Live::connect(&server, &asm, &bob).await;
     let id = b.new_id();
     let try_part = |part: &str, seq: i64| vec![add_component(component(&id, part, seq, None))];
@@ -1046,8 +1125,6 @@ async fn every_part_one_cannot_use_is_refused_with_the_same_message() {
     for (part, seq) in [
         (foreign.as_str(), 0),
         (gone.as_str(), 0),
-        (other_asm.as_str(), 0),
-        (asm.as_str(), 0),
         ("0123456789abcdef0123456789abcdef", 0),
         (unseen.as_str(), 0),
         (usable.as_str(), 1),
@@ -1126,7 +1203,7 @@ async fn hostile_references_are_refused() {
             vec![],
         )
         .await;
-    assert_eq!(rejected_message(&outcome), no_part(&id));
+    assert_eq!(rejected_message(&outcome), uses_this(&id));
     // Ten thousand components choosing as many parts: refused, without asking the store about
     // each.
     let ops: Vec<Op> = (0..10_000)
@@ -1827,7 +1904,7 @@ async fn a_folder_with_a_part_that_assemblies_use_is_not_deleted_with_its_conten
     assert_eq!(status, 409);
     assert_eq!(
         body["detail"],
-        json!({"message": "assemblies use parts in this folder; remove them from them first",
+        json!({"message": "assemblies use parts or subassemblies in this folder; remove them from them first",
                "assemblies": [{"id": rover, "name": "Rover"}],
                "in_projects_you_cannot_open": false})
     );
@@ -1865,4 +1942,131 @@ async fn a_folder_with_a_part_that_assemblies_use_is_not_deleted_with_its_conten
             .await;
         assert_eq!(status, 404);
     }
+}
+
+// ------------------------------------------------------------------ names
+
+/// The `list` of a refusal (panics unless it was refused `name_taken`).
+fn taken_list(outcome: &Outcome) -> &str {
+    match outcome {
+        Outcome::Rejected {
+            code: RejectCode::NameTaken,
+            message,
+            list: Some(list),
+            ..
+        } => {
+            assert!(message.starts_with("the name "), "{message}");
+            list
+        }
+        other => panic!("expected name_taken with a list, got {other:?}"),
+    }
+}
+
+/// Two clients insert into `list` of `doc` an item named `name` at once, from base 0: the first
+/// goes in, the second is refused; returns the second's outcome.
+async fn insert_twice(
+    server: &TestServer,
+    doc: &str,
+    tokens: [&str; 2],
+    list: &str,
+    item: impl Fn(&str) -> Json,
+) -> Outcome {
+    let mut a = Live::connect(server, doc, tokens[0]).await;
+    let mut b = Live::connect(server, doc, tokens[1]).await;
+    let (ia, ib) = (a.new_id(), b.new_id());
+    let first = insert(&[list], item(&ia), Pos::between(None, None));
+    assert_eq!(a.change_on(0, vec![first]).await.seq(), 1);
+    let second = insert(&[list], item(&ib), Pos::between(None, None));
+    b.change_on(0, vec![second]).await
+}
+
+#[tokio::test]
+async fn two_components_with_one_name_clash() {
+    let (server, world) = world().await;
+    let (bob, _) = bob(&server, &world).await;
+    let part = world.document(&server, None, None, None).await;
+    let asm = make_ok(&server, &world, assembly(vec![], vec![]), "Rover").await;
+    let named = |id: &str| {
+        let mut c = component(id, &part, 0, None);
+        c["name"] = json!("Bracket1");
+        c
+    };
+    let refused = insert_twice(&server, &asm, [&world.admin, &bob], "components", named).await;
+    assert_eq!(taken_list(&refused), "components");
+    assert_eq!(rejected_message(&refused), "the name Bracket1 is taken");
+    table_matches(&server, &asm, &world.admin).await;
+}
+
+#[tokio::test]
+async fn two_mates_with_one_name_clash() {
+    let (server, world) = world().await;
+    let (bob, _) = bob(&server, &world).await;
+    let asm = make_ok(&server, &world, assembly(vec![], vec![]), "Rover").await;
+    let named = |id: &str| json!({"id": id, "name": "Coincident1", "type": "coincident"});
+    let refused = insert_twice(&server, &asm, [&world.admin, &bob], "mates", named).await;
+    assert_eq!(taken_list(&refused), "mates");
+}
+
+#[tokio::test]
+async fn two_features_with_one_name_clash() {
+    let (server, world) = world().await;
+    let (bob, _) = bob(&server, &world).await;
+    let part = world.document(&server, None, None, None).await;
+    let named = |id: &str| feature(id, "Fillet9");
+    let refused = insert_twice(&server, &part, [&world.admin, &bob], "features", named).await;
+    assert_eq!(taken_list(&refused), "features");
+}
+
+#[tokio::test]
+async fn a_component_and_a_mate_may_share_a_name() {
+    let (server, world) = world().await;
+    let (bob, _) = bob(&server, &world).await;
+    let part = world.document(&server, None, None, None).await;
+    let asm = make_ok(
+        &server,
+        &world,
+        json!({"format": "openswx-assembly", "version": 3, "components": [], "mates": [],
+               "features": [{"id": "f1", "name": "Sketch1"}], "display_states": {}}),
+        "Rover",
+    )
+    .await;
+    let mut a = Live::connect(&server, &asm, &world.admin).await;
+    let mut b = Live::connect(&server, &asm, &bob).await;
+    let mut c = component(&a.new_id(), &part, 0, None);
+    c["name"] = json!("Bracket1");
+    assert_eq!(a.change_on(0, vec![add_component(c)]).await.seq(), 1);
+    let m = json!({"id": b.new_id(), "name": "Bracket1", "type": "coincident"});
+    assert_eq!(b.change_on(0, vec![add_mate(m)]).await.seq(), 2);
+    let rename = set(&["features", "f1", "name"], json!("Bracket1"));
+    assert_eq!(b.change_on(2, vec![rename]).await.seq(), 3);
+}
+
+const PER_USER: [&str; 3] = [
+    "large_assembly_mode",
+    "mate_counter",
+    "active_alternate_position",
+];
+
+#[tokio::test]
+async fn per_user_assembly_keys_are_dropped_at_creation() {
+    let (server, world) = world().await;
+    let id = make_ok(
+        &server,
+        &world,
+        json!({
+            "units": "mm",
+            "components": [], "mates": [],
+            "large_assembly_mode": true,
+            "mate_counter": 7,
+            "active_alternate_position": "p1",
+            "explode": {"steps": [{"id": "s1", "dist": 5}], "active": true},
+        }),
+        "A",
+    )
+    .await;
+    let got = content(&server, &id, &world.admin).await;
+    for key in PER_USER {
+        assert!(got.get(key).is_none(), "{key}: {got}");
+    }
+    assert_eq!(got["explode"], json!({"steps": [{"id": "s1", "dist": 5}]}));
 }

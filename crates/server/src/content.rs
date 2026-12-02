@@ -5,20 +5,25 @@
 
 use std::collections::BTreeSet;
 
-use oswx_core::{Op, Plain, Value};
+use oswx_core::{Op, Plain, Value, without_protected_paths};
 
 use crate::error::ApiError;
 
 /// Top-level keys that belong to one person's copy of a document (where they rolled the feature tree
-/// back to, the active configuration, what is shown, their undo journal, the file's name). They are
+/// back to, the active configuration, what is shown, their undo journal, the file's name; in an
+/// assembly, large-assembly mode, the mate counter, the active alternate position). They are
 /// dropped from the content a document is created with, as the Python server drops them
-/// (`LOCAL_ONLY`). `next_id` and `counters`, the other protected keys, are kept as given.
-pub const LOCAL_ONLY: [&str; 5] = [
+/// (`LOCAL_ONLY`), and so is `explode.active` (`oswx_core::PROTECTED_PATHS`). `next_id` and
+/// `counters`, the other protected keys, are kept as given.
+pub const LOCAL_ONLY: [&str; 8] = [
     "rollback",
     "active_config",
     "display_state",
     "journal",
     "name",
+    "large_assembly_mode",
+    "mate_counter",
+    "active_alternate_position",
 ];
 
 /// JSON as [`Plain`] data, for [`Value::from_plain`]. Integers that do not fit an `i64` stay as
@@ -137,15 +142,15 @@ pub fn ops_blob_refs(ops: &[oswx_core::Op]) -> BTreeSet<String> {
     out
 }
 
-/// The content with the [`LOCAL_ONLY`] keys removed from its top level (`v` is a map; anything
-/// else is returned as it is).
+/// The content with the [`LOCAL_ONLY`] keys removed from its top level and every
+/// `oswx_core::PROTECTED_PATHS` entry removed (`v` is a map; anything else is returned as it is).
 pub fn without_local_keys(v: Value) -> Value {
     match v {
         Value::Map(mut m) => {
             for key in LOCAL_ONLY {
                 m.remove(key);
             }
-            Value::Map(m)
+            without_protected_paths(&[], Value::Map(m))
         }
         other => other,
     }

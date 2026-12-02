@@ -213,6 +213,7 @@ fn server_messages() -> Vec<ServerMsg> {
                 by: Arc::from("u.client-2"),
                 kind: ConflictKind::Written,
             }],
+            list: Some(Arc::from("features")),
         },
         ServerMsg::Change(event()),
         ServerMsg::RevertResult {

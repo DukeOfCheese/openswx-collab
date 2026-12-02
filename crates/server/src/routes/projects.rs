@@ -174,7 +174,7 @@ async fn delete_project(
             &state,
             &user.id,
             &project.org_id,
-            "assemblies in other projects use parts of this project",
+            "assemblies in other projects use parts or subassemblies of this project",
             users,
         )
         .await?);

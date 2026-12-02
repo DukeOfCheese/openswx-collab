@@ -40,10 +40,10 @@ use oswx_server::sessions::Sessions;
 use oswx_server::store::postgres::PgConfig;
 use oswx_server::store::{
     AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
-    Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NewChange, OAuthIdentity,
-    OAuthState, Org, OrgMember, OrgSummary, PartRow, PasswordReset, PgStore, PinnedComponent,
-    Project, ProjectMember, ProjectWithRole, RoomLease, SchemaStatus, Session, SnapshotRow,
-    SqliteStore, Store, Tx, UndoTarget, User, Version, VersionWithAuthor,
+    Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef, NewChange,
+    OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow, PasswordReset, PgStore,
+    PinnedComponent, Project, ProjectMember, ProjectWithRole, RoomLease, SchemaStatus, Session,
+    SnapshotRow, SqliteStore, Store, Tx, UndoTarget, User, Version, VersionWithAuthor,
 };
 use oswx_server::{AppState, Settings};
 use reqwest::StatusCode;
@@ -254,6 +254,68 @@ impl TestDb {
                 .unwrap_or_else(|e| panic!("{query}: {e}")),
         }
     }
+
+    /// An assembly's `assembly_ref_history` rows, by component then `from_seq`.
+    pub async fn ref_history(&self, asm: &str) -> Vec<RefHistory> {
+        const ROWS: &str = "SELECT component_id, document_id, document_seq, from_seq, to_seq \
+             FROM assembly_ref_history WHERE assembly_id = $1 ORDER BY component_id, from_seq";
+        match self {
+            Self::Sqlite(db) => {
+                sqlx::query_as(ROWS)
+                    .bind(asm)
+                    .fetch_all(&mut *db.reader().await.expect("a connection"))
+                    .await
+            }
+            Self::Postgres(db) => {
+                sqlx::query_as(ROWS)
+                    .bind(asm)
+                    .fetch_all(&mut *db.reader().await.expect("a connection"))
+                    .await
+            }
+        }
+        .unwrap_or_else(|e| panic!("{ROWS}: {e}"))
+    }
+}
+
+/// A row of `assembly_ref_history`: component, document, document seq, `from_seq`, `to_seq`.
+pub type RefHistory = (String, String, i64, i64, Option<i64>);
+
+/// An assembly's `assembly_ref_history` rows, by component then `from_seq`, read with the test's
+/// own database handle.
+pub async fn history(server: &TestServer, asm: &str) -> Vec<RefHistory> {
+    server.db.ref_history(asm).await
+}
+
+/// Asserts that an assembly's open history rows are exactly its `assembly_refs` rows, and that no
+/// component has two open rows.
+pub async fn history_matches(server: &TestServer, asm: &str) {
+    let open: Vec<(String, String, i64)> = history(server, asm)
+        .await
+        .into_iter()
+        .filter(|h| h.4.is_none())
+        .map(|(c, d, s, _, _)| (c, d, s))
+        .collect();
+    let mut components: Vec<&String> = open.iter().map(|o| &o.0).collect();
+    components.sort();
+    components.dedup();
+    assert_eq!(
+        components.len(),
+        open.len(),
+        "a component with two open rows: {open:?}"
+    );
+    let refs: Vec<(String, String, i64)> = server
+        .state
+        .store
+        .assembly_refs(asm)
+        .await
+        .expect("the references")
+        .into_iter()
+        .map(|r| (r.component_id, r.part_id, r.seq))
+        .collect();
+    assert_eq!(
+        open, refs,
+        "open history rows (left) and assembly_refs (right)"
+    );
 }
 
 /// Opens the database the settings name. This is the one place that decides what a test runs
@@ -925,6 +987,8 @@ pub struct FlakyStore {
     pub journal_gate: Arc<oswx_server::room::Gate>,
     /// How many times `replace_assembly_refs` ran (in a transaction or savepoint).
     ref_writes: Arc<AtomicUsize>,
+    /// How many times [`Store::nested_states`] was asked.
+    nested_reads: AtomicUsize,
     fail_part_reads: AtomicBool,
     fail_deleted_projects: AtomicBool,
     deleted_projects_calls: AtomicUsize,
@@ -970,6 +1034,7 @@ impl FlakyStore {
             next_lookup_gate: Arc::default(),
             journal_gate: Arc::default(),
             ref_writes: Arc::new(AtomicUsize::new(0)),
+            nested_reads: AtomicUsize::new(0),
             fail_part_reads: AtomicBool::new(false),
             fail_deleted_projects: AtomicBool::new(false),
             deleted_projects_calls: AtomicUsize::new(0),
@@ -985,6 +1050,11 @@ impl FlakyStore {
     /// How many times an assembly's references were rewritten.
     pub fn ref_writes(&self) -> usize {
         self.ref_writes.load(Ordering::SeqCst)
+    }
+
+    /// How many times [`Store::nested_states`] was asked (a nesting walk's reads).
+    pub fn nested_reads(&self) -> usize {
+        self.nested_reads.load(Ordering::SeqCst)
     }
 
     /// Makes [`Store::parts_by_ids`] fail (`true`) or delegate again (`false`).
@@ -1526,6 +1596,11 @@ impl Store for FlakyStore {
 
     async fn assembly_refs(&self, assembly_id: &str) -> anyhow::Result<Vec<AssemblyRefRow>> {
         self.inner().assembly_refs(assembly_id).await
+    }
+
+    async fn nested_states(&self, states: &[(Id, i64)]) -> anyhow::Result<Vec<NestedRef>> {
+        self.nested_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner().nested_states(states).await
     }
 
     async fn parts_by_ids(&self, ids: &[Id]) -> anyhow::Result<Vec<PartRow>> {
@@ -2152,9 +2227,12 @@ impl Tx for FlakyTx<'_> {
         &mut self,
         assembly_id: &str,
         rows: &[AssemblyRefRow],
+        at_seq: i64,
     ) -> anyhow::Result<()> {
         self.ref_writes.fetch_add(1, Ordering::SeqCst);
-        self.inner.replace_assembly_refs(assembly_id, rows).await
+        self.inner
+            .replace_assembly_refs(assembly_id, rows, at_seq)
+            .await
     }
 
     async fn lock_live_document(&mut self, id: &str) -> anyhow::Result<bool> {

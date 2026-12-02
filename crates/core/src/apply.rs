@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::op::{MAX_DEPTH, Op, OpError};
+use crate::op::{MAX_DEPTH, Op, OpError, Write};
 use crate::path::{self, Path};
 use crate::value::{Id, KeyedList, Value};
 
@@ -14,14 +14,50 @@ use crate::value::{Id, KeyedList, Value};
 pub struct Rules {
     /// (keyed list, field): the field's string values are distinct across the list's items.
     pub unique: Vec<(Path, Arc<str>)>,
+    /// Paths that are one value for conflicts (a segment `*` stands for any key or item id): a
+    /// write at or under one counts as a write of the whole of it when a change is judged against
+    /// the conflict index and recorded into it, so two changes writing different parts of it
+    /// conflict. What is applied does not change.
+    pub atomic: Vec<Path>,
 }
 
 impl Rules {
-    /// The rules of an openswx part: feature names are unique.
+    /// The rules of an openswx document: names are unique within `features`, within
+    /// `components` and within `mates` (a component and a mate may share a name), and a
+    /// component's `ref` is one value for conflicts (`components/*/ref`).
     pub fn openswx() -> Rules {
+        let name = || Arc::from("name");
         Rules {
-            unique: vec![(vec![Arc::from("features")], Arc::from("name"))],
+            unique: ["features", "components", "mates"]
+                .into_iter()
+                .map(|list| (vec![Arc::from(list)], name()))
+                .collect(),
+            atomic: vec![["components", "*", "ref"].map(Arc::from).to_vec()],
         }
+    }
+
+    /// `writes` as the conflict index sees them: a write at or under an atomic path becomes a
+    /// write of that path. Item positions are left as they are.
+    pub fn conflict_writes(&self, writes: &BTreeSet<Write>) -> BTreeSet<Write> {
+        writes
+            .iter()
+            .map(|w| match w {
+                Write::At(p) => match self.atomic_prefix(p) {
+                    Some(n) => Write::At(p[..n].to_vec()),
+                    None => w.clone(),
+                },
+                Write::Position(..) => w.clone(),
+            })
+            .collect()
+    }
+
+    /// The length of the atomic path `p` lies at or under, if any (`p[..n]` is that path).
+    pub fn atomic_prefix(&self, p: &[Arc<str>]) -> Option<usize> {
+        self.atomic
+            .iter()
+            .filter(|a| a.len() <= p.len() && a.iter().zip(p).all(|(s, q)| &**s == "*" || s == q))
+            .map(Vec::len)
+            .min()
     }
 }
 
@@ -565,8 +601,9 @@ impl Touched {
     /// A change may not give a touched item a value of `field` that another item of the list
     /// has, unless the item had that same value before the change (same id, same list). So
     /// duplicates already in the document are left alone, and an item put back exactly as it was
-    /// passes. The first offending value in list order is `NameTaken`; items without the field,
-    /// or with a value that is not a string, are ignored. Free when nothing is touched; otherwise
+    /// passes. The first offending value in list order is `NameTaken`, with `list` the list's
+    /// path joined by `/`; items without the field, or with a value that is not a string, are
+    /// ignored. Free when nothing is touched; otherwise
     /// O(touched) to find the items to judge and, if there are any, one O(n) pass over the list.
     fn check(
         &self,
@@ -626,7 +663,10 @@ impl Touched {
                 && let Some(v) = value_of(item)
                 && counts[&v] > 1
             {
-                return Err(OpError::NameTaken(v));
+                return Err(OpError::NameTaken {
+                    list: Arc::from(list.join("/")),
+                    name: v,
+                });
             }
         }
         Ok(())

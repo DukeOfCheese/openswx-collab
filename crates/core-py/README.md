@@ -68,7 +68,12 @@ user was told they were undone.
    `name_taken`, `too_old`) and after `discard_pending()`, write the snapshot (`engine.save()`) durably
    *before* telling the user or keeping a copy of `before`. A restart from an older snapshot brings those
    changes back as pending and resends them, and the server may then take a change the user was told is
-   undone.
+   undone. A `name_taken` event carries the `list` (`features`, `components` or `mates`) and the `name`
+   that clashed in it: rename in that list. A `refused` event is not always the server's answer: one
+   with the code `stale` can come with no answer yet, right after a `remote` event in the same outcome
+   (or after a `welcome` event carrying the whole document), when another client's change made the
+   refusal certain (it wrote a value this change also writes, as one value: a component's `ref`). Its
+   `before` is then `live` before that remote change, and the server's own answer, later, adds nothing.
 2. **Durable writes, in order.** Append each record (from `local_change`, `undo`, `redo`) to the records
    file and fsync it before the command returns to the user and before its frame is sent. Write a
    snapshot durably (write a temporary file, fsync it, rename it over the old one) before truncating the
@@ -76,7 +81,10 @@ user was told they were undone.
 3. **`after` is what the user sees.** The document passed to `local_change` must be `live()` with this
    command's edit applied, read and diffed under the same lock as `receive` and applying its `apply`
    operations. If a remote change is applied between reading the document and calling `local_change`,
-   the new change silently reverts it.
+   the new change silently reverts it. The same trap waits in a refused change's `before`: when the
+   refusal came early (rule 1), `before` predates the remote change that doomed it, so a change remade
+   wholesale from `before` (`live()` replaced by it, or by its diff) reverts that remote change. Re-apply
+   the user's intent to `live()` as it now is instead.
 4. **Connection drops and held frames.** Call `disconnected()` when the connection drops. A `frame` of
    `None` (from `local_change`, `undo` or `redo`) means *do not send*: the change comes out of a later
    `receive` outcome's `send` (the next welcome's, or when answers free room).
@@ -98,8 +106,11 @@ user was told they were undone.
 
 8. **Re-applying an edit, and the undo buttons.** `diff(old, new)` returns the operations that take one
    document to another, in the same plain form `receive` returns in `apply`, so the app applies them with
-   the code that applies those (for example to bring a refused edit back onto the open document). It
-   needs no engine and raises `ValueError` for what `local_change` refuses. `engine.can_undo` and
+   the code that applies those (for example to bring a refused edit back onto the open document, but
+   not for an early `stale`, whose `before` predates a remote change: rules 1 and 3). It
+   needs no engine and raises `ValueError` for what `local_change` refuses. It, like `local_change`,
+   leaves the per-user paths of `PROTECTED` alone on both sides (`rollback`, `mate_counter`,
+   `explode.active`, ...): the app keeps them locally, and the server refuses a change that writes one. `engine.can_undo` and
    `engine.can_redo` say whether `undo()` or `redo()` would make a change now; read them under the same
    lock to enable or disable the commands.
 9. **Upgrading a cloud document's format.** A `welcome` event with `upgradable: true` (it comes with

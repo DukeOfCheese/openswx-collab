@@ -8,8 +8,8 @@ use crate::pos::Pos;
 use crate::value::{Id, LIST_KEY, Plain, Value};
 
 pub use crate::limits::{MAX_DEPTH, MAX_NAME};
-/// Top-level keys the server owns; clients never write them.
-pub const PROTECTED: [&str; 7] = [
+/// Top-level keys the server owns or that belong to one person's copy; clients never write them.
+pub const PROTECTED: [&str; 10] = [
     "rollback",
     "active_config",
     "display_state",
@@ -17,7 +17,81 @@ pub const PROTECTED: [&str; 7] = [
     "name",
     "next_id",
     "counters",
+    "large_assembly_mode",
+    "mate_counter",
+    "active_alternate_position",
 ];
+
+/// Nested paths, from the document root, that are protected like the keys in [`PROTECTED`].
+pub const PROTECTED_PATHS: [&[&str]; 1] = [&["explode", "active"]];
+
+/// Whether `path` (from the document root) is protected: its first segment is in [`PROTECTED`], or
+/// it starts with an entry of [`PROTECTED_PATHS`].
+pub fn is_protected(path: &[Arc<str>]) -> bool {
+    let Some(first) = path.first() else {
+        return false;
+    };
+    PROTECTED.contains(&&**first)
+        || PROTECTED_PATHS
+            .iter()
+            .any(|e| path.len() >= e.len() && path.iter().zip(e.iter()).all(|(a, b)| &**a == *b))
+}
+
+/// The entries of [`PROTECTED_PATHS`] that `at` is a strict prefix of, with the rest of each.
+fn below<'a>(at: &'a [Arc<str>]) -> impl Iterator<Item = &'static [&'static str]> + 'a {
+    PROTECTED_PATHS
+        .iter()
+        .filter(move |e| at.len() < e.len() && at.iter().zip(e.iter()).all(|(a, b)| &**a == *b))
+        .map(move |e| &e[at.len()..])
+}
+
+fn holds(value: &Value, rest: &[&str]) -> bool {
+    match (value, rest.split_first()) {
+        (Value::Map(m), Some((k, tail))) => match m.get(*k) {
+            Some(v) => tail.is_empty() || holds(v, tail),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+fn strip(value: &Value, rest: &[&str]) -> Value {
+    let (Value::Map(m), Some((k, tail))) = (value, rest.split_first()) else {
+        return value.clone();
+    };
+    let mut m = m.clone();
+    if tail.is_empty() {
+        m.remove(*k);
+    } else if let Some(v) = m.get(*k) {
+        let v = strip(v, tail);
+        m.insert(Arc::from(*k), v);
+    }
+    Value::Map(m)
+}
+
+/// `value`, found at path `at`, with every [`PROTECTED_PATHS`] entry under `at` removed. A
+/// persistent update: what it does not touch is shared.
+pub fn without_protected_paths(at: &[Arc<str>], value: Value) -> Value {
+    below(at).fold(value, |v, rest| strip(&v, rest))
+}
+
+/// Refuses a write of `value` at `at` that is protected, or that holds a protected path.
+fn check_write(at: &[Arc<str>], value: Option<&Value>) -> Result<(), OpError> {
+    let refuse = |p: String| Err(OpError::Invalid(format!("{p} cannot be changed")));
+    if is_protected(at) {
+        return refuse(at.join("."));
+    }
+    if let Some(v) = value {
+        for rest in below(at) {
+            if holds(v, rest) {
+                let mut full: Vec<&str> = at.iter().map(|s| &**s).collect();
+                full.extend(rest);
+                return refuse(full.join("."));
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(thiserror::Error, Clone, Debug, PartialEq)]
 pub enum OpError {
@@ -25,8 +99,9 @@ pub enum OpError {
     Invalid(String),
     #[error("nothing at {0:?}")]
     Missing(Path),
-    #[error("name {0} is taken")]
-    NameTaken(Arc<str>),
+    /// A name the rules want unique in `list` (its path joined by `/`) is already there.
+    #[error("name {name} is taken")]
+    NameTaken { list: Arc<str>, name: Arc<str> },
     #[error("id {0} is taken")]
     IdTaken(Id),
     #[error("id {0} was not made by this client")]
@@ -83,15 +158,6 @@ fn field<'a>(pairs: &'a [(Plain, Plain)], key: &str) -> Result<&'a Plain, OpErro
     Ok(&first.1)
 }
 
-fn protected(path: &Path) -> Result<(), OpError> {
-    match path.first() {
-        Some(first) if PROTECTED.contains(&&**first) => {
-            Err(OpError::Invalid(format!("{first} cannot be changed")))
-        }
-        _ => Ok(()),
-    }
-}
-
 fn parse_pos(p: &Plain) -> Result<Pos, OpError> {
     p.as_str()
         .and_then(Pos::parse)
@@ -124,18 +190,18 @@ impl Op {
         match kind {
             "set" => {
                 let path = path::from_wire(field(pairs, "path")?, "path")?;
-                protected(&path)?;
                 let value = parse_value(field(pairs, "value")?)?;
+                check_write(&path, Some(&value))?;
                 Ok(Op::Set { path, value })
             }
             "unset" => {
                 let path = path::from_wire(field(pairs, "path")?, "path")?;
-                protected(&path)?;
+                check_write(&path, None)?;
                 Ok(Op::Unset { path })
             }
             "insert" => {
                 let list = path::from_wire(field(pairs, "list")?, "list")?;
-                protected(&list)?;
+                check_write(&list, None)?;
                 let item = parse_value(field(pairs, "item")?)?;
                 if !matches!(item, Value::Map(_)) {
                     return Err(invalid("item must be a map"));
@@ -145,21 +211,21 @@ impl Op {
                     Some(id) if &**id == LIST_KEY => {
                         return Err(invalid("an item id cannot be $list"));
                     }
-                    Some(_) => {}
+                    Some(id) => check_write(&child(&list, id), Some(&item))?,
                 }
                 let pos = parse_pos(field(pairs, "pos")?)?;
                 Ok(Op::Insert { list, item, pos })
             }
             "remove" => {
                 let list = path::from_wire(field(pairs, "list")?, "list")?;
-                protected(&list)?;
                 let id = path::name(field(pairs, "id")?, "id")?;
+                check_write(&child(&list, &id), None)?;
                 Ok(Op::Remove { list, id })
             }
             "move" => {
                 let list = path::from_wire(field(pairs, "list")?, "list")?;
-                protected(&list)?;
                 let id = path::name(field(pairs, "id")?, "id")?;
+                check_write(&child(&list, &id), None)?;
                 let pos = parse_pos(field(pairs, "pos")?)?;
                 Ok(Op::Move { list, id, pos })
             }

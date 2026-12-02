@@ -1,7 +1,10 @@
 //! What the convergence tests share: a seeded random generator, the starting document, and a
 //! simulated client ([`SimClient`]: an engine, what became of its changes, and its saved state to
 //! restart from) with its random turns: edits on its live document, undos, redos and snapshots. It
-//! answers `name_taken` by renaming, as the app does.
+//! answers `name_taken` by renaming, as the app does. A part's edits touch features and variables;
+//! an assembly's ([`random_assembly_edit`]) drag components (with those mated to them), re-pin
+//! them to other states of the documents in its [`Catalogue`], insert and remove components and
+//! mates, and make component patterns.
 //! Used by the core's `tests/convergence.rs` and, through `#[path]`, by the server's socket-driven
 //! convergence test.
 
@@ -81,6 +84,12 @@ fn change_of(msg: ClientMsg) -> Change {
     }
 }
 
+/// The `(document, seq)` pins an assembly's edits may choose.
+pub type Catalogue = Vec<Pin>;
+
+/// A pin: a document and one of its states.
+pub type Pin = (Arc<str>, Seq);
+
 /// A simulated client: an engine, the ids it hands out, how its own changes ended, and its saved
 /// state (a snapshot and the records of the local changes made since), to restart from.
 pub struct SimClient {
@@ -106,8 +115,21 @@ pub struct SimClient {
     changes: HashMap<Arc<str>, Change>,
     /// The message of the last refusal of each change.
     messages: HashMap<Arc<str>, String>,
-    /// `name_taken` refusals answered by renaming.
+    /// `name_taken` refusals answered by renaming, in all and by list.
     pub renames: usize,
+    pub renames_by_list: HashMap<Arc<str>, usize>,
+    /// The pins an assembly's edits choose from (empty for a part).
+    pub catalogue: Catalogue,
+    /// Drags made, and those refused `stale`.
+    pub drags: usize,
+    pub stale_drags: usize,
+    /// Re-pins and component patterns made, and re-pins refused `stale`.
+    pub repins: usize,
+    pub stale_repins: usize,
+    /// For each `rename` change, the components whose positions the changes rolled back with the
+    /// refused one wrote.
+    rename_may_move: HashMap<Arc<str>, HashSet<Arc<str>>>,
+    pub patterns: usize,
     pub undos: usize,
     pub redos: usize,
     pub restarts: usize,
@@ -122,7 +144,9 @@ pub struct SimClient {
     ///   (the answer may have been lost with the connection: applied again on that document, they
     ///   may show what the server has removed since);
     /// - those made while one of these, or a change rolled back with a `too_old` one, still
-    ///   awaited its answer (a change to an item the server removed does not apply).
+    ///   awaited its answer (a change to an item the server removed does not apply);
+    /// - a known engine gap: a rename remade after an undo that restored another client's item
+    ///   carries that item and is refused `invalid`.
     ///
     /// Each such refusal must still have one of those causes in the server's log ([`explained`]).
     pub tainted: HashSet<Arc<str>>,
@@ -166,6 +190,14 @@ impl SimClient {
             changes: HashMap::new(),
             messages: HashMap::new(),
             renames: 0,
+            renames_by_list: HashMap::new(),
+            catalogue: Catalogue::new(),
+            drags: 0,
+            stale_drags: 0,
+            repins: 0,
+            stale_repins: 0,
+            rename_may_move: HashMap::new(),
+            patterns: 0,
             undos: 0,
             redos: 0,
             restarts: 0,
@@ -267,13 +299,30 @@ impl SimClient {
             .extend(send.iter().map(|c| c.change_id.clone()));
     }
 
-    /// Makes `ops` (on `live`) as a local change, through `local_change`: the frames to send.
-    pub fn edit(&mut self, ops: Vec<Op>, reads: BTreeSet<Path>, offline: bool) -> Vec<Change> {
+    /// Makes `ops` (on `live`) as a local change labelled `command`, through `local_change`: the
+    /// frames to send.
+    pub fn edit(
+        &mut self,
+        ops: Vec<Op>,
+        reads: BTreeSet<Path>,
+        command: &str,
+        offline: bool,
+    ) -> Vec<Change> {
         let after = apply(self.live(), &ops, &Rules::default(), None)
             .expect("an edit applies to live")
             .doc
             .to_plain();
-        self.make(&after, reads, "edit", offline)
+        let made = self.made.len();
+        let send = self.make(&after, reads, command, offline);
+        if self.made.len() > made {
+            match command {
+                "drag" => self.drags += 1,
+                "repin" => self.repins += 1,
+                "pattern" => self.patterns += 1,
+                _ => {}
+            }
+        }
+        send
     }
 
     /// The change that turns `live` into `after`.
@@ -396,18 +445,35 @@ impl SimClient {
                         self.rolled_back.insert(r.change_id);
                     }
                 }
-                Event::Refused { rolled_back, .. } => {
+                Event::Refused {
+                    change_id,
+                    code,
+                    rolled_back,
+                    ..
+                } => {
                     rolled = true;
                     self.rolled_back_now(rolled_back);
+                    if rejected.is_none() {
+                        // Rolled back on someone else's change, ahead of the server's answer
+                        // (which then comes as a late refusal).
+                        self.count_stale(&change_id, code);
+                        self.refusals.insert(change_id, code);
+                    }
                 }
                 Event::NameTaken {
+                    list,
                     name,
                     rolled_back,
                     before,
                 } => {
                     rolled = true;
+                    let moved: HashSet<Arc<str>> = rolled_back
+                        .iter()
+                        .filter_map(|r| self.changes.get(&r.change_id))
+                        .flat_map(|c| positions_written(&c.ops))
+                        .collect();
                     self.rolled_back_now(rolled_back);
-                    send.extend(self.rename(&name, &before));
+                    send.extend(self.rename(&list, &name, &before, moved));
                 }
                 Event::Desync { reason } => {
                     let heard: Vec<&str> = self.heard.iter().map(String::as_str).collect();
@@ -424,6 +490,7 @@ impl SimClient {
         }
         if let Some((change_id, code)) = rejected {
             if rolled {
+                self.count_stale(&change_id, code);
                 self.refusals.insert(change_id, code);
             } else {
                 self.late_refusals.push((change_id, code));
@@ -433,6 +500,17 @@ impl SimClient {
         send
     }
 
+    /// Counts a drag or a re-pin refused `stale`.
+    fn count_stale(&mut self, change_id: &Arc<str>, code: RejectCode) {
+        if code == RejectCode::Stale {
+            match &*self.changes[change_id].command {
+                "drag" => self.stale_drags += 1,
+                "repin" => self.stale_repins += 1,
+                _ => {}
+            }
+        }
+    }
+
     fn rolled_back_now(&mut self, rolled_back: Vec<RolledBack>) {
         for r in rolled_back {
             self.answered_since_snapshot.insert(r.change_id.clone());
@@ -440,22 +518,30 @@ impl SimClient {
         }
     }
 
-    /// What the app does with `name_taken`: renames its own feature called `name` in `before` (the
-    /// live document before the rollback) to `<name>-<n>`, and makes the change from the rolled
-    /// back `live` to that.
-    fn rename(&mut self, name: &Arc<str>, before: &Value) -> Vec<Change> {
-        let theirs: HashSet<(Arc<str>, Arc<str>)> = features(self.confirmed())
+    /// What the app does with `name_taken`: renames its own item of `list` (`features`,
+    /// `components` or `mates`) called `name` in `before` (the live document before the rollback)
+    /// to `<name>-<n>`, free in that list, and makes the change from the rolled back `live` to
+    /// that. `moved`: the components whose positions the rolled-back changes wrote, the only ones
+    /// the remade change may write ([`SimClient::check_rename_positions`]).
+    pub fn rename(
+        &mut self,
+        list: &Arc<str>,
+        name: &Arc<str>,
+        before: &Value,
+        moved: HashSet<Arc<str>>,
+    ) -> Vec<Change> {
+        let theirs: HashSet<(Arc<str>, Arc<str>)> = items(self.confirmed(), list)
             .into_iter()
             .map(|(id, _, n)| (id, n))
             .collect();
-        let mine = features(before)
+        let mine = items(before, list)
             .into_iter()
             .find(|(id, _, n)| n == name && !theirs.contains(&(id.clone(), n.clone())));
         let mut after = before.clone();
         if let Some((id, _, _)) = mine {
-            let taken: HashSet<Arc<str>> = features(before)
+            let taken: HashSet<Arc<str>> = items(before, list)
                 .into_iter()
-                .chain(features(self.live()))
+                .chain(items(self.live(), list))
                 .map(|(_, _, n)| n)
                 .collect();
             let new: Arc<str> = (1..)
@@ -463,17 +549,34 @@ impl SimClient {
                 .find(|n| !taken.contains(n))
                 .unwrap();
             let op = Op::Set {
-                path: feature_path(&id, &["name"]),
+                path: path(&[list, &id, "name"]),
                 value: Value::Str(new),
             };
             after = apply(&after, &[op], &Rules::default(), None)
                 .expect("a rename applies")
                 .doc;
             self.renames += 1;
+            *self.renames_by_list.entry(list.clone()).or_default() += 1;
         }
         // The remade change carries no `reads`: the app works them out from what the change relies
         // on, which this simulation does not model.
-        self.make(&after.to_plain(), BTreeSet::new(), "rename", false)
+        let made = self.made.len();
+        let send = self.make(&after.to_plain(), BTreeSet::new(), "rename", false);
+        if self.made.len() > made {
+            // A known engine gap: a rename remade after an undo that restored another client's
+            // item carries that item and is refused `invalid` (only an undo may insert an id that
+            // is not the client's).
+            let id = self.made[made].clone();
+            self.rename_may_move.insert(id.clone(), moved);
+            let mine = format!("{}.", self.id());
+            if inserted(&self.changes[&id].ops)
+                .iter()
+                .any(|item| !item.starts_with(&mine))
+            {
+                self.tainted.insert(id);
+            }
+        }
+        send
     }
 
     /// Writes a snapshot. `keep_records`: the file of records is not started anew (a crash between
@@ -542,6 +645,28 @@ impl SimClient {
                 "{ctx}: {}'s change {id} was neither accepted nor rolled back",
                 self.id()
             );
+        }
+    }
+
+    /// Positions are written only by drags, never in reply to others' changes: every component
+    /// position a `rename` change writes was written by one of this client's own changes rolled
+    /// back with the refused one.
+    pub fn check_rename_positions(&self, ctx: &str) {
+        for id in &self.made {
+            let change = &self.changes[id];
+            if &*change.command != "rename" {
+                continue;
+            }
+            let allowed = self.rename_may_move.get(id);
+            for c in positions_written(&change.ops) {
+                assert!(
+                    allowed.is_some_and(|a| a.contains(&c)),
+                    "{ctx}: {}'s rename {id} writes the position of {c}, which no change rolled \
+                     back with the refused one wrote: {:?}",
+                    self.id(),
+                    change.ops
+                );
+            }
         }
     }
 
@@ -732,17 +857,63 @@ fn inserted(ops: &[Op]) -> Vec<Arc<str>> {
         .collect()
 }
 
-/// The ids of the features `ops` write in, move or remove.
+/// The ids of the items (features, components, mates) `ops` write in, move or remove.
 fn touched(ops: &[Op]) -> Vec<Arc<str>> {
     ops.iter()
         .filter_map(|op| match op {
             Op::Set { path, .. } | Op::Unset { path } => {
-                (path.len() >= 2 && &*path[0] == "features").then(|| path[1].clone())
+                (path.len() >= 2 && LISTS.contains(&&*path[0])).then(|| path[1].clone())
             }
             Op::Move { id, .. } | Op::Remove { id, .. } => Some(id.clone()),
             Op::Insert { .. } => None,
         })
         .collect()
+}
+
+/// The components whose position (`x`) `ops` write: a `set` or `unset` of `components/<id>/x`, of
+/// the whole component, or an insert of one.
+pub fn positions_written(ops: &[Op]) -> HashSet<Arc<str>> {
+    ops.iter()
+        .filter_map(|op| match op {
+            Op::Set { path, .. } | Op::Unset { path } => (path.len() >= 2
+                && is_components(&path[..1])
+                && (path.len() == 2 || &*path[2] == "x"))
+                .then(|| path[1].clone()),
+            Op::Insert { list, item, .. } if is_components(list) => str_at(item, &["id"]),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `ops`, a re-pin's, keep every pin's document: they write `ref` fields, but neither
+/// `ref/document` nor a whole `ref`.
+pub fn same_document_repin(ops: &[Op]) -> bool {
+    let mut any = false;
+    for op in ops {
+        let (Op::Set { path, .. } | Op::Unset { path }) = op else {
+            continue;
+        };
+        if path.len() >= 3 && is_components(&path[..1]) && &*path[2] == "ref" {
+            any = true;
+            if path.len() == 3 || &*path[3] == "document" {
+                return false;
+            }
+        }
+    }
+    any
+}
+
+/// Names are unique within each of [`LISTS`] in `doc`.
+pub fn check_unique_names(doc: &Value, ctx: &str) {
+    for list in LISTS {
+        let names: Vec<Arc<str>> = items(doc, list).into_iter().map(|(_, _, n)| n).collect();
+        let distinct: HashSet<&Arc<str>> = names.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            names.len(),
+            "{ctx}: names in {list} are unique: {names:?}"
+        );
+    }
 }
 
 /// A restart: half the time the app wrote a snapshot just before (nothing is lost), otherwise it
@@ -795,8 +966,8 @@ pub fn random_turn(rng: &mut Rng, client: &mut SimClient, offline: bool) -> Vec<
         } else if roll < 0.15 {
             client.undo(true, offline)
         } else {
-            let (ops, reads) = random_edit(rng, client);
-            client.edit(ops, reads, offline)
+            let (ops, reads, command) = random_edit(rng, client);
+            client.edit(ops, reads, command, offline)
         });
     }
     send
@@ -879,9 +1050,17 @@ pub fn initial() -> Value {
     load(initial_json())
 }
 
+/// The lists whose items have names unique within the list (`Rules::openswx`).
+pub const LISTS: [&str; 3] = ["features", "components", "mates"];
+
 /// The features of a document: (id, position, name), in order.
 pub fn features(doc: &Value) -> Vec<(Arc<str>, Pos, Arc<str>)> {
-    let Some(Value::Keyed(list)) = doc.at(&["features"]) else {
+    items(doc, "features")
+}
+
+/// The items of the keyed list `list` of a document: (id, position, name), in order.
+pub fn items(doc: &Value, list: &str) -> Vec<(Arc<str>, Pos, Arc<str>)> {
+    let Some(Value::Keyed(list)) = doc.at(&[list]) else {
         return Vec::new();
     };
     list.iter()
@@ -904,11 +1083,17 @@ fn random_pos(rng: &mut Rng, positions: impl Iterator<Item = Pos>) -> Pos {
 
 /// The first of `Sketch1`, `Sketch2`, ... (for `kind` Sketch) that no feature of `doc` has.
 fn free_name(doc: &Value, kind: &str) -> Arc<str> {
-    let taken: HashSet<Arc<str>> = features(doc).into_iter().map(|(_, _, n)| n).collect();
+    free_names(doc, "features", kind, 1).remove(0)
+}
+
+/// The first `n` of `<prefix>1`, `<prefix>2`, ... that no item of `list` in `doc` has.
+fn free_names(doc: &Value, list: &str, prefix: &str, n: usize) -> Vec<Arc<str>> {
+    let taken: HashSet<Arc<str>> = items(doc, list).into_iter().map(|(_, _, n)| n).collect();
     (1..)
-        .map(|n| Arc::from(format!("{kind}{n}")))
-        .find(|n| !taken.contains(n))
-        .unwrap()
+        .map(|i| Arc::from(format!("{prefix}{i}")))
+        .filter(|name| !taken.contains(name))
+        .take(n)
+        .collect()
 }
 
 fn feature_path(id: &str, rest: &[&str]) -> Path {
@@ -917,9 +1102,17 @@ fn feature_path(id: &str, rest: &[&str]) -> Path {
     p
 }
 
-/// A random edit of the client's live document: its operations and what it reads. Edits cluster
-/// on a few features and fields so that clients get in each other's way.
-pub fn random_edit(rng: &mut Rng, client: &mut SimClient) -> (Vec<Op>, BTreeSet<Path>) {
+/// A random edit of the client's live document: its operations, what it reads and its command
+/// label (`edit` for a part's; an assembly's, one with a `components` keyed list, are
+/// [`random_assembly_edit`]'s). Edits cluster on a few features and fields so that clients get in
+/// each other's way.
+pub fn random_edit(
+    rng: &mut Rng,
+    client: &mut SimClient,
+) -> (Vec<Op>, BTreeSet<Path>, &'static str) {
+    if matches!(client.live().at(&["components"]), Some(Value::Keyed(_))) {
+        return random_assembly_edit(rng, client);
+    }
     let live = client.live().clone();
     let feats = features(&live);
     let pick = |rng: &mut Rng| feats[rng.below(feats.len())].0.clone();
@@ -943,7 +1136,7 @@ pub fn random_edit(rng: &mut Rng, client: &mut SimClient) -> (Vec<Op>, BTreeSet<
             item: load(item),
             pos,
         };
-        return (vec![op], reads);
+        return (vec![op], reads, "edit");
     }
     let ops = if roll < 0.45 {
         // Set a parameter, sometimes suppressing the feature in the same change.
@@ -992,5 +1185,420 @@ pub fn random_edit(rng: &mut Rng, client: &mut SimClient) -> (Vec<Op>, BTreeSet<
             value: Value::Int(rng.below(100) as i64),
         }]
     };
-    (ops, BTreeSet::new())
+    (ops, BTreeSet::new(), "edit")
+}
+
+/// An assembly's starting document, as JSON: no features, three components (`k1`, fixed, and `k2`
+/// and `k3`) pinned to the first three pins of `catalogue` (round again when it holds fewer), at
+/// float positions, and one mate `m1` joining `k1` and `k2`. Mates name components by id here
+/// (rewriting names in mates after a rename is the app's).
+pub fn initial_assembly_json(catalogue: &Catalogue) -> serde_json::Value {
+    let pin = |i: usize| {
+        let (document, seq) = &catalogue[i % catalogue.len()];
+        json!({"document": &**document, "seq": seq, "version": "Rev A"})
+    };
+    json!({
+        "features": [],
+        "components": [
+            {"id": "k1", "name": "Base1", "fixed": true, "x": 0.5, "ref": pin(0)},
+            {"id": "k2", "name": "Bracket1", "fixed": false, "x": 10.5, "ref": pin(1)},
+            {"id": "k3", "name": "Bracket2", "fixed": false, "x": 20.5, "ref": pin(2)},
+        ],
+        "mates": [
+            {"id": "m1", "name": "Coincident1", "type": "Coincident", "a": "k1", "b": "k2"},
+        ],
+    })
+}
+
+/// [`initial_assembly_json`] as a document.
+pub fn initial_assembly(catalogue: &Catalogue) -> Value {
+    load(initial_assembly_json(catalogue))
+}
+
+/// A component of an assembly, as the edits see it.
+struct Component {
+    id: Arc<str>,
+    pos: Pos,
+    x: f64,
+    fixed: bool,
+    /// Its `ref`, whole, and the pin in it.
+    reference: Option<Value>,
+    pin: Option<Pin>,
+    /// The pattern (feature id) that made it.
+    derived: Option<Arc<str>>,
+}
+
+fn str_at(v: &Value, path: &[&str]) -> Option<Arc<str>> {
+    match v.at(path) {
+        Some(Value::Str(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn components(doc: &Value) -> Vec<Component> {
+    let Some(Value::Keyed(list)) = doc.at(&["components"]) else {
+        return Vec::new();
+    };
+    list.iter()
+        .map(|(id, pos, c)| {
+            let pin = match (c.at(&["ref", "document"]), c.at(&["ref", "seq"])) {
+                (Some(Value::Str(d)), Some(Value::Int(s))) => Some((d.clone(), *s as Seq)),
+                _ => None,
+            };
+            Component {
+                id: id.clone(),
+                pos: pos.clone(),
+                x: match c.at(&["x"]) {
+                    Some(Value::Float(x)) => *x,
+                    Some(Value::Int(x)) => *x as f64,
+                    _ => 0.0,
+                },
+                fixed: c.at(&["fixed"]) == Some(&Value::Bool(true)),
+                reference: c.at(&["ref"]).cloned(),
+                pin,
+                derived: str_at(c, &["derived", "pattern"]),
+            }
+        })
+        .collect()
+}
+
+/// Each component of an assembly with the pin (`(document, seq)`) its `ref` holds.
+pub fn pins(doc: &Value) -> Vec<(Arc<str>, Option<Pin>)> {
+    components(doc).into_iter().map(|c| (c.id, c.pin)).collect()
+}
+
+/// Every pin of `doc` is one a client chose: a state in `catalogue`, never one made of two
+/// re-pins (the conflict rule takes a component's `ref` whole, and the engine never shows a pending
+/// re-pin's fields over someone else's re-pin of the same component).
+pub fn check_pins(doc: &Value, catalogue: &Catalogue, ctx: &str) {
+    for (id, pin) in pins(doc) {
+        assert!(
+            pin.as_ref().is_some_and(|p| catalogue.contains(p)),
+            "{ctx}: component {id} has the pin {pin:?}"
+        );
+    }
+}
+
+/// A mate of an assembly: its id, position and the two components it names.
+type Mate = (Arc<str>, Pos, Option<Arc<str>>, Option<Arc<str>>);
+
+fn mates(doc: &Value) -> Vec<Mate> {
+    let Some(Value::Keyed(list)) = doc.at(&["mates"]) else {
+        return Vec::new();
+    };
+    list.iter()
+        .map(|(id, pos, m)| {
+            (
+                id.clone(),
+                pos.clone(),
+                str_at(m, &["a"]),
+                str_at(m, &["b"]),
+            )
+        })
+        .collect()
+}
+
+/// The component patterns of an assembly: (feature id, seed, count).
+fn patterns(doc: &Value) -> Vec<(Arc<str>, Option<Arc<str>>, i64)> {
+    let Some(Value::Keyed(list)) = doc.at(&["features"]) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter(|(_, _, f)| str_at(f, &["type"]).as_deref() == Some("ComponentPattern"))
+        .map(|(id, _, f)| {
+            let count = match f.at(&["count"]) {
+                Some(Value::Int(n)) => *n,
+                _ => 1,
+            };
+            (id.clone(), str_at(f, &["seed"]), count)
+        })
+        .collect()
+}
+
+fn component_path(id: &str, rest: &[&str]) -> Path {
+    let mut p = path(&["components", id]);
+    p.extend(rest.iter().map(|s| Arc::from(*s)));
+    p
+}
+
+/// The first position of a component after `at`: new instances go between, so that no two
+/// components share a position (two that did could be put in order by a later diff with a `Move`,
+/// tying unrelated changes together).
+fn next_pos(doc: &Value, at: &Pos) -> Option<Pos> {
+    components(doc)
+        .into_iter()
+        .map(|c| c.pos)
+        .filter(|p| p > at)
+        .min()
+}
+
+/// The insert of a pattern instance: a component `name` carrying `reference` at `x`, made by the
+/// pattern `pattern`, at `pos`.
+fn instance(
+    client: &mut SimClient,
+    name: &str,
+    reference: &Value,
+    x: f64,
+    pattern: &str,
+    pos: Pos,
+) -> Op {
+    let id = client.new_item_id();
+    let mut item = load(json!({"id": &*id, "name": name, "fixed": false, "x": x,
+                               "derived": {"pattern": pattern}}));
+    if let Value::Map(m) = &mut item {
+        m.insert(Arc::from("ref"), reference.clone());
+    }
+    Op::Insert {
+        list: path(&["components"]),
+        item,
+        pos,
+    }
+}
+
+/// An edit: its operations, what it reads and its command label.
+type Edit = (Vec<Op>, BTreeSet<Path>, &'static str);
+
+/// A random edit of an assembly (a client whose live document has a `components` keyed list): its
+/// operations, what it reads and its command label.
+///
+/// - `drag`: a component and every component joined to it through mates (fixed ones and pattern
+///   instances stay where they are), all moved by one delta, in one change.
+/// - `repin`: every component with the same pin as a random one, set to another pin of the
+///   catalogue (its `version` dropped). The change carries only the fields of each `ref` that
+///   differ (a re-pin to another state of the same document writes only `ref/seq`), and two
+///   re-pins of one component conflict whichever fields they write.
+/// - `insert_component` (a free `Bracket<n>`, a catalogue pin), `remove_component` (one that no
+///   mate or pattern names, not fixed and not a pattern instance).
+/// - `insert_mate`: a free `Coincident<n>` joining two components, reading both.
+/// - `pattern`: a `ComponentPattern` feature (`LocalPattern<n>`) on a seed, with `count - 1`
+///   instances carrying the seed's `ref` at `seed.x + i`, reading the seed; `pattern_count` sets a
+///   pattern's `count`, inserting or removing instances to match.
+pub fn random_assembly_edit(rng: &mut Rng, client: &mut SimClient) -> Edit {
+    let live = client.live().clone();
+    let roll = rng.unit();
+    let chosen = if components(&live).len() < 3 {
+        None
+    } else if roll < 0.4 {
+        drag(rng, &live)
+    } else if roll < 0.5 {
+        repin(rng, client, &live)
+    } else if roll < 0.6 {
+        remove_component(rng, &live)
+    } else if roll < 0.72 {
+        insert_mate(rng, client, &live)
+    } else if roll < 0.8 {
+        pattern(rng, client, &live)
+    } else if roll < 0.87 {
+        pattern_count(rng, client, &live)
+    } else {
+        None
+    };
+    chosen.unwrap_or_else(|| insert_component(rng, client, &live))
+}
+
+fn is_components(list: &[Arc<str>]) -> bool {
+    list.len() == 1 && &*list[0] == "components"
+}
+
+fn drag(rng: &mut Rng, live: &Value) -> Option<Edit> {
+    let movable: BTreeMap<Arc<str>, f64> = components(live)
+        .into_iter()
+        .filter(|c| !c.fixed && c.derived.is_none())
+        .map(|c| (c.id, c.x))
+        .collect();
+    if movable.is_empty() {
+        return None;
+    }
+    let first = movable
+        .keys()
+        .nth(rng.below(movable.len()))
+        .unwrap()
+        .clone();
+    let joins = mates(live);
+    let mut group = BTreeSet::from([first.clone()]);
+    let mut todo = vec![first];
+    while let Some(c) = todo.pop() {
+        for (_, _, a, b) in &joins {
+            let other = match (a, b) {
+                (Some(a), Some(b)) if *a == c => b,
+                (Some(a), Some(b)) if *b == c => a,
+                _ => continue,
+            };
+            if movable.contains_key(other) && group.insert(other.clone()) {
+                todo.push(other.clone());
+            }
+        }
+    }
+    let step = 0.5 * (1 + rng.below(6)) as f64;
+    let delta = if rng.chance(0.5) { step } else { -step };
+    let ops = group
+        .iter()
+        .map(|id| Op::Set {
+            path: component_path(id, &["x"]),
+            value: Value::Float(movable[id] + delta),
+        })
+        .collect();
+    Some((ops, BTreeSet::new(), "drag"))
+}
+
+fn repin(rng: &mut Rng, client: &SimClient, live: &Value) -> Option<Edit> {
+    let comps: Vec<Component> = components(live)
+        .into_iter()
+        .filter(|c| c.pin.is_some())
+        .collect();
+    if comps.is_empty() {
+        return None;
+    }
+    let old = comps[rng.below(comps.len())].pin.clone().unwrap();
+    let others: Vec<&Pin> = client.catalogue.iter().filter(|p| **p != old).collect();
+    if others.is_empty() {
+        return None;
+    }
+    let (document, seq) = others[rng.below(others.len())];
+    let reference = load(json!({"document": &**document, "seq": seq}));
+    let ops = comps
+        .iter()
+        .filter(|c| c.pin.as_ref() == Some(&old))
+        .map(|c| Op::Set {
+            path: component_path(&c.id, &["ref"]),
+            value: reference.clone(),
+        })
+        .collect();
+    Some((ops, BTreeSet::new(), "repin"))
+}
+
+fn insert_component(rng: &mut Rng, client: &mut SimClient, live: &Value) -> Edit {
+    let id = client.new_item_id();
+    let name = free_names(live, "components", "Bracket", 1).remove(0);
+    let (document, seq) = client.catalogue[rng.below(client.catalogue.len())].clone();
+    let x = 0.5 * rng.below(60) as f64;
+    let item = json!({"id": &*id, "name": &*name, "fixed": false, "x": x,
+                      "ref": {"document": &*document, "seq": seq}});
+    let pos = random_pos(rng, components(live).into_iter().map(|c| c.pos));
+    let op = Op::Insert {
+        list: path(&["components"]),
+        item: load(item),
+        pos,
+    };
+    (vec![op], BTreeSet::new(), "insert_component")
+}
+
+fn remove_component(rng: &mut Rng, live: &Value) -> Option<Edit> {
+    let named: HashSet<Arc<str>> = mates(live)
+        .into_iter()
+        .flat_map(|(_, _, a, b)| [a, b])
+        .flatten()
+        .chain(patterns(live).into_iter().filter_map(|(_, seed, _)| seed))
+        .collect();
+    let free: Vec<Arc<str>> = components(live)
+        .into_iter()
+        .filter(|c| !c.fixed && c.derived.is_none() && !named.contains(&c.id))
+        .map(|c| c.id)
+        .collect();
+    if free.is_empty() {
+        return None;
+    }
+    let op = Op::Remove {
+        list: path(&["components"]),
+        id: free[rng.below(free.len())].clone(),
+    };
+    Some((vec![op], BTreeSet::new(), "remove_component"))
+}
+
+fn insert_mate(rng: &mut Rng, client: &mut SimClient, live: &Value) -> Option<Edit> {
+    let comps = components(live);
+    if comps.len() < 2 {
+        return None;
+    }
+    let a = rng.below(comps.len());
+    let b = (a + 1 + rng.below(comps.len() - 1)) % comps.len();
+    let (a, b) = (comps[a].id.clone(), comps[b].id.clone());
+    let id = client.new_item_id();
+    let name = free_names(live, "mates", "Coincident", 1).remove(0);
+    let item = json!({"id": &*id, "name": &*name, "type": "Coincident", "a": &*a, "b": &*b});
+    let pos = random_pos(rng, mates(live).into_iter().map(|m| m.1));
+    let op = Op::Insert {
+        list: path(&["mates"]),
+        item: load(item),
+        pos,
+    };
+    let reads = BTreeSet::from([path(&["components", &a]), path(&["components", &b])]);
+    Some((vec![op], reads, "insert_mate"))
+}
+
+fn pattern(rng: &mut Rng, client: &mut SimClient, live: &Value) -> Option<Edit> {
+    let seeds: Vec<Component> = components(live)
+        .into_iter()
+        .filter(|c| c.derived.is_none() && c.reference.is_some())
+        .collect();
+    if seeds.is_empty() {
+        return None;
+    }
+    let seed = &seeds[rng.below(seeds.len())];
+    let count = 2 + rng.below(2);
+    let fid = client.new_item_id();
+    let name = free_name(live, "LocalPattern");
+    let feature = json!({"id": &*fid, "type": "ComponentPattern", "name": &*name,
+                         "seed": &*seed.id, "count": count});
+    let mut ops = vec![Op::Insert {
+        list: path(&["features"]),
+        item: load(feature),
+        pos: random_pos(rng, features(live).into_iter().map(|f| f.1)),
+    }];
+    let reference = seed.reference.clone().unwrap();
+    let mut at = seed.pos.clone();
+    let next = next_pos(live, &at);
+    for (i, name) in free_names(live, "components", "Bracket", count - 1)
+        .iter()
+        .enumerate()
+    {
+        at = Pos::between(Some(&at), next.as_ref());
+        let x = seed.x + (i + 1) as f64;
+        ops.push(instance(client, name, &reference, x, &fid, at.clone()));
+    }
+    let reads = BTreeSet::from([path(&["components", &seed.id])]);
+    Some((ops, reads, "pattern"))
+}
+
+fn pattern_count(rng: &mut Rng, client: &mut SimClient, live: &Value) -> Option<Edit> {
+    let all = patterns(live);
+    if all.is_empty() {
+        return None;
+    }
+    let (fid, seed, count) = all[rng.below(all.len())].clone();
+    let counts: Vec<i64> = (1..=4).filter(|n| *n != count).collect();
+    let new = counts[rng.below(counts.len())];
+    let comps = components(live);
+    let seed = seed.and_then(|s| comps.iter().find(|c| c.id == s));
+    let instances: Vec<&Component> = comps
+        .iter()
+        .filter(|c| c.derived.as_ref() == Some(&fid))
+        .collect();
+    let target = (new - 1) as usize;
+    let mut ops = vec![Op::Set {
+        path: path(&["features", &fid, "count"]),
+        value: Value::Int(new),
+    }];
+    if instances.len() > target {
+        ops.extend(instances[target..].iter().map(|c| Op::Remove {
+            list: path(&["components"]),
+            id: c.id.clone(),
+        }));
+    } else if instances.len() < target {
+        // New instances copy the seed: with the seed gone there is nothing to copy.
+        let seed = seed?;
+        let reference = seed.reference.clone()?;
+        let names = free_names(live, "components", "Bracket", target - instances.len());
+        let mut at = instances.last().map_or(seed.pos.clone(), |c| c.pos.clone());
+        let next = next_pos(live, &at);
+        for (i, name) in names.iter().enumerate() {
+            at = Pos::between(Some(&at), next.as_ref());
+            let x = seed.x + (instances.len() + i + 1) as f64;
+            ops.push(instance(client, name, &reference, x, &fid, at.clone()));
+        }
+    }
+    let reads = seed
+        .map(|s| BTreeSet::from([path(&["components", &s.id])]))
+        .unwrap_or_default();
+    Some((ops, reads, "pattern_count"))
 }

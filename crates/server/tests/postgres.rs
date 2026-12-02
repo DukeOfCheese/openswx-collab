@@ -32,8 +32,8 @@ macro_rules! needs_postgres {
 }
 
 const CURRENT: SchemaStatus = SchemaStatus {
-    current: Some(1),
-    latest: 1,
+    current: Some(2),
+    latest: 2,
     pending: vec![],
     unknown: vec![],
 };
@@ -197,8 +197,8 @@ async fn connect_then_migrate_builds_the_schema() {
         store.schema_status().await.unwrap(),
         SchemaStatus {
             current: None,
-            latest: 1,
-            pending: vec![1],
+            latest: 2,
+            pending: vec![1, 2],
             unknown: vec![],
         }
     );
@@ -219,14 +219,22 @@ async fn two_servers_starting_on_an_empty_database_build_it_once() {
     }
 }
 
-/// Migrations of a "newer binary": the real ones plus `0002_extra.sql`.
+/// The real PostgreSQL migrations, copied into `to`.
+fn copy_migrations(to: &Path) {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/postgres");
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::copy(&path, to.join(path.file_name().unwrap())).unwrap();
+    }
+}
+
+/// Migrations of a "newer binary": the real ones plus `0003_extra.sql`.
 async fn newer_migrator(dir: &TempDir) -> &'static Migrator {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/postgres/0001_init.sql");
     let to = dir.path().join("migrations");
-    std::fs::create_dir_all(&to).unwrap();
-    std::fs::copy(src, to.join("0001_init.sql")).unwrap();
+    copy_migrations(&to);
     std::fs::write(
-        to.join("0002_extra.sql"),
+        to.join("0003_extra.sql"),
         "CREATE TABLE extra (id BIGINT);\n",
     )
     .unwrap();
@@ -245,23 +253,23 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         schema_error(refused),
         SchemaError::Outdated {
-            current: Some(1),
-            latest: 2
+            current: Some(2),
+            latest: 3
         }
     );
     let store = PgStore::open_with_migrations(&schema.url, true, pools(2), newer)
         .await
         .unwrap();
-    assert_eq!(store.schema_status().await.unwrap().current, Some(2));
+    assert_eq!(store.schema_status().await.unwrap().current, Some(3));
     assert_eq!(scalar::<i64>(&store, "SELECT COUNT(*) FROM extra").await, 0);
     store.close().await;
 
-    // Now this binary (which knows only 0001) meets a database written by the newer one.
+    // Now this binary (which knows only 0001 and 0002) meets a database written by the newer one.
     assert_eq!(
         schema_error(PgStore::open(&schema.url, true, pools(2)).await),
         SchemaError::Newer {
-            unknown: vec![2],
-            latest: 1
+            unknown: vec![3],
+            latest: 2
         }
     );
 }
@@ -272,10 +280,9 @@ async fn an_applied_migration_that_was_edited_is_refused_at_open() {
     let dir = TempDir::new().unwrap();
     let (schema, store) = open().await;
     store.close().await;
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/postgres/0001_init.sql");
     let to = dir.path().join("edited");
-    std::fs::create_dir_all(&to).unwrap();
-    let mut text = std::fs::read_to_string(src).unwrap();
+    copy_migrations(&to);
+    let mut text = std::fs::read_to_string(to.join("0001_init.sql")).unwrap();
     text.push_str("\n-- edited after release\n");
     std::fs::write(to.join("0001_init.sql"), text).unwrap();
     let edited: &'static Migrator = Box::leak(Box::new(Migrator::new(to).await.unwrap()));
@@ -285,6 +292,76 @@ async fn an_applied_migration_that_was_edited_is_refused_at_open() {
         );
         assert_eq!(err, SchemaError::Changed { version: 1 });
     }
+}
+
+#[tokio::test]
+async fn the_backfill_gives_every_existing_reference_a_row_from_zero() {
+    needs_postgres!();
+    let dir = TempDir::new().unwrap();
+    let schema = PgSchema::create().await;
+    // A database as the first release left it: `0001_init.sql` only.
+    let first = dir.path().join("first");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/postgres/0001_init.sql"),
+        first.join("0001_init.sql"),
+    )
+    .unwrap();
+    let first: &'static Migrator = Box::leak(Box::new(Migrator::new(first).await.unwrap()));
+    let old = PgStore::open_with_migrations(&schema.url, true, pools(2), first)
+        .await
+        .unwrap();
+    let rows = fill(&old).await;
+    let project: String = scalar(
+        &old,
+        &format!("SELECT project_id FROM documents WHERE id = '{}'", rows.doc),
+    )
+    .await;
+    let (part, a, b) = (&rows.doc, new_id(), new_id());
+    for asm in [&a, &b] {
+        exec(
+            &old,
+            &format!(
+                "INSERT INTO documents (id, project_id, name, kind, created_by, created_at, \
+                 updated_at) VALUES ('{asm}', '{project}', '{asm}', 'assembly', '{}', 0, 0)",
+                rows.user
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    for (asm, component, document, seq) in
+        [(&a, "c1", part, 1), (&a, "c2", &b, 4), (&b, "c1", part, 7)]
+    {
+        exec(
+            &old,
+            &format!(
+                "INSERT INTO assembly_refs (assembly_id, component_id, part_id, seq) \
+                 VALUES ('{asm}', '{component}', '{document}', {seq})"
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    old.close().await;
+
+    let store = PgStore::open(&schema.url, true, pools(2)).await.unwrap();
+    assert_eq!(store.schema_status().await.unwrap(), CURRENT);
+    let found: Vec<(String, String, String, i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT assembly_id, component_id, document_id, document_seq, from_seq, to_seq \
+         FROM assembly_ref_history ORDER BY assembly_id, component_id",
+    )
+    .fetch_all(&mut *store.reader().await.unwrap())
+    .await
+    .unwrap();
+    let row = |a: &str, c: &str, d: &str, s: i64| (a.into(), c.into(), d.into(), s, 0, None);
+    let mut expected = vec![
+        row(&a, "c1", part, 1),
+        row(&a, "c2", &b, 4),
+        row(&b, "c1", part, 7),
+    ];
+    expected.sort();
+    assert_eq!(found, expected);
 }
 
 #[tokio::test]

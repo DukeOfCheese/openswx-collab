@@ -16,20 +16,49 @@
 //!
 //! # What is checked
 //!
-//! Choosing a part, or another state of one, needs that part: when a change gives a component a
-//! `(document, seq)` it did not have (a new component, or another pin), the part must exist, not be
-//! deleted, be a `part`, be in the assembly's organisation, be one the acting user can open (any
-//! role in its project), and have that state. Every failure says the same
-//! ([`no_part`]), so that a part one cannot open is told apart from nothing. Moving, renaming or
-//! removing a component, or relabelling it (same document and seq), needs nothing of the part; nor
-//! does a revert or restore that brings back a component as it was (it may even point at a part
-//! deleted since), nor an undo that brings it back exactly as the undone change's kept inverse
-//! holds it (a client sends its undo's operations itself). Such a change that re-pins a component
-//! that stays is checked like any other.
+//! A component points at a part or at another assembly (a subassembly), the same way. Choosing a
+//! document, or another state of one, needs that document: when a change gives a component a
+//! `(document, seq)` it did not have (a new component, or another pin), the document must exist,
+//! not be deleted, be a `part` or an `assembly`, be in the assembly's organisation, be one the
+//! acting user can open (any role in its project), and have that state. Every failure says the
+//! same ([`no_part`]), so that a document one cannot open is told apart from nothing. When those
+//! pass, the trees of the assembly states chosen are walked (see "Nesting"). Moving, renaming or
+//! removing a component, or relabelling it (same document and seq), needs nothing of the document;
+//! nor does a revert or restore that brings back a component as it was (it may even point at a
+//! document deleted since), nor an undo that brings it back exactly as the undone change's kept
+//! inverse holds it (a client sends its undo's operations itself): these bring back components
+//! without a walk, as their states were once accepted. Such a change that re-pins a component that
+//! stays is checked like any other.
 //!
-//! The checks read the store, so the room runs them off its task ([`check_choices`]); the parts
-//! chosen travel with the journal record ([`crate::record::Extra::AssemblyRefs`]), which locks each
-//! of them and refuses the record if one was deleted meanwhile.
+//! The checks read the store, so the room runs them off its task ([`check_choices`]); the
+//! documents chosen travel with the journal record ([`crate::record::Extra::AssemblyRefs`]), which
+//! locks each of them and refuses the record if one was deleted meanwhile. The journal does not
+//! walk again.
+//!
+//! # Nesting
+//!
+//! A state of a document never changes, so neither does the tree under an assembly state: the
+//! components it held then, at their pinned states, and theirs, down to parts. That tree is read
+//! from `assembly_ref_history` ([`Store::nested_states`]), which keeps the range of the
+//! assembly's states in which each component pointed at each `(document, seq)`. Choosing the
+//! assembly state `Y@s` in the assembly `X` is refused:
+//!
+//! - when `Y` is `X`, or `Y@s`'s tree holds any state of `X` ([`uses_this`]): a cycle. An older
+//!   state of `X` may well be in another assembly's tree; `X` just cannot use that assembly now;
+//! - when `Y@s`'s tree is more than `MAX_NESTING - 1` levels deep, counting `Y@s` as the first, so
+//!   that `X` is at most [`MAX_NESTING`] levels (an assembly holding only parts is one level)
+//!   ([`nested_too_deeply`]);
+//! - when the walk meets more than [`MAX_WALK_STATES`] distinct assembly states
+//!   ([`too_large_to_check`]).
+//!
+//! These come only after the access checks passed. The walk ([`Walk`]) goes breadth-first, one
+//! batched read per level (at most `MAX_WALK_STATES / 128` = 32 statements, so up to 480 in all
+//! over `MAX_NESTING - 1` levels), all the assembly states a change chooses together, each tagged with
+//! the first component (in the order given) choosing it; a state below carries the tag of the
+//! first state (in level order) reaching it, and a refusal names the tag of the state causing
+//! it. A state is expanded at most once **per level**, not once in all: a state met first at
+//! level 2 may be met again at level 9, and the deeper path must count. The bound on distinct
+//! states counts across the whole walk.
 //!
 //! The `assembly_refs` table keeps, per assembly, `(component, part, seq)` for every component. It
 //! is rewritten (whole) with the record of a change that alters that set, and only then.
@@ -52,10 +81,15 @@ use oswx_core::{Op, Seq, Value, Write};
 use crate::access::parse_role;
 use crate::record::{AssemblyRef, ChosenPart};
 use crate::security::OrgRole;
-use crate::store::{Id, PartRow, Store};
+use crate::store::{Id, NestedRef, PartRow, Store};
 
 /// The most distinct parts one change (or one new assembly) may newly choose.
 pub const MAX_CHOSEN_PARTS: usize = 1024;
+/// The most levels of assemblies: an assembly holding only parts is one level, so a chosen
+/// assembly state's tree may be at most `MAX_NESTING - 1` levels deep.
+pub const MAX_NESTING: usize = 16;
+/// The most distinct assembly states one walk may visit.
+pub const MAX_WALK_STATES: usize = 4096;
 /// The longest `ref.version` label.
 pub const MAX_VERSION_LABEL: usize = 200;
 /// The longest `ref.document` (a document id).
@@ -65,15 +99,35 @@ pub const ONLY_ASSEMBLIES: &str = "only assemblies have components and mates";
 /// The lists only an assembly has.
 const ASSEMBLY_LISTS: [&str; 2] = ["components", "mates"];
 
-/// What every failed reference check says: the same for a part that does not exist, one in
-/// another organisation, one the user cannot open, one deleted, a document that is not a part,
-/// and a state the part does not have.
+/// What every failed reference check says: the same for a document that does not exist, one in
+/// another organisation, one the user cannot open, one deleted, and a state the document does not
+/// have.
 pub fn no_part(component: &str) -> String {
-    format!("component {component}: there is no part you can use at that state")
+    format!("component {component}: there is no part or assembly you can use at that state")
+}
+
+/// What a component is told whose chosen assembly is this one, or holds a state of it.
+pub fn uses_this(component: &str) -> String {
+    format!("component {component}: that assembly uses this one")
+}
+
+/// What a component is told whose chosen assembly state's tree is more than `MAX_NESTING - 1`
+/// levels deep.
+pub fn nested_too_deeply(component: &str) -> String {
+    format!("component {component}: that assembly is nested too deeply to use here")
+}
+
+/// What a component is told whose chosen assembly state's tree takes the walk past
+/// [`MAX_WALK_STATES`] states.
+pub fn too_large_to_check(component: &str) -> String {
+    format!("component {component}: that assembly is too large to check")
 }
 
 fn needs_ref(component: &str) -> String {
-    format!("component {component} needs ref: {{document: <part document id>, seq: <number>}}")
+    format!(
+        "component {component} needs ref: {{document: <part or assembly document id>, seq: \
+         <number>}}"
+    )
 }
 
 /// What a component points at: a part and a state of it.
@@ -347,12 +401,14 @@ impl Access {
     }
 }
 
-/// Checks the parts an assembly of the organisation `org` newly chooses for `user` (see the module
-/// documentation). Answers the first failure's message ([`no_part`]) for the first component, in
-/// the order given, whose choice fails. Reads the parts in batches, then the user's roles. The
-/// outer `Err` is a store failure.
+/// Checks the documents the assembly `assembly` of the organisation `org` newly chooses for `user`
+/// (see the module documentation). Answers the first failure's message ([`no_part`]) for the first
+/// component, in the order given, whose choice fails; when every choice passes, walks the trees of
+/// the assembly states chosen ([`check_nesting`]). Reads the documents in batches, then the user's
+/// roles, then the walk one level at a time. The outer `Err` is a store failure.
 pub async fn check_choices(
     store: &dyn Store,
+    assembly: &str,
     org: &str,
     user: &str,
     chosen: &[(Arc<str>, Pin)],
@@ -376,7 +432,8 @@ pub async fn check_choices(
     for (id, pin) in chosen {
         let usable = found.get(&*pin.part).is_some_and(|p| {
             p.deleted_at.is_none()
-                && p.kind == "part"
+                // Named, not negated: a document kind added later is refused until allowed here.
+                && (p.kind == "part" || p.kind == "assembly")
                 && access.opens(&p.org_id, &p.project_id)
                 && pin.seq <= p.head_seq
         });
@@ -384,7 +441,203 @@ pub async fn check_choices(
             return Ok(Err(no_part(id)));
         }
     }
+    let nested: Vec<(Arc<str>, Pin)> = chosen
+        .iter()
+        .filter(|(_, pin)| found.get(&*pin.part).is_some_and(|p| p.kind == "assembly"))
+        .cloned()
+        .collect();
+    check_nesting(store, assembly, &nested).await
+}
+
+/// Walks the trees of the assembly states `start` (chosen by components of `assembly`, in order)
+/// one level at a time ([`Walk`], one [`Store::nested_states`] per level): `Err` with the message
+/// for the component whose tree holds `assembly`, is too deep, or makes the walk too large (see
+/// the module's "Nesting"). The outer `Err` is a store failure.
+pub async fn check_nesting(
+    store: &dyn Store,
+    assembly: &str,
+    start: &[(Arc<str>, Pin)],
+) -> anyhow::Result<Result<(), String>> {
+    let mut walk = match Walk::new(assembly, start) {
+        Ok(walk) => walk,
+        Err(message) => return Ok(Err(message)),
+    };
+    while !walk.wanted().is_empty() {
+        let rows = store.nested_states(walk.wanted()).await?;
+        if let Err(message) = walk.feed(&rows) {
+            return Ok(Err(message));
+        }
+    }
     Ok(Ok(()))
+}
+
+/// A walk down the trees of assembly states, one level at a time (see the module's "Nesting").
+/// It reads nothing itself: [`Walk::wanted`] is the level whose history rows it needs next, and
+/// [`Walk::feed`] takes them.
+#[derive(Debug)]
+pub struct Walk {
+    /// The assembly whose components chose the start: no state of it may be in a tree.
+    assembly: Id,
+    /// The level of `wanted` (the chosen states are level 1).
+    level: usize,
+    /// The states of this level, each once, in level order.
+    wanted: Vec<(Id, i64)>,
+    /// For each of `wanted`, the component a refusal it causes names.
+    tags: Vec<Arc<str>>,
+    /// Every distinct state met so far, at any level.
+    seen: HashSet<(Id, i64)>,
+}
+
+impl Walk {
+    /// A walk of the trees of `start`, the chosen pins (in order) whose document is an
+    /// assembly: level 1, each state once, tagged with the first component choosing it. `Err`
+    /// ([`uses_this`]) when one of them is `assembly` itself, or ([`too_large_to_check`]) when
+    /// they are more than [`MAX_WALK_STATES`] states.
+    pub fn new(assembly: &str, start: &[(Arc<str>, Pin)]) -> Result<Walk, String> {
+        if let Some((component, _)) = start.iter().find(|(_, pin)| &*pin.part == assembly) {
+            return Err(uses_this(component));
+        }
+        let mut walk = Walk {
+            assembly: assembly.to_owned(),
+            level: 1,
+            wanted: Vec::new(),
+            tags: Vec::new(),
+            seen: HashSet::new(),
+        };
+        for (component, pin) in start {
+            let state = (pin.part.to_string(), pin.seq);
+            if walk.seen.insert(state.clone()) {
+                if walk.seen.len() > MAX_WALK_STATES {
+                    return Err(too_large_to_check(component));
+                }
+                walk.wanted.push(state);
+                walk.tags.push(component.clone());
+            }
+        }
+        Ok(walk)
+    }
+
+    /// The states whose history rows the walk needs next (empty: the walk is done).
+    pub fn wanted(&self) -> &[(Id, i64)] {
+        &self.wanted
+    }
+
+    /// Takes the history rows read for [`Walk::wanted`] (rows outside those states are ignored)
+    /// and moves to the next level: the assembly states they pin, each once, tagged as the first
+    /// state (in level order) pinning it. `Err`, checked in this order: a child is a state of the
+    /// assembly ([`uses_this`]); the next level is not empty and past `MAX_NESTING - 1`
+    /// ([`nested_too_deeply`]); the walk has now met more than [`MAX_WALK_STATES`] distinct
+    /// states ([`too_large_to_check`]). Each names the offending state's component.
+    pub fn feed(&mut self, rows: &[NestedRef]) -> Result<(), String> {
+        if self.wanted.is_empty() {
+            return Ok(());
+        }
+        // The level is, in effect, every (wanted state, row valid at it) pair in level order, then
+        // row order: a row's first pair is at the first wanted state (in level order) at which it
+        // is valid. That state is found for each row by a range minimum over the assembly's
+        // wanted seqs ([`LevelIndex`]), so the work is O(rows log rows), however many wanted
+        // states a row is valid at.
+        let index = LevelIndex::new(&self.wanted);
+        let mut firsts: Vec<(usize, usize)> = Vec::new();
+        for (at, r) in rows.iter().enumerate() {
+            if let Some(i) = index.first_valid(r) {
+                firsts.push((i, at));
+            }
+        }
+        // Rows of one assembly keep their order; rows of two assemblies never share a state.
+        firsts.sort_unstable();
+        if let Some(&(i, _)) = firsts
+            .iter()
+            .find(|&&(_, at)| rows[at].document_id == self.assembly)
+        {
+            return Err(uses_this(&self.tags[i]));
+        }
+        if let Some(&(i, _)) = firsts.first()
+            && self.level + 1 >= MAX_NESTING
+        {
+            return Err(nested_too_deeply(&self.tags[i]));
+        }
+        let mut next = Vec::new();
+        let mut tags = Vec::new();
+        let mut in_next: HashSet<(&str, i64)> = HashSet::new();
+        for (i, at) in firsts {
+            let r = &rows[at];
+            if !in_next.insert((&r.document_id, r.document_seq)) {
+                continue;
+            }
+            let state = (r.document_id.clone(), r.document_seq);
+            // Stops as soon as the bound is crossed.
+            if !self.seen.contains(&state) {
+                if self.seen.len() + 1 > MAX_WALK_STATES {
+                    return Err(too_large_to_check(&self.tags[i]));
+                }
+                self.seen.insert(state.clone());
+            }
+            next.push(state);
+            tags.push(self.tags[i].clone());
+        }
+        self.wanted = next;
+        self.tags = tags;
+        self.level += 1;
+        Ok(())
+    }
+}
+
+/// The wanted states of one level, by assembly: each assembly's seqs ascending with their
+/// position in the level, and a sparse table of the least position over every power-of-two run
+/// of them, so the first wanted state (in level order) in a range of seqs costs O(1).
+struct LevelIndex<'a> {
+    by_assembly: HashMap<&'a str, Runs>,
+}
+
+struct Runs {
+    /// The assembly's wanted seqs, ascending (each once: the level holds a state once).
+    seqs: Vec<i64>,
+    /// `least[k][j]`: the least level position among `seqs[j .. j + 2^k]`.
+    least: Vec<Vec<usize>>,
+}
+
+impl<'a> LevelIndex<'a> {
+    fn new(wanted: &'a [(Id, i64)]) -> LevelIndex<'a> {
+        let mut grouped: HashMap<&str, Vec<(i64, usize)>> = HashMap::new();
+        for (at, (assembly, seq)) in wanted.iter().enumerate() {
+            grouped.entry(assembly).or_default().push((*seq, at));
+        }
+        let by_assembly = grouped
+            .into_iter()
+            .map(|(assembly, mut states)| {
+                states.sort_unstable();
+                let seqs = states.iter().map(|(seq, _)| *seq).collect();
+                let mut least = vec![states.iter().map(|(_, at)| *at).collect::<Vec<_>>()];
+                let mut width = 1;
+                while width * 2 <= states.len() {
+                    let below = least.last().expect("level 0 is there");
+                    let level = (0..=states.len() - width * 2)
+                        .map(|j| below[j].min(below[j + width]))
+                        .collect();
+                    least.push(level);
+                    width *= 2;
+                }
+                (assembly, Runs { seqs, least })
+            })
+            .collect();
+        LevelIndex { by_assembly }
+    }
+
+    /// The level position of the first wanted state at which `r` is valid, if any.
+    fn first_valid(&self, r: &NestedRef) -> Option<usize> {
+        let runs = self.by_assembly.get(r.assembly_id.as_str())?;
+        let lo = runs.seqs.partition_point(|&s| s < r.from_seq);
+        let hi = match r.to_seq {
+            Some(to) => runs.seqs.partition_point(|&s| s < to),
+            None => runs.seqs.len(),
+        };
+        if lo >= hi {
+            return None;
+        }
+        let k = (hi - lo).ilog2() as usize;
+        Some(runs.least[k][lo].min(runs.least[k][hi - (1 << k)]))
+    }
 }
 
 #[cfg(test)]
@@ -490,5 +743,209 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    fn chosen(component: &str, document: &str, seq: i64) -> (Arc<str>, Pin) {
+        (
+            Arc::from(component),
+            Pin {
+                part: Arc::from(document),
+                seq,
+            },
+        )
+    }
+
+    /// A history row: `assembly` pins `document@document_seq` in its states `from..to`.
+    fn row(assembly: &str, from: i64, to: Option<i64>, document: &str, seq: i64) -> NestedRef {
+        NestedRef {
+            assembly_id: assembly.to_owned(),
+            from_seq: from,
+            to_seq: to,
+            document_id: document.to_owned(),
+            document_seq: seq,
+        }
+    }
+
+    /// Runs a walk of `assembly` from `start` to the end, as [`check_nesting`] does, the store
+    /// answering every level with all of `rows` (more than it would: the walk picks its own).
+    fn walk(assembly: &str, start: &[(Arc<str>, Pin)], rows: &[NestedRef]) -> Result<(), String> {
+        let mut walk = Walk::new(assembly, start)?;
+        while !walk.wanted().is_empty() {
+            walk.feed(rows)?;
+        }
+        Ok(())
+    }
+
+    /// `L{first}@0 -> L{first+1}@0 -> ... -> L{first+n-1}@0` under the prefix: `n` assembly
+    /// states in a chain (the last holding only parts).
+    fn chain(prefix: &str, n: usize) -> Vec<NestedRef> {
+        (1..n)
+            .map(|i| {
+                row(
+                    &format!("{prefix}{i}"),
+                    0,
+                    None,
+                    &format!("{prefix}{}", i + 1),
+                    0,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn choosing_the_assembly_itself_is_a_cycle() {
+        assert_eq!(
+            Walk::new("X", &[chosen("c0", "P", 1), chosen("c1", "X", 3)]).err(),
+            Some(uses_this("c1"))
+        );
+    }
+
+    #[test]
+    fn a_tree_that_holds_the_assembly_is_a_cycle() {
+        let rows = [row("Y", 0, None, "Z", 1), row("Z", 1, None, "X", 0)];
+        assert_eq!(
+            walk("X", &[chosen("c1", "Y", 2)], &rows),
+            Err(uses_this("c1"))
+        );
+        // Another assembly may hold the same tree.
+        assert_eq!(walk("W", &[chosen("c1", "Y", 2)], &rows), Ok(()));
+    }
+
+    #[test]
+    fn fifteen_levels_pass_sixteen_do_not() {
+        let start = [chosen("c1", "L1", 0)];
+        assert_eq!(walk("X", &start, &chain("L", MAX_NESTING - 1)), Ok(()));
+        assert_eq!(
+            walk("X", &start, &chain("L", MAX_NESTING)),
+            Err(nested_too_deeply("c1"))
+        );
+    }
+
+    #[test]
+    fn the_long_way_round_counts() {
+        // Y@0 pins D@0 directly (D at level 2) and through C1 ... Ck; D@0 pins E@0.
+        let rows = |k: usize| {
+            let mut rows = chain("C", k);
+            rows.push(row("Y", 0, None, "D", 0));
+            rows.push(row("Y", 0, None, "C1", 0));
+            rows.push(row(&format!("C{k}"), 0, None, "D", 0));
+            rows.push(row("D", 0, None, "E", 0));
+            rows
+        };
+        let start = [chosen("c1", "Y", 0)];
+        // k = 12: E at level 15 by the long way. k = 13: level 16.
+        assert_eq!(walk("X", &start, &rows(12)), Ok(()));
+        assert_eq!(walk("X", &start, &rows(13)), Err(nested_too_deeply("c1")));
+    }
+
+    #[test]
+    fn more_than_4096_states_is_too_large() {
+        let rows =
+            |n: i64| -> Vec<NestedRef> { (0..n).map(|s| row("Y", 0, None, "Z", s)).collect() };
+        let start = [chosen("c1", "Y", 0)];
+        let max = i64::try_from(MAX_WALK_STATES).unwrap();
+        assert_eq!(walk("X", &start, &rows(max - 1)), Ok(()));
+        assert_eq!(walk("X", &start, &rows(max)), Err(too_large_to_check("c1")));
+    }
+
+    #[test]
+    fn more_than_4096_chosen_states_are_too_large_before_any_read() {
+        let start = |n: i64| -> Vec<(Arc<str>, Pin)> {
+            (0..n).map(|s| chosen(&format!("c{s}"), "Y", s)).collect()
+        };
+        let max = i64::try_from(MAX_WALK_STATES).unwrap();
+        assert!(Walk::new("X", &start(max)).is_ok());
+        assert_eq!(
+            Walk::new("X", &start(max + 1)).err(),
+            Some(too_large_to_check(&format!("c{max}")))
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_the_component_whose_tree_caused_it() {
+        let mut rows = chain("A", 3);
+        rows.extend(chain("B", MAX_NESTING));
+        let start = [chosen("c1", "A1", 0), chosen("c2", "B1", 0)];
+        assert_eq!(walk("X", &start, &rows), Err(nested_too_deeply("c2")));
+        // A state both trees reach carries the first one's component.
+        rows.push(row("A1", 0, None, "B2", 0));
+        assert_eq!(walk("X", &start, &rows), Err(nested_too_deeply("c1")));
+    }
+
+    #[test]
+    fn a_level_past_4096_names_the_state_that_crossed_the_bound() {
+        // c1 -> Y@0 and c2 -> W@0 are two states met; Y@0 pins `y` states, W@0 pins 10. The
+        // 4097th state met is Y's when y > 4094, W's otherwise.
+        let rows = |y: i64| -> Vec<NestedRef> {
+            let mut rows: Vec<NestedRef> = (0..10).map(|s| row("W", 0, None, "V", s)).collect();
+            rows.extend((0..y).map(|s| row("Y", 0, None, "Z", s)));
+            rows
+        };
+        let start = [chosen("c1", "Y", 0), chosen("c2", "W", 0)];
+        let max = i64::try_from(MAX_WALK_STATES).unwrap();
+        assert_eq!(walk("X", &start, &rows(max - 12)), Ok(()));
+        assert_eq!(
+            walk("X", &start, &rows(max - 11)),
+            Err(too_large_to_check("c2"))
+        );
+        assert_eq!(
+            walk("X", &start, &rows(max - 1)),
+            Err(too_large_to_check("c1"))
+        );
+    }
+
+    #[test]
+    fn many_states_of_one_assembly_cost_what_their_rows_do() {
+        // X chooses Y@4001 ..= Y@8000; 4,000 rows of Y, each valid at all of them: 16 million
+        // (state, row) pairs, but only 4,000 rows to read. The 97th new state crosses the bound,
+        // reached from the first state chosen.
+        let start: Vec<(Arc<str>, Pin)> = (0..4000)
+            .map(|i| chosen(&format!("c{i}"), "Y", 4001 + i))
+            .collect();
+        let rows: Vec<NestedRef> = (0..4000).map(|k| row("Y", 0, None, "Z", k)).collect();
+        let mut walk = Walk::new("X", &start).unwrap();
+        assert_eq!(walk.feed(&rows), Err(too_large_to_check("c0")));
+        // Rows closed before some of the states: each row's first state is the first it is
+        // valid at, whatever the level's order.
+        let start = [
+            chosen("c1", "Y", 9),
+            chosen("c2", "Y", 3),
+            chosen("c3", "Y", 6),
+        ];
+        let rows = [
+            row("Y", 5, None, "A", 0),
+            row("Y", 0, Some(4), "B", 0),
+            row("Y", 4, Some(9), "C", 0),
+            row("Y", 7, Some(9), "D", 0),
+        ];
+        let mut walk = Walk::new("X", &start).unwrap();
+        walk.feed(&rows).unwrap();
+        assert_eq!(
+            walk.wanted(),
+            [
+                ("A".to_owned(), 0),
+                ("B".to_owned(), 0),
+                ("C".to_owned(), 0)
+            ]
+        );
+        assert_eq!(&*walk.tags[0], "c1");
+        assert_eq!(&*walk.tags[1], "c2");
+        assert_eq!(&*walk.tags[2], "c3");
+    }
+
+    #[test]
+    fn rows_outside_a_state_are_ignored() {
+        let rows = [
+            row("Y", 0, Some(5), "X", 0),
+            row("Y", 6, None, "X", 0),
+            row("Y", 5, Some(6), "Z", 2),
+            row("Q", 0, None, "X", 0),
+        ];
+        let mut walk = Walk::new("X", &[chosen("c1", "Y", 5)]).unwrap();
+        assert_eq!(walk.wanted(), [("Y".to_owned(), 5)]);
+        walk.feed(&rows).unwrap();
+        assert_eq!(walk.wanted(), [("Z".to_owned(), 2)]);
+        walk.feed(&rows).unwrap();
+        assert!(walk.wanted().is_empty());
     }
 }

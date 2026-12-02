@@ -46,8 +46,8 @@ Times are float seconds since the epoch; ids are 32 lower-case hex characters.
 | `GET /api/documents/{id}/history?before=&after=&limit=` | newest first, at most `limit` and 16 MiB of operations a page; page on with `before=<the last seq>` until a page is empty |
 | `GET/POST /api/documents/{id}/versions` · `DELETE …/versions/{id}` | named versions |
 | `POST /api/documents/{id}/restore` `{seq \| version}` | one new change that makes the document what it was; 409 `{code: "locked", message, conflicts}` while someone else holds a lock; 409 `{code: "invalid", ...}` for a state from before the document's format was upgraded |
-| `GET /api/documents/{id}/references` | assembly: what each component is pinned to and whether its part has moved on |
-| `GET /api/documents/{id}/used-in` | part: the assemblies that use it |
+| `GET /api/documents/{id}/references` | assembly: what each component is pinned to (a part or a subassembly, with its `kind`) and whether it has moved on |
+| `GET /api/documents/{id}/used-in` | part or assembly: the assemblies that use it directly |
 | `WS /api/documents/{id}/ws` | live editing (below) |
 
 Browser sign-in: the app makes up a random `code_verifier` (43+ characters), sends its SHA-256 in lower-case
@@ -101,8 +101,15 @@ afterwards.
    lists or absent (missing ones are filled in as empty).
 3. Open the WebSocket.
 
-Per-user keys (`rollback`, `active_config`, `display_state`, `journal`, `name`) are stripped when a document
-is created; clients never write them, nor `next_id` and `counters` (all seven are refused in operations).
+Per-user keys are `rollback`, `active_config`, `display_state`, `journal`, `name`, `large_assembly_mode`,
+`mate_counter`, `active_alternate_position` and the nested `explode.active`. They are stripped when a
+document is created, and clients keep them locally and never write them (nor `next_id` and `counters`).
+An operation that writes one is refused, and so is a `set` (or `insert`) above `explode.active` whose value
+holds it (`set ["explode"] {"steps": [], "active": true}`): the frame is answered `error`
+`bad_message` (`explode.active cannot be changed`) and nothing is written. They cannot be locked either.
+`unset ["explode"]` and `set ["explode"] {"steps": []}` are allowed, and remove an `explode.active` the
+stored document holds: only a document stored before `explode.active` was protected can hold one (creation
+strips it).
 REST shows content as plain JSON: keyed lists come back as ordinary lists in their order.
 
 ## The WebSocket
@@ -141,7 +148,10 @@ equal positions are ordered by id. Values nest at most 64 levels.
 
 What an operation **writes**, for conflicts: `set`/`unset` their path; `insert` the new item's path;
 `remove` the item's path (so it conflicts with any concurrent edit inside it); `move` the item's position
-only. Two inserts never conflict.
+only. Two inserts never conflict. Some paths are **one value for conflicts**: a write at or under one counts
+as a write of that whole path. The only such path is a component's `ref` (`["components", "<id>", "ref"]`):
+a `set` of `ref/seq` alone and a `set` of `ref/document` alone, made from the same base, conflict, so two
+re-pins of one component never mix into a pin neither chose. What is applied is unchanged.
 
 **Ids.** Every new id, at any depth (features, sketch entities, dimensions, components, mates), is
 `<user id>.<client id>.<counter>`, where `<user id>.<client id>` is `welcome.you.client_id` and the counter
@@ -150,8 +160,11 @@ initial content. An id may be put back by anyone at the path where its removal i
 a removal, restoring someone's deleted item); an item moved to another list by `remove` and `insert` needs
 new ids at every depth; ids already under a `set`'s path may be rearranged within that `set`.
 
-**Names.** Feature names must be unique at the end of a change (not after each operation, so one change can
-swap two names). A clash is refused `name_taken`; the client renames and resends.
+**Names.** Feature, component and mate names must each be unique within their list at the end of a change
+(not after each operation, so one change can swap two names). Only two features, two components or two
+mates clash: a component and a mate may both be called `Bracket1`. Duplicates a document already holds are
+left alone until a change gives one of them a new name. A clash is refused `name_taken` with `list` naming
+the list; the client renames and resends.
 
 ### Messages a client sends
 
@@ -174,7 +187,7 @@ swap two names). A clash is refused `name_taken`; the client renames and resends
 | `welcome` | `seq`, `project_id`, `role`, `read_only`, `read_only_reason`?, `format_version`?, `upgradable`?, `you`, `peers`, `locks`, `broken`, `content`?, `changes`? | see "Joining"; `format_version` is the document's (absent when it has none), `upgradable` only when true |
 | `error` | `code`, `message`, `request_id`? | a refusal that is not an answer to a change |
 | `change.accepted` | `change_id`, `seq` | your change is durable at `seq` |
-| `change.rejected` | `change_id`, `code`, `message`, `conflicts` | your change was not stored; `conflicts` lists what was in the way |
+| `change.rejected` | `change_id`, `code`, `message`, `conflicts`, `list`? | your change was not stored; `conflicts` lists what was in the way; `list` only with `name_taken`: the list whose names clashed, `features`, `components` or `mates` (1 to 200 characters) |
 | `change` | `seq`, `client_id`, `author`, `author_name`, `change_id`, `ops`, `command`, `undo_of`?, `reverts`? | a durable change (see "Changes from others") |
 | `change.revert.result` | `request_id`, `ok`, `seq`?, `ops`, `code`?, `message`? | the answer to `change.revert` |
 | `lock.result` | `request_id`, `granted`, `denied` | the answer to `lock.acquire`, path by path |
@@ -262,14 +275,16 @@ changes the server has not answered yet, in order).
    - `depends`: your own unanswered changes whose writes or removals overlap this change's writes,
      removals or reads (or which created something it touches).
 3. `change.accepted {change_id, seq}` → apply the ops to `confirmed`, set your seq.
-4. `change.rejected {change_id, code, message, conflicts}` → the change was not stored. Roll it back
+4. `change.rejected {change_id, code, message, conflicts, list?}` → the change was not stored. Roll it back
    together with every pending change that depends on it, newest first, using the inverses you kept. Codes:
    - `stale` — another client wrote what this change writes (or removed something it reads) after its
      `base_seq`; `conflicts` says what and who
    - `locked` — another client holds a lock on it; `conflicts` names the locks
    - `dependency` — a change in `depends` was refused (or answered `server_error`)
-   - `name_taken`, `id_taken` — a feature name or an item id would repeat
-   - `invalid` — it does not apply, breaks a rule (an id not yours, a protected key, `base_seq` ahead of
+   - `name_taken` — a name in `features`, `components` or `mates` would repeat; `list` says which list,
+     the message is `the name <name> is taken`
+   - `id_taken` — an item id would repeat
+   - `invalid` — it does not apply, breaks a rule (an id not yours, `base_seq` ahead of
      the server, a component pinned to a part or state you cannot use, …), or is too large for the server
    - `missing_blob` — upload the blob first, then resend
    - `read_only` — you may only look
@@ -327,6 +342,15 @@ its seq), whatever the new `welcome` offers. An upgrade cannot be undone or reve
 `author` is the user id; a change the server made (a restore, a revert from history) has `client_id`
 `~server` and an empty `change_id`.
 
+A change from someone else that writes a component's `ref` (or anything under it, or the component
+itself, or removes it) dooms every pending change of yours that writes in that `ref`: the server judges
+yours later, on an older base, and refuses it `stale` (a `ref` is one value for conflicts). Take such a
+change, and what depends on it, out of the live document at once, as if refused, rather than show its
+fields merged over the other change's pin (a pin nobody chose); the later `stale` then settles nothing
+more. The reference engine does this, with a `Refused` event (`stale`) after the `Remote` one; and at a
+welcome carrying the whole document, for a pending change writing in a `ref` whose value there is neither
+the one it had confirmed nor one its own pending changes gave it.
+
 You do not receive your own change back while you wait for its answer: you get `change.accepted`. Every seq
 reaches you, as a `change` event or a `change.accepted`, before any later seq does, whatever order you sent
 or resent your changes in (an answer to a resend may repeat a seq you have already had). You do
@@ -357,7 +381,9 @@ closes. Any path that resolves in the document can be locked (a map key, an item
 top-level key that does not exist yet; not a path with a `~` segment or under a key the server owns. A lock
 is in the way of another client's lock **at, under or above** it, with one exception: a lock on a list
 itself and locks on its items do not exclude each other (hold `["features"]` to delete or reorder while
-others hold single features).
+others hold single features). A component's `ref` is one value for locks too: a lock at or under it is in
+the way of another client's lock at or under it, and stops their changes anywhere at or under it (a lock
+on `ref/seq` stops a `set` of `ref/document`). The lock keeps the path it was asked for.
 
 `lock.result` grants path by path; a denied path says `why`: `held` (with the `holder`), `not_lockable`,
 `quota` (256 locks a client, 1,024 a user, 8,192 a document), `rate` (lock requests are paid per path from a
@@ -477,27 +503,68 @@ Create one with `kind: "assembly"`. Besides `features`, an assembly has two more
 and `mates`, edited and locked like any other (`["components", "<id>"]`). Every entry needs an `id` the
 client makes (in the id form above). In a part, a change that writes `components` or `mates` is `invalid`.
 
-A component does not carry a copy of its part. It points at one:
+A component does not carry a copy of what it uses. It points at a part or at another assembly of the same
+organisation (a subassembly), the same way:
 
 ```
-{"id": "...", ..., "ref": {"document": "<part document id>", "seq": 42, "version": "Rev A"}}
+{"id": "...", ..., "ref": {"document": "<part or assembly document id>", "seq": 42, "version": "Rev A"}}
 ```
+
+For conflicts, a component's `ref` is one value: a change writing any field of it conflicts with any
+concurrent change writing any field of the same component's `ref` (the second is `stale`), whichever
+fields each wrote; writes elsewhere in the component (its position, its name) do not.
 
 `seq` is what counts; `version` is a label for display that the server does not check (`GET
 .../references` reports the real versions, in `pinned.versions`: **prefer `pinned.versions` over
-`ref.version`**). The part must be in the same organisation, the person making the change must be able to
-open it, and it must have that state; otherwise the change is `invalid`, with one message whatever failed.
-To show the assembly, load each part with `GET /api/documents/{part}/content?seq=<seq>`.
+`ref.version`**). The document must be a part or an assembly in the same organisation, the person making
+the change must be able to open it, and it must have that state; otherwise the change is `invalid`, with
+one message whatever failed: `component <id>: there is no part or assembly you can use at that state`. To
+show the assembly, load each document with `GET /api/documents/{document}/content?seq=<seq>` (a subassembly
+state's own components point further down).
 
-Editing a part never changes an assembly. When a part gets a new named version, everyone in an assembly
-that uses an older state receives `reference.update {document, components}` (nothing more: not everyone in
-the assembly may be allowed to know about the part), and `GET .../references` reports `update_available`,
-`latest_version`, `newer_edits` and `changes_since_pinned` per component. To update, change the component's
-`ref` like any other edit (it can be undone); choosing a part, or another state of one, needs access to that
-part, while moving, removing or restoring a component that already uses it does not. Before doing so the
-client should load the newer part, check which mates still resolve, and show the result;
-`GET /api/documents/{part}/history?after=<pinned>&before=<newer + 1>` lists what changed in between. A part
-that assemblies use cannot be deleted (409 with the list).
+**Subassemblies and cycles.** A state of a document never changes, so neither does the tree under an
+assembly state: its components at their pinned states, theirs, and so on down to parts. Choosing the
+assembly state `Y@s` in the assembly `X` (a new component, or another pin) is checked on that tree, and
+refused (`invalid`, or 422 when creating the assembly) with, for the component that chose it:
+
+- `component <id>: that assembly uses this one` when `Y` is `X`, or `Y@s`'s tree holds any state of `X`.
+  The rule is on pinned states: an older state of `X` may well be inside `Y` (it holds nothing of `Y`
+  then); `X` just cannot use a state of `Y` that holds `X`. So two changes made at once in two
+  assemblies cannot close a cycle;
+- `component <id>: that assembly is nested too deeply to use here` when nesting would pass **16 levels**
+  (an assembly holding only parts is one level, so `Y@s`'s tree may be at most 15 deep);
+- `component <id>: that assembly is too large to check` when the tree holds more than **4,096** distinct
+  assembly states.
+
+These three come only after the access check passed, so a caller learns only the depth, size and cycle
+status of an assembly they can open. A component that an undo, a revert or a restore brings back as it was
+is not checked again (its state was checked when it was first chosen in this assembly, and that answer
+cannot change). A deleted assembly's tree is still walked until its rows are
+purged with its project.
+
+**What is shared.** `configurations`, `display_states`, explode steps (`explode.steps`) and
+`alternate_positions` are shared content. So are the positions in `components` (`x`) and the instance
+components a pattern or a mirror makes: they are written by the client that solved them, and other clients
+take them as given, without solving again. What is one person's own (large-assembly mode, the mate counter,
+the active alternate position, whether the explode is shown) is a per-user key and never travels (see
+"Turning collaboration on").
+
+Editing a part or a subassembly never changes an assembly. When one gets a new named version, everyone in
+an assembly that uses an older state of it receives `reference.update {document, components}` (nothing
+more: not everyone in the assembly may be allowed to know about the document), and `GET .../references`
+reports `update_available`, `latest_version`, `newer_edits` and `changes_since_pinned` per component, and
+the document's `kind` (`part` or `assembly`) for each one the caller can open (a document the caller
+cannot open, or that does not exist, is `{"id", "accessible": false}`, with no `kind`). Only direct
+components are reported, and `GET .../used-in` lists only the assemblies that use a document directly: a
+client walks further itself if it needs to. To update, change the component's `ref` like any other edit
+(it can be undone); choosing a document, or another state of one, needs access to that document, while
+moving, removing or restoring a component that already uses it does not. Before doing so the client should
+load the newer state, check which mates still resolve, and show the result;
+`GET /api/documents/{document}/history?after=<pinned>&before=<newer + 1>` lists what changed in between. A
+part or subassembly that assemblies use cannot be deleted (409 with the list: `assemblies use this part or
+subassembly; remove it from them first`); nor can a folder holding one (unless the assemblies using it are
+in the folder too and go with it), nor a project whose parts or subassemblies assemblies of other projects
+use.
 
 ## Close codes
 

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use futures_util::SinkExt;
-use oswx_core::wire::{ChangeEvent, ClientMsg, Peer, RejectCode, ServerMsg};
+use oswx_core::wire::{ChangeEvent, ClientMsg, DenyReason, Peer, RejectCode, ServerMsg};
 use oswx_core::{Plain, Value};
 use oswx_server::journal::{self, JournalWriter};
 use serde_json::json;
@@ -2042,4 +2042,92 @@ async fn a_failed_snapshot_is_tried_again_without_waiting_for_another_change() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn a_client_cannot_write_a_per_user_key() {
+    let (server, world) = world().await;
+    let doc = world.document(&server, None, None, None).await;
+    let mut a = Live::connect(&server, &doc, &world.admin).await;
+    let cases: [(&[&str], &str); 4] = [
+        (&["large_assembly_mode"], "large_assembly_mode"),
+        (&["mate_counter"], "mate_counter"),
+        (&["active_alternate_position"], "active_alternate_position"),
+        (&["explode", "active"], "explode.active"),
+    ];
+    // The codec refuses the operation: an `error` frame, the connection kept, nothing written.
+    for (n, (path, dotted)) in cases.into_iter().enumerate() {
+        let op = raw_set(path, Plain::Boolean(true));
+        a.send_raw(raw_change(&format!("p{n}"), 0, vec![op])).await;
+        let error = a.expect::<ErrorMsg>().await;
+        assert_eq!(error.code, "bad_message", "{dotted}");
+        assert!(
+            error
+                .message
+                .contains(&format!("{dotted} cannot be changed")),
+            "{}",
+            error.message
+        );
+        let got = a.lock(&[path]).await;
+        assert!(got.granted.is_empty(), "{dotted}");
+        assert_eq!(got.why(path), DenyReason::NotLockable, "{dotted}");
+    }
+    // A set above explode.active that would write it.
+    let above = map(vec![
+        ("steps", Plain::Array(vec![])),
+        ("active", Plain::Boolean(true)),
+    ]);
+    a.send_raw(raw_change("above", 0, vec![raw_set(&["explode"], above)]))
+        .await;
+    let error = a.expect::<ErrorMsg>().await;
+    assert_eq!(error.code, "bad_message");
+    assert!(
+        error.message.contains("explode.active cannot be changed"),
+        "{}",
+        error.message
+    );
+    assert_eq!(head_seq(&server, &doc).await, 0, "nothing was written");
+    // Without it, the same key is writable.
+    let ok = a
+        .change_on(0, vec![set(&["explode"], json!({"steps": []}))])
+        .await;
+    assert_eq!(ok.seq(), 1);
+}
+
+#[tokio::test]
+async fn a_per_user_key_in_the_initial_content_survives_clients_edits() {
+    let (server, world) = world().await;
+    let doc = world.document(&server, None, None, None).await;
+    let row = server
+        .state
+        .store
+        .latest_snapshot(&doc)
+        .await
+        .unwrap()
+        .unwrap();
+    let bytes = server.state.blobs.get(&row.key).await.unwrap().unwrap();
+    let (mut value, index, seq) = oswx_server::snapshot::decode(&bytes).unwrap();
+    let Value::Map(m) = &mut value else {
+        panic!("a map")
+    };
+    m.insert(Arc::from("mate_counter"), Value::Int(5));
+    let bytes = oswx_server::snapshot::encode(&value, &index, seq);
+    server
+        .state
+        .blobs
+        .put(&row.key, bytes.clone())
+        .await
+        .unwrap();
+    server
+        .sql(&format!(
+            "UPDATE snapshots SET size = {} WHERE document_id = '{doc}'",
+            bytes.len()
+        ))
+        .await;
+    let server = server.restart().await;
+    let mut a = Live::connect(&server, &doc, &world.admin).await;
+    assert_eq!(a.change_on(0, vec![set_depth(3)]).await.seq(), 1);
+    let got = content(&server, &doc, &world.admin).await;
+    assert_eq!(got["content"]["mate_counter"], 5, "{got}");
+    assert_eq!(got["content"]["features"][1]["params"]["depth"], 3);
 }

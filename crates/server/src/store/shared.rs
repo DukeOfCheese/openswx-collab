@@ -447,6 +447,10 @@ macro_rules! store_impl {
                 q::assembly_refs(&mut *self.reader().await?, assembly_id).await
             }
 
+            async fn nested_states(&self, states: &[(Id, i64)]) -> Result<Vec<NestedRef>> {
+                q::nested_states(&mut *self.reader().await?, states).await
+            }
+
             async fn parts_by_ids(&self, ids: &[Id]) -> Result<Vec<PartRow>> {
                 q::parts_by_ids(&mut *self.reader().await?, ids).await
             }
@@ -941,8 +945,9 @@ macro_rules! store_impl {
                 &mut self,
                 assembly_id: &str,
                 rows: &[AssemblyRefRow],
+                at_seq: i64,
             ) -> Result<()> {
-                q::replace_assembly_refs(self.conn(), assembly_id, rows).await
+                q::replace_assembly_refs(self.conn(), assembly_id, rows, at_seq).await
             }
 
             async fn lock_live_document(&mut self, id: &str) -> Result<bool> {
@@ -1044,6 +1049,8 @@ macro_rules! store_impl {
         /// One function per query; the trait methods call these with a reader or the transaction's
         /// connection.
         mod q {
+            use std::collections::HashSet;
+
             use super::*;
 
             pub async fn health(c: &mut $Conn) -> Result<()> {
@@ -1825,6 +1832,7 @@ macro_rules! store_impl {
                     sql::PURGE_SNAPSHOTS,
                     sql::PURGE_VERSIONS,
                     sql::PURGE_ASSEMBLY_REFS,
+                    sql::PURGE_ASSEMBLY_REF_HISTORY,
                 ] {
                     let left = limit - i64::try_from(gone)?;
                     if left <= 0 {
@@ -2388,7 +2396,12 @@ macro_rules! store_impl {
                 c: &mut $Conn,
                 assembly_id: &str,
                 rows: &[AssemblyRefRow],
+                at_seq: i64,
             ) -> Result<()> {
+                let old = assembly_refs(&mut *c, assembly_id).await?;
+                let pin = |r: &AssemblyRefRow| (r.component_id.clone(), r.part_id.clone(), r.seq);
+                let old_pins: HashSet<_> = old.iter().map(pin).collect();
+                let new_pins: HashSet<_> = rows.iter().map(pin).collect();
                 sqlx::query(sql::DELETE_ASSEMBLY_REFS)
                     .bind(assembly_id)
                     .execute(&mut *c)
@@ -2402,7 +2415,49 @@ macro_rules! store_impl {
                         .execute(&mut *c)
                         .await?;
                 }
+                // The history: what ended first (a component re-pinned ends one row and starts
+                // another at the same seq), then what started.
+                for r in old.iter().filter(|r| !new_pins.contains(&pin(r))) {
+                    sqlx::query(sql::CLOSE_ASSEMBLY_REF_HISTORY)
+                        .bind(assembly_id)
+                        .bind(&r.component_id)
+                        .bind(at_seq)
+                        .execute(&mut *c)
+                        .await?;
+                }
+                for r in rows.iter().filter(|r| !old_pins.contains(&pin(r))) {
+                    sqlx::query(sql::OPEN_ASSEMBLY_REF_HISTORY)
+                        .bind(assembly_id)
+                        .bind(&r.component_id)
+                        .bind(&r.part_id)
+                        .bind(r.seq)
+                        .bind(at_seq)
+                        .execute(&mut *c)
+                        .await?;
+                }
                 Ok(())
+            }
+
+            /// `(assembly, seq)` states per statement of [`nested_states`] (two placeholders each).
+            const STATES_PER_QUERY: usize = 128;
+
+            pub async fn nested_states(
+                c: &mut $Conn,
+                states: &[(Id, i64)],
+            ) -> Result<Vec<NestedRef>> {
+                let mut out = Vec::new();
+                for chunk in states.chunks(STATES_PER_QUERY) {
+                    let text = sql::states_list(sql::NESTED_STATES, chunk.len());
+                    let mut query = sqlx::query_as::<_, NestedRef>(&text).persistent(false);
+                    for (assembly, seq) in chunk {
+                        query = query.bind(assembly).bind(*seq);
+                    }
+                    out.extend(query.fetch_all(&mut *c).await?);
+                }
+                // (A row valid at states of two statements comes back from each.)
+                let mut seen = HashSet::new();
+                out.retain(|r| seen.insert(r.clone()));
+                Ok(out)
             }
 
             pub async fn assembly_refs(

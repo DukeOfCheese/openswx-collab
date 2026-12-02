@@ -503,7 +503,7 @@ fn refusal_message(r: &Refusal) -> String {
     match r {
         Refusal::Stale(_) => "someone else changed this meanwhile".to_owned(),
         Refusal::Dependency(id) => format!("it builds on {id}, which was refused"),
-        Refusal::NameTaken(name) => format!("the name {name} is taken"),
+        Refusal::NameTaken { name, .. } => format!("the name {name} is taken"),
         Refusal::IdTaken(id) => format!("the id {id} is taken"),
         Refusal::Invalid(why) => why.clone(),
         Refusal::TooOld => "the state is older than the history this server keeps".to_owned(),

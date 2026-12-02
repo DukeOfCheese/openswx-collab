@@ -43,7 +43,8 @@ pub struct Accepted {
     pub index: Index,
     /// The operations that take the change back out of `doc`.
     pub inverse: Vec<Op>,
-    /// What the change writes (`writes(&change.ops)`), as recorded in `index`.
+    /// What the change writes (`writes(&change.ops)`); `index` records them with the rules' atomic
+    /// paths taken whole (`Rules::conflict_writes`).
     pub writes: BTreeSet<Write>,
     /// The items it removes (`removed(&change.ops)`), as recorded in `index`.
     pub removed: BTreeSet<Path>,
@@ -69,8 +70,9 @@ pub enum Refusal {
     Stale(Vec<Conflict>),
     /// It builds on this earlier change of the sender's, which was refused.
     Dependency(Arc<str>),
-    /// It would give a feature a name another one has.
-    NameTaken(Arc<str>),
+    /// It would give an item of `list` (`features`, `components` or `mates`) a name another
+    /// item of that list has.
+    NameTaken { list: Arc<str>, name: Arc<str> },
     /// It inserts an item under an id the list already has.
     IdTaken(Id),
     /// It is malformed or does not apply.
@@ -85,7 +87,7 @@ impl Refusal {
         match self {
             Refusal::Stale(_) => RejectCode::Stale,
             Refusal::Dependency(_) => RejectCode::Dependency,
-            Refusal::NameTaken(_) => RejectCode::NameTaken,
+            Refusal::NameTaken { .. } => RejectCode::NameTaken,
             Refusal::IdTaken(_) => RejectCode::IdTaken,
             Refusal::Invalid(_) => RejectCode::Invalid,
             Refusal::TooOld => RejectCode::TooOld,
@@ -104,7 +106,7 @@ pub struct Head {
 impl From<OpError> for Refusal {
     fn from(e: OpError) -> Refusal {
         match e {
-            OpError::NameTaken(name) => Refusal::NameTaken(name),
+            OpError::NameTaken { list, name } => Refusal::NameTaken { list, name },
             OpError::IdTaken(id) => Refusal::IdTaken(id),
             other => Refusal::Invalid(other.to_string()),
         }
@@ -125,8 +127,8 @@ impl From<OpError> for Refusal {
 /// unknown) is `Dependency`; conflicts in the index are `Stale`; then the operations are applied
 /// under `rules`, new ids having to start with `"<client>."` unless they put back an item whose
 /// removal the index still remembers (see `apply_with`) or `undo` carries an item with that id at
-/// the same path (the undone change took it away from there), and an error there is `NameTaken`,
-/// `IdTaken` or `Invalid`.
+/// the same path (the undone change took it away from there), and an error there is `NameTaken`
+/// (a name repeated in a list of features, components or mates), `IdTaken` or `Invalid`.
 pub fn decide(
     head: &Head,
     client: &ClientId,
@@ -215,10 +217,12 @@ fn judge(
     }
     let writes = writes(&change.ops);
     let removed = removed(&change.ops);
+    // Judged and recorded with atomic paths (a component's `ref`) taken whole.
+    let judged = rules.conflict_writes(&writes);
     if check_stale {
         let conflicts = head
             .index
-            .check(change.base, check_as, &writes, &removed, &change.reads);
+            .check(change.base, check_as, &judged, &removed, &change.reads);
         if !conflicts.is_empty() {
             return Err(Refusal::Stale(conflicts));
         }
@@ -241,7 +245,7 @@ fn judge(
         doc: applied.doc,
         index: head
             .index
-            .record(seq, client, &writes, &removed, &change.reads),
+            .record(seq, client, &judged, &removed, &change.reads),
         inverse: applied.inverse,
         writes,
         removed,

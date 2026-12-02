@@ -24,6 +24,12 @@ from typing import Any, Literal, TypedDict
 PROTOCOL_VERSION: int
 """The protocol the engine speaks (2)."""
 
+PROTECTED: tuple[tuple[str, ...], ...]
+"""The paths a client never writes: each protected top-level key as a one-segment path, then the
+nested ones (`("explode", "active")`). The per-user keys and `explode.active` are kept locally and never
+come from the server; `next_id` and `counters` are kept by the server. `diff` and `local_change` leave
+them alone, and the server refuses an operation that writes one."""
+
 class EngineStopped(RuntimeError):
     """The engine stopped after an internal error and refuses every call: load it again from saved
     state (``Engine.load``)."""
@@ -98,6 +104,17 @@ class AcceptedEvent(TypedDict):
     seq: int
 
 class RefusedEvent(TypedDict):
+    """A change of this client was refused; it and what depended on it are rolled back.
+
+    Usually the server's answer. It can also come with no answer yet, ``code`` ``stale``, right
+    after a ``remote`` event in the same outcome (or after a ``welcome`` event carrying the whole
+    document): another client's change made the refusal certain (it wrote a value this change
+    also writes, as one value: a component's ``ref``). ``before`` is then ``live`` before that
+    other change was applied, so it does not hold it: never remake the change wholesale from
+    ``before`` (diffing the current document against it would revert the other change; see the
+    README's rule 3). Re-apply the user's intent to ``live()`` as it now is. The server's own
+    answer, when it comes, adds nothing."""
+
     kind: Literal["refused"]
     change_id: str
     code: str
@@ -105,9 +122,12 @@ class RefusedEvent(TypedDict):
     conflicts: list[Conflict]
     rolled_back: list[RolledBack]
     before: Document
+    """``live`` just before the rollback (before the other client's change, for an early
+    ``stale``)."""
 
 class NameTakenEvent(TypedDict):
     kind: Literal["name_taken"]
+    list: str  # "features", "components" or "mates"
     name: str
     rolled_back: list[RolledBack]
     before: Document

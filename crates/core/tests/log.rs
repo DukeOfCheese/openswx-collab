@@ -47,6 +47,14 @@ fn change(id: &str, base: Seq, ops: Vec<Op>) -> Change {
     }
 }
 
+/// The `NameTaken` refusal for `name` in the list at `list`.
+fn name_taken(list: &str, name: &str) -> Refusal {
+    Refusal::NameTaken {
+        list: Arc::from(list),
+        name: Arc::from(name),
+    }
+}
+
 /// Every earlier change was accepted.
 fn never(_: &str) -> Known {
     Known::Accepted
@@ -248,8 +256,140 @@ fn name_clash_is_name_taken() {
     );
     assert_eq!(
         decide_for(&head(), "u1.c1", &ch, &never).unwrap_err(),
-        Refusal::NameTaken(Arc::from("Sketch1"))
+        name_taken("features", "Sketch1")
     );
+}
+
+#[test]
+fn concurrent_component_inserts_with_one_name_clash() {
+    let h = Head {
+        seq: 0,
+        doc: load(json!({"components": [{"id": "c0", "name": "Base"}]})),
+        index: Index::default(),
+    };
+    let insert = |id: &str| Op::Insert {
+        list: path(&["components"]),
+        item: load(json!({"id": id, "name": "Bracket1"})),
+        pos: Pos::parse("m").unwrap(),
+    };
+    let first = change("a", 0, vec![insert("u1.c1.1")]);
+    let h1 = adopt(decide_for(&h, "u1.c1", &first, &never).unwrap());
+    let second = change("b", 0, vec![insert("u2.c1.1")]);
+    assert_eq!(
+        decide_for(&h1, "u2.c1", &second, &never).unwrap_err(),
+        name_taken("components", "Bracket1")
+    );
+}
+
+/// An assembly whose component `c1` is pinned to `p@2`.
+fn pinned() -> Head {
+    Head {
+        seq: 0,
+        doc: load(json!({"components": [
+            {"id": "c1", "name": "Bracket1", "x": 0.5, "ref": {"document": "p", "seq": 2}},
+        ]})),
+        index: Index::default(),
+    }
+}
+
+fn set_json(p: &[&str], v: serde_json::Value) -> Op {
+    Op::Set {
+        path: path(p),
+        value: load(v),
+    }
+}
+
+#[test]
+fn two_re_pins_of_one_component_conflict_whatever_fields_they_write() {
+    // One moves c1 to another document at the same seq, the other to another seq of the same
+    // document: each writes only the field it changes, and together they would make `q@0`.
+    let document = change(
+        "a",
+        0,
+        vec![set_json(
+            &["components", "c1", "ref", "document"],
+            json!("q"),
+        )],
+    );
+    let seq = change(
+        "b",
+        0,
+        vec![set_json(&["components", "c1", "ref", "seq"], json!(0))],
+    );
+    let h1 = adopt(decide_for(&pinned(), "u1.c1", &document, &never).unwrap());
+    let err = decide_for(&h1, "u2.c1", &seq, &never).unwrap_err();
+    let Refusal::Stale(conflicts) = err else {
+        panic!("expected Stale, got {err:?}")
+    };
+    assert_eq!(conflicts[0].path, path(&["components", "c1", "ref"]));
+    assert_eq!(conflicts[0].kind, ConflictKind::Written);
+    // The same the other way round, and for a write of the whole `ref` against a field.
+    let h1 = adopt(decide_for(&pinned(), "u2.c1", &seq, &never).unwrap());
+    assert_eq!(
+        decide_for(&h1, "u1.c1", &document, &never)
+            .unwrap_err()
+            .code(),
+        RejectCode::Stale
+    );
+    let whole = change(
+        "c",
+        0,
+        vec![set_json(
+            &["components", "c1", "ref"],
+            json!({"document": "r", "seq": 1}),
+        )],
+    );
+    assert_eq!(
+        decide_for(&h1, "u3.c1", &whole, &never).unwrap_err().code(),
+        RejectCode::Stale
+    );
+}
+
+#[test]
+fn a_re_pin_and_a_move_of_one_component_do_not_conflict() {
+    let repin = change(
+        "a",
+        0,
+        vec![set_json(&["components", "c1", "ref", "seq"], json!(0))],
+    );
+    let drag = change(
+        "b",
+        0,
+        vec![set_json(&["components", "c1", "x"], json!(3.5))],
+    );
+    let h1 = adopt(decide_for(&pinned(), "u1.c1", &repin, &never).unwrap());
+    let h2 = adopt(decide_for(&h1, "u2.c1", &drag, &never).unwrap());
+    assert_eq!(
+        h2.doc.at(&["components", "c1", "ref", "seq"]),
+        Some(&Value::Int(0))
+    );
+    // What is applied and what the change says it writes are unchanged: only the index takes
+    // the `ref` whole.
+    let a = decide_for(&pinned(), "u1.c1", &repin, &never).unwrap();
+    assert_eq!(
+        a.writes,
+        BTreeSet::from([Write::At(path(&["components", "c1", "ref", "seq"]))])
+    );
+}
+
+#[test]
+fn without_the_rule_fields_of_a_ref_are_separate() {
+    let document = change(
+        "a",
+        0,
+        vec![set_json(
+            &["components", "c1", "ref", "document"],
+            json!("q"),
+        )],
+    );
+    let seq = change(
+        "b",
+        0,
+        vec![set_json(&["components", "c1", "ref", "seq"], json!(0))],
+    );
+    let plain = Rules::default();
+    let h1 = adopt(decide(&pinned(), &client("u1.c1"), &document, &never, None, &plain).unwrap());
+    assert!(decide(&h1, &client("u2.c1"), &seq, &never, None, &plain).is_ok());
 }
 
 #[test]
@@ -526,7 +666,7 @@ fn every_refusal_has_a_reject_code() {
             "dependency",
         ),
         (
-            Refusal::NameTaken(Arc::from("n")),
+            name_taken("features", "n"),
             RejectCode::NameTaken,
             "name_taken",
         ),
@@ -795,7 +935,7 @@ fn the_servers_changes_still_keep_names_unique_and_staleness_is_asked_for() {
     );
     assert_eq!(
         decide_server(&h, &clash, &Rules::openswx(), false).err(),
-        Some(Refusal::NameTaken(Arc::from("Sketch1")))
+        Some(name_taken("features", "Sketch1"))
     );
     // Someone writes f1's depth at seq 1; a server change on base 0 writing it too is stale only
     // when the caller asks.

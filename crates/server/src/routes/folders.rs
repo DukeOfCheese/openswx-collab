@@ -403,7 +403,7 @@ async fn delete_folder(
                 &state,
                 &user.id,
                 &project.org_id,
-                "assemblies use parts in this folder; remove them from them first",
+                "assemblies use parts or subassemblies in this folder; remove them from them first",
                 users,
             )
             .await?);

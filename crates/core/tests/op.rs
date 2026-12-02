@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use oswx_core::{Op, OpError, PROTECTED, Plain, Pos, Value, Write, removed, writes};
+use oswx_core::{
+    Op, OpError, PROTECTED, PROTECTED_PATHS, Plain, Pos, Value, Write, is_protected, removed,
+    writes,
+};
 
 fn s(t: &str) -> Plain {
     Plain::from(t)
@@ -385,4 +388,100 @@ fn an_item_id_of_dollar_list_is_refused() {
     };
     assert_eq!(writes(&[insert_of("$lists")]).len(), 1);
     assert!(writes(&[insert_of("$list")]).is_empty());
+}
+
+fn refused(r: Result<Op, OpError>, what: &str) {
+    match r {
+        Err(OpError::Invalid(m)) => assert_eq!(m, format!("{what} cannot be changed")),
+        other => panic!("expected a refusal of {what}, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_per_user_keys_of_an_assembly_are_protected() {
+    for k in [
+        "large_assembly_mode",
+        "mate_counter",
+        "active_alternate_position",
+    ] {
+        assert!(PROTECTED.contains(&k), "{k}");
+        refused(Op::from_wire(&set(arr(&[k]), Plain::from(1))), k);
+        refused(Op::from_wire(&unset(arr(&[k]))), k);
+    }
+}
+
+#[test]
+fn explode_active_is_protected_at_any_depth_below_it() {
+    assert_eq!(PROTECTED_PATHS, [&["explode", "active"][..]]);
+    let at = "explode.active";
+    refused(
+        Op::from_wire(&set(arr(&["explode", "active"]), Plain::Boolean(true))),
+        at,
+    );
+    refused(Op::from_wire(&unset(arr(&["explode", "active"]))), at);
+    refused(
+        Op::from_wire(&set(arr(&["explode", "active", "x"]), Plain::from(1))),
+        "explode.active.x",
+    );
+    refused(
+        Op::from_wire(&insert(arr(&["explode"]), item("active"), s("V"))),
+        at,
+    );
+    refused(Op::from_wire(&remove(arr(&["explode"]), s("active"))), at);
+    refused(
+        Op::from_wire(&mv(arr(&["explode"]), s("active"), s("V"))),
+        at,
+    );
+}
+
+#[test]
+fn a_set_above_explode_active_may_not_carry_it() {
+    refused(
+        Op::from_wire(&set(
+            arr(&["explode"]),
+            m(vec![
+                ("steps", Plain::Array(vec![])),
+                ("active", Plain::Boolean(true)),
+            ]),
+        )),
+        "explode.active",
+    );
+    Op::from_wire(&set(
+        arr(&["explode"]),
+        m(vec![("steps", Plain::Array(vec![]))]),
+    ))
+    .unwrap();
+    Op::from_wire(&set(arr(&["explode", "steps"]), Plain::Array(vec![]))).unwrap();
+    // The same, whole document at the root, and in an item of a list.
+    Op::from_wire(&set(arr(&["a", "explode", "active"]), Plain::from(1))).unwrap();
+    Op::from_wire(&set(
+        arr(&["a"]),
+        m(vec![("explode", m(vec![("active", Plain::from(1))]))]),
+    ))
+    .unwrap();
+}
+
+#[test]
+fn is_protected_table() {
+    let yes: &[&[&str]] = &[
+        &["name"],
+        &["mate_counter"],
+        &["active_alternate_position", "x"],
+        &["explode", "active"],
+        &["explode", "active", "x"],
+    ];
+    let no: &[&[&str]] = &[
+        &[],
+        &["explode"],
+        &["explode", "steps"],
+        &["features", "name"],
+        &["features", "f1", "explode", "active"],
+        &["a", "mate_counter"],
+    ];
+    for path in yes {
+        assert!(is_protected(&p(path)), "{path:?}");
+    }
+    for path in no {
+        assert!(!is_protected(&p(path)), "{path:?}");
+    }
 }

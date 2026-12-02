@@ -36,14 +36,16 @@
 //!    components a change writes are compared before and after ([`assemblies::ref_change`]): each
 //!    must keep a valid `ref`, and those given a `(document, seq)` they did not have (not counting
 //!    components an undo, revert or restore brings back as they were) are **checked** against the
-//!    store for the author ([`assemblies::check_choices`]) off the task, the sender's later
-//!    messages waiting (a change the server makes holds the room's frames instead, as a big one
-//!    does); a failure is `invalid` with one message whatever failed, a store error
-//!    `server_error`. A change judged again after a check needs no new check for the pins already
-//!    checked. A change that alters the assembly's `(component, part, seq)` set carries the whole
-//!    new set to the journal ([`Extra::AssemblyRefs`]), with the parts it chose, which the journal
-//!    locks and finds still there, or refuses the record (`PartGone`: `invalid`, the same
-//!    message).
+//!    store for the author, and the trees of the assembly states among them walked for a cycle
+//!    through this document, too deep a nesting or too large a tree
+//!    ([`assemblies::check_choices`]), off the task, the sender's later messages waiting (a change
+//!    the server makes holds the room's frames instead, as a big one does); an access failure is
+//!    `invalid` with one message whatever failed, a refused walk `invalid` with its own message,
+//!    a store error `server_error`. A change judged again after a check needs no new check for the
+//!    pins already checked. A change that alters the assembly's `(component, part, seq)` set
+//!    carries the whole new set to the journal ([`Extra::AssemblyRefs`]), with the documents it
+//!    chose, which the journal locks and finds still there (it does not walk again), or refuses
+//!    the record (`PartGone`: `invalid`, the access message).
 //! 4. **Blobs**: at most [`MAX_BLOB_REFS`] distinct `{"$blob": sha}` references (more is
 //!    `invalid`); those the room has not seen are looked up in the organisation's storage (16 at a
 //!    time) off the task, the sender's later messages waiting. A missing one is `missing_blob` (and
@@ -787,7 +789,7 @@ fn refusal_message(refusal: &Refusal) -> String {
     let message = match refusal {
         Refusal::Stale(_) => "someone else changed this since your base".to_owned(),
         Refusal::Dependency(id) => format!("it builds on {id}, which was refused"),
-        Refusal::NameTaken(name) => format!("the name {name} is taken"),
+        Refusal::NameTaken { name, .. } => format!("the name {name} is taken"),
         Refusal::IdTaken(id) => format!("the id {id} is taken"),
         Refusal::Invalid(why) => why.clone(),
         Refusal::TooOld => {
@@ -1253,12 +1255,13 @@ impl Room {
             }
             None => self.paused += 1,
         }
-        let (store, org) = (self.state.store.clone(), self.org.clone());
+        let (store, doc, org) = (self.state.store.clone(), self.doc.clone(), self.org.clone());
         let user = item.author.user.clone();
         let internal = self.internal.clone();
         tokio::spawn(async move {
             let result = caught(assemblies::check_choices(
                 store.as_ref(),
+                &doc,
                 &org,
                 &user,
                 &unchecked,
@@ -1535,6 +1538,7 @@ impl Room {
             code,
             message: message.to_owned(),
             conflicts: Vec::new(),
+            list: None,
         });
         self.reply(conn, frame);
     }
@@ -1608,6 +1612,11 @@ impl Room {
         refusal: Option<Refusal>,
     ) {
         metrics::change_rejected(code);
+        // Only a name clash says which list it was in.
+        let list = match &refusal {
+            Some(Refusal::NameTaken { list, .. }) => Some(list.clone()),
+            _ => None,
+        };
         match item.origin {
             Origin::Server { reply, .. } => {
                 let err = refusal.map_or(ServerChangeError::NotWritten, ServerChangeError::Refused);
@@ -1620,6 +1629,7 @@ impl Room {
                     code,
                     message: message.to_owned(),
                     conflicts,
+                    list,
                 });
                 self.deliver(conn, item.ticket, &item.waiters, frame);
             }
@@ -1771,10 +1781,11 @@ impl Room {
         self.durable = Head {
             seq,
             doc: a.doc.clone(),
+            // (As `decide` recorded it: a component's `ref` taken whole.)
             index: self.durable.index.record(
                 seq,
                 &p.item.author.client,
-                &a.writes,
+                &Rules::openswx().conflict_writes(&a.writes),
                 &a.removed,
                 &a.reads,
             ),

@@ -71,6 +71,50 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   with its seq whatever the new `welcome` allows, also when the room has to look the id up in the journal.
 
 #### Added
+- Subassemblies: a component may point at another assembly of the same organisation, pinned to a state of
+  it as to a part's. Choosing an assembly state is refused when its tree holds a state of the assembly
+  itself (`that assembly uses this one`; an older state of it may be inside another assembly), would nest
+  more than 16 levels (`that assembly is nested too deeply to use here`), or holds more than 4,096
+  distinct assembly states (`that assembly is too large to check`); the access failures all say `there is
+  no part or assembly you can use at that state`. The trees are read from `assembly_ref_history`, one
+  level at a time: at most 32 statements a level (128 states each) and 15 levels, so up to 480. `GET
+  .../references` gives each document the caller can open its `kind` (`part` or `assembly`); `GET
+  .../used-in`, `reference.update` and the 409 on deleting what assemblies use (now "part or
+  subassembly") work for subassemblies as for parts. Direct components only.
+- Component and mate names are unique within their list, as feature names are: two components (or two
+  mates) with one name are refused `name_taken`, while a component, a mate and a feature may share one.
+  Duplicates a document already holds are left alone. `change.rejected` carries `list` (`features`,
+  `components` or `mates`) with `name_taken`.
+  The engine's `NameTaken` event and the wheel's `name_taken` event carry that `list` too: the list the
+  clash was found in, or the frame's when the engine cannot find it.
+- A component's `ref` is one value for conflicts: two concurrent re-pins of one component conflict (the
+  second is `stale`) whichever of `document`, `seq` and `version` each writes, so they can no longer mix
+  into a pin neither chose. `Rules` gains `atomic` paths (`Rules::openswx()` declares `components/*/ref`)
+  and `Rules::conflict_writes`; `decide` checks and records a write under an atomic path as a write of it.
+  The client engine never shows a pending re-pin's fields merged over someone else's re-pin of the same
+  component: when another client's change writes at, under or above an atomic path that a pending change
+  writes in, that change (certain to be refused `stale`) is rolled back at once with what depends on it,
+  with a `Refused` event (`stale`, the conflict on the atomic path) after the `Remote` one; if it went
+  out, the server's later `stale` is taken quietly. A welcome carrying the whole document does the same
+  for a pending change writing in an atomic path whose value there is neither the confirmed one nor one
+  the client's own pending changes gave it, rolling back what depends on it too (a dependant taken
+  meanwhile, its answer lost with the connection, is then reported refused though the document shows it).
+  A pending change writing a field of a `ref` depends on an earlier pending change writing another field
+  of the same `ref`, so refusing the first (`invalid`, say) rolls back the second too. Locks follow the
+  same atomic paths: a lock at or under a component's `ref` excludes another client's lock at or under it
+  and stops their writes anywhere in it (a lock on `ref/seq` now stops a `set` of `ref/document`).
+- An assembly's per-user keys are protected like a part's: `large_assembly_mode`, `mate_counter` and
+  `active_alternate_position` join `rollback`, `active_config`, `display_state`, `journal` and `name`, and
+  so does the nested `explode.active` (`PROTECTED_PATHS`; `is_protected(path)`). They are stripped when a
+  document is created, cannot be locked, and any operation that writes one, including a `set` above
+  `explode.active` whose value holds it, is refused (`error` `bad_message`, `explode.active cannot be
+  changed`). `diff` and the engine's `local_change` leave them alone at any depth, and the wheel exports
+  `PROTECTED` (the paths a client never writes: each key as a one-segment path, then
+  `("explode", "active")`; the per-user ones are kept locally, `next_id` and `counters` by the server).
+  Stored changes are read back with the same rule, so a journal row accepted before this change that
+  writes `mate_counter`, `large_assembly_mode`, `active_alternate_position` or an `explode` holding
+  `active` now fails replay as damaged. Only unreleased (0.2.0 development) test deployments can hold
+  such a row: start them on a fresh database.
 - The client engine, `oswx_core::client::Engine` in `oswx-core` (`crates/core/src/client/`): the sync rules
   of protocol 2 for a client, with its offline queue, resends, undo and revert, and restart from saved
   state. The wheel `openswx-collab-core` (`crates/core-py`, Python 3.11 and later, module
@@ -156,6 +200,9 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   the server like SIGTERM.
 - Two uploads of one blob at once both succeed on stores (Garage) that answer the later completion with
   `NoSuchUpload`: the blob's key names its content, so the one already stored is kept.
+- A second migration, `0002_assembly_ref_history`: the history of every assembly's component references
+  (which document and state each component pointed at, for which states of the assembly), written with
+  the references themselves; references already there start at the assembly's state 0.
 
 #### Removed
 - `OSWX_COLLAB_MAX_BLOB_UPLOADS`: replaced by `UPLOAD_MEMORY`; the server refuses to start while it is set.

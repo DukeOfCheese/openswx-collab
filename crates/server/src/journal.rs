@@ -813,7 +813,8 @@ async fn with_extra(
                         seq: int(a.seq),
                     })
                     .collect();
-                sp.replace_assembly_refs(&r.document, &rows).await?;
+                sp.replace_assembly_refs(&r.document, &rows, int(r.seq))
+                    .await?;
             }
             Extra::SetFormatVersion { version } => {
                 sp.set_format_version(&r.document, *version).await?;

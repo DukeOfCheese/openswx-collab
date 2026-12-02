@@ -17,6 +17,15 @@
 //! the client's own changes that was refused) stays queued without effect: the server judges it
 //! against the same history and will refuse it.
 //!
+//! One kind of pending change is known to be refused before the answer comes: one writing in an
+//! atomic path (`Rules::openswx().atomic`, a component's `ref`) that someone else's change has
+//! since written at, under or above. Merged field by field over that change, it would show a value
+//! nobody chose (one re-pin's document with the other's seq), so it is rolled back at once with
+//! what depends on it, as if refused `stale` (`Event::Refused`); if it went out, it is kept as
+//! dropped until the server's `stale`, which then adds nothing. A welcome carrying the whole
+//! document does the same for a pending change writing in an atomic path whose value there is
+//! neither the confirmed one nor one the client's own pending changes gave it.
+//!
 //! The engine also keeps the client's undo history: its own changes, accepted or pending, newest
 //! last, each with the inverse it got when it was made. Undoing a change sends that inverse as a new
 //! change with `undo_of` set; the undo can itself be undone, which is redo. A change made after an
@@ -76,7 +85,7 @@ use std::sync::Arc;
 use crate::wire::{MAX_NODES, MAX_OPS, encode_client, scan};
 use crate::{
     Change, ClientId, ClientMsg, Op, OpError, Path, Plain, Rules, Seq, Value, ValueError, Write,
-    apply, diff, removed, writes,
+    apply, diff, removed, without_protected_paths, writes,
 };
 
 mod receive;
@@ -587,6 +596,10 @@ impl Engine {
         offline: bool,
         at_ms: i64,
     ) -> Result<(Change, Vec<Op>), Unmade> {
+        // Every change leaves the engine through here (edits, undo, redo, upgrades, a restart's
+        // resend); an inverse made against a document that still holds a protected path (a legacy
+        // `explode.active`) must not carry it out, as the codec refuses it.
+        let ops: Vec<Op> = ops.into_iter().map(without_protected_op).collect();
         let applied = apply(&self.live, &ops, &Rules::default(), None).map_err(Unmade::Apply)?;
         let wrote = written_paths(&ops);
         let touched: BTreeSet<Path> = wrote.iter().chain(&reads).cloned().collect();
@@ -742,13 +755,42 @@ fn whole_keys(ops: &[Op], after: &Plain) -> Result<Vec<Op>, ValueError> {
         .map(|key| match after.get(key) {
             Some(value) => Op::Set {
                 path: vec![key.clone()],
-                value: value.clone(),
+                value: without_protected_paths(std::slice::from_ref(key), value.clone()),
             },
             None => Op::Unset {
                 path: vec![key.clone()],
             },
         })
         .collect())
+}
+
+/// `op` with the `PROTECTED_PATHS` entries removed from the value it writes.
+fn without_protected_op(op: Op) -> Op {
+    match op {
+        Op::Set { path, value } => Op::Set {
+            value: without_protected_paths(&path, value),
+            path,
+        },
+        Op::Insert { list, item, pos } => {
+            let id = match &item {
+                Value::Map(m) => match m.get("id") {
+                    Some(Value::Str(id)) => Some(id.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let item = match id {
+                Some(id) => {
+                    let mut at = list.clone();
+                    at.push(id);
+                    without_protected_paths(&at, item)
+                }
+                None => item,
+            };
+            Op::Insert { list, item, pos }
+        }
+        other => other,
+    }
 }
 
 /// Drops the oldest entries beyond `HISTORY_CAP`.
@@ -758,19 +800,28 @@ fn cap(stack: &mut Vec<Entry>) {
     }
 }
 
-/// The paths a change writes or removes; a move writes the moved item's path.
+/// The paths a change writes or removes; a move writes the moved item's path. A path at or under
+/// an atomic path (`Rules::openswx().atomic`, a component's `ref`) counts as that path, as the
+/// server's conflicts take it: two changes writing different fields of one `ref` overlap, so the
+/// later depends on the earlier and is rolled back with it, never left to show (and make durable)
+/// a pin nobody chose.
 fn written_paths(ops: &[Op]) -> BTreeSet<Path> {
+    let rules = Rules::openswx();
+    let whole = |p: Path| match rules.atomic_prefix(&p) {
+        Some(n) => p[..n].to_vec(),
+        None => p,
+    };
     let mut out: BTreeSet<Path> = writes(ops)
         .into_iter()
         .map(|w| match w {
-            Write::At(p) => p,
+            Write::At(p) => whole(p),
             Write::Position(mut list, id) => {
                 list.push(id);
                 list
             }
         })
         .collect();
-    out.extend(removed(ops));
+    out.extend(removed(ops).into_iter().map(whole));
     out
 }
 
