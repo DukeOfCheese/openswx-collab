@@ -531,45 +531,111 @@ impl Walk {
         if self.wanted.is_empty() {
             return Ok(());
         }
-        let mut by_assembly: HashMap<&str, Vec<&NestedRef>> = HashMap::new();
-        for r in rows {
-            by_assembly.entry(&r.assembly_id).or_default().push(r);
+        // The level is, in effect, every (wanted state, row valid at it) pair in level order, then
+        // row order: a row's first pair is at the first wanted state (in level order) at which it
+        // is valid. That state is found for each row by a range minimum over the assembly's
+        // wanted seqs ([`LevelIndex`]), so the work is O(rows log rows), however many wanted
+        // states a row is valid at.
+        let index = LevelIndex::new(&self.wanted);
+        let mut firsts: Vec<(usize, usize)> = Vec::new();
+        for (at, r) in rows.iter().enumerate() {
+            if let Some(i) = index.first_valid(r) {
+                firsts.push((i, at));
+            }
+        }
+        // Rows of one assembly keep their order; rows of two assemblies never share a state.
+        firsts.sort_unstable();
+        if let Some(&(i, _)) = firsts
+            .iter()
+            .find(|&&(_, at)| rows[at].document_id == self.assembly)
+        {
+            return Err(uses_this(&self.tags[i]));
+        }
+        if let Some(&(i, _)) = firsts.first()
+            && self.level + 1 >= MAX_NESTING
+        {
+            return Err(nested_too_deeply(&self.tags[i]));
         }
         let mut next = Vec::new();
         let mut tags = Vec::new();
-        let mut in_next = HashSet::new();
-        for ((assembly, seq), tag) in self.wanted.iter().zip(&self.tags) {
-            let Some(rows) = by_assembly.get(assembly.as_str()) else {
+        let mut in_next: HashSet<(&str, i64)> = HashSet::new();
+        for (i, at) in firsts {
+            let r = &rows[at];
+            if !in_next.insert((&r.document_id, r.document_seq)) {
                 continue;
-            };
-            for r in rows {
-                if r.from_seq > *seq || r.to_seq.is_some_and(|to| to <= *seq) {
-                    continue;
-                }
-                if r.document_id == self.assembly {
-                    return Err(uses_this(tag));
-                }
-                let state = (r.document_id.clone(), r.document_seq);
-                if in_next.insert(state.clone()) {
-                    next.push(state);
-                    tags.push(tag.clone());
-                }
             }
-        }
-        if let Some(tag) = tags.first()
-            && self.level + 1 >= MAX_NESTING
-        {
-            return Err(nested_too_deeply(tag));
-        }
-        for (state, tag) in next.iter().zip(&tags) {
-            if self.seen.insert(state.clone()) && self.seen.len() > MAX_WALK_STATES {
-                return Err(too_large_to_check(tag));
+            let state = (r.document_id.clone(), r.document_seq);
+            // Stops as soon as the bound is crossed.
+            if !self.seen.contains(&state) {
+                if self.seen.len() + 1 > MAX_WALK_STATES {
+                    return Err(too_large_to_check(&self.tags[i]));
+                }
+                self.seen.insert(state.clone());
             }
+            next.push(state);
+            tags.push(self.tags[i].clone());
         }
         self.wanted = next;
         self.tags = tags;
         self.level += 1;
         Ok(())
+    }
+}
+
+/// The wanted states of one level, by assembly: each assembly's seqs ascending with their
+/// position in the level, and a sparse table of the least position over every power-of-two run
+/// of them, so the first wanted state (in level order) in a range of seqs costs O(1).
+struct LevelIndex<'a> {
+    by_assembly: HashMap<&'a str, Runs>,
+}
+
+struct Runs {
+    /// The assembly's wanted seqs, ascending (each once: the level holds a state once).
+    seqs: Vec<i64>,
+    /// `least[k][j]`: the least level position among `seqs[j .. j + 2^k]`.
+    least: Vec<Vec<usize>>,
+}
+
+impl<'a> LevelIndex<'a> {
+    fn new(wanted: &'a [(Id, i64)]) -> LevelIndex<'a> {
+        let mut grouped: HashMap<&str, Vec<(i64, usize)>> = HashMap::new();
+        for (at, (assembly, seq)) in wanted.iter().enumerate() {
+            grouped.entry(assembly).or_default().push((*seq, at));
+        }
+        let by_assembly = grouped
+            .into_iter()
+            .map(|(assembly, mut states)| {
+                states.sort_unstable();
+                let seqs = states.iter().map(|(seq, _)| *seq).collect();
+                let mut least = vec![states.iter().map(|(_, at)| *at).collect::<Vec<_>>()];
+                let mut width = 1;
+                while width * 2 <= states.len() {
+                    let below = least.last().expect("level 0 is there");
+                    let level = (0..=states.len() - width * 2)
+                        .map(|j| below[j].min(below[j + width]))
+                        .collect();
+                    least.push(level);
+                    width *= 2;
+                }
+                (assembly, Runs { seqs, least })
+            })
+            .collect();
+        LevelIndex { by_assembly }
+    }
+
+    /// The level position of the first wanted state at which `r` is valid, if any.
+    fn first_valid(&self, r: &NestedRef) -> Option<usize> {
+        let runs = self.by_assembly.get(r.assembly_id.as_str())?;
+        let lo = runs.seqs.partition_point(|&s| s < r.from_seq);
+        let hi = match r.to_seq {
+            Some(to) => runs.seqs.partition_point(|&s| s < to),
+            None => runs.seqs.len(),
+        };
+        if lo >= hi {
+            return None;
+        }
+        let k = (hi - lo).ilog2() as usize;
+        Some(runs.least[k][lo].min(runs.least[k][hi - (1 << k)]))
     }
 }
 
@@ -803,6 +869,67 @@ mod tests {
         // A state both trees reach carries the first one's component.
         rows.push(row("A1", 0, None, "B2", 0));
         assert_eq!(walk("X", &start, &rows), Err(nested_too_deeply("c1")));
+    }
+
+    #[test]
+    fn a_level_past_4096_names_the_state_that_crossed_the_bound() {
+        // c1 -> Y@0 and c2 -> W@0 are two states met; Y@0 pins `y` states, W@0 pins 10. The
+        // 4097th state met is Y's when y > 4094, W's otherwise.
+        let rows = |y: i64| -> Vec<NestedRef> {
+            let mut rows: Vec<NestedRef> = (0..10).map(|s| row("W", 0, None, "V", s)).collect();
+            rows.extend((0..y).map(|s| row("Y", 0, None, "Z", s)));
+            rows
+        };
+        let start = [chosen("c1", "Y", 0), chosen("c2", "W", 0)];
+        let max = i64::try_from(MAX_WALK_STATES).unwrap();
+        assert_eq!(walk("X", &start, &rows(max - 12)), Ok(()));
+        assert_eq!(
+            walk("X", &start, &rows(max - 11)),
+            Err(too_large_to_check("c2"))
+        );
+        assert_eq!(
+            walk("X", &start, &rows(max - 1)),
+            Err(too_large_to_check("c1"))
+        );
+    }
+
+    #[test]
+    fn many_states_of_one_assembly_cost_what_their_rows_do() {
+        // X chooses Y@4001 ..= Y@8000; 4,000 rows of Y, each valid at all of them: 16 million
+        // (state, row) pairs, but only 4,000 rows to read. The 97th new state crosses the bound,
+        // reached from the first state chosen.
+        let start: Vec<(Arc<str>, Pin)> = (0..4000)
+            .map(|i| chosen(&format!("c{i}"), "Y", 4001 + i))
+            .collect();
+        let rows: Vec<NestedRef> = (0..4000).map(|k| row("Y", 0, None, "Z", k)).collect();
+        let mut walk = Walk::new("X", &start).unwrap();
+        assert_eq!(walk.feed(&rows), Err(too_large_to_check("c0")));
+        // Rows closed before some of the states: each row's first state is the first it is
+        // valid at, whatever the level's order.
+        let start = [
+            chosen("c1", "Y", 9),
+            chosen("c2", "Y", 3),
+            chosen("c3", "Y", 6),
+        ];
+        let rows = [
+            row("Y", 5, None, "A", 0),
+            row("Y", 0, Some(4), "B", 0),
+            row("Y", 4, Some(9), "C", 0),
+            row("Y", 7, Some(9), "D", 0),
+        ];
+        let mut walk = Walk::new("X", &start).unwrap();
+        walk.feed(&rows).unwrap();
+        assert_eq!(
+            walk.wanted(),
+            [
+                ("A".to_owned(), 0),
+                ("B".to_owned(), 0),
+                ("C".to_owned(), 0)
+            ]
+        );
+        assert_eq!(&*walk.tags[0], "c1");
+        assert_eq!(&*walk.tags[1], "c2");
+        assert_eq!(&*walk.tags[2], "c3");
     }
 
     #[test]
