@@ -60,7 +60,10 @@ pub enum Event {
     /// A change of this client is durable at `seq`.
     Accepted { change_id: Arc<str>, seq: Seq },
     /// A change of this client was refused; it and what depended on it are rolled back. `before`
-    /// is `live` just before the rollback.
+    /// is `live` just before the rollback. Also emitted, `stale`, ahead of the server's answer for
+    /// a change someone else's has doomed (see the module doc of `client`): `before` is then `live`
+    /// before that other change was applied, and the event follows its `Remote` event (or the
+    /// `Welcome` whose document doomed it).
     Refused {
         change_id: Arc<str>,
         code: RejectCode,
@@ -421,7 +424,8 @@ impl Engine {
     /// path (`Rules::openswx().atomic`: a component's `ref`) that `ev`, another client's change,
     /// writes at, under or above (or removes). The server judges such a change after `ev`, on a
     /// base before it, and refuses it: it would have been accepted, and its answer received,
-    /// before `ev` otherwise. The `Refused` events, oldest change first.
+    /// before `ev` otherwise. The `Refused` events, oldest change first; their `before` is `live`
+    /// before `ev` is applied (the rollback comes first, on the old `confirmed`).
     fn doomed_by(&mut self, ev: &ChangeEvent) -> Vec<Event> {
         let theirs: Vec<Path> = writes(&ev.ops)
             .into_iter()
@@ -447,6 +451,10 @@ impl Engine {
     /// `confirmed`, gave it. Someone else wrote it after those changes were made (one of them
     /// taken since would have left its own value, unless someone else overwrote it after: the
     /// document then shows that, and the change, rolled back here, is only reported refused).
+    /// What depends on it is rolled back too, and its answers will not come (the welcome counts
+    /// dropped changes as refused); but such a dependant may have been taken (its answer lost
+    /// with the connection) or would have been: the document shows what the server holds, and
+    /// the app is told it was refused.
     fn doomed_at_welcome(&mut self, content: &Value) -> Vec<Event> {
         let at = |doc: &Value, path: &[Arc<str>]| {
             let path: Vec<&str> = path.iter().map(|s| &**s).collect();

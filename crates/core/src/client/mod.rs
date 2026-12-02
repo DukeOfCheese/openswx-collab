@@ -800,19 +800,28 @@ fn cap(stack: &mut Vec<Entry>) {
     }
 }
 
-/// The paths a change writes or removes; a move writes the moved item's path.
+/// The paths a change writes or removes; a move writes the moved item's path. A path at or under
+/// an atomic path (`Rules::openswx().atomic`, a component's `ref`) counts as that path, as the
+/// server's conflicts take it: two changes writing different fields of one `ref` overlap, so the
+/// later depends on the earlier and is rolled back with it, never left to show (and make durable)
+/// a pin nobody chose.
 fn written_paths(ops: &[Op]) -> BTreeSet<Path> {
+    let rules = Rules::openswx();
+    let whole = |p: Path| match rules.atomic_prefix(&p) {
+        Some(n) => p[..n].to_vec(),
+        None => p,
+    };
     let mut out: BTreeSet<Path> = writes(ops)
         .into_iter()
         .map(|w| match w {
-            Write::At(p) => p,
+            Write::At(p) => whole(p),
             Write::Position(mut list, id) => {
                 list.push(id);
                 list
             }
         })
         .collect();
-    out.extend(removed(ops));
+    out.extend(removed(ops).into_iter().map(whole));
     out
 }
 

@@ -2325,3 +2325,65 @@ fn a_welcome_with_the_whole_document_keeps_a_re_pin_it_may_hold() {
     assert_eq!(out.send.len(), 1);
     assert_eq!(e.live().to_plain(), mine);
 }
+
+#[test]
+fn a_re_pin_after_my_own_pending_re_pin_of_the_same_component_depends_on_it() {
+    // Mine, then mine again: another part, then another state of it. Different fields of one
+    // `ref`, but one value for conflicts: refusing the first (`invalid`: the state is gone, say)
+    // takes the second out too, never leaving p1 at 3, which nobody chose.
+    let start = pinned_doc("Bracket1", "p1", 2);
+    let mut e = engine("u1.c1", Value::from_plain(&start).unwrap(), 0);
+    let first = e
+        .local_change(
+            &pinned_doc("Bracket1", "p2", 2),
+            BTreeSet::new(),
+            "u1.c1#1",
+            "repin",
+            false,
+            1,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        set_paths(&first.change.ops),
+        vec![path(&["components", "k2", "ref", "document"])]
+    );
+    let second = e
+        .local_change(
+            &pinned_doc("Bracket1", "p2", 3),
+            BTreeSet::new(),
+            "u1.c1#2",
+            "repin",
+            false,
+            2,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        set_paths(&second.change.ops),
+        vec![path(&["components", "k2", "ref", "seq"])]
+    );
+    assert_eq!(&*second.change.depends, &[Arc::from("u1.c1#1")]);
+
+    let out = e.receive(rejected("u1.c1#1", RejectCode::Invalid));
+    let [
+        Event::Refused {
+            change_id,
+            code: RejectCode::Invalid,
+            rolled_back,
+            ..
+        },
+    ] = &out.events[..]
+    else {
+        panic!("{:?}", out.events)
+    };
+    assert_eq!(&**change_id, "u1.c1#1");
+    let ids: Vec<&str> = rolled_back.iter().map(|r| &*r.change_id).collect();
+    assert_eq!(ids, ["u1.c1#1", "u1.c1#2"]);
+    assert_eq!(e.pending_count(), 0);
+    assert_eq!(e.live().to_plain(), start);
+    assert_eq!(e.confirmed().to_plain(), start);
+    // The second went out: its own answer (`dependency`) settles nothing more.
+    let out = e.receive(rejected("u1.c1#2", RejectCode::Dependency));
+    assert!(out.events.is_empty(), "{:?}", out.events);
+}
