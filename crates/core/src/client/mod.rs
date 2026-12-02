@@ -587,6 +587,10 @@ impl Engine {
         offline: bool,
         at_ms: i64,
     ) -> Result<(Change, Vec<Op>), Unmade> {
+        // Every change leaves the engine through here (edits, undo, redo, upgrades, a restart's
+        // resend); an inverse made against a document that still holds a protected path (a legacy
+        // `explode.active`) must not carry it out, as the codec refuses it.
+        let ops: Vec<Op> = ops.into_iter().map(without_protected_op).collect();
         let applied = apply(&self.live, &ops, &Rules::default(), None).map_err(Unmade::Apply)?;
         let wrote = written_paths(&ops);
         let touched: BTreeSet<Path> = wrote.iter().chain(&reads).cloned().collect();
@@ -749,6 +753,35 @@ fn whole_keys(ops: &[Op], after: &Plain) -> Result<Vec<Op>, ValueError> {
             },
         })
         .collect())
+}
+
+/// `op` with the `PROTECTED_PATHS` entries removed from the value it writes.
+fn without_protected_op(op: Op) -> Op {
+    match op {
+        Op::Set { path, value } => Op::Set {
+            value: without_protected_paths(&path, value),
+            path,
+        },
+        Op::Insert { list, item, pos } => {
+            let id = match &item {
+                Value::Map(m) => match m.get("id") {
+                    Some(Value::Str(id)) => Some(id.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let item = match id {
+                Some(id) => {
+                    let mut at = list.clone();
+                    at.push(id);
+                    without_protected_paths(&at, item)
+                }
+                None => item,
+            };
+            Op::Insert { list, item, pos }
+        }
+        other => other,
+    }
 }
 
 /// Drops the oldest entries beyond `HISTORY_CAP`.

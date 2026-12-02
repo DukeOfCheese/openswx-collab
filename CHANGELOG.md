@@ -92,7 +92,8 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   document is created, cannot be locked, and any operation that writes one, including a `set` above
   `explode.active` whose value holds it, is refused (`error` `bad_message`, `explode.active cannot be
   changed`). `diff` and the engine's `local_change` leave them alone at any depth, and the wheel exports
-  `PROTECTED` (each key as a one-segment path, then `("explode", "active")`).
+  `PROTECTED` (the paths a client never writes: each key as a one-segment path, then
+  `("explode", "active")`; the per-user ones are kept locally, `next_id` and `counters` by the server).
 - The client engine, `oswx_core::client::Engine` in `oswx-core` (`crates/core/src/client/`): the sync rules
   of protocol 2 for a client, with its offline queue, resends, undo and revert, and restart from saved
   state. The wheel `openswx-collab-core` (`crates/core-py`, Python 3.11 and later, module

@@ -25,9 +25,10 @@ PROTOCOL_VERSION: int
 """The protocol the engine speaks (2)."""
 
 PROTECTED: tuple[tuple[str, ...], ...]
-"""The paths the app keeps locally and never expects from the server (or sends): each protected
-top-level key as a one-segment path, then the nested ones (`("explode", "active")`). `diff` and
-`local_change` leave them alone; the server refuses an operation that writes one."""
+"""The paths a client never writes: each protected top-level key as a one-segment path, then the
+nested ones (`("explode", "active")`). The per-user keys and `explode.active` are kept locally and never
+come from the server; `next_id` and `counters` are kept by the server. `diff` and `local_change` leave
+them alone, and the server refuses an operation that writes one."""
 
 class EngineStopped(RuntimeError):
     """The engine stopped after an internal error and refuses every call: load it again from saved

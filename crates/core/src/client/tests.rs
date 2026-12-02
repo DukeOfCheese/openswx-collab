@@ -2043,3 +2043,47 @@ fn an_upgrade_clears_the_history_and_survives_a_restart() {
     let back = Engine::load(&e.save()).unwrap();
     assert_eq!(back.resends(), vec![ClientMsg::Change(made.change)]);
 }
+
+/// A frame as the server's codec reads it back (it refuses a protected path), without `active`.
+fn assert_codec_accepts_without_active(frame: &Option<ClientMsg>) {
+    let msg = frame.as_ref().expect("a frame to send");
+    let bytes = crate::wire::encode_client(msg);
+    let Ok(ClientMsg::Change(c)) = crate::wire::decode_client(&bytes, 1 << 20) else {
+        panic!("the codec refuses the frame: {msg:?}")
+    };
+    for op in &c.ops {
+        if let Op::Set { value, .. } = op {
+            assert!(!format!("{value:?}").contains("active"), "{op:?}");
+        }
+    }
+}
+
+#[test]
+fn undo_and_redo_never_carry_a_legacy_explode_active() {
+    let doc = Value::from_plain(&Plain::Map(vec![(
+        Plain::from("explode"),
+        Plain::Map(vec![
+            (Plain::from("steps"), Plain::Array(vec![])),
+            (Plain::from("active"), Plain::Boolean(true)),
+        ]),
+    )]))
+    .unwrap();
+    let mut e = engine("u.c", doc, 0);
+    let lc = e
+        .local_change(
+            &Plain::Map(vec![]),
+            BTreeSet::new(),
+            "u.c#1",
+            "drop explode",
+            false,
+            1,
+        )
+        .unwrap()
+        .expect("a change");
+    assert_codec_accepts_without_active(&lc.frame);
+    let (_, undone) = e.undo("u.c#2", false, 2).unwrap().expect("an undo");
+    assert_codec_accepts_without_active(&undone.frame);
+    assert!(matches!(&undone.change.ops[0], Op::Set { .. }));
+    let (_, redone) = e.redo("u.c#3", false, 3).unwrap().expect("a redo");
+    assert_codec_accepts_without_active(&redone.frame);
+}
