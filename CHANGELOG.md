@@ -100,7 +100,9 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   the client's own pending changes gave it, rolling back what depends on it too (a dependant taken
   meanwhile, its answer lost with the connection, is then reported refused though the document shows it).
   A pending change writing a field of a `ref` depends on an earlier pending change writing another field
-  of the same `ref`, so refusing the first (`invalid`, say) rolls back the second too.
+  of the same `ref`, so refusing the first (`invalid`, say) rolls back the second too. Locks follow the
+  same atomic paths: a lock at or under a component's `ref` excludes another client's lock at or under it
+  and stops their writes anywhere in it (a lock on `ref/seq` now stops a `set` of `ref/document`).
 - An assembly's per-user keys are protected like a part's: `large_assembly_mode`, `mate_counter` and
   `active_alternate_position` join `rollback`, `active_config`, `display_state`, `journal` and `name`, and
   so does the nested `explode.active` (`PROTECTED_PATHS`; `is_protected(path)`). They are stripped when a

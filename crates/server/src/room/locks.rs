@@ -7,8 +7,13 @@
 //! A path is lockable when it resolves in the durable document (a map key or a keyed-list item at
 //! any depth, or a list itself), or when it is a single top-level key, which need not exist yet (a
 //! client may lock a key it is about to create). Not lockable: a path with a segment starting `~`
-//! (derived data), one under a key the server owns (`oswx_core::PROTECTED`, or a `PROTECTED_PATHS` entry such as `explode.active`), one of more than
-//! `MAX_DEPTH` segments.
+//! (derived data), one under a key the server owns (`oswx_core::PROTECTED`, or a `PROTECTED_PATHS`
+//! entry such as `explode.active`), one of more than `MAX_DEPTH` segments.
+//!
+//! An atomic path (`Rules::openswx().atomic`: a component's `ref`) is one value for locks as for
+//! conflicts: a lock at or under it is in the way of, and stops, anything at or under the atomic
+//! path, so a lock on `components/c/ref/seq` covers a write of `components/c/ref/document` and
+//! excludes another client's lock on it. The lock keeps the path it was asked for.
 //!
 //! # Acquiring
 //!
@@ -56,13 +61,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use oswx_core::wire::{DenyReason, Lock, LockDenied, ServerMsg};
 use oswx_core::{
-    ClientId, Conflict, ConflictKind, MAX_DEPTH, Path, Value, Write, is_protected, writes,
+    ClientId, Conflict, ConflictKind, MAX_DEPTH, Path, Rules, Value, Write, is_protected, writes,
 };
 
 use super::change::Item;
@@ -86,6 +91,9 @@ pub const LOCK_NEWS_EVERY: Duration = Duration::from_millis(100);
 const MAX_CONFLICTS: usize = 64;
 /// The longest `message` of a `locked` refusal.
 const MAX_MESSAGE: usize = 300;
+
+/// The rules whose atomic paths locks follow (see the module documentation).
+static RULES: LazyLock<Rules> = LazyLock::new(Rules::openswx);
 
 /// Who holds a lock.
 #[derive(Debug, Clone)]
@@ -257,6 +265,11 @@ impl Locks {
 
     /// The first lock of another client in the way of `path` (`list`: the path is a list).
     fn in_the_way(&self, path: &Path, list: bool, client: &ClientId) -> Option<Lock> {
+        // Inside an atomic path, what is in the way of the atomic path itself (a map, not a list).
+        let (path, list) = match RULES.atomic_prefix(path) {
+            Some(n) if n < path.len() => (&path[..n], false),
+            _ => (&path[..], list),
+        };
         for i in 1..=path.len() {
             if let Some((p, h)) = self.by_path.get_key_value(&path[..i])
                 && h.client != *client
@@ -285,7 +298,8 @@ impl Locks {
         blocks: impl Fn(&Holder) -> bool,
     ) -> Vec<(Path, Holder)> {
         let mut hit: BTreeMap<Path, Holder> = BTreeMap::new();
-        for w in writes {
+        // A write inside an atomic path is a write of all of it, as for conflicts.
+        for w in &RULES.conflict_writes(writes) {
             if hit.len() >= MAX_CONFLICTS {
                 break;
             }
@@ -824,6 +838,64 @@ mod tests {
         let deep = with(&[("features/f1/params", "a.c", false)]);
         assert!(deep.in_the_way(&p("features"), true, &b).is_some());
         assert!(deep.in_the_way(&p("features"), true, &a).is_none());
+    }
+
+    #[test]
+    fn a_ref_is_one_value_for_locks() {
+        // `hits` counts locks of everyone but b.c.
+        let seq = with(&[("components/k2/ref/seq", "a.c", false)]);
+        for path in [
+            "components/k2/ref/document",
+            "components/k2/ref/version",
+            "components/k2/ref/seq",
+            "components/k2/ref",
+            "components/k2",
+        ] {
+            assert_eq!(
+                hits(&seq, &[set(path)]),
+                ["components/k2/ref/seq"],
+                "{path}"
+            );
+        }
+        let whole = with(&[("components/k2/ref", "a.c", false)]);
+        assert_eq!(
+            hits(&whole, &[set("components/k2/ref/document")]),
+            ["components/k2/ref"]
+        );
+        // Beside the ref, and another component's ref, are free.
+        assert!(hits(&seq, &[set("components/k2/name")]).is_empty());
+        assert!(hits(&seq, &[set("components/k3/ref/document")]).is_empty());
+        assert!(hits(&seq, &[set("features/k2/ref/document")]).is_empty());
+
+        // Another client may not lock a field of the same ref, nor the ref, nor a field of a
+        // ref locked whole; the holder may; another component's ref is free.
+        let a: ClientId = Arc::from("a.c");
+        let b: ClientId = Arc::from("b.c");
+        for path in ["components/k2/ref/document", "components/k2/ref"] {
+            assert_eq!(
+                seq.in_the_way(&p(path), false, &b).map(|l| l.path),
+                Some(p("components/k2/ref/seq")),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            whole
+                .in_the_way(&p("components/k2/ref/seq"), false, &b)
+                .map(|l| l.path),
+            Some(p("components/k2/ref"))
+        );
+        assert!(
+            seq.in_the_way(&p("components/k2/ref/document"), false, &a)
+                .is_none()
+        );
+        assert!(
+            seq.in_the_way(&p("components/k3/ref/document"), false, &b)
+                .is_none()
+        );
+        assert!(
+            seq.in_the_way(&p("components/k2/name"), false, &b)
+                .is_none()
+        );
     }
 
     #[test]

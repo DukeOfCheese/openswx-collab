@@ -381,7 +381,9 @@ closes. Any path that resolves in the document can be locked (a map key, an item
 top-level key that does not exist yet; not a path with a `~` segment or under a key the server owns. A lock
 is in the way of another client's lock **at, under or above** it, with one exception: a lock on a list
 itself and locks on its items do not exclude each other (hold `["features"]` to delete or reorder while
-others hold single features).
+others hold single features). A component's `ref` is one value for locks too: a lock at or under it is in
+the way of another client's lock at or under it, and stops their changes anywhere at or under it (a lock
+on `ref/seq` stops a `set` of `ref/document`). The lock keeps the path it was asked for.
 
 `lock.result` grants path by path; a denied path says `why`: `held` (with the `holder`), `not_lockable`,
 `quota` (256 locks a client, 1,024 a user, 8,192 a document), `rate` (lock requests are paid per path from a
