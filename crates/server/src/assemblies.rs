@@ -52,7 +52,8 @@
 //!   ([`too_large_to_check`]).
 //!
 //! These come only after the access checks passed. The walk ([`Walk`]) goes breadth-first, one
-//! batched read per level, all the assembly states a change chooses together, each tagged with
+//! batched read per level (at most `MAX_WALK_STATES / 128` = 32 statements, so up to 480 in all
+//! over `MAX_NESTING - 1` levels), all the assembly states a change chooses together, each tagged with
 //! the first component (in the order given) choosing it; a state below carries the tag of the
 //! first state (in level order) reaching it, and a refusal names the tag of the state causing
 //! it. A state is expanded at most once **per level**, not once in all: a state met first at

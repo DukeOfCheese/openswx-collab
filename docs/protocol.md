@@ -107,6 +107,9 @@ document is created, and clients keep them locally and never write them (nor `ne
 An operation that writes one is refused, and so is a `set` (or `insert`) above `explode.active` whose value
 holds it (`set ["explode"] {"steps": [], "active": true}`): the frame is answered `error`
 `bad_message` (`explode.active cannot be changed`) and nothing is written. They cannot be locked either.
+`unset ["explode"]` and `set ["explode"] {"steps": []}` are allowed, and remove an `explode.active` the
+stored document holds: only a document stored before `explode.active` was protected can hold one (creation
+strips it).
 REST shows content as plain JSON: keyed lists come back as ordinary lists in their order.
 
 ## The WebSocket
