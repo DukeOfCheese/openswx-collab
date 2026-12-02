@@ -376,7 +376,7 @@ proptest! {
     #[test]
     fn diff_then_apply_reaches_target(a in arb_doc(), b in arb_doc()) {
         let ops = diff(&a, &b.to_plain()).unwrap();
-        let got = apply(&a, &ops, &Rules { unique: vec![] }, None).unwrap().doc;
+        let got = apply(&a, &ops, &Rules::default(), None).unwrap().doc;
         prop_assert_eq!(got.to_plain(), expected(&a, &b));
     }
 

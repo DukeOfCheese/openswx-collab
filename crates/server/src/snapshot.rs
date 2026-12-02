@@ -311,6 +311,8 @@ fn replay(mut head: Head, rows: Vec<ChangeRow>, with_index: bool) -> Result<Head
             let (writes, removed) = decode_paths(&row.paths).map_err(damaged)?;
             let reads = decode_reads(&row.reads).map_err(damaged)?;
             let client: ClientId = Arc::from(row.client_id.as_deref().unwrap_or(SERVER_CLIENT));
+            // As `decide` records it: a component's `ref` taken whole.
+            let writes = Rules::openswx().conflict_writes(&writes);
             head.index.record(seq, &client, &writes, &removed, &reads)
         } else {
             head.index

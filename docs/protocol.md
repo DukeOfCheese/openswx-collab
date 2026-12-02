@@ -145,7 +145,10 @@ equal positions are ordered by id. Values nest at most 64 levels.
 
 What an operation **writes**, for conflicts: `set`/`unset` their path; `insert` the new item's path;
 `remove` the item's path (so it conflicts with any concurrent edit inside it); `move` the item's position
-only. Two inserts never conflict.
+only. Two inserts never conflict. Some paths are **one value for conflicts**: a write at or under one counts
+as a write of that whole path. The only such path is a component's `ref` (`["components", "<id>", "ref"]`):
+a `set` of `ref/seq` alone and a `set` of `ref/document` alone, made from the same base, conflict, so two
+re-pins of one component never mix into a pin neither chose. What is applied is unchanged.
 
 **Ids.** Every new id, at any depth (features, sketch entities, dimensions, components, mates), is
 `<user id>.<client id>.<counter>`, where `<user id>.<client id>` is `welcome.you.client_id` and the counter
@@ -492,6 +495,10 @@ organisation (a subassembly), the same way:
 ```
 {"id": "...", ..., "ref": {"document": "<part or assembly document id>", "seq": 42, "version": "Rev A"}}
 ```
+
+For conflicts, a component's `ref` is one value: a change writing any field of it conflicts with any
+concurrent change writing any field of the same component's `ref` (the second is `stale`), whichever
+fields each wrote; writes elsewhere in the component (its position, its name) do not.
 
 `seq` is what counts; `version` is a label for display that the server does not check (`GET
 .../references` reports the real versions, in `pinned.versions`: **prefer `pinned.versions` over

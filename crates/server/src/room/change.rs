@@ -1781,10 +1781,11 @@ impl Room {
         self.durable = Head {
             seq,
             doc: a.doc.clone(),
+            // (As `decide` recorded it: a component's `ref` taken whole.)
             index: self.durable.index.record(
                 seq,
                 &p.item.author.client,
-                &a.writes,
+                &Rules::openswx().conflict_writes(&a.writes),
                 &a.removed,
                 &a.reads,
             ),

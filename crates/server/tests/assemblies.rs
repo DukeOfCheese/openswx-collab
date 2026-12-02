@@ -481,6 +481,54 @@ async fn components_mates_and_positions_are_edited_live() {
 }
 
 #[tokio::test]
+async fn two_re_pins_of_one_component_conflict_whatever_fields_they_write() {
+    let (server, world) = world().await;
+    let (bob, _) = bob(&server, &world).await;
+    let bolt = world.document(&server, None, Some("Bolt"), None).await;
+    let nut = world.document(&server, None, Some("Nut"), None).await;
+    // Both parts get a state 1 (a feature added).
+    for part in [&bolt, &nut] {
+        let mut editor = Live::connect(&server, part, &world.admin).await;
+        let (op, _) = editor.add_feature("Fillet-1");
+        assert_eq!(editor.change(vec![op], vec![], vec![]).await.seq(), 1);
+        editor.close().await;
+    }
+    let asm = make_ok(
+        &server,
+        &world,
+        assembly(vec![component("c1", &bolt, 1, None)], vec![]),
+        "Pins",
+    )
+    .await;
+    let mut a = Live::connect(&server, &asm, &world.admin).await;
+    let mut b = Live::connect(&server, &asm, &bob).await;
+    // From the same base, Ada re-pins c1 to Nut (at the same seq, so only `ref/document` is
+    // written) and Bob to Bolt@0 (only `ref/seq`). Together they would make Nut@0, a state that
+    // exists but that neither chose.
+    let to_nut = set(&["components", "c1", "ref", "document"], json!(nut));
+    let to_zero = set(&["components", "c1", "ref", "seq"], json!(0));
+    assert_eq!(a.change_on(0, vec![to_nut]).await.seq(), 1);
+    let refused = b.change_on(0, vec![to_zero.clone()]).await;
+    assert_eq!(refused.code(), RejectCode::Stale, "{refused:?}");
+    // The same re-pin made on the new head goes in.
+    b.drain().await;
+    let to_bolt = vec![
+        set(&["components", "c1", "ref", "document"], json!(bolt)),
+        to_zero,
+    ];
+    assert_eq!(b.change_on(1, to_bolt).await.seq(), 2);
+    // A re-pin and a move of the same component do not conflict.
+    assert_eq!(
+        a.change_on(1, vec![move_component("c1", 4.0)]).await.seq(),
+        3
+    );
+    let got = content(&server, &asm, &bob).await;
+    assert_eq!(got["components"][0]["ref"]["document"], json!(bolt));
+    assert_eq!(got["components"][0]["ref"]["seq"], json!(0));
+    table_matches(&server, &asm, &bob).await;
+}
+
+#[tokio::test]
 async fn where_a_part_is_used_and_why_it_cannot_be_deleted() {
     let (server, world) = world().await;
     let part = world.document(&server, None, Some("Bracket"), None).await;

@@ -43,7 +43,8 @@ pub struct Accepted {
     pub index: Index,
     /// The operations that take the change back out of `doc`.
     pub inverse: Vec<Op>,
-    /// What the change writes (`writes(&change.ops)`), as recorded in `index`.
+    /// What the change writes (`writes(&change.ops)`); `index` records them with the rules' atomic
+    /// paths taken whole (`Rules::conflict_writes`).
     pub writes: BTreeSet<Write>,
     /// The items it removes (`removed(&change.ops)`), as recorded in `index`.
     pub removed: BTreeSet<Path>,
@@ -216,10 +217,12 @@ fn judge(
     }
     let writes = writes(&change.ops);
     let removed = removed(&change.ops);
+    // Judged and recorded with atomic paths (a component's `ref`) taken whole.
+    let judged = rules.conflict_writes(&writes);
     if check_stale {
         let conflicts = head
             .index
-            .check(change.base, check_as, &writes, &removed, &change.reads);
+            .check(change.base, check_as, &judged, &removed, &change.reads);
         if !conflicts.is_empty() {
             return Err(Refusal::Stale(conflicts));
         }
@@ -242,7 +245,7 @@ fn judge(
         doc: applied.doc,
         index: head
             .index
-            .record(seq, client, &writes, &removed, &change.reads),
+            .record(seq, client, &judged, &removed, &change.reads),
         inverse: applied.inverse,
         writes,
         removed,

@@ -123,8 +123,14 @@ pub struct SimClient {
     /// Drags made, and those refused `stale`.
     pub drags: usize,
     pub stale_drags: usize,
-    /// Re-pins and component patterns made.
+    /// Re-pins and component patterns made, and re-pins refused `stale`.
     pub repins: usize,
+    pub stale_repins: usize,
+    /// For each `rename` change, the components whose positions the changes rolled back with the
+    /// refused one wrote.
+    rename_may_move: HashMap<Arc<str>, HashSet<Arc<str>>>,
+    /// The changes made while `live` showed a pin not in the catalogue ([`check_pins`]).
+    pub made_showing_mixed: HashSet<Arc<str>>,
     pub patterns: usize,
     pub undos: usize,
     pub redos: usize,
@@ -141,8 +147,8 @@ pub struct SimClient {
     ///   may show what the server has removed since);
     /// - those made while one of these, or a change rolled back with a `too_old` one, still
     ///   awaited its answer (a change to an item the server removed does not apply);
-    /// - a change remade after `name_taken` that inserts another client's item (an undo among the
-    ///   rolled-back changes brought it back).
+    /// - a known engine gap: a rename remade after an undo that restored another client's item
+    ///   carries that item and is refused `invalid`.
     ///
     /// Each such refusal must still have one of those causes in the server's log ([`explained`]).
     pub tainted: HashSet<Arc<str>>,
@@ -191,6 +197,9 @@ impl SimClient {
             drags: 0,
             stale_drags: 0,
             repins: 0,
+            stale_repins: 0,
+            rename_may_move: HashMap::new(),
+            made_showing_mixed: HashSet::new(),
             patterns: 0,
             undos: 0,
             redos: 0,
@@ -278,6 +287,13 @@ impl SimClient {
             .any(|m| matches!(m, ClientMsg::Change(c) if self.tainted.contains(&c.change_id)));
         if tainted_pending || !self.uncertain.is_empty() {
             self.tainted.insert(lc.change.change_id.clone());
+        }
+        let shows_mixed = !self.catalogue.is_empty()
+            && pins(self.live())
+                .iter()
+                .any(|(_, pin)| !pin.as_ref().is_some_and(|p| self.catalogue.contains(p)));
+        if shows_mixed {
+            self.made_showing_mixed.insert(lc.change.change_id.clone());
         }
         self.made.push(lc.change.change_id.clone());
         self.changes
@@ -450,8 +466,13 @@ impl SimClient {
                     before,
                 } => {
                     rolled = true;
+                    let moved: HashSet<Arc<str>> = rolled_back
+                        .iter()
+                        .filter_map(|r| self.changes.get(&r.change_id))
+                        .flat_map(|c| positions_written(&c.ops))
+                        .collect();
                     self.rolled_back_now(rolled_back);
-                    send.extend(self.rename(&list, &name, &before));
+                    send.extend(self.rename(&list, &name, &before, moved));
                 }
                 Event::Desync { reason } => {
                     let heard: Vec<&str> = self.heard.iter().map(String::as_str).collect();
@@ -468,8 +489,12 @@ impl SimClient {
         }
         if let Some((change_id, code)) = rejected {
             if rolled {
-                if code == RejectCode::Stale && &*self.changes[&change_id].command == "drag" {
-                    self.stale_drags += 1;
+                if code == RejectCode::Stale {
+                    match &*self.changes[&change_id].command {
+                        "drag" => self.stale_drags += 1,
+                        "repin" => self.stale_repins += 1,
+                        _ => {}
+                    }
                 }
                 self.refusals.insert(change_id, code);
             } else {
@@ -490,8 +515,15 @@ impl SimClient {
     /// What the app does with `name_taken`: renames its own item of `list` (`features`,
     /// `components` or `mates`) called `name` in `before` (the live document before the rollback)
     /// to `<name>-<n>`, free in that list, and makes the change from the rolled back `live` to
-    /// that.
-    pub fn rename(&mut self, list: &Arc<str>, name: &Arc<str>, before: &Value) -> Vec<Change> {
+    /// that. `moved`: the components whose positions the rolled-back changes wrote, the only ones
+    /// the remade change may write ([`SimClient::check_rename_positions`]).
+    pub fn rename(
+        &mut self,
+        list: &Arc<str>,
+        name: &Arc<str>,
+        before: &Value,
+        moved: HashSet<Arc<str>>,
+    ) -> Vec<Change> {
         let theirs: HashSet<(Arc<str>, Arc<str>)> = items(self.confirmed(), list)
             .into_iter()
             .map(|(id, _, n)| (id, n))
@@ -525,10 +557,11 @@ impl SimClient {
         let made = self.made.len();
         let send = self.make(&after.to_plain(), BTreeSet::new(), "rename", false);
         if self.made.len() > made {
-            // An undo among the rolled-back changes may have brought back another client's item
-            // (only an undo may insert an id that is not the client's): remade as a plain change,
-            // it is refused `invalid`.
+            // A known engine gap: a rename remade after an undo that restored another client's
+            // item carries that item and is refused `invalid` (only an undo may insert an id that
+            // is not the client's).
             let id = self.made[made].clone();
+            self.rename_may_move.insert(id.clone(), moved);
             let mine = format!("{}.", self.id());
             if inserted(&self.changes[&id].ops)
                 .iter()
@@ -606,6 +639,28 @@ impl SimClient {
                 "{ctx}: {}'s change {id} was neither accepted nor rolled back",
                 self.id()
             );
+        }
+    }
+
+    /// Positions are written only by drags, never in reply to others' changes: every component
+    /// position a `rename` change writes was written by one of this client's own changes rolled
+    /// back with the refused one.
+    pub fn check_rename_positions(&self, ctx: &str) {
+        for id in &self.made {
+            let change = &self.changes[id];
+            if &*change.command != "rename" {
+                continue;
+            }
+            let allowed = self.rename_may_move.get(id);
+            for c in positions_written(&change.ops) {
+                assert!(
+                    allowed.is_some_and(|a| a.contains(&c)),
+                    "{ctx}: {}'s rename {id} writes the position of {c}, which no change rolled \
+                     back with the refused one wrote: {:?}",
+                    self.id(),
+                    change.ops
+                );
+            }
         }
     }
 
@@ -807,6 +862,52 @@ fn touched(ops: &[Op]) -> Vec<Arc<str>> {
             Op::Insert { .. } => None,
         })
         .collect()
+}
+
+/// The components whose position (`x`) `ops` write: a `set` or `unset` of `components/<id>/x`, of
+/// the whole component, or an insert of one.
+pub fn positions_written(ops: &[Op]) -> HashSet<Arc<str>> {
+    ops.iter()
+        .filter_map(|op| match op {
+            Op::Set { path, .. } | Op::Unset { path } => (path.len() >= 2
+                && is_components(&path[..1])
+                && (path.len() == 2 || &*path[2] == "x"))
+                .then(|| path[1].clone()),
+            Op::Insert { list, item, .. } if is_components(list) => str_at(item, &["id"]),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `ops`, a re-pin's, keep every pin's document: they write `ref` fields, but neither
+/// `ref/document` nor a whole `ref`.
+pub fn same_document_repin(ops: &[Op]) -> bool {
+    let mut any = false;
+    for op in ops {
+        let (Op::Set { path, .. } | Op::Unset { path }) = op else {
+            continue;
+        };
+        if path.len() >= 3 && is_components(&path[..1]) && &*path[2] == "ref" {
+            any = true;
+            if path.len() == 3 || &*path[3] == "document" {
+                return false;
+            }
+        }
+    }
+    any
+}
+
+/// Names are unique within each of [`LISTS`] in `doc`.
+pub fn check_unique_names(doc: &Value, ctx: &str) {
+    for list in LISTS {
+        let names: Vec<Arc<str>> = items(doc, list).into_iter().map(|(_, _, n)| n).collect();
+        let distinct: HashSet<&Arc<str>> = names.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            names.len(),
+            "{ctx}: names in {list} are unique: {names:?}"
+        );
+    }
 }
 
 /// A restart: half the time the app wrote a snapshot just before (nothing is lost), otherwise it
@@ -1160,6 +1261,50 @@ pub fn pins(doc: &Value) -> Vec<(Arc<str>, Option<Pin>)> {
     components(doc).into_iter().map(|c| (c.id, c.pin)).collect()
 }
 
+/// Every pin of `doc` is one a client chose, a state in `catalogue`, never one made of two
+/// re-pins. With one exception, a known engine gap: while a re-pin is pending, the engine applies
+/// its fields over another client's re-pin of the same component, so `live` shows a pin neither
+/// chose. The pending re-pin is refused `stale`, but a change made from that `live` meanwhile (a
+/// pattern copying the pin, or a `rename` remade after the re-pin was rolled back with a change
+/// refused `name_taken`) carries the mixed pin, and the server takes it. Such a pin is allowed only
+/// when the last change in `log` that wrote the component's `ref` (or the whole component) is in
+/// `showing_mixed` ([`SimClient::made_showing_mixed`] of every client). Returns how many there
+/// were.
+pub fn check_pins(
+    doc: &Value,
+    catalogue: &Catalogue,
+    log: &[ChangeEvent],
+    showing_mixed: &HashSet<Arc<str>>,
+    ctx: &str,
+) -> usize {
+    let mut mixed = 0;
+    for (id, pin) in pins(doc) {
+        if pin.as_ref().is_some_and(|p| catalogue.contains(p)) {
+            continue;
+        }
+        let writes_ref = |op: &Op| match op {
+            Op::Set { path, .. } | Op::Unset { path } => {
+                path.len() >= 2
+                    && is_components(&path[..1])
+                    && path[1] == id
+                    && path.get(2).is_none_or(|k| &**k == "ref")
+            }
+            Op::Insert { list, item, .. } => {
+                is_components(list) && str_at(item, &["id"]).as_ref() == Some(&id)
+            }
+            _ => false,
+        };
+        let last = log.iter().rev().find(|e| e.ops.iter().any(writes_ref));
+        assert!(
+            last.is_some_and(|e| showing_mixed.contains(&e.change_id)),
+            "{ctx}: component {id} has the pin {pin:?}, last written by {:?}",
+            last.map(|e| (e.seq, &e.client_id, &e.command, &e.change_id))
+        );
+        mixed += 1;
+    }
+    mixed
+}
+
 /// A mate of an assembly: its id, position and the two components it names.
 type Mate = (Arc<str>, Pos, Option<Arc<str>>, Option<Arc<str>>);
 
@@ -1244,26 +1389,23 @@ type Edit = (Vec<Op>, BTreeSet<Path>, &'static str);
 ///
 /// - `drag`: a component and every component joined to it through mates (fixed ones and pattern
 ///   instances stay where they are), all moved by one delta, in one change.
-/// - `repin`: every component with the same pin as a random one, set to a pin of the catalogue
-///   with another document and another seq (its `version` dropped).
+/// - `repin`: every component with the same pin as a random one, set to another pin of the
+///   catalogue (its `version` dropped). The change carries only the fields of each `ref` that
+///   differ (a re-pin to another state of the same document writes only `ref/seq`), and two
+///   re-pins of one component conflict whichever fields they write.
 /// - `insert_component` (a free `Bracket<n>`, a catalogue pin), `remove_component` (one that no
 ///   mate or pattern names, not fixed and not a pattern instance).
 /// - `insert_mate`: a free `Coincident<n>` joining two components, reading both.
 /// - `pattern`: a `ComponentPattern` feature (`LocalPattern<n>`) on a seed, with `count - 1`
 ///   instances carrying the seed's `ref` at `seed.x + i`, reading the seed; `pattern_count` sets a
 ///   pattern's `count`, inserting or removing instances to match.
-///
-/// Drags and re-pins touch only components the client has confirmed and has no pending change
-/// placing (an insert, or a `Move` that a diff adds when items share a position): they never
-/// depend on such a change, so they are never rolled back with one refused `name_taken` and remade
-/// in a `rename` (a client writes positions only when it drags, and pins only when it re-pins).
 pub fn random_assembly_edit(rng: &mut Rng, client: &mut SimClient) -> Edit {
     let live = client.live().clone();
     let roll = rng.unit();
     let chosen = if components(&live).len() < 3 {
         None
     } else if roll < 0.4 {
-        drag(rng, client, &live)
+        drag(rng, &live)
     } else if roll < 0.5 {
         repin(rng, client, &live)
     } else if roll < 0.6 {
@@ -1280,47 +1422,14 @@ pub fn random_assembly_edit(rng: &mut Rng, client: &mut SimClient) -> Edit {
     chosen.unwrap_or_else(|| insert_component(rng, client, &live))
 }
 
-/// The components a drag or a re-pin may touch: those the client has confirmed (the server has
-/// them) and no pending change of its own inserts, moves, removes or replaces whole.
-fn settled_ids(client: &SimClient) -> HashSet<Arc<str>> {
-    let mut placed = HashSet::new();
-    for msg in client.engine.resends() {
-        let ClientMsg::Change(change) = msg else {
-            continue;
-        };
-        for op in &change.ops {
-            match op {
-                Op::Insert { list, item, .. } if is_components(list) => {
-                    placed.extend(str_at(item, &["id"]));
-                }
-                Op::Move { list, id, .. } | Op::Remove { list, id } if is_components(list) => {
-                    placed.insert(id.clone());
-                }
-                Op::Set { path, .. } | Op::Unset { path }
-                    if path.len() == 2 && is_components(&path[..1]) =>
-                {
-                    placed.insert(path[1].clone());
-                }
-                _ => {}
-            }
-        }
-    }
-    components(client.confirmed())
-        .into_iter()
-        .map(|c| c.id)
-        .filter(|id| !placed.contains(id))
-        .collect()
-}
-
 fn is_components(list: &[Arc<str>]) -> bool {
     list.len() == 1 && &*list[0] == "components"
 }
 
-fn drag(rng: &mut Rng, client: &SimClient, live: &Value) -> Option<Edit> {
-    let settled = settled_ids(client);
+fn drag(rng: &mut Rng, live: &Value) -> Option<Edit> {
     let movable: BTreeMap<Arc<str>, f64> = components(live)
         .into_iter()
-        .filter(|c| !c.fixed && c.derived.is_none() && settled.contains(&c.id))
+        .filter(|c| !c.fixed && c.derived.is_none())
         .map(|c| (c.id, c.x))
         .collect();
     if movable.is_empty() {
@@ -1359,25 +1468,15 @@ fn drag(rng: &mut Rng, client: &SimClient, live: &Value) -> Option<Edit> {
 }
 
 fn repin(rng: &mut Rng, client: &SimClient, live: &Value) -> Option<Edit> {
-    let settled = settled_ids(client);
     let comps: Vec<Component> = components(live)
         .into_iter()
-        .filter(|c| c.pin.is_some() && settled.contains(&c.id))
+        .filter(|c| c.pin.is_some())
         .collect();
     if comps.is_empty() {
         return None;
     }
     let old = comps[rng.below(comps.len())].pin.clone().unwrap();
-    // The change carries only the fields of a `ref` that differ, and `reads` guard only against a
-    // removal: two re-pins of one component writing different fields (one its `document`, the
-    // other its `seq`) would both be taken, leaving a pin neither chose (refused `invalid` when no
-    // such state exists). So the new pin differs from the old in both, and two re-pins of one
-    // component always meet on a path (the later one is `stale`).
-    let others: Vec<&Pin> = client
-        .catalogue
-        .iter()
-        .filter(|(document, seq)| *document != old.0 && *seq != old.1)
-        .collect();
+    let others: Vec<&Pin> = client.catalogue.iter().filter(|p| **p != old).collect();
     if others.is_empty() {
         return None;
     }

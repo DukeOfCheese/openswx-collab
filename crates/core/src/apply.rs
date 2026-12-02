@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::op::{MAX_DEPTH, Op, OpError};
+use crate::op::{MAX_DEPTH, Op, OpError, Write};
 use crate::path::{self, Path};
 use crate::value::{Id, KeyedList, Value};
 
@@ -14,11 +14,17 @@ use crate::value::{Id, KeyedList, Value};
 pub struct Rules {
     /// (keyed list, field): the field's string values are distinct across the list's items.
     pub unique: Vec<(Path, Arc<str>)>,
+    /// Paths that are one value for conflicts (a segment `*` stands for any key or item id): a
+    /// write at or under one counts as a write of the whole of it when a change is judged against
+    /// the conflict index and recorded into it, so two changes writing different parts of it
+    /// conflict. What is applied does not change.
+    pub atomic: Vec<Path>,
 }
 
 impl Rules {
     /// The rules of an openswx document: names are unique within `features`, within
-    /// `components` and within `mates` (a component and a mate may share a name).
+    /// `components` and within `mates` (a component and a mate may share a name), and a
+    /// component's `ref` is one value for conflicts (`components/*/ref`).
     pub fn openswx() -> Rules {
         let name = || Arc::from("name");
         Rules {
@@ -26,7 +32,32 @@ impl Rules {
                 .into_iter()
                 .map(|list| (vec![Arc::from(list)], name()))
                 .collect(),
+            atomic: vec![["components", "*", "ref"].map(Arc::from).to_vec()],
         }
+    }
+
+    /// `writes` as the conflict index sees them: a write at or under an atomic path becomes a
+    /// write of that path. Item positions are left as they are.
+    pub fn conflict_writes(&self, writes: &BTreeSet<Write>) -> BTreeSet<Write> {
+        writes
+            .iter()
+            .map(|w| match w {
+                Write::At(p) => match self.atomic_prefix(p) {
+                    Some(n) => Write::At(p[..n].to_vec()),
+                    None => w.clone(),
+                },
+                Write::Position(..) => w.clone(),
+            })
+            .collect()
+    }
+
+    /// The length of the atomic path `p` lies at or under, if any.
+    fn atomic_prefix(&self, p: &[Arc<str>]) -> Option<usize> {
+        self.atomic
+            .iter()
+            .filter(|a| a.len() <= p.len() && a.iter().zip(p).all(|(s, q)| &**s == "*" || s == q))
+            .map(Vec::len)
+            .min()
     }
 }
 

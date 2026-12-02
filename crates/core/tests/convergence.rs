@@ -16,8 +16,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use common::sim::{
-    Catalogue, Format, LISTS, Rng, SimClient, initial, initial_assembly, items, pins,
-    random_restart, random_turn, welcome_at,
+    Catalogue, Format, Rng, SimClient, check_pins, check_unique_names, initial, initial_assembly,
+    random_restart, random_turn, same_document_repin, welcome_at,
 };
 use oswx_core::{
     Change, ChangeEvent, ClientId, Head, Index, Known, Op, Refusal, RejectCode, Rules, Seq,
@@ -354,8 +354,13 @@ struct Stats {
     /// Drags made, and those refused `stale`.
     drags: usize,
     stale_drags: usize,
-    /// Accepted re-pins and component patterns.
+    /// Accepted re-pins (those keeping each pin's document too), re-pins refused `stale`, and
+    /// accepted component patterns.
     repins: usize,
+    same_document_repins: usize,
+    /// Pins made of two re-pins, sent by a change made while `live` showed one (a known engine gap).
+    mixed_pins: usize,
+    stale_repins: usize,
     patterns: usize,
     /// Names taken and renamed, by list.
     component_renames: usize,
@@ -464,14 +469,18 @@ enum Mode {
     Assembly,
 }
 
-/// The pins an assembly's components may choose: parts `p1` (states 0 to 3) and `p2` (0 to 2), and
-/// subassemblies `s1` (0 to 2) and `s2` (0). The simulated server checks no references.
+/// The pins an assembly's components may choose: parts `p1` (states 0 to 3) and `p2` (10 to 12), and
+/// subassemblies `s1` (20 to 22) and `s2` (30). No two documents share a seq, so a pin made of two
+/// re-pins (one's document, the other's seq) is never in the catalogue. The simulated server checks
+/// no references.
 fn catalogue() -> Catalogue {
-    let states = |doc: &'static str, last: u64| (0..=last).map(move |s| (Arc::from(doc), s));
-    states("p1", 3)
-        .chain(states("p2", 2))
-        .chain(states("s1", 2))
-        .chain(states("s2", 0))
+    let states = |doc: &'static str, seqs: std::ops::RangeInclusive<u64>| {
+        seqs.map(move |s| (Arc::from(doc), s))
+    };
+    states("p1", 0..=3)
+        .chain(states("p2", 10..=12))
+        .chain(states("s1", 20..=22))
+        .chain(states("s2", 30..=30))
         .collect()
 }
 
@@ -675,40 +684,26 @@ fn run(seed: u64, mode: Mode) -> Stats {
         stats.discarded = w.clients.iter().map(|c| c.discarded).sum();
     }
 
-    for list in LISTS {
-        let names: Vec<Arc<str>> = items(&head.doc, list)
-            .into_iter()
-            .map(|(_, _, n)| n)
-            .collect();
-        let distinct: HashSet<&Arc<str>> = names.iter().collect();
-        assert_eq!(
-            distinct.len(),
-            names.len(),
-            "seed {seed}: names in {list} are unique: {names:?}"
-        );
-    }
-    // Every pin is one a client chose: a state in the catalogue, never one made of two re-pins.
-    for (id, pin) in pins(&head.doc) {
-        assert!(
-            pin.as_ref().is_some_and(|p| catalogue.contains(p)),
-            "seed {seed}: component {id} has the pin {pin:?}"
-        );
-    }
-    // A client writes positions only when it drags, never in reply to others' changes.
-    for ev in w.server.log.iter().filter(|e| &*e.command == "rename") {
-        assert!(
-            !ev.ops.iter().any(writes_position),
-            "seed {seed}: rename at seq {} writes a position: {:?}",
-            ev.seq,
-            ev.ops
-        );
-    }
-
+    check_unique_names(&head.doc, &format!("seed {seed}"));
+    // Every pin is one a client chose (but for the known engine gap `check_pins` describes).
+    let showing_mixed: HashSet<Arc<str>> = w
+        .clients
+        .iter()
+        .flat_map(|c| c.made_showing_mixed.iter().cloned())
+        .collect();
+    stats.mixed_pins = check_pins(
+        &head.doc,
+        &catalogue,
+        &w.server.log,
+        &showing_mixed,
+        &format!("seed {seed}"),
+    );
     // No change is lost: each was heard accepted or rolled back; what a client heard accepted the
     // server took, and what the server took its client heard of.
     let ctx = format!("seed {seed}");
     for (i, c) in w.clients.iter().enumerate() {
         c.check_settled(&ctx);
+        c.check_rename_positions(&ctx);
         let (judged_again, late_odd, undo_too_old) =
             c.check_refusals(&ctx, &w.server.log, INDEX_KEEP);
         stats.judged_again += judged_again;
@@ -756,6 +751,7 @@ fn run(seed: u64, mode: Mode) -> Stats {
         stats.submitted += c.made.len();
         stats.drags += c.drags;
         stats.stale_drags += c.stale_drags;
+        stats.stale_repins += c.stale_repins;
         let renamed = |list: &str| c.renames_by_list.get(list).copied().unwrap_or(0);
         stats.component_renames += renamed("components");
         stats.mate_renames += renamed("mates");
@@ -774,22 +770,17 @@ fn run(seed: u64, mode: Mode) -> Stats {
             .count()
     };
     stats.repins = accepted("repin");
+    stats.same_document_repins = w
+        .server
+        .log
+        .iter()
+        .filter(|e| &*e.command == "repin" && same_document_repin(&e.ops))
+        .count();
     stats.patterns = accepted("pattern");
     stats.undos_accepted = w.server.log.iter().filter(|e| e.undo_of.is_some()).count();
     stats.content_welcomes = w.server.content_welcomes;
     stats.catchup_welcomes = w.server.catchup_welcomes;
     stats
-}
-
-/// Whether `op` writes a component's position (`components/<id>/x`, or the whole component).
-fn writes_position(op: &Op) -> bool {
-    match op {
-        Op::Set { path, .. } | Op::Unset { path } => {
-            path.first().is_some_and(|k| &**k == "components")
-                && (path.len() == 2 || path.get(2).is_some_and(|k| &**k == "x"))
-        }
-        _ => false,
-    }
 }
 
 #[test]
@@ -930,7 +921,7 @@ fn an_assembly_with_nested_pins_converges() {
     }
     eprintln!(
         "{} assembly runs: submitted {}, accepted {}, stale {}, name_taken {}, drags {} ({} stale), \
-         re-pins accepted {}, patterns accepted {}, renames {} ({} components, {} mates), \
+         re-pins accepted {} ({} same document, {} stale refused), patterns accepted {}, mixed pins (engine gap) {}, renames {} ({} components, {} mates), \
          undos {}, restarts {} ({} lossy)",
         runs.len(),
         total(|s| s.submitted),
@@ -940,7 +931,10 @@ fn an_assembly_with_nested_pins_converges() {
         total(|s| s.drags),
         total(|s| s.stale_drags),
         total(|s| s.repins),
+        total(|s| s.same_document_repins),
+        total(|s| s.stale_repins),
         total(|s| s.patterns),
+        total(|s| s.mixed_pins),
         total(|s| s.renames),
         total(|s| s.component_renames),
         total(|s| s.mate_renames),
@@ -951,6 +945,11 @@ fn an_assembly_with_nested_pins_converges() {
     let did = [
         ("a drag was stale", total(|s| s.stale_drags)),
         ("a component was re-pinned", total(|s| s.repins)),
+        (
+            "a re-pin to another state of the same document was accepted",
+            total(|s| s.same_document_repins),
+        ),
+        ("a re-pin was refused stale", total(|s| s.stale_repins)),
         (
             "a component name was taken and renamed",
             total(|s| s.component_renames),

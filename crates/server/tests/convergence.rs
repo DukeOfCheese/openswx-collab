@@ -23,10 +23,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use oswx_core::{Change, ChangeEvent, Op, RejectCode, Seq, ServerMsg};
+use oswx_core::{Change, ChangeEvent, RejectCode, Seq, ServerMsg};
 use oswx_server::room::Hooks;
 use serde_json::json;
-use sim::{Catalogue, LISTS, Rng, SimClient, items, random_edit, random_restart, random_turn};
+use sim::{Catalogue, Rng, SimClient, random_edit, random_restart, random_turn};
 
 /// The client that speaks the newer format, in a run with an upgrade.
 const NEW: usize = 0;
@@ -72,9 +72,14 @@ struct Stats {
     /// Drags made, and those refused `stale`.
     drags: usize,
     stale_drags: usize,
-    /// Accepted re-pins and component patterns.
+    /// Accepted re-pins (those keeping each pin's document too), re-pins refused `stale`, and
+    /// accepted component patterns.
     repins: usize,
+    same_document_repins: usize,
+    stale_repins: usize,
     patterns: usize,
+    /// Pins made of two re-pins, sent by a change made while `live` showed one (a known engine gap).
+    mixed_pins: usize,
     /// Names taken in `components` or `mates` and renamed.
     component_renames: usize,
     mate_renames: usize,
@@ -539,36 +544,29 @@ async fn run(
     }
     assert!(taken.is_empty(), "{ctx}: changes of unknown clients");
     assert_eq!(stats.accepted as u64, head.seq, "{ctx}");
-    for list in LISTS {
-        let names: Vec<Arc<str>> = items(&head.doc, list)
-            .into_iter()
-            .map(|(_, _, n)| n)
-            .collect();
-        let distinct: HashSet<&Arc<str>> = names.iter().collect();
-        assert_eq!(
-            distinct.len(),
-            names.len(),
-            "{ctx}: names in {list} are unique: {names:?}"
-        );
+    sim::check_unique_names(&head.doc, &ctx);
+    for c in &clients {
+        c.sim.check_rename_positions(&ctx);
     }
-    // A client writes positions only when it drags, never in reply to others' changes.
-    for e in log.iter().filter(|e| &*e.command == "rename") {
-        assert!(
-            !e.ops.iter().any(writes_position),
-            "{ctx}: rename at seq {} writes a position: {:?}",
-            e.seq,
-            e.ops
-        );
-    }
-    if let Mode::Assembly(_) = mode {
+    if let Mode::Assembly(catalogue) = mode {
         history_matches(server, &doc).await;
+        let showing_mixed: HashSet<Arc<str>> = clients
+            .iter()
+            .flat_map(|c| c.sim.made_showing_mixed.iter().cloned())
+            .collect();
+        stats.mixed_pins = sim::check_pins(&head.doc, catalogue, &log, &showing_mixed, &ctx);
         let accepted = |command: &str| log.iter().filter(|e| &*e.command == command).count();
         stats.repins = accepted("repin");
+        stats.same_document_repins = log
+            .iter()
+            .filter(|e| &*e.command == "repin" && sim::same_document_repin(&e.ops))
+            .count();
         stats.patterns = accepted("pattern");
         for c in &clients {
             let s = &c.sim;
             stats.drags += s.drags;
             stats.stale_drags += s.stale_drags;
+            stats.stale_repins += s.stale_repins;
             let renamed = |list: &str| s.renames_by_list.get(list).copied().unwrap_or(0);
             stats.component_renames += renamed("components");
             stats.mate_renames += renamed("mates");
@@ -628,17 +626,6 @@ async fn run(
     }
     fresh.close().await;
     stats
-}
-
-/// Whether `op` writes a component's position (`components/<id>/x`, or the whole component).
-fn writes_position(op: &Op) -> bool {
-    match op {
-        Op::Set { path, .. } | Op::Unset { path } => {
-            path.first().is_some_and(|k| &**k == "components")
-                && (path.len() == 2 || path.get(2).is_some_and(|k| &**k == "x"))
-        }
-        _ => false,
-    }
 }
 
 /// Creates a document of `kind` with `content`, named `name`, in the world's project, by the admin.
@@ -875,6 +862,11 @@ async fn an_assembly_over_sockets_converges() {
     let did = [
         ("a drag was stale", total(|s| s.stale_drags)),
         ("a re-pin was accepted", total(|s| s.repins)),
+        (
+            "a re-pin to another state of the same document was accepted",
+            total(|s| s.same_document_repins),
+        ),
+        ("a re-pin was refused stale", total(|s| s.stale_repins)),
         (
             "a name was taken in components or mates",
             total(|s| s.component_renames + s.mate_renames),

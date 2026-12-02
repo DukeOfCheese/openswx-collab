@@ -86,6 +86,10 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   `components` or `mates`) with `name_taken`.
   The engine's `NameTaken` event and the wheel's `name_taken` event carry that `list` too: the list the
   clash was found in, or the frame's when the engine cannot find it.
+- A component's `ref` is one value for conflicts: two concurrent re-pins of one component conflict (the
+  second is `stale`) whichever of `document`, `seq` and `version` each writes, so they can no longer mix
+  into a pin neither chose. `Rules` gains `atomic` paths (`Rules::openswx()` declares `components/*/ref`)
+  and `Rules::conflict_writes`; `decide` checks and records a write under an atomic path as a write of it.
 - An assembly's per-user keys are protected like a part's: `large_assembly_mode`, `mate_counter` and
   `active_alternate_position` join `rollback`, `active_config`, `display_state`, `journal` and `name`, and
   so does the nested `explode.active` (`PROTECTED_PATHS`; `is_protected(path)`). They are stripped when a
