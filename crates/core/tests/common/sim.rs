@@ -401,6 +401,7 @@ impl SimClient {
                     self.rolled_back_now(rolled_back);
                 }
                 Event::NameTaken {
+                    list: _,
                     name,
                     rolled_back,
                     before,

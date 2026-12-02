@@ -566,6 +566,7 @@ fn name_taken_reports_the_name_and_the_document_before() {
     assert_eq!(
         out.events,
         vec![Event::NameTaken {
+            list: Arc::from("features"),
             name: Arc::from("Sketch2"),
             rolled_back: vec![RolledBack {
                 change_id: lc.change.change_id.clone(),
@@ -579,6 +580,90 @@ fn name_taken_reports_the_name_and_the_document_before() {
     assert_eq!(e.pending_count(), 0);
     assert_eq!(e.live().to_plain(), theirs);
     assert_turns_into(&before, &out.apply, e.live());
+}
+
+/// A document with the lists `features`, `components` and `mates`, holding the items (list, id,
+/// name) of `items`.
+fn lists_doc(items: &[(&str, &str, &str)]) -> Plain {
+    Plain::Map(
+        ["features", "components", "mates"]
+            .into_iter()
+            .map(|key| {
+                let items = items
+                    .iter()
+                    .filter(|(list, _, _)| *list == key)
+                    .map(|(_, id, name)| {
+                        Plain::Map(vec![
+                            (Plain::from("id"), Plain::from(*id)),
+                            (Plain::from("name"), Plain::from(*name)),
+                        ])
+                    })
+                    .collect();
+                (Plain::from(key), Plain::Array(items))
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn name_taken_on_components_and_mates_reports_the_list() {
+    for (list, name) in [("components", "Part1"), ("mates", "Coincident1")] {
+        let start = lists_doc(&[]);
+        let mut e = engine("u1.c1", Value::from_plain(&start).unwrap(), 0);
+        let mine = lists_doc(&[(list, "u1.c1.1", name)]);
+        let lc = e
+            .local_change(&mine, BTreeSet::new(), "u1.c1#1", "Add", false, 1)
+            .unwrap()
+            .unwrap();
+        // Someone else's got in first.
+        let theirs = lists_doc(&[(list, "u2.c1.1", name)]);
+        let insert = crate::diff(e.confirmed(), &theirs).unwrap();
+        e.receive(remote(1, insert));
+
+        let message = format!("the name {name} is taken");
+        let out = e.receive(rejected_with(
+            &lc.change.change_id,
+            RejectCode::NameTaken,
+            &message,
+        ));
+        let [
+            Event::NameTaken {
+                list: got, name: n, ..
+            },
+        ] = &out.events[..]
+        else {
+            panic!("{:?}", out.events)
+        };
+        assert_eq!((&**got, &**n), (list, name));
+    }
+}
+
+#[test]
+fn name_taken_falls_back_to_the_frames_list() {
+    // `confirmed` is not the document the server judged: the change applies there, and there is
+    // nothing to find, so the rejection's own list and message are all there is.
+    for (frame_list, expect) in [(Some("mates"), "mates"), (None, "features")] {
+        let start = lists_doc(&[]);
+        let mut e = engine("u1.c1", Value::from_plain(&start).unwrap(), 0);
+        let mine = lists_doc(&[("mates", "u1.c1.1", "Coincident1")]);
+        let lc = e
+            .local_change(&mine, BTreeSet::new(), "u1.c1#1", "Add", false, 1)
+            .unwrap()
+            .unwrap();
+        let mut msg = rejected_with(
+            &lc.change.change_id,
+            RejectCode::NameTaken,
+            "the name Coincident1 is taken",
+        );
+        if let ServerMsg::Rejected { list, .. } = &mut msg {
+            *list = frame_list.map(Arc::from);
+        }
+        let out = e.receive(msg);
+        let [Event::NameTaken { list, name, .. }] = &out.events[..] else {
+            panic!("{:?}", out.events)
+        };
+        assert_eq!((&**list, &**name), (expect, "Coincident1"));
+    }
 }
 
 #[test]

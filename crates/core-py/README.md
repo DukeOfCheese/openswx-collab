@@ -68,7 +68,8 @@ user was told they were undone.
    `name_taken`, `too_old`) and after `discard_pending()`, write the snapshot (`engine.save()`) durably
    *before* telling the user or keeping a copy of `before`. A restart from an older snapshot brings those
    changes back as pending and resends them, and the server may then take a change the user was told is
-   undone.
+   undone. A `name_taken` event carries the `list` (`features`, `components` or `mates`) and the `name`
+   that clashed in it: rename in that list.
 2. **Durable writes, in order.** Append each record (from `local_change`, `undo`, `redo`) to the records
    file and fsync it before the command returns to the user and before its frame is sent. Write a
    snapshot durably (write a temporary file, fsync it, rename it over the old one) before truncating the

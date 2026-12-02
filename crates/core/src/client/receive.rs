@@ -69,9 +69,11 @@ pub enum Event {
         rolled_back: Vec<RolledBack>,
         before: Value,
     },
-    /// A change of this client would repeat the feature name `name`: rolled back as for any
-    /// refusal. The app renames in `before` and makes a new change of it.
+    /// A change of this client would repeat the name `name` in the list `list` (`features`,
+    /// `components` or `mates`): rolled back as for any refusal. The app renames in `before` and
+    /// makes a new change of it.
     NameTaken {
+        list: Arc<str>,
         name: Arc<str>,
         rolled_back: Vec<RolledBack>,
         before: Value,
@@ -193,8 +195,8 @@ impl Engine {
                 code,
                 message,
                 conflicts,
-                list: _,
-            } => self.rejected(change_id, code, message, conflicts, &mut out),
+                list,
+            } => self.rejected(change_id, code, message, conflicts, list, &mut out),
             ServerMsg::RevertResult {
                 request_id,
                 ok,
@@ -452,6 +454,7 @@ impl Engine {
         code: RejectCode,
         message: String,
         conflicts: Vec<Conflict>,
+        list: Option<Arc<str>>,
         out: &mut Outcome,
     ) -> Shown {
         if self.dropped.remove(&change_id).is_some() {
@@ -473,10 +476,11 @@ impl Engine {
         }
         let before = self.live.clone();
         let name = (code == RejectCode::NameTaken)
-            .then(|| self.taken_name(&self.pending[at].change, &message));
+            .then(|| self.taken_name(&self.pending[at].change, &message, list.as_ref()));
         let rolled_back = self.roll_back(at, code == RejectCode::TooOld);
         out.events.push(match (code, name) {
-            (_, Some(name)) => Event::NameTaken {
+            (_, Some((list, name))) => Event::NameTaken {
+                list,
                 name,
                 rolled_back,
                 before,
@@ -497,23 +501,30 @@ impl Engine {
         Shown::Rebuilt
     }
 
-    /// The feature name a `name_taken` change would repeat. `confirmed` is normally the document
-    /// the server judged it on: answers and change events reach this client in the order the
-    /// server made them (though answers need not come in the order the changes were sent: one
+    /// The list and the name a `name_taken` change would repeat. `confirmed` is normally the
+    /// document the server judged it on: answers and change events reach this client in the order
+    /// the server made them (though answers need not come in the order the changes were sent: one
     /// resent after `server_error` is answered after later ones), so applying the change there with
-    /// the server's rules meets the same name. Failing that (after a desync, say), the name from the
-    /// server's message ("the name X is taken"), or the message itself.
-    fn taken_name(&self, change: &Change, message: &str) -> Arc<str> {
-        if let Err(OpError::NameTaken { name, .. }) =
+    /// the server's rules meets the same name in the same list. Failing that (after a desync,
+    /// say), the list the rejection named (else `features`) and the name from the server's message
+    /// ("the name X is taken"), or the message itself.
+    fn taken_name(
+        &self,
+        change: &Change,
+        message: &str,
+        list: Option<&Arc<str>>,
+    ) -> (Arc<str>, Arc<str>) {
+        if let Err(OpError::NameTaken { list, name }) =
             apply(&self.confirmed, &change.ops, &Rules::openswx(), None)
         {
-            return name;
+            return (list, name);
         }
         let name = message
             .strip_prefix("the name ")
             .and_then(|m| m.strip_suffix(" is taken"))
             .unwrap_or(message);
-        Arc::from(name)
+        let list = list.cloned().unwrap_or_else(|| Arc::from("features"));
+        (list, Arc::from(name))
     }
 
     fn position(&self, change_id: &str) -> Option<usize> {

@@ -197,8 +197,29 @@ def test_a_name_taken_refusal():
     out = e.receive(rejected("c1", "name_taken", "Sketch1"))
     [ev] = out["events"]
     assert ev["kind"] == "name_taken"
+    assert ev["list"] == "features"
+    assert ev["name"] == "Sketch1"
     assert ev["before"] == after_sketch()
     assert [r["change_id"] for r in ev["rolled_back"]] == ["c1"]
+
+
+def test_name_taken_carries_the_frames_list():
+    e = welcomed()
+    e.local_change(after_sketch(), [], "c1", "New sketch", False, 0)
+    data = frame(
+        t="change.rejected",
+        change_id="c1",
+        code="name_taken",
+        message="the name Part1 is taken",
+        conflicts=[],
+        list="components",
+    )
+    assert core.decode_server(data)["list"] == "components"
+    out = e.receive(data)
+    [ev] = out["events"]
+    assert ev["kind"] == "name_taken"
+    assert ev["list"] == "components"
+    assert ev["name"] == "Part1"
 
 
 def test_too_old():

@@ -126,8 +126,8 @@ impl From<OpError> for Refusal {
 /// unknown) is `Dependency`; conflicts in the index are `Stale`; then the operations are applied
 /// under `rules`, new ids having to start with `"<client>."` unless they put back an item whose
 /// removal the index still remembers (see `apply_with`) or `undo` carries an item with that id at
-/// the same path (the undone change took it away from there), and an error there is `NameTaken`,
-/// `IdTaken` or `Invalid`.
+/// the same path (the undone change took it away from there), and an error there is `NameTaken`
+/// (a name repeated in a list of features, components or mates), `IdTaken` or `Invalid`.
 pub fn decide(
     head: &Head,
     client: &ClientId,

@@ -84,6 +84,8 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   mates) with one name are refused `name_taken`, while a component, a mate and a feature may share one.
   Duplicates a document already holds are left alone. `change.rejected` carries `list` (`features`,
   `components` or `mates`) with `name_taken`.
+  The engine's `NameTaken` event and the wheel's `name_taken` event carry that `list` too: the list the
+  clash was found in, or the frame's when the engine cannot find it.
 - The client engine, `oswx_core::client::Engine` in `oswx-core` (`crates/core/src/client/`): the sync rules
   of protocol 2 for a client, with its offline queue, resends, undo and revert, and restart from saved
   state. The wheel `openswx-collab-core` (`crates/core-py`, Python 3.11 and later, module

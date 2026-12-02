@@ -108,6 +108,7 @@ class RefusedEvent(TypedDict):
 
 class NameTakenEvent(TypedDict):
     kind: Literal["name_taken"]
+    list: str  # "features", "components" or "mates"
     name: str
     rolled_back: list[RolledBack]
     before: Document
