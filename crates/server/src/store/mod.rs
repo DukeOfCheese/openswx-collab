@@ -1053,7 +1053,8 @@ pub trait Store: Send + Sync + 'static {
 
     /// The history rows valid at any of these `(assembly, seq)` states that pin an assembly
     /// (deleted ones included), each once, in no particular order. Read in batches, however many
-    /// states (the caller bounds them).
+    /// states (the caller bounds them). The rows carry no component: two components pinning the
+    /// same state over the same range come back as one row, which is all a walk needs.
     async fn nested_states(&self, states: &[(Id, i64)]) -> anyhow::Result<Vec<NestedRef>>;
 
     /// The documents with these ids (deleted ones included) with their organisations, in no
@@ -1452,6 +1453,8 @@ pub trait Tx: Send {
     /// Replaces every component reference of an assembly with `rows`, as of the assembly's state
     /// `at_seq`, and keeps their history: each old row (by component, document and seq) that
     /// `rows` no longer has ends at `at_seq`, and each row of `rows` that is new starts there.
+    /// `at_seq` must grow strictly from one call to the next for an assembly: a second rewrite at
+    /// the same seq would open a history row whose key is already taken.
     async fn replace_assembly_refs(
         &mut self,
         assembly_id: &str,

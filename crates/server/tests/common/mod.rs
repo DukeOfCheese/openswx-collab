@@ -296,6 +296,7 @@ pub async fn history_matches(server: &TestServer, asm: &str) {
         .map(|(c, d, s, _, _)| (c, d, s))
         .collect();
     let mut components: Vec<&String> = open.iter().map(|o| &o.0).collect();
+    components.sort();
     components.dedup();
     assert_eq!(
         components.len(),

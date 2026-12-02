@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use common::*;
 use oswx_core::Op;
 use oswx_core::wire::{ChangeEvent, RejectCode, ServerMsg};
-use oswx_server::assemblies::no_part;
+use oswx_server::assemblies::{no_part, uses_this};
 use oswx_server::store::Id;
 use serde_json::{Value as Json, json};
 
@@ -187,7 +187,6 @@ async fn an_assembly_pins_parts_and_checks_what_it_points_at() {
     let part = world.document(&server, None, None, None).await;
     let mut a = Live::connect(&server, &part, &world.admin).await;
     assert_eq!(a.change(vec![set_depth(20)], vec![], vec![]).await.seq(), 1);
-    let other_kind = make_ok(&server, &world, assembly(vec![], vec![]), "Other").await;
     let cases = [
         (
             assembly(vec![component("c1", "nope", 0, None)], vec![]),
@@ -195,10 +194,6 @@ async fn an_assembly_pins_parts_and_checks_what_it_points_at() {
         ),
         (
             assembly(vec![component("c1", &part, 9, None)], vec![]),
-            "there is no part",
-        ),
-        (
-            assembly(vec![component("c1", &other_kind, 0, None)], vec![]),
             "there is no part",
         ),
         (
@@ -238,7 +233,7 @@ async fn an_assembly_pins_parts_and_checks_what_it_points_at() {
             "{why}: {body}"
         );
     }
-    // The three failures that depend on the part say exactly the same.
+    // The failures that depend on the part say exactly the same.
     let message = |part: &str, seq: i64| {
         let server = &server;
         let world = &world;
@@ -251,7 +246,6 @@ async fn an_assembly_pins_parts_and_checks_what_it_points_at() {
     };
     let nope = message("nope", 0).await;
     assert_eq!(message(&part, 9).await, nope);
-    assert_eq!(message(&other_kind, 0).await, nope);
     assert_eq!(nope["detail"], no_part("c1"));
 
     let asm = make_ok(
@@ -1076,7 +1070,6 @@ async fn every_part_one_cannot_use_is_refused_with_the_same_message() {
     )
     .await;
     let asm = make_ok(&server, &world, assembly(vec![], vec![]), "Rover").await;
-    let other_asm = make_ok(&server, &world, assembly(vec![], vec![]), "Arm").await;
     let mut b = Live::connect(&server, &asm, &bob).await;
     let id = b.new_id();
     let try_part = |part: &str, seq: i64| vec![add_component(component(&id, part, seq, None))];
@@ -1084,8 +1077,6 @@ async fn every_part_one_cannot_use_is_refused_with_the_same_message() {
     for (part, seq) in [
         (foreign.as_str(), 0),
         (gone.as_str(), 0),
-        (other_asm.as_str(), 0),
-        (asm.as_str(), 0),
         ("0123456789abcdef0123456789abcdef", 0),
         (unseen.as_str(), 0),
         (usable.as_str(), 1),
@@ -1164,7 +1155,7 @@ async fn hostile_references_are_refused() {
             vec![],
         )
         .await;
-    assert_eq!(rejected_message(&outcome), no_part(&id));
+    assert_eq!(rejected_message(&outcome), uses_this(&id));
     // Ten thousand components choosing as many parts: refused, without asking the store about
     // each.
     let ops: Vec<Op> = (0..10_000)

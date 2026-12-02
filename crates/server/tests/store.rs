@@ -1067,11 +1067,11 @@ async fn nested_states_reads_only_assemblies_valid_at_the_state() {
     let store = &server.state.store;
     assert_eq!(
         store.nested_states(&[(a.clone(), 4)]).await.unwrap(),
-        [at4.clone()]
+        vec![at4.clone()]
     );
     assert_eq!(
         store.nested_states(&[(a.clone(), 5)]).await.unwrap(),
-        [at5.clone()]
+        vec![at5.clone()]
     );
     assert!(store.nested_states(&[]).await.unwrap().is_empty());
     assert!(
@@ -1090,7 +1090,7 @@ async fn nested_states_reads_only_assemblies_valid_at_the_state() {
         .await;
     assert_eq!(
         store.nested_states(&[(a.clone(), 9)]).await.unwrap(),
-        [at5.clone()]
+        vec![at5.clone()]
     );
 
     // More states than one statement takes: the two that match come last.
