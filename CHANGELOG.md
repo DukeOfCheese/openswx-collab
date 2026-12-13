@@ -6,17 +6,19 @@ protocol or the database; the change is listed here).
 
 ## Unreleased
 
-### 0.2.0 (not yet released): the Rust server and protocol version 2
+## 0.2.0 - 2026-12-13
+
+The Rust server and protocol version 2.
 
 The server is rewritten in Rust (`crates/`): one program, `openswx-collab-server`, on SQLite and files in a
 folder for a self-hosted install, or on PostgreSQL and an S3-compatible bucket. A change now costs work in
 proportion to the change, not to the document, and the server keeps up where the Python server fell
-behind. **Protocol version 2 is a clean break**: version 1 clients (openswx 0.4) are refused with close
-code 4426 and keep using the Python server (0.1.x, still in this repository) until openswx's client moves
-to version 2. A Python server's database is not opened by the Rust server, and there is no import.
+behind. **Protocol version 2 is a clean break**: version 1 clients (openswx 0.5 and earlier) are refused with
+close code 4426 and keep using the Python server (0.1.x, still in this repository); openswx 0.6 speaks
+version 2. A Python server's database is not opened by the Rust server, and there is no import.
 `docs/protocol.md` is rewritten as the contract; `docs/self-hosting.md` describes the new settings.
 
-#### Protocol 2
+### Protocol 2
 - WebSocket frames are binary MessagePack maps with a `t` field. REST stays JSON. Wire test vectors are
   in `crates/core/vectors/`.
 - Documents are edited at any depth: a **keyed list** (any list of maps with distinct ids: `features`,
@@ -70,7 +72,7 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   format). A resend of a stored upgrade, or of a stored change from a client now read-only, is answered
   with its seq whatever the new `welcome` allows, also when the room has to look the id up in the journal.
 
-#### Added
+### Added
 - Subassemblies: a component may point at another assembly of the same organisation, pinned to a state of
   it as to a part's. Choosing an assembly state is refused when its tree holds a state of the assembly
   itself (`that assembly uses this one`; an older state of it may be inside another assembly), would nest
@@ -166,7 +168,7 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   extension's refusal answers 402; one that does not answer within 5 s, 409.
 - The load generator (`crates/loadgen`) speaks both protocols; results in `bench/results/README.md`.
 
-#### Changed
+### Changed
 - Every change is written by one journal writer, in batches, before it is acknowledged; a document judges
   its next change while the previous one is being written. A document is held by one node under a lease
   fenced by epoch, ready for several machines later. If the outcome of a write is unknown, the document
@@ -204,12 +206,12 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   (which document and state each component pointed at, for which states of the assembly), written with
   the references themselves; references already there start at the assembly's state 0.
 
-#### Removed
+### Removed
 - `OSWX_COLLAB_MAX_BLOB_UPLOADS`: replaced by `UPLOAD_MEMORY`; the server refuses to start while it is set.
 - `ids.reserve` and server-issued feature ids and names; `next_id` and `counters` are no longer
   server-owned.
 
-#### Security
+### Security
 - A `$blob` reference in a change that is not a SHA-256 is refused `missing_blob` before any storage
   lookup, and the document's room does not remember it.
 - Every REST body and WebSocket field has a type and a size limit; requests have time limits from head to
@@ -238,7 +240,7 @@ to version 2. A Python server's database is not opened by the Rust server, and t
   hold a token, password, invite, login code or document content, and a panic is logged without its
   message.
 
-#### Performance
+### Performance
 Measured with `loadgen` on one laptop (Windows 11, i7-11800H), with the scenarios of the Python baseline
 (`bench/results/README.md`; service time p50 / p99 in ms, median runs):
 
