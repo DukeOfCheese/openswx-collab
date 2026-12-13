@@ -2146,7 +2146,7 @@ dependencies = [
 
 [[package]]
 name = "oswx-core-py"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "oswx-core",
  "pyo3",
@@ -2177,7 +2177,7 @@ dependencies = [
 
 [[package]]
 name = "oswx-server"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "astral_async_zip",
@@ -2227,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "oswx-serverd"
-version = "0.2.0-dev"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
