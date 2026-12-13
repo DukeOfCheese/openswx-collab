@@ -211,6 +211,8 @@ there is no import.
   server-owned.
 
 ### Security
+- `serde_json` 1.0.157 and `lettre` 0.11.26, for the advisories published against the versions before them
+  (among them a stack overflow from crafted JSON and slow handling of a mail with many line endings).
 - A `$blob` reference in a change that is not a SHA-256 is refused `missing_blob` before any storage
   lookup, and the document's room does not remember it.
 - Every REST body and WebSocket field has a type and a size limit; requests have time limits from head to
