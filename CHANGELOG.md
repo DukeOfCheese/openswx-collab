@@ -212,6 +212,9 @@ version 2. A Python server's database is not opened by the Rust server, and ther
   server-owned.
 
 ### Security
+- lettre 0.11.26 and serde_json 1.0.157, for the advisories published since: SMTP command and header
+  injection in invitation and sign-in emails (RUSTSEC-2026-0665 to -0669) and stack overflow or unchecked
+  JSON from untrusted input (RUSTSEC-2026-0649, -0650, -0659).
 - A `$blob` reference in a change that is not a SHA-256 is refused `missing_blob` before any storage
   lookup, and the document's room does not remember it.
 - Every REST body and WebSocket field has a type and a size limit; requests have time limits from head to
