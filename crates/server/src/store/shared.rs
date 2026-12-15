@@ -1191,7 +1191,7 @@ macro_rules! store_impl {
                 for (place, migration) in extension.iter().enumerate().skip(had) {
                     let version = i64::try_from(place + 1)?;
                     // (Its text is never put in the error: only which one it was.)
-                    sqlx::raw_sql(migration)
+                    sqlx::raw_sql(sqlx::AssertSqlSafe((*migration).to_owned()))
                         .execute(&mut *c)
                         .await
                         .with_context(|| format!("extension migration {version} failed"))?;
@@ -1949,7 +1949,8 @@ macro_rules! store_impl {
                 let mut out = Vec::new();
                 for chunk in folder_ids.chunks(IDS_PER_QUERY) {
                     let text = sql::in_list(sql::LIVE_DOCUMENTS_IN_FOLDERS, chunk.len());
-                    let mut query = sqlx::query_scalar::<_, Id>(&text).persistent(false);
+                    let mut query = sqlx::query_scalar::<_, Id>(sqlx::AssertSqlSafe(text.as_str()))
+                        .persistent(false);
                     for id in chunk {
                         query = query.bind(id);
                     }
@@ -2103,7 +2104,8 @@ macro_rules! store_impl {
                     }
                     // Not kept prepared: its text differs with every row count.
                     let text = sql::insert_changes(chunk.len());
-                    let mut query = sqlx::query(&text).persistent(false);
+                    let mut query =
+                        sqlx::query(sqlx::AssertSqlSafe(text.as_str())).persistent(false);
                     for r in chunk {
                         query = query
                             .bind(r.document_id)
@@ -2448,7 +2450,9 @@ macro_rules! store_impl {
                 let mut out = Vec::new();
                 for chunk in states.chunks(STATES_PER_QUERY) {
                     let text = sql::states_list(sql::NESTED_STATES, chunk.len());
-                    let mut query = sqlx::query_as::<_, NestedRef>(&text).persistent(false);
+                    let mut query =
+                        sqlx::query_as::<_, NestedRef>(sqlx::AssertSqlSafe(text.as_str()))
+                            .persistent(false);
                     for (assembly, seq) in chunk {
                         query = query.bind(assembly).bind(*seq);
                     }
@@ -2477,7 +2481,9 @@ macro_rules! store_impl {
                 let mut out = Vec::new();
                 for chunk in ids.chunks(IDS_PER_QUERY) {
                     let text = sql::in_list(sql::PARTS_BY_IDS, chunk.len());
-                    let mut query = sqlx::query_as::<_, PartRow>(&text).persistent(false);
+                    let mut query =
+                        sqlx::query_as::<_, PartRow>(sqlx::AssertSqlSafe(text.as_str()))
+                            .persistent(false);
                     for id in chunk {
                         query = query.bind(id);
                     }
@@ -2490,7 +2496,9 @@ macro_rules! store_impl {
                 let mut out: Vec<VersionWithAuthor> = Vec::new();
                 for chunk in ids.chunks(IDS_PER_QUERY) {
                     let text = sql::in_list(sql::VERSIONS_OF, chunk.len());
-                    let mut query = sqlx::query_as::<_, VersionWithAuthor>(&text).persistent(false);
+                    let mut query =
+                        sqlx::query_as::<_, VersionWithAuthor>(sqlx::AssertSqlSafe(text.as_str()))
+                            .persistent(false);
                     for id in chunk {
                         query = query.bind(id);
                     }
@@ -2583,7 +2591,8 @@ macro_rules! store_impl {
                 for chunk in ids.chunks(IDS_PER_QUERY) {
                     let mut text = sql::in_list(sql::LOCK_DOCUMENTS, chunk.len());
                     text.push_str(sql::$dialect::IN_ID_ORDER_LOCKED);
-                    let mut query = sqlx::query(&text).persistent(false);
+                    let mut query =
+                        sqlx::query(sqlx::AssertSqlSafe(text.as_str())).persistent(false);
                     for id in chunk {
                         query = query.bind(*id);
                     }

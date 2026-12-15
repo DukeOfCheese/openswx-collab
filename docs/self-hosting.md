@@ -20,7 +20,7 @@ against. The macOS binaries are not signed: a download in a browser is quarantin
 download with `curl` or run `xattr -d com.apple.quarantine openswx-collab-server`. Or run the image
 `ghcr.io/dukeofcheese/openswx-collab-server:<version>` (amd64 and arm64; also tagged
 `<major>.<minor>`; its `latest` is the Python server until openswx's client speaks version 2). Or
-build the program (Rust 1.89 or later; `cargo` from [rustup](https://rustup.rs)):
+build the program (Rust 1.94 or later; `cargo` from [rustup](https://rustup.rs)):
 
 ```
 cargo build --release -p oswx-serverd             # target/release/openswx-collab-server

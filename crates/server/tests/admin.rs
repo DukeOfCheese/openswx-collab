@@ -135,12 +135,16 @@ impl Place {
             match &db {
                 Db::Sqlite(db) => {
                     let mut tx = db.begin_tx().await?;
-                    sqlx::query(statement).execute(tx.conn()).await?;
+                    sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+                        .execute(tx.conn())
+                        .await?;
                     tx.commit_tx().await
                 }
                 Db::Postgres(db) => {
                     let mut tx = db.begin_tx().await?;
-                    sqlx::query(statement).execute(tx.conn()).await?;
+                    sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+                        .execute(tx.conn())
+                        .await?;
                     tx.commit_tx().await
                 }
             }

@@ -12,12 +12,7 @@ version = 2
 #   ignore = [{ id = "RUSTSEC-0000-0000", reason = "..." }]
 unmaintained = "all"
 yanked = "warn"
-ignore = [
-    # SQLite < 3.54 (libsqlite3-sys 0.30, pinned by sqlx-sqlite 0.8): uninitialised memory from a crafted
-    # database and -wal pair. The server opens only its own database in its own data directory; someone
-    # who can write files there already has the data. Goes when sqlx moves to libsqlite3-sys >= 0.39.
-    { id = "RUSTSEC-2026-0459", reason = "bundled SQLite via sqlx: the server opens only its own database files" },
-]
+ignore = []
 
 [licenses]
 version = 2

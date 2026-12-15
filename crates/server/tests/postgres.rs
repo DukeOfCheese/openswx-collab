@@ -66,7 +66,9 @@ fn schema_error(result: anyhow::Result<PgStore>) -> SchemaError {
 
 async fn exec(store: &PgStore, statement: &str) -> anyhow::Result<()> {
     let mut tx = store.begin_tx().await?;
-    sqlx::query(statement).execute(tx.conn()).await?;
+    sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+        .execute(tx.conn())
+        .await?;
     tx.commit_tx().await
 }
 
@@ -74,7 +76,7 @@ async fn scalar<T>(store: &PgStore, query: &str) -> T
 where
     T: Send + Unpin + for<'r> sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
 {
-    sqlx::query_scalar(query)
+    sqlx::query_scalar(sqlx::AssertSqlSafe(query.to_owned()))
         .fetch_one(&mut *store.reader().await.unwrap())
         .await
         .unwrap_or_else(|e| panic!("{query}: {e}"))
@@ -1186,4 +1188,22 @@ async fn names_are_ordered_by_their_bytes() {
     sorted.sort(); // (Rust orders strings by their bytes, as SQLite does)
     assert_eq!(names, sorted);
     assert_eq!(names, ["10", "9", "B", "Project", "Z", "_x", "a", "b", "é"]);
+}
+
+#[tokio::test]
+async fn every_connection_runs_at_read_committed() {
+    needs_postgres!();
+    let (_schema, store) = open().await;
+    let show = "SHOW default_transaction_isolation";
+    let mut tx = store.begin_tx().await.unwrap();
+    let a: String = sqlx::query_scalar(show).fetch_one(tx.conn()).await.unwrap();
+    tx.commit_tx().await.unwrap();
+    let b: String = sqlx::query_scalar(show)
+        .fetch_one(&mut *store.reader().await.unwrap())
+        .await
+        .unwrap();
+    let mut tx = store.begin_journal_tx().await.unwrap();
+    let c: String = sqlx::query_scalar(show).fetch_one(tx.conn()).await.unwrap();
+    tx.commit_tx().await.unwrap();
+    assert_eq!([a, b, c], ["read committed"; 3]);
 }

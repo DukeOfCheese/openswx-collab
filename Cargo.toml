@@ -5,9 +5,9 @@ members = ["crates/core", "crates/core-py", "crates/loadgen", "crates/server", "
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
-# The oldest Rust that builds the server with Cargo.lock as it is (uuid 1.29 needs 1.89; the code itself
+# The oldest Rust that builds the server with Cargo.lock as it is (sqlx 0.9 needs 1.94; the code itself
 # needs 1.88, for let chains). The tests need 1.96 (s3s, the in-process S3 server).
-rust-version = "1.89"
+rust-version = "1.94"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -68,7 +68,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 zstd = "0.14"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1-rustls-tls"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite", "postgres", "migrate", "macros", "derive"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "sqlite-bundled", "postgres", "migrate", "macros", "derive"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

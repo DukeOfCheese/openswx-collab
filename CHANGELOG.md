@@ -8,6 +8,7 @@ protocol or the database; the change is listed here).
 
 ### Changed
 - Dependencies: tokio-tungstenite 0.30, rustls 0.23.48 and seven patch releases.
+- sqlx 0.9 (SQLite 3.5x bundled; fixes RUSTSEC-2026-0459). Building the server needs Rust 1.94 or later.
 
 ## 0.2.0 - 2026-12-13
 
