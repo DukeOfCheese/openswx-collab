@@ -665,6 +665,7 @@ impl SimClient {
             let shown_again: HashSet<Arc<str>> = if self.tainted.contains(id) {
                 self.made
                     .iter()
+                    .take_while(|m| *m != id)
                     .filter(|m| self.rolled_back.contains(*m))
                     .flat_map(|m| positions_written(&self.changes[m].ops))
                     .collect()
@@ -850,6 +851,7 @@ pub fn explained(me: &str, change: &Change, code: RejectCode, log: &[ChangeEvent
             removed
                 || log.iter().any(|e| {
                     &*e.client_id == me
+                        && e.change_id != change.change_id
                         && e.seq > change.base
                         && pinned(&e.ops).iter().any(|id| pins.contains(id))
                 })
