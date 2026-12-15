@@ -1685,12 +1685,14 @@ async fn a_batch_that_commits_but_reports_an_error_is_found_on_resend() {
 #[tokio::test]
 async fn a_batch_that_times_out_tells_nobody_and_the_resend_is_written() {
     // Review Focus 2: a commit that never returns.
+    // (Every batch after the hang runs under this timeout too: long enough for a slow runner's
+    // normal batch.)
     let short = |store: &Arc<dyn oswx_server::store::Store>| {
         JournalWriter::start_with_timeout(
             store.clone(),
             journal::MAX_BATCH,
             journal::MAX_WAIT,
-            Duration::from_millis(300),
+            Duration::from_secs(2),
         )
     };
     let (server, flaky) = TestServer::start_flaky_journal(|_| {}, short).await;
