@@ -778,6 +778,8 @@ async fn take_mail(mut stream: MailStream, taken: Arc<std::sync::Mutex<Vec<Strin
 async fn tls_mail_server(ca: &Authority) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
     use tokio_rustls::rustls;
     let (cert, key) = ca.issue("localhost");
+    #[allow(deprecated)]
+    // rustls 0.23.48 deprecates ring's provider for lacking post-quantum key exchange; a test mail server on 127.0.0.1 does not need it.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

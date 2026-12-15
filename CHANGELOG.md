@@ -6,6 +6,9 @@ protocol or the database; the change is listed here).
 
 ## Unreleased
 
+### Changed
+- Dependencies: tokio-tungstenite 0.30, rustls 0.23.48 and seven patch releases.
+
 ## 0.2.0 - 2026-12-13
 
 The Rust server and protocol version 2.
