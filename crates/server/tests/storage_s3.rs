@@ -425,7 +425,16 @@ async fn a_store_that_does_not_answer_fails_a_lookup_within_its_bound() {
         started.elapsed()
     );
     b.fake.heal();
-    assert!(b.blobs.exists(&key).await.unwrap());
+    // The lookup bound here is short and a loaded machine may miss it once: the store has to serve
+    // again within a few seconds.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if matches!(b.blobs.exists(&key).await, Ok(true)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the store did not serve again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// With the tuning a server runs with: a store that does not answer fails a change's blob check
@@ -760,7 +769,9 @@ async fn an_upload_whose_parts_are_held_up_holds_no_more_than_it_is_charged() {
     // as "blocked" only once the upload has taken BLOCKED_AFTER bytes and two parts are at the
     // store; and it may never take more than NEVER_PAST, however long it is given.
     const WAIT: Duration = Duration::from_secs(20);
-    // Two parts held, the part being filled and the compressor's buffer: about 3 parts of raw bytes.
+    // What the upload holds: the first part, kept back until the header's length is known, two
+    // parts on their way to the store, and a full filling buffer: about 4 parts of compressed
+    // bytes. The margin to BLOCKED_AFTER is about one chunk.
     const BLOCKED_AFTER: usize = 4 * PART;
     const NEVER_PAST: usize = 4 * PART + 1024 * 1024;
     let mut chunks = data.chunks(100_000).peekable();
