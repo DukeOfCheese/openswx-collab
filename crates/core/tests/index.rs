@@ -489,6 +489,32 @@ fn malformed_wire_is_refused() {
 }
 
 #[test]
+fn wire_segments_follow_the_path_rules() {
+    let m = |pairs: Vec<(&str, Plain)>| {
+        Plain::Map(
+            pairs
+                .into_iter()
+                .map(|(k, v)| (Plain::from(k), v))
+                .collect(),
+        )
+    };
+    let with_child = |key: &str| {
+        m(vec![
+            ("floor", Plain::from(0)),
+            ("root", m(vec![("c", m(vec![(key, m(vec![]))]))])),
+        ])
+    };
+    let long = "x".repeat(201);
+    for bad in ["", long.as_str(), "$list", "~solver"] {
+        assert!(Index::from_wire(&with_child(bad)).is_none(), "{bad:?}");
+    }
+    let ok = "x".repeat(200);
+    for good in [ok.as_str(), "a~b"] {
+        assert!(Index::from_wire(&with_child(good)).is_some(), "{good:?}");
+    }
+}
+
+#[test]
 fn removed_at_names_exactly_the_removed_path() {
     let ix = record(
         &Index::default(),

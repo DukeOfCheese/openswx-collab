@@ -10,6 +10,10 @@ protocol or the database; the change is listed here).
 - Dependencies: tokio-tungstenite 0.30, rustls 0.23.48 and seven patch releases.
 - sqlx 0.9 (SQLite 3.5x bundled; fixes RUSTSEC-2026-0459). Building the server needs Rust 1.94 or later.
 
+### Fixed
+- A conflict-index snapshot with an empty, over-long, `$list` or `~`-prefixed path segment is refused at load
+  instead of being accepted.
+
 ## 0.2.0 - 2026-12-13
 
 The Rust server and protocol version 2.
