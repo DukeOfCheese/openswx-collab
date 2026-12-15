@@ -13,15 +13,16 @@ source it is `pip install openswx[collab]`.
 
 ## Status
 
-**0.1.2 is released** (2026-11-24), the Python server: `pip install openswx-collab-server`, or the Docker
-image `ghcr.io/dukeofcheese/openswx-collab-server` (amd64 and arm64). It speaks protocol 1, which openswx
-0.4 uses. See the [release](https://github.com/DukeOfCheese/openswx-collab/releases/tag/v0.1.2) and
-[CHANGELOG.md](CHANGELOG.md).
+**0.2.0 is released** (2026-12-13), the Rust server (`crates/`): the program `openswx-collab-server` for
+Linux, Windows and macOS on the [release](https://github.com/DukeOfCheese/openswx-collab/releases/tag/v0.2.0),
+the Docker image `ghcr.io/dukeofcheese/openswx-collab-server:0.2.0` (amd64 and arm64), and the client engine
+`pip install openswx-collab-core`. It is the same features rebuilt so that a change costs work in proportion
+to the change rather than the document, with protocol 2 (MessagePack over the WebSocket, edits at any depth,
+offline-friendly ids, undo as an ordinary change). openswx's protocol 2 client is merged and comes with its
+next release. See [CHANGELOG.md](CHANGELOG.md) and [docs/self-hosting.md](docs/self-hosting.md).
 
-**0.2 is the Rust server** (`crates/`), not released yet: the same features, rebuilt so that a change costs
-work in proportion to the change rather than the document, with protocol 2 (MessagePack over the
-WebSocket, edits at any depth, offline-friendly ids, undo as an ordinary change). openswx's client moves to
-it in its next rework; until then the Python server stays here for openswx 0.4.
+**0.1.2** (2026-11-24) is the Python server, kept here for openswx 0.4, which speaks only protocol 1:
+`pip install openswx-collab-server`, or the image `ghcr.io/dukeofcheese/openswx-collab-server:latest`.
 
 | Piece | State |
 |---|---|
@@ -29,15 +30,15 @@ it in its next rework; until then the Python server stays here for openswx 0.4.
 | Accounts: email + password, Google/GitHub sign-in, organisations, invites, project roles, folders | Done, tested (Rust); Google and GitHub checked by hand with real OAuth apps against the Python server |
 | Live documents: ordering, locks, conflicts, reconnect, presence | Done, tested; under load (`bench/results/README.md`) 200 editors in one document p99 10 to 18 ms, Python 3.2 s |
 | History: undo/revert, who-broke-what, named versions, restore, snapshots | Done, tested |
-| Assembly documents (components pinned to a part's version, where-used, update notices) | Done, tested on the server. The openswx side of assemblies is not designed yet |
+| Assembly documents (components pinned to a part's version, where-used, update notices) | Done, tested; openswx's cloud assemblies are merged, for its next release |
 | Leaving: account and organisation deletion (two-step), data export | Done, tested |
 | Email (invites, password reset), optional SMTP | Done, tested against a local SMTP server |
 | Storage: SQLite or PostgreSQL 16; files in a folder or S3 | Done, tested: the suite runs on both (latest runs: no failures; a few timing-sensitive tests have failed now and then under load on PostgreSQL); S3 tested with an in-process server and with Garage |
 | Operations: `/metrics`, JSON logs, health and readiness, orderly stop, connection and upload limits | Done, tested |
-| Docker deployment (`deploy/`) | Rust image and Compose files (SQLite; PostgreSQL; + Garage) run on a Raspberry Pi (arm64) (a CI job for them is written but has not had a green run yet); the published image is still the Python server |
-| openswx client (toggle, sync, cursors, previews) | Shipped in openswx 0.4.0, refined in 0.4.1, against the Python server (protocol 1); the protocol 2 client is the next project |
+| Docker deployment (`deploy/`) | Rust image published (0.2.0, 0.2); Compose files (SQLite; PostgreSQL; + Garage) run in CI (`deploy`) and on a Raspberry Pi (arm64) |
+| openswx client (toggle, sync, cursors, previews) | openswx 0.4 against the Python server (protocol 1); the protocol 2 client (offline editing, a synced drive, cloud assemblies) is merged in openswx, for its next release |
 | Hosted service extras (seat limits, Stripe billing) | In a separate private crate through the `Extensions` trait; billing not yet tried against Stripe's test mode |
-| Several server machines, assemblies in openswx, company SSO | Later |
+| Several server machines, company SSO | Later |
 
 ## How it works
 

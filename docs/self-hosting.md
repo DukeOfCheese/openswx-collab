@@ -3,7 +3,7 @@
 This is about the Rust server (`crates/serverd`, the program `openswx-collab-server`, version 0.2), which
 speaks protocol version 2. The Python server 0.1.x (protocol 1, the image
 `ghcr.io/dukeofcheese/openswx-collab-server` at `latest` or a `0.1` tag, and `deploy/docker-compose.yml`)
-is still in the repository until openswx's client speaks version 2; its settings were the same where
+is still in the repository for openswx releases that speak only version 1; its settings were the same where
 both have them, and [the end of this page](#the-python-server-01x) says what differs.
 
 What has been run: the whole test suite on SQLite and on PostgreSQL 16, files in a folder and in an
@@ -53,9 +53,10 @@ upgrade.
 
 ## Docker Compose
 
-There is no published image of the Rust server yet: the Compose files build it from your checkout with
-`deploy/Dockerfile.rust` (a slim Debian with the one binary, running as an unprivileged user, about
-125 MB). The build takes a few minutes on a laptop and most of an hour on a Raspberry Pi; it uses two
+The image is published from 0.2.0 (`ghcr.io/dukeofcheese/openswx-collab-server:0.2.0`, or `:0.2` for the
+newest 0.2.x; never `latest`, which is still the Python server). The Compose files below build it from your
+checkout instead, with `deploy/Dockerfile.rust` (a slim Debian with the one binary, running as an
+unprivileged user, about 125 MB). The build takes a few minutes on a laptop and most of an hour on a Raspberry Pi; it uses two
 compiler jobs unless `CARGO_BUILD_JOBS` in `deploy/.env` says otherwise.
 
 ```
