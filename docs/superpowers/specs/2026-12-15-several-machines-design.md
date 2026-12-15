@@ -31,8 +31,8 @@ seconds and no acknowledged change is lost.
   `access_recheck` (30 s), a deleted document's records are refused by the journal (`NoDocument`).
 - Process-local state that is acceptable per node: `org_queue` (the row lock keeps data right), sign-in limits,
   upload memory, metrics, exports, mail sends. The purger is per process; its steps are idempotent.
-- REST that needs a document's room: revert and restore (`routes/history.rs`, `hub.open`), the format upgrade
-  check (`routes/documents.rs`, `hub.loaded`), `hub.notify` callers.
+- REST that needs a document's room: restore (`routes/history.rs`, `hub.open`; revert is a WebSocket message), the
+  format-upgrade check (`routes/documents.rs`, `hub.loaded`), `hub.notify` callers.
 - Shutdown closes rooms with 1001 after a final snapshot.
 
 ## Design
@@ -149,7 +149,7 @@ node does not hold the document and cannot take it, it closes 4410 and the clien
 balancer. A header with a wrong secret is ignored (treated as a client's own header; the client address it names
 is not trusted), compared in constant time.
 
-REST that needs the room (revert, restore, the format-upgrade check, and `notify` through the Bus) is forwarded
+REST that needs the room (restore, the format-upgrade check, and `notify` through the Bus) is forwarded
 the same way as an HTTP request with the same two headers. Online lists: the holder publishes a room's online
 list on the Bus at most once a second per document when it changes; every node keeps the latest per document from
 live nodes and `hub.online` answers from it for documents held elsewhere.
