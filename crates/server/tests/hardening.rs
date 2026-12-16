@@ -1701,7 +1701,9 @@ async fn a_batch_that_times_out_tells_nobody_and_the_resend_is_written() {
 
 #[tokio::test]
 async fn a_room_that_lost_its_lease_stops_and_its_clients_reconnect() {
-    let (server, world) = world().await;
+    // (No node task and so no live row for this node: its lease can be taken, as from a dead one.)
+    let server = TestServer::start_custom(|_| {}, |s| s.cluster.mark_started()).await;
+    let world = World::new(&server).await.unwrap();
     let doc = world.document(&server, None, None, None).await;
     let mut a = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
     assert_eq!(a.change(vec![set_depth(1)], vec![], vec![]).await.seq(), 1);

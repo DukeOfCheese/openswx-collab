@@ -30,6 +30,8 @@ client speaks protocol 2, and is changed only for fixes to that line.
     (judge, write to the journal, then broadcast). `conn.rs` (a connection's queue and writer; soft
     frames), `locks.rs`, `presence.rs`, `history.rs` (undo, revert), `rebuild.rs`, `people.rs`,
     `welcome.rs`, `lifecycle.rs` (unload, snapshots).
+  - `bus.rs` (the `Bus` trait and `LocalBus`: how a node tells the others what to do),
+    `cluster.rs` (nodes, heartbeat, fencing, the start guard, `AppState::everywhere()`).
   - `journal.rs` (the one writer that makes changes durable, in batches), `lease.rs` (who holds a
     document, fenced by epoch), `hub.rs` (open rooms; drops connections whose access ended), `ws.rs` (the
     WebSocket handshake), `snapshot.rs`, `record.rs`.
@@ -87,8 +89,11 @@ client speaks protocol 2, and is changed only for fixes to that line.
    databases.
 9. **One node holds a document.** An open document, its locks, presence and recent change ids live in the
    memory of the node that holds its lease (`room_leases`, checked by epoch in every journal write). Do not
-   add anything that assumes another process can see or change that memory, and do not run several server
-   processes against one database (several machines are a later plan).
+   add anything that assumes another process can see or change that memory. A node takes a lease only from
+   a node that is not alive (`cluster.rs`: `DEAD_AFTER`) or that released it, and fences itself when its
+   heartbeat lapses. Anything another node must act on goes through `AppState::everywhere()` (the Bus),
+   never straight to the hub or the session cache (a test fails on a route that does). A second server on a
+   SQLite database, or on PostgreSQL without `OSWX_COLLAB_CLUSTER_SECRET`, is refused at start.
 
 ## Before you finish
 

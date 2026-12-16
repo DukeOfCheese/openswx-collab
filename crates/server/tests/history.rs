@@ -1330,6 +1330,17 @@ async fn the_history_queries_write_and_read_back() {
 // ------------------------------------------------------------------ versions and restore
 
 #[tokio::test]
+async fn a_restore_the_server_cannot_open_the_document_for_is_busy() {
+    let (server, world) = world().await;
+    let doc = world.document(&server, None, None, None).await;
+    // (A server that is shutting down opens no rooms: nothing was done, try again elsewhere.)
+    server.state.hub.shutdown().await;
+    let (status, body) = restore(&server, &doc, &world.admin, json!({"seq": 0})).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["detail"], "the server is busy; try again", "{body}");
+}
+
+#[tokio::test]
 async fn named_versions_and_restore() {
     let (server, world) = world().await;
     let (bob, _) = editor(&server, &world, "bob@example.com", "Bob").await;

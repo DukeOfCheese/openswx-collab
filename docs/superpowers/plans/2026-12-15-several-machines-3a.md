@@ -15,7 +15,8 @@ listener applies other nodes' envelopes. Forwarding (3b) and `PgBus`/drain/crash
 **Tech Stack:** Rust 2024, tokio (broadcast channel), sqlx (SQLite and PostgreSQL), axum.
 
 **Spec:** `docs/superpowers/specs/2026-12-15-several-machines-design.md` (D1-D5, D6's last paragraph for the
-interim answer, "Review focus" 1-5). Protocol contract: `docs/protocol.md`.
+interim answer, "Review focus" 1-5, "Owner decisions" 3). D10 (cluster-wide sign-in limits) is 3b's, not this
+plan's. Protocol contract: `docs/protocol.md`.
 
 **Where:** openswx-collab, a worktree on a new branch `cluster/3a` from `origin/main` **after the server
 follow-ups plan has merged** (its flake fixes keep this plan's long tests readable). One PR.
@@ -26,13 +27,15 @@ follow-ups plan has merged** (its flake fixes keep this plan's long tests readab
 - Migration `0003_nodes.sql` in `crates/server/migrations/sqlite/` and `.../postgres/`, identical apart from
   `COLLATE "C"` on the PostgreSQL text columns. `0001`, `0002` are not edited.
 - Values (exact, `crates/server/src/cluster.rs`): `HEARTBEAT_EVERY = Duration::from_secs(1)`,
-  `SELF_FENCE_AFTER: f64 = 3.0`, `DEAD_AFTER: f64 = 5.0`, `RELEASE_WAIT = Duration::from_secs(2)`,
+  `DEAD_AFTER: f64 = 5.0` (the default of the setting below), `SKEW_AND_BEAT: f64 = 2.0` (self-fence after
+  `dead_after - SKEW_AND_BEAT`), `RELEASE_WAIT = Duration::from_secs(2)`,
   `FORGET_NODES_AFTER: f64 = 86_400.0`; node states `pub const LIVE: &str = "live"`, `DRAINING: &str =
   "draining"` (declared now, used in 3c), `STOPPED: &str = "stopped"`. `LocalBus` capacity **4,096**.
 - Settings (exact): `OSWX_COLLAB_CLUSTER_SECRET` (default empty; when set 32..=256 characters; set with a SQLite
   database is an error), `OSWX_COLLAB_NODE_ADDRESS` (default empty; when set `http://` or `https://`, a host, an
-  optional port, nothing after it, at most 512 characters; required when the secret is set). The secret is
-  redacted in `Debug` and never logged. Each goes in `config.rs`, `crates/serverd` `--help` (the test holding the
+  optional port, nothing after it, at most 512 characters; required when the secret is set),
+  `OSWX_COLLAB_NODE_DEAD_AFTER` (seconds, default 5, 4 to 60 inclusive; every node of a cluster must use the same
+  value: owner decision, spec D1). The secret is redacted in `Debug` and never logged. Each goes in `config.rs`, `crates/serverd` `--help` (the test holding the
   two together) and `docs/self-hosting.md`.
 - Liveness and heartbeats use the **cluster clock** (`ClusterTiming::clock`, the system clock by default), never
   `AppState::clock`: tests move `AppState::clock` by days (sessions, invites), which must not fence the node.
@@ -49,7 +52,7 @@ follow-ups plan has merged** (its flake fixes keep this plan's long tests readab
 
 1. **Two nodes opening a free document at once** end with one holder; the other is refused `HeldElsewhere`
    (the lease row is locked before its holder is read). Test `two_acquires_at_once_leave_one_holder` (Task 2).
-2. **A database outage of more than 3 s**: the node closes every room with 4410 before another node could take
+2. **A database outage of more than `dead_after - 2` s (3 s by default)**: the node closes every room with 4410 before another node could take
    them, and serves new rooms once the database answers. Test `a_node_whose_heartbeats_fail_fences_and_recovers`
    (Task 5).
 3. **An old room finishing after a newer room of the same document opened on the same node**: its release
@@ -76,10 +79,11 @@ follow-ups plan has merged** (its flake fixes keep this plan's long tests readab
 
 **Interfaces:**
 - Produces (schema): `CREATE TABLE nodes (node_id VARCHAR(64) NOT NULL PRIMARY KEY, address VARCHAR(512) NOT
-  NULL, state VARCHAR(16) NOT NULL, started_at DOUBLE PRECISION NOT NULL, seen_at DOUBLE PRECISION NOT NULL)`.
+  NULL, state VARCHAR(16) NOT NULL, started_at DOUBLE PRECISION NOT NULL, seen_at DOUBLE PRECISION NOT NULL,
+  dead_after DOUBLE PRECISION NOT NULL)` (the node's `OSWX_COLLAB_NODE_DEAD_AFTER`, so others can check it).
 - Produces (store, `store/mod.rs`):
   - `#[derive(Debug, Clone, PartialEq, sqlx::FromRow)] pub struct NodeRow { pub node_id: String, pub address:
-    String, pub state: String, pub started_at: f64, pub seen_at: f64 }`
+    String, pub state: String, pub started_at: f64, pub seen_at: f64, pub dead_after: f64 }`
   - `Store::register_node(&self, node: &NodeRow) -> anyhow::Result<()>`: insert, or on conflict of `node_id`
     overwrite every other column (`INSERT ... ON CONFLICT (node_id) DO UPDATE SET ...`, one statement both
     databases read alike).
@@ -93,7 +97,8 @@ follow-ups plan has merged** (its flake fixes keep this plan's long tests readab
   - `Tx::node(&mut self, node_id: &str) -> anyhow::Result<Option<NodeRow>>`.
 
 - [ ] **Step 1: Failing tests** in `tests/store.rs` (run on PostgreSQL too by the script):
-  - `a_node_registers_beats_and_stops`: register `n1` (`live`, started 100, seen 100) → `live_nodes(95)` is
+  - `a_node_registers_beats_and_stops`: register `n1` (`live`, started 100, seen 100, dead_after 5.0; read back
+    equal) → `live_nodes(95)` is
     `[n1]`; `heartbeat_node("n1", 102, 99)` is true and `seen_at` is 102; `heartbeat_node("n1", 110, 107)` is
     false (seen 102 < 107) and `seen_at` stays 102; registering `n1` again (seen 110) makes the next heartbeat
     work; `set_node_state("n1", "stopped")` → `live_nodes(0)` is empty and `heartbeat_node` is false.
@@ -170,7 +175,9 @@ follow-ups plan has merged** (its flake fixes keep this plan's long tests readab
 - Consumes: Task 2's `lease::{acquire, release, HeldElsewhere}`.
 - Produces:
   - `pub struct ClusterTiming { pub heartbeat_every: Duration, pub self_fence_after: f64, pub dead_after: f64,
-    pub clock: Clock }`, `impl Default` with the Global Constraints values and `Clock::system()`.
+    pub clock: Clock }`, `impl Default` with `heartbeat_every` 1 s, `dead_after` 5.0, `self_fence_after` 3.0 and
+    `Clock::system()`; `ClusterTiming::for_dead_after(dead_after: f64) -> ClusterTiming` (the default with
+    `dead_after` and `self_fence_after = dead_after - SKEW_AND_BEAT`; Task 4 builds it from the setting).
   - `OpenError::HeldElsewhere { node_id: String, address: String }` (`#[error("the document is open on another
     server")]`).
   - WebSocket: `error` `{code: "moved", message: "the document is open on another server; reconnect"}` and close
@@ -217,7 +224,8 @@ follow-ups plan has merged** (its flake fixes keep this plan's long tests readab
 **Interfaces:**
 - Consumes: Task 1's `Store::{live_nodes, register_node, forget_old_nodes}`, `ClusterTiming`.
 - Produces:
-  - `Settings { pub cluster_secret: String, pub node_address: String, .. }` (defaults empty).
+  - `Settings { pub cluster_secret: String, pub node_address: String, pub node_dead_after: f64, .. }` (defaults
+    empty, empty, 5.0). `AppState::new` sets its timing with `ClusterTiming::for_dead_after(settings.node_dead_after)`.
   - `#[derive(Debug, thiserror::Error)] #[error("{0}")] pub struct StartRefused(pub String)` in `cluster.rs`.
   - `pub async fn cluster::may_start(store: &dyn Store, settings: &Settings, node_id: &str, timing:
     &ClusterTiming) -> anyhow::Result<()>`:
@@ -225,9 +233,11 @@ follow-ups plan has merged** (its flake fixes keep this plan's long tests readab
     2. if `live_nodes(now - dead_after)` has a node other than `node_id` and (the database is SQLite or the secret
        is empty): re-check every `heartbeat_every` until `dead_after + 1.0` seconds have passed; if one is still
        alive, `Err(StartRefused(..))` with the exact text of spec D4 (the node id, its address, whole seconds
-       since `seen_at`, and the SQLite or the secret ending);
+       since `seen_at`, and the SQLite or the secret ending); and, whatever the database, if a live node's
+       `dead_after` differs from `timing.dead_after`, refuse at once with spec D4's mismatch text (no waiting:
+       a live node with another value will not change it);
     3. `register_node(NodeRow { node_id, address: settings.node_address, state: LIVE, started_at: now,
-       seen_at: now })`;
+       seen_at: now, dead_after: timing.dead_after })`;
     4. re-check once as in 2 without waiting (two processes starting together both refuse); on refusal set its own
        row `stopped` before returning the error.
 
@@ -235,7 +245,8 @@ follow-ups plan has merged** (its flake fixes keep this plan's long tests readab
   - Config unit tests: secret of 31 characters refused naming `OSWX_COLLAB_CLUSTER_SECRET`; 32 accepted; a secret
     with a `sqlite://` database refused; secret set and no address refused naming `OSWX_COLLAB_NODE_ADDRESS`;
     addresses `http://10.0.0.5:8787` and `https://node-2.internal` accepted; `ftp://x`, `http://x/path`,
-    `http://x?q`, 513 characters refused; `format!("{settings:?}")` does not contain the secret.
+    `http://x?q`, 513 characters refused; `format!("{settings:?}")` does not contain the secret;
+    `NODE_DEAD_AFTER` 4 and 60 accepted, 3.9, 61, `nan` and `abc` refused naming `OSWX_COLLAB_NODE_DEAD_AFTER`.
   - `tests/cluster.rs` (timing `heartbeat_every` 50 ms, `dead_after` 0.5):
     `a_second_server_on_the_same_sqlite_database_is_refused` (SQLite only): a node row `first` beating (a task
     calling `heartbeat_node` every 50 ms) → `may_start` fails with a message containing `first` and
@@ -243,12 +254,17 @@ follow-ups plan has merged** (its flake fixes keep this plan's long tests readab
     `a_crashed_servers_row_only_delays_a_start`: a row `crashed` seen now and never again → `may_start` succeeds
     after about `dead_after` (assert it took at least 0.4 s and at most 3 s).
     `several_servers_need_the_secret` (PostgreSQL only): `first` beating, secret empty → refused with the secret
-    ending; with a 32-character secret and an address → succeeds and `live_nodes` has both.
-  - `crates/serverd/tests/cli.rs`: `--help` lists both variables.
+    ending; with a 32-character secret and an address → succeeds and `live_nodes` has both (`first`'s row has
+    `dead_after` 0.5, as the test's timing).
+    `a_node_with_another_dead_after_is_refused` (PostgreSQL only): `first` beating with `dead_after` 7.0, secret
+    and address set → refused at once (under 0.3 s) with a message containing `OSWX_COLLAB_NODE_DEAD_AFTER=7`.
+  - `crates/serverd/tests/cli.rs`: `--help` lists the three variables.
 - [ ] **Step 2: Run** the new tests. Expected: FAIL.
 - [ ] **Step 3: Implement** as in Interfaces. `from_settings_with` calls `may_start` after the store opens, with
   the state's `node_id` (create the `AppState` first or pass the id in: keep `AppState::new` synchronous).
-- [ ] **Step 4:** `docs/self-hosting.md`: both settings in the settings table; a short section "Several servers"
+- [ ] **Step 4:** `docs/self-hosting.md`: the three settings in the settings table (for `NODE_DEAD_AFTER`: a client
+  reconnects about this plus 2 s after a server dies; lower values close every document of a server on a database
+  stall of `dead_after - 2` s); a short section "Several servers"
   saying: one server per SQLite database (a second is refused); several on PostgreSQL need the two settings and
   clocks within 1 s, and are **not ready yet** (forwarding between servers arrives in a later release; until then
   a client may be told to reconnect repeatedly). `CHANGELOG.md` `### Added`.

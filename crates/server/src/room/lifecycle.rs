@@ -164,6 +164,30 @@ impl Room {
                 }
             }
         }
+        // Give the document back, if it is still this room's (a newer lease, of a room that took
+        // over, is left alone: the release is conditional on this room's epoch).
+        match tokio::time::timeout(
+            crate::cluster::RELEASE_WAIT,
+            crate::lease::release(
+                self.state.store.as_ref(),
+                &self.doc,
+                &self.state.node_id,
+                self.epoch,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                tracing::warn!("the lease of document {} was not released: {e:#}", self.doc);
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "the lease of document {} was not released: timed out",
+                    self.doc
+                );
+            }
+        }
         if c.idle {
             self.state.hub.forget(&self.doc, self.id);
         }

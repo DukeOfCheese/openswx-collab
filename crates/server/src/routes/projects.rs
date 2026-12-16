@@ -192,7 +192,7 @@ async fn delete_project(
             |_| async move {
                 for document in &documents {
                     revoker
-                        .hub
+                        .everywhere()
                         .close_document(document, "the project was deleted")
                         .await;
                 }
@@ -285,10 +285,7 @@ async fn set_member(
         .commit_then(
             (tx, turn),
             |_| async move {
-                revoker
-                    .hub
-                    .drop_user(revoker.store.as_ref(), &member, &org)
-                    .await;
+                revoker.everywhere().drop_user(&member, &org).await;
             },
             async move { emit(&ext, event).await },
         )
@@ -327,10 +324,7 @@ async fn remove_member(
         .commit_then(
             (tx, turn),
             |_| async move {
-                revoker
-                    .hub
-                    .drop_user(revoker.store.as_ref(), &user_id, &org)
-                    .await;
+                revoker.everywhere().drop_user(&user_id, &org).await;
             },
             async move { emit(&ext, event).await },
         )

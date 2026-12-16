@@ -68,9 +68,10 @@ use sqlx::{Acquire, ConnectOptions, Connection, Postgres, Transaction};
 use super::{
     AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
     ExtensionSchema, Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef,
-    NewChange, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow, PasswordReset,
-    PinnedComponent, Project, ProjectMember, ProjectWithRole, RoomLease, SchemaError, SchemaStatus,
-    Session, SnapshotRow, Store, Tx, UndoTarget, User, Version, VersionWithAuthor, sql,
+    NewChange, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow,
+    PasswordReset, PinnedComponent, Project, ProjectMember, ProjectWithRole, RoomLease,
+    SchemaError, SchemaStatus, Session, SnapshotRow, Store, Tx, UndoTarget, User, Version,
+    VersionWithAuthor, sql,
 };
 use crate::config::{Database, parse_database_url};
 use crate::metrics::{self, DbPool};
@@ -107,19 +108,23 @@ const STATEMENT_TIMEOUT_MS: u32 = 30_000;
 const IDLE_IN_TRANSACTION_MS: u32 = 60_000;
 /// Connections each pool keeps open while idle (see [`PgStore::warm`]).
 const WARM_CONNECTIONS: u32 = 1;
+/// The node's own connection: a statement or a lock wait ends after this long (ms), below the
+/// shortest `self_fence_after` (2 s), so that a heartbeat that cannot be written fails instead of
+/// outliving the time the node has in hand.
+const NODE_TIMEOUT_MS: u32 = 1_500;
 /// How long opening the store waits for those connections.
 const WARM_WAIT: Duration = Duration::from_secs(5);
 
 /// Opens a connection of each of `pools` (kept by the pool), waiting at most `wait`; answers
 /// whether every attempt ended in time (opened or failed).
-async fn warm_within(pools: [&PgPool; 3], wait: Duration) -> bool {
+async fn warm_within(pools: [&PgPool; 4], wait: Duration) -> bool {
     let open = |pool: &PgPool| {
         let pool = pool.clone();
         async move { drop(pool.acquire().await) }
     };
-    let [a, b, c] = pools;
+    let [a, b, c, d] = pools;
     let all = async {
-        tokio::join!(open(a), open(b), open(c));
+        tokio::join!(open(a), open(b), open(c), open(d));
     };
     tokio::time::timeout(wait, all).await.is_ok()
 }
@@ -171,6 +176,9 @@ pub struct PgStore {
     reads: PgPool,
     /// Connections for the journal's transactions ([`PgStore::begin_journal_tx`]).
     journal: PgPool,
+    /// One connection for the node's own row ([`PgStore::begin_node_tx`]): its heartbeats never
+    /// wait behind the journal's batches.
+    nodes: PgPool,
     /// How every connection is opened (for the migrations' own connection).
     options: Arc<PgConnectOptions>,
     migrator: &'static Migrator,
@@ -184,7 +192,10 @@ impl std::fmt::Debug for PgStore {
             .field("database", &self.options.get_database())
             .field(
                 "connections",
-                &(self.transactions.size() + self.reads.size() + self.journal.size()),
+                &(self.transactions.size()
+                    + self.reads.size()
+                    + self.journal.size()
+                    + self.nodes.size()),
             )
             .finish_non_exhaustive()
     }
@@ -293,10 +304,15 @@ impl PgStore {
                 .clone()
                 .options([("lock_timeout", journal_lock_timeout_ms)]),
         );
+        let nodes = pool(1).connect_lazy_with(options.clone().options([
+            ("lock_timeout", NODE_TIMEOUT_MS),
+            ("statement_timeout", NODE_TIMEOUT_MS),
+        ]));
         let store = Self {
             transactions,
             reads,
             journal,
+            nodes,
             options: Arc::new(options),
             migrator: &MIGRATOR,
         };
@@ -312,7 +328,7 @@ impl PgStore {
     /// not at the start. A pool that cannot open one now (or not in time: the server starts
     /// anyway, with a warning) opens it when it is first needed, as it would have.
     async fn warm(&self) {
-        let pools = [&self.transactions, &self.reads, &self.journal];
+        let pools = [&self.transactions, &self.reads, &self.journal, &self.nodes];
         if !warm_within(pools, WARM_WAIT).await {
             tracing::warn!(
                 "the database's first connections took more than {} s to open: the server \
@@ -384,6 +400,14 @@ impl PgStore {
         })
     }
 
+    /// A transaction on the connection of the node's own row (heartbeats, its state): not shared
+    /// with the journal, and its statements end within [`NODE_TIMEOUT_MS`].
+    pub async fn begin_node_tx(&self) -> Result<PgTx<'static>> {
+        Ok(PgTx {
+            tx: metrics::acquiring(DbPool::Nodes, self.nodes.begin()).await?,
+        })
+    }
+
     /// A connection for reads (each statement sees what was committed when it started).
     pub async fn reader(&self) -> Result<PoolConnection<Postgres>> {
         Ok(metrics::acquiring(DbPool::Reads, self.reads.acquire()).await?)
@@ -393,6 +417,7 @@ impl PgStore {
     pub async fn close(&self) {
         self.reads.close().await;
         self.journal.close().await;
+        self.nodes.close().await;
         self.transactions.close().await;
     }
 }
@@ -485,16 +510,16 @@ mod tests {
                 .acquire_timeout(ACQUIRE_TIMEOUT)
                 .connect_lazy_with(options.clone())
         };
-        let (a, b, c) = (pool(), pool(), pool());
+        let (a, b, c, d) = (pool(), pool(), pool(), pool());
         let started = std::time::Instant::now();
-        assert!(!warm_within([&a, &b, &c], Duration::from_millis(200)).await);
+        assert!(!warm_within([&a, &b, &c, &d], Duration::from_millis(200)).await);
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "{:?}",
             started.elapsed()
         );
         // Nothing half-open is kept: the connections are opened afresh when first needed.
-        for pool in [&a, &b, &c] {
+        for pool in [&a, &b, &c, &d] {
             assert_eq!(pool.size(), 0);
         }
     }

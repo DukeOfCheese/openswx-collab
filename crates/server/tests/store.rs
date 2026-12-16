@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use common::{FlakyStore, RefHistory, TestServer, World, history, history_matches, world};
 use oswx_server::store::{
-    AssemblyRefRow, NestedRef, PasswordReset, SchemaError, SchemaStatus, Session, SqliteStore,
-    Store, Tx as _, User, new_id,
+    AssemblyRefRow, NestedRef, NodeRow, PasswordReset, SchemaError, SchemaStatus, Session,
+    SqliteStore, Store, Tx as _, User, new_id,
 };
 use sqlx::migrate::Migrator;
 use tempfile::TempDir;
@@ -60,8 +60,8 @@ async fn applied(store: &SqliteStore) -> Vec<i64> {
 }
 
 const CURRENT: SchemaStatus = SchemaStatus {
-    current: Some(2),
-    latest: 2,
+    current: Some(3),
+    latest: 3,
     pending: Vec::new(),
     unknown: Vec::new(),
 };
@@ -102,7 +102,7 @@ async fn reopening_is_a_no_op_and_keeps_the_data() {
     for auto_migrate in [true, false] {
         let store = SqliteStore::open(&url, auto_migrate).await.unwrap();
         assert_eq!(store.schema_status().await.unwrap(), CURRENT);
-        assert_eq!(applied(&store).await, vec![1, 2]);
+        assert_eq!(applied(&store).await, vec![1, 2, 3]);
         assert_eq!(count(&store, "orgs").await, 1);
         store.close().await;
     }
@@ -127,12 +127,12 @@ fn copy_migrations(to: &Path) {
     }
 }
 
-/// Migrations of a "newer binary": the real ones plus `0003_extra.sql`.
+/// Migrations of a "newer binary": the real ones plus `0004_extra.sql`.
 async fn newer_migrator(dir: &TempDir) -> &'static Migrator {
     let to = dir.path().join("migrations");
     copy_migrations(&to);
     std::fs::write(
-        to.join("0003_extra.sql"),
+        to.join("0004_extra.sql"),
         "CREATE TABLE extra (id BIGINT);\n",
     )
     .unwrap();
@@ -151,8 +151,8 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         err,
         SchemaError::Outdated {
-            current: Some(2),
-            latest: 3
+            current: Some(3),
+            latest: 4
         }
     );
     assert!(err.to_string().contains("migrate"), "{err}");
@@ -163,8 +163,8 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         store.schema_status().await.unwrap(),
         SchemaStatus {
-            current: Some(3),
-            latest: 3,
+            current: Some(4),
+            latest: 4,
             pending: vec![],
             unknown: vec![],
         }
@@ -172,13 +172,13 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(count(&store, "extra").await, 0);
     store.close().await;
 
-    // Now this binary (which knows only 0001 and 0002) meets a database written by the newer one.
+    // Now this binary (which knows only 0001 to 0003) meets a database written by the newer one.
     let err = schema_error(SqliteStore::open(&url, true).await);
     assert_eq!(
         err,
         SchemaError::Newer {
-            unknown: vec![3],
-            latest: 2
+            unknown: vec![4],
+            latest: 3
         }
     );
     assert!(err.to_string().contains("newer version"), "{err}");
@@ -195,14 +195,14 @@ async fn connect_then_migrate_builds_the_schema() {
         store.schema_status().await.unwrap(),
         SchemaStatus {
             current: None,
-            latest: 2,
-            pending: vec![1, 2],
+            latest: 3,
+            pending: vec![1, 2, 3],
             unknown: vec![],
         }
     );
     assert_eq!(store.migrate().await.unwrap(), CURRENT);
     assert_eq!(store.migrate().await.unwrap(), CURRENT);
-    assert_eq!(applied(&store).await, vec![1, 2]);
+    assert_eq!(applied(&store).await, vec![1, 2, 3]);
 }
 
 #[tokio::test]
@@ -228,7 +228,7 @@ async fn a_migration_version_this_binary_does_not_know_is_refused() {
             err,
             SchemaError::Newer {
                 unknown: vec![9999],
-                latest: 2
+                latest: 3
             }
         );
     }
@@ -1343,6 +1343,7 @@ async fn the_schema_is_exactly_as_expected() {
         "folders",
         "invites",
         "login_codes",
+        "nodes",
         "oauth_identities",
         "oauth_states",
         "org_members",
@@ -1423,6 +1424,12 @@ login_codes.link_provider VARCHAR(32)
 login_codes.link_subject VARCHAR(255)
 login_codes.link_email VARCHAR(320)
 login_codes.expires_at DOUBLE PRECISION NN
+nodes.node_id VARCHAR(64) NN pk1
+nodes.address VARCHAR(512) NN
+nodes.state VARCHAR(16) NN
+nodes.started_at DOUBLE PRECISION NN
+nodes.seen_at DOUBLE PRECISION NN
+nodes.dead_after DOUBLE PRECISION NN
 oauth_identities.provider VARCHAR(32) NN pk1
 oauth_identities.subject VARCHAR(255) NN pk2
 oauth_identities.user_id VARCHAR(32) NN
@@ -1505,6 +1512,7 @@ versions.created_at DOUBLE PRECISION NN";
         "invites unique (id) pk",
         "invites unique (token_hash) u",
         "login_codes unique (code_hash) pk",
+        "nodes unique (node_id) pk",
         "oauth_identities (user_id) ix_oauth_identities_user_id",
         "oauth_identities unique (provider, subject) pk",
         "oauth_states unique (state_hash) pk",
@@ -1583,7 +1591,9 @@ fn the_embedded_migrations_keep_their_released_checksums() {
         ),
     ];
     let got = |m: &sqlx::migrate::Migrator| -> Vec<(i64, String)> {
+        // Only the released ones: a migration is pinned here once it ships.
         m.iter()
+            .filter(|m| m.version <= 2)
             .map(|m| (m.version, hex::encode(&*m.checksum)))
             .collect()
     };
@@ -1595,4 +1605,98 @@ fn the_embedded_migrations_keep_their_released_checksums() {
         got(&oswx_server::store::postgres::MIGRATOR),
         POSTGRES.map(|(v, c)| (v, c.to_owned()))
     );
+}
+
+fn node(id: &str, seen_at: f64) -> NodeRow {
+    NodeRow {
+        node_id: id.into(),
+        address: format!("http://{id}.example:8787"),
+        state: "live".into(),
+        started_at: 100.0,
+        seen_at,
+        dead_after: 5.0,
+    }
+}
+
+async fn node_in(store: &SqliteStore, id: &str) -> Option<NodeRow> {
+    let mut tx = store.begin().await.unwrap();
+    let row = tx.node(id).await.unwrap();
+    tx.rollback().await.unwrap();
+    row
+}
+
+#[tokio::test]
+async fn a_node_registers_beats_and_stops() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&url_in(&dir, "collab.db")).await;
+    store.register_node(&node("n1", 100.0)).await.unwrap();
+    assert_eq!(node_in(&store, "n1").await, Some(node("n1", 100.0)));
+    assert_eq!(store.live_nodes(95.0).await.unwrap(), [node("n1", 100.0)]);
+
+    assert!(beat(&store, "n1", 102.0, 3.0).await.unwrap());
+    assert_eq!(node_in(&store, "n1").await.unwrap().seen_at, 102.0);
+    // Seen at 102, and 107 is the earliest it may have been seen: it lapsed.
+    assert!(!beat(&store, "n1", 110.0, 3.0).await.unwrap());
+    assert_eq!(node_in(&store, "n1").await.unwrap().seen_at, 102.0);
+
+    // Registering again (a restart, or a node that fenced itself) brings it back.
+    store.register_node(&node("n1", 110.0)).await.unwrap();
+    assert!(beat(&store, "n1", 111.0, 4.0).await.unwrap());
+
+    store.set_node_state("n1", "stopped").await.unwrap();
+    assert!(store.live_nodes(0.0).await.unwrap().is_empty());
+    assert!(!beat(&store, "n1", 112.0, 5.0).await.unwrap());
+    // Unknown nodes are not beaten into existence.
+    assert!(!beat(&store, "nx", 112.0, 5.0).await.unwrap());
+    store.close().await;
+}
+
+#[tokio::test]
+async fn live_nodes_are_listed_by_id_and_only_when_seen_recently() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&url_in(&dir, "collab.db")).await;
+    store.register_node(&node("n2", 100.0)).await.unwrap();
+    store.register_node(&node("n1", 100.0)).await.unwrap();
+    store.register_node(&node("n0", 50.0)).await.unwrap();
+    let ids: Vec<_> = store
+        .live_nodes(90.0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.node_id)
+        .collect();
+    assert_eq!(ids, ["n1", "n2"]);
+    store.close().await;
+}
+
+#[tokio::test]
+async fn old_nodes_are_forgotten() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&url_in(&dir, "collab.db")).await;
+    store.register_node(&node("old", 10.0)).await.unwrap();
+    store.register_node(&node("new", 1000.0)).await.unwrap();
+    assert_eq!(store.forget_old_nodes(500.0).await.unwrap(), 1);
+    assert_eq!(node_in(&store, "old").await, None);
+    assert!(node_in(&store, "new").await.is_some());
+    store.close().await;
+}
+
+#[tokio::test]
+async fn a_node_row_is_read_in_a_transaction() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&url_in(&dir, "collab.db")).await;
+    store.register_node(&node("n1", 100.0)).await.unwrap();
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.node("n1").await.unwrap(), Some(node("n1", 100.0)));
+    assert_eq!(tx.node("nope").await.unwrap(), None);
+    tx.rollback().await.unwrap();
+    store.close().await;
+}
+
+/// A heartbeat at `now` (a manual clock set to it), seen at least `within` seconds before.
+async fn beat(store: &impl Store, node: &str, now: f64, within: f64) -> anyhow::Result<bool> {
+    Ok(store
+        .heartbeat_node(node, &oswx_server::clock::Clock::manual(now), within)
+        .await?
+        .is_some())
 }

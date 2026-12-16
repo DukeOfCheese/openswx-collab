@@ -51,9 +51,10 @@ use sqlx::{Acquire, Sqlite, Transaction};
 use super::{
     AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
     ExtensionSchema, Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef,
-    NewChange, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow, PasswordReset,
-    PinnedComponent, Project, ProjectMember, ProjectWithRole, RoomLease, SchemaError, SchemaStatus,
-    Session, SnapshotRow, Store, Tx, UndoTarget, User, Version, VersionWithAuthor, sql,
+    NewChange, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow,
+    PasswordReset, PinnedComponent, Project, ProjectMember, ProjectWithRole, RoomLease,
+    SchemaError, SchemaStatus, Session, SnapshotRow, Store, Tx, UndoTarget, User, Version,
+    VersionWithAuthor, sql,
 };
 use crate::config::{Database, parse_database_url};
 use crate::metrics::{self, DbPool};
@@ -224,6 +225,13 @@ impl SqliteStore {
 
     /// [`Store::begin_journal`]: SQLite has one writer for everyone.
     pub async fn begin_journal_tx(&self) -> Result<SqliteTx<'static>> {
+        self.begin_tx().await
+    }
+
+    /// The node's own row: SQLite has one writer for everyone, so a heartbeat waits behind every
+    /// other write (a long one delays it; the node's task never fences for that, and judges its row
+    /// lapsed only after `dead_after`, not `self_fence_after`: see `cluster::start_node`).
+    pub async fn begin_node_tx(&self) -> Result<SqliteTx<'static>> {
         self.begin_tx().await
     }
 

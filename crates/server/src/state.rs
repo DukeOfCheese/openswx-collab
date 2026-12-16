@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::blobs::{self, Blobs, LocalBlobs, S3Blobs, S3Config};
 use crate::clock::Clock;
+use crate::cluster::STOPPED;
 use crate::config::{Settings, Storage};
 use crate::error::ApiError;
 use crate::export::Exports;
@@ -33,12 +34,18 @@ pub struct AppState {
     pub settings: Arc<Settings>,
     pub sessions: Sessions,
     pub clock: Clock,
+    /// The bus to the other nodes, how they keep time (heartbeats, liveness; its own clock) and
+    /// whether this node's task runs.
+    pub cluster: crate::cluster::Cluster,
     /// Google and GitHub, for browser sign-in ([`HttpProviders`] in a running server).
     pub oauth: Arc<dyn OAuthHttp>,
     /// Makes accepted changes durable; started on `store` by [`AppState::new`].
     pub journal: JournalWriter,
     /// This process, as room leases name it: random per process.
     pub node_id: String,
+    /// The heartbeat task, ended by [`AppState::shutdown`] before the node is marked stopped.
+    #[doc(hidden)]
+    pub node_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// Knobs of the rooms that tests turn (defaults otherwise).
     #[doc(hidden)]
     pub room_hooks: Arc<crate::room::Hooks>,
@@ -113,6 +120,8 @@ impl From<(Box<dyn Tx>, Option<OrgTurn>)> for Commit {
 
 /// How long shutdown waits for the purger to end by itself before it is aborted.
 const PURGER_WAIT: Duration = Duration::from_secs(2);
+/// How long shutdown waits to mark the node stopped.
+const NODE_STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// How long shutdown waits for the steps after REST commits that are still running.
 const AFTER_COMMIT_WAIT: Duration = Duration::from_secs(10);
@@ -183,12 +192,17 @@ impl AppState {
             settings.max_blob_uploads_per_user,
         );
         let exports = Arc::new(Exports::from_settings(&settings));
+        let cluster = crate::cluster::Cluster::new(
+            crate::bus::LocalBus::new(),
+            crate::cluster::ClusterTiming::for_dead_after(settings.node_dead_after),
+        );
         Self {
             uploads: Arc::new(uploads),
             http: Arc::default(),
             mail: Arc::new(MailSends::new(settings.max_mail_sends)),
             journal,
             node_id: new_id(),
+            node_task: Arc::default(),
             store,
             blobs,
             hub: Hub::default(),
@@ -197,6 +211,7 @@ impl AppState {
             settings: Arc::new(settings),
             sessions: Sessions::default(),
             clock: Clock::system(),
+            cluster,
             oauth: Arc::new(NoProviders),
             room_hooks: Arc::default(),
             after_commits: Arc::default(),
@@ -249,15 +264,16 @@ impl AppState {
     ///
     /// # Which hub call a route makes
     ///
-    /// Every route whose commit takes away access calls one of these among its revoking steps
-    /// (after any `sessions.forget_*`):
+    /// Every route whose commit takes away access calls one of these among its revoking steps,
+    /// always through [`AppState::everywhere`] (which does it on this node and tells the others
+    /// over the bus), never on the hub or the session cache directly:
     ///
     /// | the commit | revoking step |
     /// |---|---|
-    /// | ends every session of an account (password changed or reset, account disabled or deleted, signed out everywhere) | `sessions.forget_user`, then [`Hub::drop_account`] |
-    /// | ends one session (sign-out) | `sessions.forget_token`, then [`Hub::drop_session`] |
-    /// | changes or removes a role in an organisation or one of its projects (member role, member removal, project member set or removed) | [`Hub::drop_user`] for that user and organisation |
-    /// | deletes a document, or a project or organisation with its documents | [`Hub::close_document`] for each document |
+    /// | ends every session of an account (password changed or reset, account disabled or deleted, signed out everywhere) | `everywhere().forget_user`, then `everywhere().drop_account_with` |
+    /// | ends one session (sign-out) | `everywhere().forget_token`, then `everywhere().drop_session_with` |
+    /// | changes or removes a role in an organisation or one of its projects (member role, member removal, project member set or removed) | `everywhere().drop_user` for that user and organisation |
+    /// | deletes a document, or a project or organisation with its documents | `everywhere().close_document` for each document |
     ///
     /// Files in storage that a commit orphans (an organisation's blobs and snapshots) are removed
     /// among the `announcing` steps, never the `revoking` ones: only a commit known to have taken
@@ -377,6 +393,14 @@ impl AppState {
         state.mailer = mailer;
         state.oauth = oauth;
         state.ext = ext;
+        // (After the store opens, before the listener: a second writer on the database is refused.)
+        crate::cluster::may_start(
+            state.store.as_ref(),
+            &state.settings,
+            &state.node_id,
+            state.cluster.timing(),
+        )
+        .await?;
         Ok(state)
     }
 
@@ -393,8 +417,13 @@ impl AppState {
     /// false`); the messages on their way are waited for (a while) only after the journal is
     /// written out.
     pub async fn shutdown(&self) {
-        self.shutdown_with(AFTER_COMMIT_WAIT, PURGER_WAIT, MAIL_WAIT_AT_STOP)
-            .await;
+        self.shutdown_with(
+            AFTER_COMMIT_WAIT,
+            PURGER_WAIT,
+            MAIL_WAIT_AT_STOP,
+            NODE_STOP_WAIT,
+        )
+        .await;
     }
 
     /// [`AppState::shutdown`] for a server that has `bound` to stop in ([`crate::serve`]): the
@@ -407,6 +436,7 @@ impl AppState {
             AFTER_COMMIT_WAIT.min(bound / 2),
             PURGER_WAIT.min(bound / 10),
             MAIL_WAIT_AT_STOP.min(bound / 10),
+            NODE_STOP_WAIT.min(bound / 10),
         )
         .await;
     }
@@ -416,11 +446,22 @@ impl AppState {
         after_commit_wait: Duration,
         purger_wait: Duration,
         mail_wait: Duration,
+        stop_wait: Duration,
     ) {
         self.purger.signal_stop();
         // (So that no step after a commit waits for a mail server while the journal waits.)
         self.mail.stop_waiting();
         self.hub.shutdown().await;
+        // (The task ends first: it must not register the node live again after it is stopped.)
+        let task = self
+            .node_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
         if tokio::time::timeout(after_commit_wait, self.after_commits.idle())
             .await
             .is_err()
@@ -431,6 +472,15 @@ impl AppState {
             );
         }
         self.journal.close().await;
+        // (Last of the writes, and bounded: a stuck database must not use up the stop's time.)
+        // (A STOPPED that is skipped costs the others only `dead_after` seconds of waiting.)
+        match tokio::time::timeout(stop_wait, self.store.set_node_state(&self.node_id, STOPPED))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("the node's row could not be marked stopped: {e:#}"),
+            Err(_) => tracing::warn!("the node's row could not be marked stopped in time"),
+        }
         if tokio::time::timeout(mail_wait, self.mail.idle())
             .await
             .is_err()
@@ -456,5 +506,6 @@ impl AppState {
 /// tokio runtime.
 pub fn app(state: AppState) -> axum::Router {
     state.wake_purger();
+    crate::cluster::start_node(&state);
     crate::routes::router(state)
 }

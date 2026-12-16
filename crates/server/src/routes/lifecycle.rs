@@ -182,8 +182,11 @@ async fn delete_account(
             tx,
             move |committed: Committed| async move {
                 let (code, reason) = committed.session_close();
-                revoker.sessions.forget_user(&revoked);
-                revoker.hub.drop_account_with(&revoked, code, reason).await;
+                revoker.everywhere().forget_user(&revoked).await;
+                revoker
+                    .everywhere()
+                    .drop_account_with(&revoked, code, reason)
+                    .await;
             },
             async move {
                 for org in orgs {
@@ -393,7 +396,10 @@ async fn delete_org(
             (tx, turn),
             |_| async move {
                 for document in &open {
-                    revoker.hub.close_document(document, ORG_DELETED).await;
+                    revoker
+                        .everywhere()
+                        .close_document(document, ORG_DELETED)
+                        .await;
                 }
             },
             async move {

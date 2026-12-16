@@ -6,7 +6,25 @@ protocol or the database; the change is listed here).
 
 ## Unreleased
 
+### Added
+- `OSWX_COLLAB_CLUSTER_SECRET`, `OSWX_COLLAB_NODE_ADDRESS` and `OSWX_COLLAB_NODE_DEAD_AFTER` (4 to 60 s,
+  default 5), and a start guard: a server refuses to start while another is alive on its database, unless
+  the database is PostgreSQL and the cluster secret and address are set, and refuses a server with another
+  `OSWX_COLLAB_NODE_DEAD_AFTER`. Several servers are not ready yet. The "listening" log line names the node.
+- Servers keep a heartbeat in the database. A server that loses it (its row lapsed, or, with a cluster
+  secret, the database did not answer for `OSWX_COLLAB_NODE_DEAD_AFTER` minus 2 s) closes its documents with
+  4410 and takes new ones once it is back; a server that stops marks itself stopped. On PostgreSQL the
+  heartbeat has a connection of its own (one more per server). On a database that takes one server (SQLite,
+  or PostgreSQL without a cluster secret) a slow write or a database stall shorter than
+  `OSWX_COLLAB_NODE_DEAD_AFTER` never closes documents (only a heartbeat found lapsed does).
+
 ### Changed
+- Internal: closing connections, forgetting cached sessions and telling a room's clients now go through
+  `AppState::everywhere()` and a `Bus` (in one process, `LocalBus`), so that another server can be told too.
+- A room gives its document back (its lease) when it ends, so that another server can open it at once. A
+  document held by another live server is answered `moved` (close 4410) on the WebSocket and 503 on a REST
+  restore.
+- A third migration, `0003_nodes` (the servers sharing a database).
 - Dependencies: tokio-tungstenite 0.30, rustls 0.23.48 and seven patch releases.
 - sqlx 0.9 (SQLite 3.54 bundled; fixes RUSTSEC-2026-0459). Building the server needs Rust 1.94 or later, and so does building
   `openswx-collab-core` from its sdist (`oswx-core` and `oswx-core-py` share the workspace's rust-version).

@@ -16,9 +16,10 @@ this run; items without one wait for a plan of their own.
 2. **Project 3a: nodes, live leases and the Bus seam** (openswx-collab; planned: spec
    `specs/2026-12-15-several-machines-design.md`, plan `plans/2026-12-15-several-machines-3a.md`). Everything
    multi-machine stands on knowing which node is alive and on cross-node events having one path.
-3. **Project 3b: forwarding** (WebSocket and room-bound REST to the holder; online lists across nodes). Plan from
-   the same spec after 3a lands.
-4. **Project 3c: drain, crash takeover, PostgreSQL Bus, journal back-off, the 5 s takeover target** checked by a
+3. **Project 3b: forwarding and cluster-wide sign-in limits** (WebSocket and room-bound REST to the holder;
+   online lists across nodes; spec D10's limits in the shared database). Plan from the same spec after 3a lands;
+   D10 does not depend on 3a's forwarding and may go first as its own PR.
+4. **Project 3c: drain, crash takeover, PostgreSQL Bus, journal back-off, the takeover time** checked by a
    two-node test and a loadgen run. Plan after 3b.
 5. **Housekeeping: purge of single deleted documents and the unreferenced-blob sweeper** (openswx-collab). Needed
    before any storage quota (project 4) and free-edition users already pay for space they cannot free; after
@@ -55,7 +56,7 @@ Awaiting the owner, in no order: releasing openswx; removing the Python 0.1.x li
 | Sweeper for unreferenced blobs (seam gap 10) | Yes: nothing removes a blob no document refers to | M-L | 3c | own plan (5) |
 | Per-org upload memory and the slow-hold residual | Yes (paid tier) | M | 4 | project 4 |
 | 10k connections, p99 < 20 ms on PostgreSQL (SQLite 23 ms at half size) | Not measured since 0.2.0 | M | 3c | measure after 3c |
-| Sign-in and reset rate limits are per process (`routes/auth.rs` `Limits`) | Yes; becomes "per node" with project 3 (limit x nodes) | M | 3b | spec decision; shared limiter later |
+| Sign-in, OAuth-start and reset rate limits are per process (`routes/auth.rs`, `routes/oauth.rs` `Limits`) | Yes (in-memory `security::RateLimit`). Owner: not acceptable per node; cluster-wide limits per account first, per network second, spraying alarm, no lockout (spec D10) | M-L | 3a | project 3b (spec written) |
 | Python 0.1.x line (`server/`, `tests/`, `protocol/`, `spike/`, Python CI, `v0.1.*` release path) | Yes; openswx no longer installs `openswx-collab-protocol` (PR 71) | M | openswx release | **awaiting owner** |
 | Pi `duke@dukerpi` leftovers (oswxtest containers, volumes, 0.1.1/0.1.2 images) | Not checked (needs the Pi) | S | - | **awaiting owner** |
 
@@ -94,7 +95,7 @@ Spec: `specs/2026-12-15-several-machines-design.md` (this run). Split into three
 | Plan | Content | Size | Deps | Planned |
 |---|---|---|---|---|
 | 3a | `nodes` table and heartbeat; a node fences itself when its heartbeat lapses; leases held by a live node are refused, released on unload and stop; startup guard (one node on SQLite, or without a cluster secret); `Bus` trait, `LocalBus`, every cross-node effect through `Cluster` | L | follow-ups (flakes) | **yes** |
-| 3b | Forwarding a document WebSocket to the holder (one hop, cluster secret); room-bound REST (revert, restore, format upgrade, notify) to the holder; online lists from other nodes | L | 3a | no |
+| 3b | Forwarding a document WebSocket to the holder (one hop, cluster secret); room-bound REST (restore, format upgrade) to the holder; online lists from other nodes; D10: sign-in, OAuth-start and reset limits in the shared database (per account, per network, consecutive-failure ceiling of 100, known networks, spraying alarm in `/metrics`) | L | 3a | no |
 | 3c | `PgBus` (LISTEN/NOTIFY); drain (ready 503, release, close 4410); crash takeover test with two nodes on PostgreSQL; per-document journal back-off; purger safe on several nodes; docs and deployment (compose with two nodes behind a proxy); loadgen two-node run | L | 3b | no |
 
 ## Basic shared part libraries (free; openswx-collab then openswx)
@@ -122,10 +123,16 @@ was fixed in openswx PR 71 (merged). `wheels (aarch64)` docker tar failure was i
 
 ## Questions only the owner can answer
 
-1. Should basic shared libraries go **before** project 3? Nothing hosted runs several machines yet, while
-   libraries are a feature users of the coming openswx release would see. This queue keeps the recorded order.
-2. Project 3's spec assumes node clocks within 1 s (NTP) and a private network between nodes (forwarded sockets
-   carry a shared secret, not TLS). Acceptable for the Cloud, or must node-to-node traffic be TLS?
-3. Sign-in and reset rate limits stay per node in project 3 (an attacker spread over N nodes gets N times the
-   attempts). Acceptable until project 4, or should a shared (database) limiter come with 3b?
+Answered 2026-12-15: clocks within 1 s and a private network with a shared secret between nodes are accepted;
+per-node sign-in limits are not (cluster-wide limits in 3b, spec D10); takeover stays 5 s by default and becomes a
+setting, `OSWX_COLLAB_NODE_DEAD_AFTER` (spec D1 states the cost of lower values). Libraries before project 3 had
+no answer, so the recorded order stands.
+
+1. D10's new values (per network: 100 failed sign-ins per 10 min, 20 under the alarm, 20 reset requests per hour;
+   the alarm at 300 failures per 10 min across the cluster; 20 known networks per account, kept 90 days) are the
+   planner's: confirm or adjust.
+2. A known network bypasses the per-email and consecutive-failure limits for its account, so the owner is never
+   locked out; an attacker on the victim's own network (shared office, campus /24) then meets only the per-address
+   limit (10 per 10 min). Acceptable?
+3. Should basic shared libraries go **before** project 3? (Unanswered; the recorded order is kept.)
 4. The still-open project 4 questions: licence-key mechanism, pricing and seat model, region choice.

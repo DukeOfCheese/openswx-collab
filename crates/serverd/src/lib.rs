@@ -107,6 +107,12 @@ Settings (environment variables; the default is in brackets):
     OSWX_COLLAB_WRITE_TIMEOUT      seconds a client may take nothing of an answer [60]
     OSWX_COLLAB_SHUTDOWN_TIMEOUT   seconds an orderly stop may take [8]
     OSWX_COLLAB_METRICS_TOKEN      the bearer token GET /metrics asks for; empty: no /metrics []
+    OSWX_COLLAB_CLUSTER_SECRET     the secret every server of a cluster shares, 32 to 256
+                                   characters (PostgreSQL only; not ready yet: see the docs) []
+    OSWX_COLLAB_NODE_ADDRESS       how the other servers reach this one, http://host[:port] or
+                                   https://host[:port]; needed with a cluster secret []
+    OSWX_COLLAB_NODE_DEAD_AFTER    seconds without a heartbeat before the other servers take this
+                                   one for dead, 4 to 60; the same on every server [5]
     OSWX_COLLAB_LOG                text or json [text]
     OSWX_COLLAB_LOG_LEVEL          error, warn, info, debug or trace, for the server's own
                                    crates (or `oswx=<level>`) [info]; other crates log warnings
@@ -412,6 +418,7 @@ async fn run_server(settings: Settings, ext: Arc<dyn Extensions>, address: Socke
         database,
         storage,
         public_url,
+        node = %state.node_id,
         metrics,
         trusted_proxies,
         "listening on http://{address}"

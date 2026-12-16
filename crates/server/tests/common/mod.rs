@@ -40,7 +40,7 @@ use oswx_server::sessions::Sessions;
 use oswx_server::store::postgres::PgConfig;
 use oswx_server::store::{
     AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
-    Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef, NewChange,
+    Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef, NewChange, NodeRow,
     OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow, PasswordReset, PgStore,
     PinnedComponent, Project, ProjectMember, ProjectWithRole, RoomLease, SchemaStatus, Session,
     SnapshotRow, SqliteStore, Store, Tx, UndoTarget, User, Version, VersionWithAuthor,
@@ -95,6 +95,11 @@ fn test_settings(dir: &Path) -> Settings {
         database_url: format!("sqlite://{dir}/collab.db"),
         storage_url: format!("{dir}/storage"),
         public_url: "http://testserver".into(),
+        // (A node fences itself when its heartbeat stalls for `dead_after - 2` s. With the
+        // production 5 s the whole suite on one PostgreSQL still fenced a test server now and then
+        // (a test client that keeps its single-threaded runtime busy for seconds), so the servers
+        // of the tests take 60 s; the tests of the cluster set their own timing.)
+        node_dead_after: 60.0,
         ..Settings::default()
     }
 }
@@ -589,6 +594,8 @@ impl TestServer {
         }
         state.journal = new_journal(&state.store);
         state.node_id = oswx_server::store::new_id();
+        state.cluster = state.cluster.renewed();
+        state.node_task = Arc::default();
         let providers = self.providers.clone();
         Self::serve(
             state,
@@ -966,12 +973,19 @@ pub struct FlakyStore {
     pub user_gate: Arc<oswx_server::room::Gate>,
     /// Shut: every `erase_user` parks here (an account's deletion then holds its locks).
     pub erase_gate: Arc<oswx_server::room::Gate>,
+    /// Shut: every `release_room_lease` parks here (before it runs) until opened.
+    pub release_gate: Arc<oswx_server::room::Gate>,
+    /// How many `release_room_lease` calls have returned.
+    pub releases_done: AtomicUsize,
     /// Set: every `insert_oauth_identity` inserts its row twice, so that the database refuses the
     /// second as a duplicate key (a sign-in that meets a taken key on every try).
     duplicate_identities: Arc<AtomicBool>,
     /// Shut: every `mark_org_deleted` parks here once it has marked (a deletion then holds the
     /// rows of the organisation's documents).
     pub mark_gate: Arc<oswx_server::room::Gate>,
+    /// Shut: every [`Store::snapshot_at_or_before`] parks here (a room load has then its lease and
+    /// its head, and is not yet in the hub).
+    pub snapshot_gate: Arc<oswx_server::room::Gate>,
     /// Shut: every `set_document_head` parks here (the journal has then locked and written what a
     /// batch writes, and not yet committed).
     pub head_gate: Arc<oswx_server::room::Gate>,
@@ -998,6 +1012,9 @@ pub struct FlakyStore {
     nested_reads: AtomicUsize,
     fail_part_reads: AtomicBool,
     fail_deleted_projects: AtomicBool,
+    fail_heartbeats: AtomicBool,
+    hang_heartbeats: AtomicBool,
+    heartbeat_commit_delay: Mutex<Duration>,
     deleted_projects_calls: AtomicUsize,
     /// How many [`Store`] calls were made (each goes through `inner`; transactions count once).
     calls: AtomicUsize,
@@ -1028,8 +1045,11 @@ impl FlakyStore {
             commit_delay: Arc::new(Mutex::new(Duration::ZERO)),
             commit_gate: Arc::default(),
             head_gate: Arc::default(),
+            snapshot_gate: Arc::default(),
             user_gate: Arc::default(),
             erase_gate: Arc::default(),
+            release_gate: Arc::default(),
+            releases_done: AtomicUsize::new(0),
             duplicate_identities: Arc::default(),
             mark_gate: Arc::default(),
             org_gate: Arc::default(),
@@ -1044,6 +1064,9 @@ impl FlakyStore {
             nested_reads: AtomicUsize::new(0),
             fail_part_reads: AtomicBool::new(false),
             fail_deleted_projects: AtomicBool::new(false),
+            fail_heartbeats: AtomicBool::new(false),
+            hang_heartbeats: AtomicBool::new(false),
+            heartbeat_commit_delay: Mutex::new(Duration::ZERO),
             deleted_projects_calls: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
         }
@@ -1067,6 +1090,27 @@ impl FlakyStore {
     /// Makes [`Store::parts_by_ids`] fail (`true`) or delegate again (`false`).
     pub fn fail_part_reads(&self, fail: bool) {
         self.fail_part_reads.store(fail, Ordering::SeqCst);
+    }
+
+    /// Makes [`Store::heartbeat_node`] fail (`true`: the database is out of reach for the node's
+    /// beat) or delegate again (`false`).
+    pub fn fail_heartbeats(&self, fail: bool) {
+        self.fail_heartbeats.store(fail, Ordering::SeqCst);
+    }
+
+    /// Makes every heartbeat commit slowly: the time it writes is read first, and the row changes
+    /// (and the call returns) `delay` later.
+    pub fn slow_heartbeat_commits(&self, delay: Duration) {
+        *self
+            .heartbeat_commit_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = delay;
+    }
+
+    /// Makes [`Store::heartbeat_node`] hang (`true`: a partitioned connection that never answers)
+    /// until the call is dropped or this is turned off again.
+    pub fn hang_heartbeats(&self, hang: bool) {
+        self.hang_heartbeats.store(hang, Ordering::SeqCst);
     }
 
     /// Makes [`Store::deleted_projects`] fail at once (`true`) or delegate again (`false`).
@@ -1585,6 +1629,7 @@ impl Store for FlakyStore {
         document_id: &str,
         seq: i64,
     ) -> anyhow::Result<Option<SnapshotRow>> {
+        self.snapshot_gate.pass().await;
         self.inner().snapshot_at_or_before(document_id, seq).await
     }
 
@@ -1599,6 +1644,79 @@ impl Store for FlakyStore {
 
     async fn room_lease(&self, document_id: &str) -> anyhow::Result<Option<RoomLease>> {
         self.inner().room_lease(document_id).await
+    }
+
+    async fn register_node(&self, node: &NodeRow) -> anyhow::Result<()> {
+        self.inner().register_node(node).await
+    }
+
+    async fn refresh_node(
+        &self,
+        node: &NodeRow,
+        clock: &oswx_server::clock::Clock,
+    ) -> anyhow::Result<f64> {
+        self.inner().refresh_node(node, clock).await
+    }
+
+    async fn heartbeat_node(
+        &self,
+        node_id: &str,
+        clock: &oswx_server::clock::Clock,
+        lapsed_after: f64,
+    ) -> anyhow::Result<Option<f64>> {
+        if self.fail_heartbeats.load(Ordering::SeqCst) {
+            anyhow::bail!("injected heartbeat failure");
+        }
+        // (A partitioned connection: the call waits, and gives up only when it is dropped.)
+        while self.hang_heartbeats.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let delay = *self
+            .heartbeat_commit_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if delay.is_zero() {
+            return self
+                .inner()
+                .heartbeat_node(node_id, clock, lapsed_after)
+                .await;
+        }
+        let read = clock.now();
+        tokio::time::sleep(delay).await;
+        self.inner()
+            .heartbeat_node(
+                node_id,
+                &oswx_server::clock::Clock::manual(read),
+                lapsed_after,
+            )
+            .await
+    }
+
+    async fn release_room_lease(
+        &self,
+        document_id: &str,
+        node_id: &str,
+        epoch: i64,
+    ) -> anyhow::Result<bool> {
+        self.release_gate.pass().await;
+        let done = self
+            .inner()
+            .release_room_lease(document_id, node_id, epoch)
+            .await;
+        self.releases_done.fetch_add(1, Ordering::SeqCst);
+        done
+    }
+
+    async fn set_node_state(&self, node_id: &str, state: &str) -> anyhow::Result<()> {
+        self.inner().set_node_state(node_id, state).await
+    }
+
+    async fn live_nodes(&self, alive_since: f64) -> anyhow::Result<Vec<NodeRow>> {
+        self.inner().live_nodes(alive_since).await
+    }
+
+    async fn forget_old_nodes(&self, before: f64) -> anyhow::Result<u64> {
+        self.inner().forget_old_nodes(before).await
     }
 
     async fn assembly_refs(&self, assembly_id: &str) -> anyhow::Result<Vec<AssemblyRefRow>> {
@@ -2286,8 +2404,19 @@ impl Tx for FlakyTx<'_> {
         self.inner.room_lease(document_id).await
     }
 
+    async fn node(&mut self, node_id: &str) -> anyhow::Result<Option<NodeRow>> {
+        self.inner.node(node_id).await
+    }
+
     async fn lock_room_lease(&mut self, document_id: &str) -> anyhow::Result<Option<i64>> {
         self.inner.lock_room_lease(document_id).await
+    }
+
+    async fn lock_room_lease_row(
+        &mut self,
+        document_id: &str,
+    ) -> anyhow::Result<Option<RoomLease>> {
+        self.inner.lock_room_lease_row(document_id).await
     }
 
     async fn insert_room_lease(&mut self, lease: &RoomLease) -> anyhow::Result<bool> {

@@ -792,6 +792,21 @@ pub struct RoomLease {
     pub expires_at: f64,
 }
 
+/// One server node sharing the database (`nodes`).
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct NodeRow {
+    pub node_id: String,
+    /// Where the other nodes reach it.
+    pub address: String,
+    /// `live`, `draining` or `stopped`.
+    pub state: String,
+    pub started_at: f64,
+    /// The last heartbeat.
+    pub seen_at: f64,
+    /// The node's `OSWX_COLLAB_NODE_DEAD_AFTER`, so that the others can check it.
+    pub dead_after: f64,
+}
+
 /// One of an account's organisations, as its own export lists it ([`Store::user_memberships`]).
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct Membership {
@@ -1047,6 +1062,50 @@ pub trait Store: Send + Sync + 'static {
 
     /// A document's room lease.
     async fn room_lease(&self, document_id: &str) -> anyhow::Result<Option<RoomLease>>;
+
+    /// Adds a node's row, or overwrites every other column of the one it has (a restart, or a
+    /// node coming back).
+    async fn register_node(&self, node: &NodeRow) -> anyhow::Result<()>;
+
+    /// [`Store::register_node`] with `seen_at` read from `clock` once the connection is in hand
+    /// (the row's own `seen_at` is ignored); answers the `seen_at` written. On PostgreSQL the
+    /// node's own connection ([`Store::heartbeat_node`]).
+    async fn refresh_node(
+        &self,
+        node: &NodeRow,
+        clock: &crate::clock::Clock,
+    ) -> anyhow::Result<f64>;
+
+    /// Records a heartbeat; answers the time it wrote (`seen_at`), or `None` when the node has no
+    /// row, is `stopped`, or was last seen more than `lapsed_after` seconds ago (the caller's
+    /// reading of "others may have taken its leases"). The time is read from `clock` only once the connection is in hand, so that
+    /// a call that waited for one never writes (nor judges by) a stale time. On PostgreSQL it runs
+    /// on a connection of its own, whose statements end within 1.5 s; on SQLite on the one writer.
+    async fn heartbeat_node(
+        &self,
+        node_id: &str,
+        clock: &crate::clock::Clock,
+        lapsed_after: f64,
+    ) -> anyhow::Result<Option<f64>>;
+
+    /// Frees a document's lease (`node_id` becomes empty, the epoch stays) on the journal's
+    /// connections, when it is still held by `node_id` under `epoch`; `true` when a row changed.
+    /// A room that ends after a newer one took the document leaves the newer lease alone.
+    async fn release_room_lease(
+        &self,
+        document_id: &str,
+        node_id: &str,
+        epoch: i64,
+    ) -> anyhow::Result<bool>;
+
+    /// Sets a node's state.
+    async fn set_node_state(&self, node_id: &str, state: &str) -> anyhow::Result<()>;
+
+    /// The nodes that are not `stopped` and were seen at or after `alive_since`, by id.
+    async fn live_nodes(&self, alive_since: f64) -> anyhow::Result<Vec<NodeRow>>;
+
+    /// Deletes the nodes last seen before `before`; answers how many.
+    async fn forget_old_nodes(&self, before: f64) -> anyhow::Result<u64>;
 
     /// An assembly's component references, by component id.
     async fn assembly_refs(&self, assembly_id: &str) -> anyhow::Result<Vec<AssemblyRefRow>>;
@@ -1509,9 +1568,17 @@ pub trait Tx: Send {
     /// [`Store::room_lease`], seeing this transaction's writes.
     async fn room_lease(&mut self, document_id: &str) -> anyhow::Result<Option<RoomLease>>;
 
+    /// A node's row.
+    async fn node(&mut self, node_id: &str) -> anyhow::Result<Option<NodeRow>>;
+
     /// Locks a document's lease row until the transaction ends and answers its epoch (`None`: no
     /// row).
     async fn lock_room_lease(&mut self, document_id: &str) -> anyhow::Result<Option<i64>>;
+
+    /// Locks a document's lease row until the transaction ends and answers all of it (`None`: no
+    /// row).
+    async fn lock_room_lease_row(&mut self, document_id: &str)
+    -> anyhow::Result<Option<RoomLease>>;
 
     /// Adds a document's lease row; `false` (nothing written, the transaction still usable) when
     /// it already has one: two rooms opening a document for the first time, or its first write

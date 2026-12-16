@@ -22,6 +22,7 @@
 //! | the server holds as many document connections as it may ([`crate::Settings::max_document_connections`]; checked at once, before the hello) | `server_full` | 4429 |
 //! | the account has `max_connections_per_user` document connections open already | `too_many_connections` | 4429 |
 //! | the document is missing or deleted, or the account has no role in its project | `not_found` | 4404 |
+//! | the document is open on another server of the cluster | `moved` | 4410 |
 //! | the server is stopping | `shutting_down` | 1001 |
 //! | the server failed | `server_error` | 1011 |
 //!
@@ -323,8 +324,14 @@ async fn serve(state: AppState, document_id: String, mut socket: WebSocket) {
                 drop(registration);
                 return drain(stream).await;
             }
-            Err(OpenError::Failed(e)) => {
-                server_error(e);
+            Err(OpenError::HeldElsewhere { .. }) => {
+                let message = "the document is open on another server; reconnect";
+                send_refusal(&outbox, "moved", message, close::MOVED);
+                drop(registration);
+                return drain(stream).await;
+            }
+            Err(e @ (OpenError::Failed(_) | OpenError::LostPlace)) => {
+                server_error(e.into());
                 send_refusal(&outbox, "server_error", "try again", close::SERVER_ERROR);
                 drop(registration);
                 return drain(stream).await;

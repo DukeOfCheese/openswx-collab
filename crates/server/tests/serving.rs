@@ -1539,6 +1539,7 @@ async fn no_metric_names_a_user_document_project_or_organisation() {
         "transactions",
         "reads",
         "journal",
+        "nodes",
         "server",
         "organisation",
     ]

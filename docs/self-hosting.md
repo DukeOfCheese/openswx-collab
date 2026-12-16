@@ -196,7 +196,9 @@ error. Seconds may have a fraction. `openswx-collab-server --help` prints the sa
 | `OSWX_COLLAB_DATABASE_JOURNAL_LOCK_TIMEOUT` | `2` | seconds the journal waits for a row lock before it writes its batch again one document at a time; at most 7.5 |
 
 PostgreSQL runs every statement under a 30 s time limit, at READ COMMITTED with row locks; give the server
-`DATABASE_POOL` + `DATABASE_JOURNAL_POOL` connections (and `max_connections` in PostgreSQL to match).
+`DATABASE_POOL` + `DATABASE_JOURNAL_POOL` + 1 connections (and `max_connections` in PostgreSQL to match):
+the one more is the server's heartbeat (its own row in the `nodes` table), which has a connection to itself so
+that a busy journal never makes the server take itself for lost; its statements end after 1.5 s.
 
 ### Storage for blobs and snapshots
 
@@ -234,6 +236,9 @@ to start while it is set**, naming `UPLOAD_MEMORY`. With the defaults, sixteen S
 | `OSWX_COLLAB_MAX_EXPORTS` | `2` | organisation exports running at once, and account exports at once apart from them; one more: 429. An account runs one export at a time. A client that reads an export more slowly than `MIN_UPLOAD_RATE` on average loses it, and so does one that pauses for longer than the time it has in hand against that rate: at most `UPLOAD_RATE_GRACE` (30 s by default) and never more than 60 s; 60 s when `MIN_UPLOAD_RATE=0`. An export takes at most 30 minutes |
 | `OSWX_COLLAB_SHUTDOWN_TIMEOUT` | `8` | seconds an orderly stop may take before the process ends anyway |
 | `OSWX_COLLAB_METRICS_TOKEN` | | the bearer token `GET /metrics` asks for: 16 to 256 printable ASCII characters, no spaces; empty: no `/metrics` (404) |
+| `OSWX_COLLAB_CLUSTER_SECRET` | | the secret every server of a cluster shares: 32 to 256 characters, set on each of them; PostgreSQL only (an error with SQLite); never logged. Empty: one server. See [Several servers](#several-servers) |
+| `OSWX_COLLAB_NODE_ADDRESS` | | how the other servers reach this one: `http://host[:port]` or `https://host[:port]`, at most 512 characters, nothing after the port; required when the secret is set |
+| `OSWX_COLLAB_NODE_DEAD_AFTER` | `5` | seconds without a heartbeat before the other servers take this one for dead, 4 to 60; the same on every server of a cluster (a server refuses to start beside one that uses another value). A client reconnects about this plus 2 s after a server dies; with a cluster secret, a lower value closes every document of a server on a database stall of `dead_after - 2` s (without one, a server closes its documents only after a stall of `dead_after` s) |
 | `OSWX_COLLAB_LOG` | `text` | `text`, or `json` for one JSON object a line |
 | `OSWX_COLLAB_LOG_LEVEL` | `info` | `error`, `warn`, `info`, `debug` or `trace` for the server's own crates (or `oswx=<level>`); other crates log warnings and errors only unless named: `debug,sqlx=info,hyper=trace` |
 
@@ -445,6 +450,16 @@ logs off or the system shuts down, Windows gives a process only a few seconds be
 be less than an orderly stop takes: stop the server with Ctrl-C first, or run it as a service with a longer
 stop time.
 
+## Several servers
+
+One server per SQLite database: a second server started on it is refused ("another server ... is using this
+database"). A server that crashed only delays the next start, by at most `OSWX_COLLAB_NODE_DEAD_AFTER` + 1 s.
+
+Several servers on one PostgreSQL database need `OSWX_COLLAB_CLUSTER_SECRET` and `OSWX_COLLAB_NODE_ADDRESS`
+on each, the same `OSWX_COLLAB_NODE_DEAD_AFTER`, and clocks within 1 s of each other. This is **not ready
+yet**: forwarding between servers arrives in a later release; until then a client may be told to reconnect
+repeatedly.
+
 ## Seat limits and other extensions
 
 Not in the open server or its image: an edition with extensions (seat limits, billing) is a program of its
@@ -454,8 +469,9 @@ no limit. When an extension refuses something the answer is 402; when it does no
 ## Limits to know about
 
 - **One node holds a document.** An open document lives in the memory of one server process, which orders
-  and stores its changes. Run one process per database: do not start several replicas or workers against
-  the same database (several machines are a later version).
+  and stores its changes. Run one process per database: a second server on a SQLite database, or on a
+  PostgreSQL database without the cluster settings, is refused at start (see
+  [Several servers](#several-servers); several machines are a later version).
 - **Locks are in memory.** A restart releases them; edits are never lost, because every accepted change
   is in the database before it is acknowledged.
 - **Deleted documents stay in the database** (marked deleted) with their snapshots; deleted projects and

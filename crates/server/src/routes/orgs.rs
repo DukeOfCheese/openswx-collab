@@ -312,10 +312,7 @@ async fn set_member_role(
         .commit_then(
             (tx, turn),
             |_| async move {
-                revoker
-                    .hub
-                    .drop_user(revoker.store.as_ref(), &member, &org_id)
-                    .await;
+                revoker.everywhere().drop_user(&member, &org_id).await;
             },
             async move { emit(&ext, event).await },
         )
@@ -362,10 +359,7 @@ async fn remove_member(
         .commit_then(
             (tx, turn),
             |_| async move {
-                revoker
-                    .hub
-                    .drop_user(revoker.store.as_ref(), &member, &org)
-                    .await;
+                revoker.everywhere().drop_user(&member, &org).await;
             },
             async move {
                 notify_member_removed(&ext, &org_id, &user_id).await;

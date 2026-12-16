@@ -15,8 +15,8 @@ use oswx_server::AppState;
 use oswx_server::Settings;
 use oswx_server::store::postgres::PgConfig;
 use oswx_server::store::{
-    Document, NewChange, Org, PgStore, Project, RoomLease, SchemaError, SchemaStatus, Store, User,
-    is_conflict, is_unique_violation, new_id,
+    Document, NewChange, NodeRow, Org, PgStore, Project, RoomLease, SchemaError, SchemaStatus,
+    Store, User, is_conflict, is_unique_violation, new_id,
 };
 use sqlx::migrate::Migrator;
 use tempfile::TempDir;
@@ -32,8 +32,8 @@ macro_rules! needs_postgres {
 }
 
 const CURRENT: SchemaStatus = SchemaStatus {
-    current: Some(2),
-    latest: 2,
+    current: Some(3),
+    latest: 3,
     pending: vec![],
     unknown: vec![],
 };
@@ -199,8 +199,8 @@ async fn connect_then_migrate_builds_the_schema() {
         store.schema_status().await.unwrap(),
         SchemaStatus {
             current: None,
-            latest: 2,
-            pending: vec![1, 2],
+            latest: 3,
+            pending: vec![1, 2, 3],
             unknown: vec![],
         }
     );
@@ -231,12 +231,12 @@ fn copy_migrations(to: &Path) {
     }
 }
 
-/// Migrations of a "newer binary": the real ones plus `0003_extra.sql`.
+/// Migrations of a "newer binary": the real ones plus `0004_extra.sql`.
 async fn newer_migrator(dir: &TempDir) -> &'static Migrator {
     let to = dir.path().join("migrations");
     copy_migrations(&to);
     std::fs::write(
-        to.join("0003_extra.sql"),
+        to.join("0004_extra.sql"),
         "CREATE TABLE extra (id BIGINT);\n",
     )
     .unwrap();
@@ -255,23 +255,23 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         schema_error(refused),
         SchemaError::Outdated {
-            current: Some(2),
-            latest: 3
+            current: Some(3),
+            latest: 4
         }
     );
     let store = PgStore::open_with_migrations(&schema.url, true, pools(2), newer)
         .await
         .unwrap();
-    assert_eq!(store.schema_status().await.unwrap().current, Some(3));
+    assert_eq!(store.schema_status().await.unwrap().current, Some(4));
     assert_eq!(scalar::<i64>(&store, "SELECT COUNT(*) FROM extra").await, 0);
     store.close().await;
 
-    // Now this binary (which knows only 0001 and 0002) meets a database written by the newer one.
+    // Now this binary (which knows only 0001 to 0003) meets a database written by the newer one.
     assert_eq!(
         schema_error(PgStore::open(&schema.url, true, pools(2)).await),
         SchemaError::Newer {
-            unknown: vec![3],
-            latest: 2
+            unknown: vec![4],
+            latest: 3
         }
     );
 }
@@ -1206,4 +1206,45 @@ async fn every_connection_runs_at_read_committed() {
     let c: String = sqlx::query_scalar(show).fetch_one(tx.conn()).await.unwrap();
     tx.commit_tx().await.unwrap();
     assert_eq!([a, b, c], ["read committed"; 3]);
+}
+
+fn node(id: &str, seen_at: f64) -> NodeRow {
+    NodeRow {
+        node_id: id.into(),
+        address: format!("http://{id}.example:8787"),
+        state: "live".into(),
+        started_at: 100.0,
+        seen_at,
+        dead_after: 5.0,
+    }
+}
+
+#[tokio::test]
+async fn nodes_register_beat_stop_and_are_forgotten() {
+    needs_postgres!();
+    let (_schema, store) = open().await;
+    store.register_node(&node("n1", 100.0)).await.unwrap();
+    store.register_node(&node("n0", 10.0)).await.unwrap();
+    assert_eq!(store.live_nodes(95.0).await.unwrap(), [node("n1", 100.0)]);
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(tx.node("n1").await.unwrap(), Some(node("n1", 100.0)));
+    assert_eq!(tx.node("nope").await.unwrap(), None);
+    tx.rollback().await.unwrap();
+
+    assert!(beat(&store, "n1", 102.0, 3.0).await.unwrap());
+    assert!(!beat(&store, "n1", 110.0, 3.0).await.unwrap());
+    store.register_node(&node("n1", 110.0)).await.unwrap();
+    assert!(beat(&store, "n1", 111.0, 4.0).await.unwrap());
+    store.set_node_state("n1", "stopped").await.unwrap();
+    assert_eq!(store.live_nodes(0.0).await.unwrap(), [node("n0", 10.0)]);
+    assert!(!beat(&store, "n1", 112.0, 5.0).await.unwrap());
+    assert_eq!(store.forget_old_nodes(50.0).await.unwrap(), 1);
+}
+
+/// A heartbeat at `now` (a manual clock set to it), seen at least `within` seconds before.
+async fn beat(store: &impl Store, node: &str, now: f64, within: f64) -> anyhow::Result<bool> {
+    Ok(store
+        .heartbeat_node(node, &oswx_server::clock::Clock::manual(now), within)
+        .await?
+        .is_some())
 }

@@ -6,11 +6,12 @@
 //! [`TRUST_SECS`] without asking again; after that the database is asked (session row, account
 //! neither disabled nor deleted) and the entry renewed.
 //!
-//! Whatever ends sessions on this node calls [`Sessions::forget_token`] or [`Sessions::forget_user`]
-//! after its database commit (and then closes the document connections of those sessions through
-//! the hub), so a revoked session stops working at once here; another node (none
-//! yet: the server is one process) would notice within [`TRUST_SECS`]. An expired session stops at
-//! its expiry whatever the cache holds.
+//! Whatever ends sessions calls `state.everywhere().forget_token` or `forget_user` after its
+//! database commit (and then closes the document connections of those sessions with
+//! `everywhere().drop_session_with` or `drop_account_with`): these forget the sessions here and
+//! publish the same on the bus, so a revoked session stops working at once on this node and, as
+//! soon as the message arrives, on the others; a node the message never reaches notices within
+//! [`TRUST_SECS`]. An expired session stops at its expiry whatever the cache holds.
 //!
 //! A lookup that read the database before a `forget` and finishes after it does not put its stale
 //! answer back: every `forget` moves a generation counter, and an answer is remembered only if the
