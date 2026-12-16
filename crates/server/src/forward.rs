@@ -2,14 +2,128 @@
 //! `Authorization`, the cluster secret and the client's address go out; the holder's answer comes
 //! back unchanged.
 //!
-//! This file holds [`holder_url`], which builds the address of the holder for both the relay and
-//! the forwarded REST calls; the forwarding itself comes in a later task of the plan.
+//! [`holder_url`] builds the address of the holder for both the relay and the forwarded REST calls;
+//! [`forward_json`] sends one JSON request and passes the answer back.
+
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::response::Response;
+use serde::Serialize;
+use tracing::warn;
+
+use crate::client_addr::{CLIENT_ADDRESS_HEADER, CLUSTER_HEADER};
+use crate::error::{ApiError, BUSY};
+use crate::state::AppState;
+
+/// The most of the holder's answer that is read; more is 503 `busy`.
+pub(crate) const FORWARD_BODY_MAX: usize = 1_048_576;
+
+/// The share of `request_timeout` the forward may take, so that it gives up (503 `busy`) before the
+/// route's own limit does (503 `request_timeout`).
+pub(crate) const FORWARD_SHARE: f64 = 0.8;
+
+/// The one client for forwarded requests: no redirects, no proxy from the environment.
+fn http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+/// The time a forward may take: [`FORWARD_SHARE`] of `request_timeout`, at least a second.
+fn forward_limit(request_timeout: f64) -> Duration {
+    Duration::from_secs_f64((request_timeout * FORWARD_SHARE).max(1.0))
+}
+
+/// Sends `body` as JSON in a `POST` to `url` on the holder `node_id`, with the client's
+/// `Authorization` (and nothing else of its headers), the cluster secret and `client`'s address, and
+/// answers what the holder answered: its status, `content-type`, `retry-after` and body. A
+/// connection that fails, a time limit, an answer over [`FORWARD_BODY_MAX`] or an address that is no
+/// address is 503 `busy`, logged at warn with the holder's id (never a header or the error text).
+pub(crate) async fn forward_json(
+    state: &AppState,
+    node_id: &str,
+    url: Option<url::Url>,
+    headers: &HeaderMap,
+    client: &str,
+    body: &impl Serialize,
+) -> Result<Response, ApiError> {
+    let failed = |kind: &str| {
+        warn!(node = node_id, "a forwarded request failed: {kind}");
+        ApiError::Unavailable(BUSY)
+    };
+    let Some(url) = url else {
+        return Err(failed("bad_address"));
+    };
+    let (Some(http), Ok(secret), Ok(address)) = (
+        http_client(),
+        HeaderValue::from_str(&state.settings.cluster_secret),
+        HeaderValue::from_str(client),
+    ) else {
+        return Err(failed("bad_header"));
+    };
+    let mut request = http
+        .post(url)
+        .timeout(forward_limit(state.settings.request_timeout))
+        .header(HeaderName::from_static(CLUSTER_HEADER), secret)
+        .header(HeaderName::from_static(CLIENT_ADDRESS_HEADER), address)
+        .json(body);
+    // (Only this of the client's headers: the body is encoded here, so its type is ours.)
+    for value in headers.get_all(header::AUTHORIZATION) {
+        request = request.header(header::AUTHORIZATION, value);
+    }
+    let mut response = match request.send().await {
+        Ok(response) => response,
+        Err(e) if e.is_timeout() => return Err(failed("timeout")),
+        Err(_) => return Err(failed("connect")),
+    };
+    let status = response.status();
+    let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
+    let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
+    if response
+        .content_length()
+        .is_some_and(|n| n > FORWARD_BODY_MAX as u64)
+    {
+        return Err(failed("too_large"));
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len() + chunk.len() > FORWARD_BODY_MAX {
+                    return Err(failed("too_large"));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) if e.is_timeout() => return Err(failed("timeout")),
+            Err(_) => return Err(failed("connect")),
+        }
+    }
+    let mut answer = Response::new(Body::from(bytes));
+    *answer.status_mut() = StatusCode::from_u16(status.as_u16()).map_err(|_| failed("status"))?;
+    if let Some(v) = content_type {
+        answer.headers_mut().insert(header::CONTENT_TYPE, v);
+    }
+    if let Some(v) = retry_after {
+        answer.headers_mut().insert(header::RETRY_AFTER, v);
+    }
+    Ok(answer)
+}
 
 /// The URL of `segments` on the node whose row says `address`, or `None` when the address is empty,
 /// is not `http://` or `https://`, has an empty authority (`http:///x`) or userinfo, or does not parse; and for a segment
 /// that is `.` or `..`. Every segment is percent-encoded as one path
 /// segment. With `websocket` the scheme becomes `ws` (for `http`) or `wss` (for `https`).
-#[allow(dead_code)] // the forwarding and the relay (later tasks of the plan) call it
 pub(crate) fn holder_url(address: &str, segments: &[&str], websocket: bool) -> Option<url::Url> {
     if !(address.starts_with("http://") || address.starts_with("https://")) {
         return None;
@@ -42,7 +156,14 @@ pub(crate) fn holder_url(address: &str, segments: &[&str], websocket: bool) -> O
 
 #[cfg(test)]
 mod tests {
-    use super::holder_url;
+    use super::{FORWARD_SHARE, forward_limit, holder_url};
+
+    #[test]
+    fn the_forward_ends_before_the_request_does() {
+        assert!(forward_limit(60.0).as_secs_f64() < 60.0);
+        assert!((forward_limit(10.0).as_secs_f64() - 10.0 * FORWARD_SHARE).abs() < 1e-9);
+        assert_eq!(forward_limit(0.5).as_secs(), 1);
+    }
 
     #[test]
     fn an_address_that_is_not_http_gives_nothing() {

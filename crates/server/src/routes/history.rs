@@ -41,18 +41,20 @@ use std::collections::BTreeMap;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
 use axum::http::header;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use oswx_core::{Conflict, ConflictKind, Refusal, Value};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::access::{CurrentUser, recheck_document, require_document};
+use crate::client_addr::{ClientAddr, Vouched};
 use crate::content::ops_json;
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
 use crate::ext::{Event, emit};
+use crate::forward::{forward_json, holder_url};
 use crate::hub::OpenError;
 use crate::record::decode_ops;
 use crate::room::{Landed, LockRule, ServerChangeError, ServerChangeOptions};
@@ -468,9 +470,11 @@ async fn delete_version(
 
 // ------------------------------------------------------------------ restore
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct RestoreIn {
+    #[serde(skip_serializing_if = "Option::is_none")]
     seq: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
 }
 
@@ -513,9 +517,12 @@ fn refusal_message(r: &Refusal) -> String {
 async fn restore(
     State(state): State<AppState>,
     user: CurrentUser,
+    Vouched(vouched): Vouched,
+    ClientAddr(client): ClientAddr,
+    headers: HeaderMap,
     ApiPath(document_id): ApiPath<String>,
     ApiJson(body): ApiJson<RestoreIn>,
-) -> Result<ApiJson<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     // The role is checked once, here: the write happens in the room's journal, so there is no REST
     // transaction to read it again in.
     let (doc, project, _) = require_document(
@@ -544,11 +551,19 @@ async fn restore(
             Err(OpenError::NoDocument) => {
                 return Err(ApiError::NotFound(crate::access::NO_SUCH_DOCUMENT));
             }
-            // (Nothing was done: another node holds the document, this one is shutting down,
-            // or it lost its place while the document loaded.)
-            Err(
-                OpenError::HeldElsewhere { .. } | OpenError::ShuttingDown | OpenError::LostPlace,
-            ) => {
+            // Another node holds the document: this request goes to it, unless it already came
+            // from a node (one hop) or there is no cluster secret to vouch with (a stale or fake
+            // row: the 503 of a server on its own).
+            Err(OpenError::HeldElsewhere { node_id, address }) => {
+                if vouched || state.settings.cluster_secret.is_empty() {
+                    return Err(ApiError::Unavailable(crate::error::BUSY));
+                }
+                let url = holder_url(&address, &["api", "documents", &doc.id, "restore"], false);
+                return forward_json(&state, &node_id, url, &headers, &client, &body).await;
+            }
+            // (Nothing was done: this one is shutting down, or it lost its place while the
+            // document loaded.)
+            Err(OpenError::ShuttingDown | OpenError::LostPlace) => {
                 return Err(ApiError::Unavailable(crate::error::BUSY));
             }
             Err(e) => return Err(ApiError::Internal(e.into())),
@@ -572,7 +587,7 @@ async fn restore(
         {
             // Nothing differed: the document was the target as of this durable seq; nothing was
             // written, so there is no event. (The answer has the same shape either way.)
-            Ok(Landed::Unchanged(seq)) => return Ok(ApiJson(json!({"seq": seq}))),
+            Ok(Landed::Unchanged(seq)) => return Ok(ApiJson(json!({"seq": seq})).into_response()),
             Ok(Landed::Written(new_seq)) => {
                 // After the durable answer, run to the end even if the client goes away.
                 let event = Event::DocumentRestored {
@@ -586,7 +601,7 @@ async fn restore(
                 state
                     .after_commit(async move { emit(&ext, event).await })
                     .await;
-                return Ok(ApiJson(json!({"seq": new_seq})));
+                return Ok(ApiJson(json!({"seq": new_seq})).into_response());
             }
             Err(ServerChangeError::Locked(conflicts)) => {
                 return Err(refused(
