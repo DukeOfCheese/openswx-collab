@@ -1,9 +1,11 @@
 # Project 3: several server machines (design)
 
-Date: 2026-12-15. Status: proposed; the owner's answers of 2026-12-15 are folded in ("Owner decisions" at the
-end).
+Date: 2026-12-15. Status: proposed; the owner's answers of 2026-12-15 and 2026-12-16 are folded in ("Owner
+decisions" at the end).
 Builds on `2026-11-25-collab-rebuild-design.md` ("Multi-machine (project 3)", amendment 6 "Fencing") and the
-code at 0.2.0. Plans: 3a (`plans/2026-12-15-several-machines-3a.md`), 3b and 3c (to be written from this spec).
+code at 0.2.0. Plans: 3a (`plans/2026-12-15-several-machines-3a.md`), 3b
+(`plans/2026-12-16-several-machines-3b-limits.md`, `plans/2026-12-16-several-machines-3b-forwarding.md`) and 3c
+(to be written from this spec).
 
 ## Goal
 
@@ -243,8 +245,8 @@ at home or at the office gets in while an attacker elsewhere waits.
 
 **Spraying alarm.** The cluster-wide count of sign-in failures in the last 600 s (one row per node, summed, so no
 hot row) at or over the threshold turns the alarm on: N1 tightens to 20; one warn log line when it turns on and one
-when it turns off; `/metrics` gains the gauge `oswx_sign_in_alarm` (0 or 1), the counter
-`oswx_sign_in_failures_total` and `oswx_rate_limited_total{limit="L1|L2|R1|O1|N1|N2|C1"}`. It turns off when the
+when it turns off; `/metrics` gains the gauge `oswx_collab_sign_in_alarm` (0 or 1), the counter
+`oswx_collab_sign_in_failures_total` and `oswx_collab_rate_limited_total{limit="L1|L2|R1|O1|N1|N2|C1"}`. It turns off when the
 count is under the threshold. Each node re-reads the count at most every 5 s.
 
 **Storage.** Migration `0004_rate_limits.sql` (SQLite and PostgreSQL; `0003` is D1's):
@@ -310,11 +312,12 @@ seen before, while the per-network limits are at their tightest. `sign_in_networ
    alarm; no lockout) is the design, in 3b.
 3. Takeover time: 5 s kept as the default and made a setting (D1), with the cost of going lower stated there.
 
-## Questions for the owner
+## Owner decisions (2026-12-16)
 
-1. D10's new values (N1 100 and, under the alarm, 20 failures per 10 min per network; N2 20 resets per hour per
-   network; the alarm at 300 failures per 10 min; 20 known networks per account, kept 90 days) are the planner's:
-   confirm or adjust.
-2. A known network bypasses L2 and C1 for its account, so the owner is never locked out. An attacker on the
+4. D10's new values are approved as proposed: N1 100 and, under the alarm, 20 failures per 10 min per network;
+   N2 20 resets per hour per network; the alarm at 300 failures per 10 min; 20 known networks per account, kept
+   90 days.
+5. A known network bypasses L2 and C1 for its account, so the owner is never locked out; an attacker on the
    victim's own network (a shared office or campus /24) then gets L1 only (10 per 10 min per address).
-   Acceptable?
+   Accepted.
+
