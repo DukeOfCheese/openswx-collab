@@ -623,7 +623,8 @@ async fn a_failed_sign_in_from_a_known_network_does_not_count_in_c1_but_l1_and_n
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_operators_reset_deletes_the_l2_count_of_the_address() {
-    let server = TestServer::start().await;
+    // (A manual clock: on the real one the attempts could straddle a bucket boundary.)
+    let (server, _clock) = timed_server().await;
     server.register("ada@example.com").await;
     for k in 0..3 {
         wrong(

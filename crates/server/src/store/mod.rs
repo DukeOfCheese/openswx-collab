@@ -1114,6 +1114,14 @@ pub trait Store: Send + Sync + 'static {
     /// Deletes every bucket of one key; answers how many rows went.
     async fn delete_rate_key(&self, kind: &str, key: &str) -> anyhow::Result<u64>;
 
+    /// In one transaction: deletes every bucket of each `(kind, key)` in `clears`, and takes back one
+    /// attempt in each `(kind, key, bucket)` of `take_backs` (what a successful sign-in forgets).
+    async fn forget_rate_counts(
+        &self,
+        clears: &[(&str, &str)],
+        take_backs: &[(&str, &str, i64)],
+    ) -> anyhow::Result<()>;
+
     /// Counts one attempt in a bucket, outside any request transaction (the sign-in alarm's).
     async fn add_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()>;
 

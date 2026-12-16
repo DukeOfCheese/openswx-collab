@@ -284,6 +284,16 @@ impl Limits {
         self.row_cap.store(cap, Ordering::Relaxed);
     }
 
+    /// The id of the background task, once [`start`] has set it. For tests.
+    #[doc(hidden)]
+    pub fn task_id(&self) -> Option<tokio::task::Id> {
+        self.task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(tokio::task::JoinHandle::id)
+    }
+
     /// Stops the background task, if it runs.
     pub fn stop(&self) {
         let task = self
@@ -418,6 +428,31 @@ impl Limits {
             }
         }
         Ok(())
+    }
+
+    /// What a successful sign-in forgets, in one transaction: every count of `L1` under `login_key`
+    /// and of `L2` under `email_key`, and this attempt's own `N1` count (N1 counts the failures of
+    /// every account, so only this attempt is taken back).
+    ///
+    /// # Errors
+    ///
+    /// A database error (nothing is forgotten then).
+    pub async fn forget_after_sign_in(
+        &self,
+        store: &dyn Store,
+        login_key: &str,
+        email_key: &str,
+        counted: &Counted,
+    ) -> anyhow::Result<()> {
+        let take_backs: Vec<(&str, &str, i64)> = counted
+            .0
+            .iter()
+            .filter(|(k, _, _)| *k == "N1")
+            .map(|(k, key, bucket)| (*k, key.as_str(), *bucket))
+            .collect();
+        store
+            .forget_rate_counts(&[("L1", login_key), ("L2", email_key)], &take_backs)
+            .await
     }
 
     /// Forgets every count of one key.

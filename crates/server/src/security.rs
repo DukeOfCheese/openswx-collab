@@ -107,8 +107,8 @@ pub async fn hash_password(pw: &str) -> String {
 ///
 /// Callers: sign-in, password reset and invite acceptance must call this or [`verify_dummy`] on
 /// every attempt (the dummy when the email is unknown or the account has no password, so both cases
-/// take the same time), must call [`check_password_len`] first, and must key their [`RateLimit`] on
-/// the output of [`clean_email`], not on what the client typed.
+/// take the same time) and must call [`check_password_len`] first. Limits on the attempts are keyed on
+/// the output of [`clean_email`], not on what the client typed (see `limits.rs`).
 pub async fn verify_password(pw: &str, stored: &str) -> bool {
     let (pw, stored) = (pw.to_owned(), stored.to_owned());
     gated(move || verify_blocking(pw.as_bytes(), &stored))
@@ -223,10 +223,12 @@ const MAX_KEYS: usize = 100_000;
 /// server's `Limiter`): a key is blocked while it has `max` or more recorded hits in the last
 /// `window` seconds.
 ///
-/// There are two ways to use it. [`RateLimit::check`] counts the call and says whether it is allowed
-/// (password reset: every request counts). [`RateLimit::blocked`], [`RateLimit::fail`] and
-/// [`RateLimit::reset`] count only what the caller says (sign-in: only failures count, success
-/// clears). Times are seconds, from the caller's clock.
+/// It is per process, so it is only for limits that need not be shared by a cluster: today the
+/// invitation emails of an organisation and of an account (`routes/orgs.rs`). Sign-in, password
+/// reset and OAuth start are counted in the database instead (see `limits.rs`). There are two ways to
+/// use it: [`RateLimit::check`] counts the call and says whether it is allowed; [`RateLimit::blocked`],
+/// [`RateLimit::fail`] and [`RateLimit::reset`] count only what the caller says. Times are seconds,
+/// from the caller's clock.
 #[derive(Debug)]
 pub struct RateLimit {
     max: usize,
@@ -303,12 +305,6 @@ impl RateLimit {
     /// Forgets `key`.
     pub fn reset(&self, key: &str) {
         self.map().remove(key);
-    }
-
-    /// Forgets every key for which `forget` is true. O(keys) under the lock: for rare events (a
-    /// completed password reset), not for every request.
-    pub fn reset_where(&self, forget: impl Fn(&str) -> bool) {
-        self.map().retain(|key, _| !forget(key));
     }
 
     /// Frees space for a new key: first the expired ones, then, if that was not enough, the least

@@ -520,6 +520,21 @@ macro_rules! store_impl {
                 Ok(done)
             }
 
+            async fn forget_rate_counts(
+                &self,
+                clears: &[(&str, &str)],
+                take_backs: &[(&str, &str, i64)],
+            ) -> Result<()> {
+                let mut tx = self.begin_tx().await?;
+                for (kind, key) in clears {
+                    q::delete_rate_key(tx.conn(), kind, key).await?;
+                }
+                for (kind, key, bucket) in take_backs {
+                    q::take_back_rate_count(tx.conn(), kind, key, *bucket).await?;
+                }
+                tx.commit_tx().await
+            }
+
             async fn add_rate_count(&self, kind: &str, key: &str, bucket: i64) -> Result<()> {
                 let mut tx = self.begin_tx().await?;
                 q::add_rate_count(tx.conn(), kind, key, bucket).await?;

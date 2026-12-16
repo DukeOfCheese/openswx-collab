@@ -160,7 +160,7 @@ openswx-collab-server create-admin you@example.org
 openswx-collab-server reset-password someone@example.org
 ```
 
-`reset-password` lifts the hourly sign-in limit on the address and its ceiling on failed sign-ins from new
+`reset-password` lifts the hourly sign-in limit (L2) on the address and its ceiling on failed sign-ins from new
 networks (429), as a reset by email does: see [What the error answers mean](#what-the-error-answers-mean).
 
 ## Sign-in with Google or GitHub
@@ -408,14 +408,17 @@ address (an IPv6 address counts as its /64); a network is its IPv4 /24 or IPv6 /
 
 A success clears L1 and L2 for the address (and takes back its count in
 N1) and C1 for the account. A sign-in from a network the account signed in from in the last 90 days (up to
-20 networks are remembered) bypasses C1 and does not count in it; L2 is counted there but not enforced.
+20 networks are remembered) bypasses C1 and does not count in it; L2 is counted there but not enforced (L1 and N1 still apply).
 Reset requests over R1 or N2 still answer 202, and nothing is sent. C1 answers 429 `too many failed
 sign-ins: reset your password, or sign in from a network you have used before`, **without `Retry-After`**,
 as waiting does not end it. The same refusal costs the same time for an address with an account and for one
-without. The wait named is exact. If the database
+without. The wait named is exact except at a bucket boundary or across clock skew (see below). If the database
 fails while a limit is checked, the request is refused (500, or the error's own status): a limit is never skipped.
-`rate_counts` holds only hashes (SHA-256) of the address, client and network, never the text. Over a million
-rows the alarm turns on and keys not yet counted for L1, L2 and R1 are not recorded.
+`rate_counts` holds only hashes (SHA-256) of the address, client and network, never the text; likewise
+`sign_in_networks`. The hashes keep the text out of the tables and logs, but they are **not anonymous**: they are
+unkeyed, so anyone with the database can recover a network (there are only 2^24 IPv4 /24s) or an address from
+its hash. `sign_in_networks` is personal data: it is kept 90 days and erased with the account. Over a million
+rows the alarm turns on and keys not yet counted for L1, L2 and R1 are neither recorded nor enforced.
 
 **The limits are not exact to the attempt.** Each count is kept in buckets of a tenth of its window (60 s
 for the 10-minute limits, 360 s for the hourly ones). On PostgreSQL two attempts either side of a bucket

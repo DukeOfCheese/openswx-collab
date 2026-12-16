@@ -389,9 +389,23 @@ async fn sweeping_forgets_old_buckets_and_caps_new_keys() {
 #[tokio::test]
 async fn a_started_server_runs_its_limits_task_once() {
     let server = server().await;
-    // (`app` has started it already; a second start is a no-op.)
+    // (`serve` builds the app, which starts it, in a task of its own: wait for the handle.)
+    let mut first = None;
+    for _ in 0..200 {
+        first = server.state.limits.task_id();
+        if first.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(first.is_some(), "the task handle is set");
     oswx_server::limits::start(&server.state);
     oswx_server::limits::start(&server.state);
+    assert_eq!(
+        server.state.limits.task_id(),
+        first,
+        "the task is not replaced"
+    );
 }
 
 #[tokio::test]

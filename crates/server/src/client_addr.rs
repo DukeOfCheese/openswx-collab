@@ -30,7 +30,7 @@ pub const CLIENT_ADDRESS_HEADER: &str = "x-oswx-client-address";
 
 /// Whether the request carries the cluster's secret, exactly once. False when `secret` is empty (a
 /// server without a cluster secret vouches for nobody), and when the header is missing, repeated,
-/// or not visible ASCII. The comparison is of the two SHA-256 digests in constant time, so neither
+/// or not visible ASCII or space. The comparison is of the two SHA-256 digests in constant time, so neither
 /// the secret's length nor where a guess first differs can be learned from the time it takes.
 pub(crate) fn cluster_vouched(headers: &HeaderMap, secret: &str) -> bool {
     if secret.is_empty() {

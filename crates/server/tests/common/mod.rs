@@ -1143,9 +1143,7 @@ impl FlakyStore {
         self.fail_part_reads.store(fail, Ordering::SeqCst);
     }
 
-    /// Makes [`Tx::add_rate_count`] fail (`true`: the limit check cannot count) or delegate again
-    /// (`false`).
-    /// (`sign_in_network_known` reads, C1 updates) made so far.
+    /// How many sign-in probes (`sign_in_network_known` reads, C1 updates) were made so far.
     pub fn sign_in_probes(&self) -> (usize, usize) {
         (
             self.known_reads.load(Ordering::SeqCst),
@@ -1153,6 +1151,8 @@ impl FlakyStore {
         )
     }
 
+    /// Makes [`Tx::add_rate_count`] fail (`true`: the limit check cannot count) or delegate again
+    /// (`false`).
     pub fn fail_rate_counts(&self, fail: bool) {
         self.fail_rate_counts.store(fail, Ordering::SeqCst);
     }
@@ -1793,6 +1793,14 @@ impl Store for FlakyStore {
 
     async fn delete_rate_key(&self, kind: &str, key: &str) -> anyhow::Result<u64> {
         self.inner().delete_rate_key(kind, key).await
+    }
+
+    async fn forget_rate_counts(
+        &self,
+        clears: &[(&str, &str)],
+        take_backs: &[(&str, &str, i64)],
+    ) -> anyhow::Result<()> {
+        self.inner().forget_rate_counts(clears, take_backs).await
     }
 
     async fn add_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {

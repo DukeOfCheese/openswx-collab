@@ -330,12 +330,10 @@ async fn login(
     // sign-in counts of this client and address are forgotten (N1 counts the failures of every
     // account, so only this attempt's count is taken back).
     let store = &*state.store;
-    let cleared = async {
-        state.limits.clear(store, "L1", &login_key).await?;
-        state.limits.clear(store, "L2", &email_key).await?;
-        state.limits.take_back(store, &counted, "N1").await
-    }
-    .await;
+    let cleared = state
+        .limits
+        .forget_after_sign_in(store, &login_key, &email_key, &counted)
+        .await;
     if let Err(e) = cleared {
         tracing::warn!("the sign-in counts could not be cleared after a sign-in: {e:#}");
     }

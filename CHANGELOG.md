@@ -12,8 +12,8 @@ protocol or the database; the change is listed here).
   an hour), per client address for OAuth start and link (600 in 10 minutes), and per account 100 failed
   sign-ins from networks it has not signed in from (C1: 429 `too many failed sign-ins: reset your password,
   or sign in from a network you have used before`, no `Retry-After`; a sign-in from a network used in the last
-  90 days, up to 20 remembered, bypasses it).
-- 429 answers from the sign-in, reset and OAuth limits carry `Retry-After` (the exact wait in seconds), except C1.
+  90 days, up to 20 remembered, bypasses it; L2 is counted there but not enforced, and L1 and N1 still apply).
+- 429 answers from the sign-in, reset and OAuth limits carry `Retry-After` (the wait in seconds; exact except at a bucket boundary or across clock skew), except C1.
 - `OSWX_COLLAB_SIGN_IN_ALARM` (1 to 1000000, default 300): failed sign-ins in ten minutes over all accounts
   at which the per-network limit tightens; metrics `oswx_collab_sign_in_alarm`,
   `oswx_collab_sign_in_failures_total` and `oswx_collab_rate_limited_total{limit}`.
@@ -34,11 +34,13 @@ protocol or the database; the change is listed here).
 - Sign-in, reset and OAuth-start limits are kept in the database, not in memory, so every server shares them
   (a restart no longer forgets them); the old in-memory OAuth limiter is gone. A limit can let one attempt
   more than its maximum through per bucket boundary, or within the clock skew between servers. A database
-  error while counting refuses the request.
+  error while counting refuses the request. Over the table's row cap, new L1, L2 and R1 keys are neither
+  recorded nor enforced.
 - A refused sign-in costs the same time for any address, with or without an account.
 - A fourth migration, `0004_rate_limits`: `rate_counts` (keys are SHA-256 hashes; `key` is `VARCHAR(64)`,
-  not `CHAR(64)`), `users.failed_sign_ins` (`BIGINT`, not `INTEGER`) and `sign_in_networks`.
-- A completed password reset (link or `reset-password`) lifts the hourly limit on the address and the
+  not `CHAR(64)`), `users.failed_sign_ins` (`BIGINT`, not `INTEGER`) and `sign_in_networks`. The hashes are unkeyed, so they keep text out of tables and logs but are not anonymous;
+  `sign_in_networks` is personal data, kept 90 days and erased with the account.
+- A completed password reset (link or `reset-password`) lifts the hourly sign-in limit (L2) on the address and the
   account's C1 count, and the ten-minute limit only for the client completing it; other clients' counts expire
   within ten minutes.
 - Internal: closing connections, forgetting cached sessions and telling a room's clients now go through
