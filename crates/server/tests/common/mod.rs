@@ -1008,6 +1008,7 @@ pub struct FlakyStore {
     pub journal_gate: Arc<oswx_server::room::Gate>,
     /// How many times `replace_assembly_refs` ran (in a transaction or savepoint).
     ref_writes: Arc<AtomicUsize>,
+    fail_rate_counts: Arc<AtomicBool>,
     /// How many times [`Store::nested_states`] was asked.
     nested_reads: AtomicUsize,
     fail_part_reads: AtomicBool,
@@ -1061,6 +1062,7 @@ impl FlakyStore {
             next_lookup_gate: Arc::default(),
             journal_gate: Arc::default(),
             ref_writes: Arc::new(AtomicUsize::new(0)),
+            fail_rate_counts: Arc::new(AtomicBool::new(false)),
             nested_reads: AtomicUsize::new(0),
             fail_part_reads: AtomicBool::new(false),
             fail_deleted_projects: AtomicBool::new(false),
@@ -1090,6 +1092,12 @@ impl FlakyStore {
     /// Makes [`Store::parts_by_ids`] fail (`true`) or delegate again (`false`).
     pub fn fail_part_reads(&self, fail: bool) {
         self.fail_part_reads.store(fail, Ordering::SeqCst);
+    }
+
+    /// Makes [`Tx::add_rate_count`] fail (`true`: the limit check cannot count) or delegate again
+    /// (`false`).
+    pub fn fail_rate_counts(&self, fail: bool) {
+        self.fail_rate_counts.store(fail, Ordering::SeqCst);
     }
 
     /// Makes [`Store::heartbeat_node`] fail (`true`: the database is out of reach for the node's
@@ -1252,6 +1260,7 @@ impl FlakyStore {
             org_gate: self.org_gate.clone(),
             commit_patience: self.commit_patience.clone(),
             ref_writes: self.ref_writes.clone(),
+            fail_rate_counts: self.fail_rate_counts.clone(),
         })
     }
 
@@ -1719,6 +1728,49 @@ impl Store for FlakyStore {
         self.inner().forget_old_nodes(before).await
     }
 
+    async fn take_back_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {
+        self.inner().take_back_rate_count(kind, key, bucket).await
+    }
+
+    async fn delete_rate_key(&self, kind: &str, key: &str) -> anyhow::Result<u64> {
+        self.inner().delete_rate_key(kind, key).await
+    }
+
+    async fn add_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {
+        self.inner().add_rate_count(kind, key, bucket).await
+    }
+
+    async fn rate_total(&self, kind: &str, from_bucket: i64) -> anyhow::Result<i64> {
+        self.inner().rate_total(kind, from_bucket).await
+    }
+
+    async fn sweep_rate_counts(&self, kind: &str, before_bucket: i64) -> anyhow::Result<u64> {
+        self.inner().sweep_rate_counts(kind, before_bucket).await
+    }
+
+    async fn rate_count_rows(&self) -> anyhow::Result<u64> {
+        self.inner().rate_count_rows().await
+    }
+
+    async fn sign_in_network_known(
+        &self,
+        user_id: &str,
+        network: &str,
+        since: f64,
+    ) -> anyhow::Result<bool> {
+        self.inner()
+            .sign_in_network_known(user_id, network, since)
+            .await
+    }
+
+    async fn forget_sign_in_networks(&self, before: f64) -> anyhow::Result<u64> {
+        self.inner().forget_sign_in_networks(before).await
+    }
+
+    async fn failed_sign_ins(&self, user_id: &str) -> anyhow::Result<i64> {
+        self.inner().failed_sign_ins(user_id).await
+    }
+
     async fn assembly_refs(&self, assembly_id: &str) -> anyhow::Result<Vec<AssemblyRefRow>> {
         self.inner().assembly_refs(assembly_id).await
     }
@@ -1810,6 +1862,7 @@ pub struct FlakyTx<'a> {
     org_gate: Arc<oswx_server::room::Gate>,
     commit_patience: Arc<Mutex<Option<Duration>>>,
     ref_writes: Arc<AtomicUsize>,
+    fail_rate_counts: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -1882,6 +1935,7 @@ impl Tx for FlakyTx<'_> {
             org_gate: self.org_gate.clone(),
             commit_patience: self.commit_patience.clone(),
             ref_writes: self.ref_writes.clone(),
+            fail_rate_counts: self.fail_rate_counts.clone(),
         }))
     }
 
@@ -2459,6 +2513,43 @@ impl Tx for FlakyTx<'_> {
     ) -> anyhow::Result<()> {
         self.erase_gate.pass().await;
         self.inner.erase_user(id, email, name, now).await
+    }
+
+    async fn add_rate_count(&mut self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {
+        if self.fail_rate_counts.load(Ordering::SeqCst) {
+            anyhow::bail!("injected rate count failure");
+        }
+        self.inner.add_rate_count(kind, key, bucket).await
+    }
+
+    async fn rate_buckets(
+        &mut self,
+        kind: &str,
+        key: &str,
+        from_bucket: i64,
+    ) -> anyhow::Result<Vec<(i64, i64)>> {
+        self.inner.rate_buckets(kind, key, from_bucket).await
+    }
+
+    async fn count_failed_sign_in(&mut self, user_id: &str, max: i64) -> anyhow::Result<bool> {
+        self.inner.count_failed_sign_in(user_id, max).await
+    }
+
+    async fn clear_failed_sign_ins(&mut self, user_id: &str) -> anyhow::Result<()> {
+        self.inner.clear_failed_sign_ins(user_id).await
+    }
+
+    async fn remember_sign_in_network(
+        &mut self,
+        user_id: &str,
+        network: &str,
+        now: f64,
+        keep: i64,
+        forget_before: f64,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .remember_sign_in_network(user_id, network, now, keep, forget_before)
+            .await
     }
 
     async fn org_document_ids(&mut self, org_id: &str) -> anyhow::Result<Vec<Id>> {

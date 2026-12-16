@@ -507,6 +507,60 @@ macro_rules! store_impl {
                 Ok(forgotten)
             }
 
+            async fn take_back_rate_count(&self, kind: &str, key: &str, bucket: i64) -> Result<()> {
+                let mut tx = self.begin_tx().await?;
+                q::take_back_rate_count(tx.conn(), kind, key, bucket).await?;
+                tx.commit_tx().await
+            }
+
+            async fn delete_rate_key(&self, kind: &str, key: &str) -> Result<u64> {
+                let mut tx = self.begin_tx().await?;
+                let done = q::delete_rate_key(tx.conn(), kind, key).await?;
+                tx.commit_tx().await?;
+                Ok(done)
+            }
+
+            async fn add_rate_count(&self, kind: &str, key: &str, bucket: i64) -> Result<()> {
+                let mut tx = self.begin_tx().await?;
+                q::add_rate_count(tx.conn(), kind, key, bucket).await?;
+                tx.commit_tx().await
+            }
+
+            async fn rate_total(&self, kind: &str, from_bucket: i64) -> Result<i64> {
+                q::rate_total(&mut *self.reader().await?, kind, from_bucket).await
+            }
+
+            async fn sweep_rate_counts(&self, kind: &str, before_bucket: i64) -> Result<u64> {
+                let mut tx = self.begin_tx().await?;
+                let done = q::sweep_rate_counts(tx.conn(), kind, before_bucket).await?;
+                tx.commit_tx().await?;
+                Ok(done)
+            }
+
+            async fn rate_count_rows(&self) -> Result<u64> {
+                q::rate_count_rows(&mut *self.reader().await?).await
+            }
+
+            async fn sign_in_network_known(
+                &self,
+                user_id: &str,
+                network: &str,
+                since: f64,
+            ) -> Result<bool> {
+                q::sign_in_network_known(&mut *self.reader().await?, user_id, network, since).await
+            }
+
+            async fn forget_sign_in_networks(&self, before: f64) -> Result<u64> {
+                let mut tx = self.begin_tx().await?;
+                let done = q::forget_sign_in_networks(tx.conn(), before).await?;
+                tx.commit_tx().await?;
+                Ok(done)
+            }
+
+            async fn failed_sign_ins(&self, user_id: &str) -> Result<i64> {
+                q::failed_sign_ins(&mut *self.reader().await?, user_id).await
+            }
+
             async fn assembly_refs(&self, assembly_id: &str) -> Result<Vec<AssemblyRefRow>> {
                 q::assembly_refs(&mut *self.reader().await?, assembly_id).await
             }
@@ -1110,6 +1164,39 @@ macro_rules! store_impl {
                 now: f64,
             ) -> Result<()> {
                 q::erase_user(self.conn(), id, email, name, now).await
+            }
+
+            async fn add_rate_count(&mut self, kind: &str, key: &str, bucket: i64) -> Result<()> {
+                q::add_rate_count(self.conn(), kind, key, bucket).await
+            }
+
+            async fn rate_buckets(
+                &mut self,
+                kind: &str,
+                key: &str,
+                from_bucket: i64,
+            ) -> Result<Vec<(i64, i64)>> {
+                q::rate_buckets(self.conn(), kind, key, from_bucket).await
+            }
+
+            async fn count_failed_sign_in(&mut self, user_id: &str, max: i64) -> Result<bool> {
+                q::count_failed_sign_in(self.conn(), user_id, max).await
+            }
+
+            async fn clear_failed_sign_ins(&mut self, user_id: &str) -> Result<()> {
+                q::clear_failed_sign_ins(self.conn(), user_id).await
+            }
+
+            async fn remember_sign_in_network(
+                &mut self,
+                user_id: &str,
+                network: &str,
+                now: f64,
+                keep: i64,
+                forget_before: f64,
+            ) -> Result<()> {
+                q::remember_sign_in_network(self.conn(), user_id, network, now, keep, forget_before)
+                    .await
             }
 
             async fn org_document_ids(&mut self, org_id: &str) -> Result<Vec<Id>> {
@@ -2870,6 +2957,7 @@ macro_rules! store_impl {
                     sql::DELETE_ALL_USER_IDENTITIES,
                     sql::DELETE_USER_LOGIN_CODES,
                     sql::DELETE_USER_PASSWORD_RESETS,
+                    sql::DELETE_USER_SIGN_IN_NETWORKS,
                     sql::DELETE_USER_ORG_MEMBERS,
                     sql::DELETE_USER_PROJECT_MEMBERS,
                 ] {
@@ -2885,6 +2973,166 @@ macro_rules! store_impl {
                     .execute(c)
                     .await?;
                 Ok(())
+            }
+
+            pub async fn add_rate_count(
+                c: &mut $Conn,
+                kind: &str,
+                key: &str,
+                bucket: i64,
+            ) -> Result<()> {
+                sqlx::query(sql::ADD_RATE_COUNT)
+                    .bind(kind)
+                    .bind(key)
+                    .bind(bucket)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn rate_buckets(
+                c: &mut $Conn,
+                kind: &str,
+                key: &str,
+                from_bucket: i64,
+            ) -> Result<Vec<(i64, i64)>> {
+                Ok(sqlx::query_as(sql::RATE_BUCKETS)
+                    .bind(kind)
+                    .bind(key)
+                    .bind(from_bucket)
+                    .fetch_all(c)
+                    .await?)
+            }
+
+            pub async fn take_back_rate_count(
+                c: &mut $Conn,
+                kind: &str,
+                key: &str,
+                bucket: i64,
+            ) -> Result<()> {
+                sqlx::query(sql::TAKE_BACK_RATE_COUNT)
+                    .bind(kind)
+                    .bind(key)
+                    .bind(bucket)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn delete_rate_key(c: &mut $Conn, kind: &str, key: &str) -> Result<u64> {
+                let done = sqlx::query(sql::DELETE_RATE_KEY)
+                    .bind(kind)
+                    .bind(key)
+                    .execute(c)
+                    .await?;
+                Ok(done.rows_affected())
+            }
+
+            pub async fn rate_total(c: &mut $Conn, kind: &str, from_bucket: i64) -> Result<i64> {
+                Ok(sqlx::query_scalar(sql::RATE_TOTAL)
+                    .bind(kind)
+                    .bind(from_bucket)
+                    .fetch_one(c)
+                    .await?)
+            }
+
+            pub async fn sweep_rate_counts(
+                c: &mut $Conn,
+                kind: &str,
+                before_bucket: i64,
+            ) -> Result<u64> {
+                let done = sqlx::query(sql::SWEEP_RATE_COUNTS)
+                    .bind(kind)
+                    .bind(before_bucket)
+                    .execute(c)
+                    .await?;
+                Ok(done.rows_affected())
+            }
+
+            pub async fn rate_count_rows(c: &mut $Conn) -> Result<u64> {
+                let n: i64 = sqlx::query_scalar(sql::RATE_COUNT_ROWS)
+                    .fetch_one(c)
+                    .await?;
+                Ok(u64::try_from(n)?)
+            }
+
+            pub async fn count_failed_sign_in(
+                c: &mut $Conn,
+                user_id: &str,
+                max: i64,
+            ) -> Result<bool> {
+                let done = sqlx::query(sql::COUNT_FAILED_SIGN_IN)
+                    .bind(user_id)
+                    .bind(max)
+                    .execute(c)
+                    .await?;
+                Ok(done.rows_affected() == 1)
+            }
+
+            pub async fn clear_failed_sign_ins(c: &mut $Conn, user_id: &str) -> Result<()> {
+                sqlx::query(sql::CLEAR_FAILED_SIGN_INS)
+                    .bind(user_id)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn failed_sign_ins(c: &mut $Conn, user_id: &str) -> Result<i64> {
+                let n: Option<i64> = sqlx::query_scalar(sql::FAILED_SIGN_INS)
+                    .bind(user_id)
+                    .fetch_optional(c)
+                    .await?;
+                Ok(n.unwrap_or(0))
+            }
+
+            pub async fn remember_sign_in_network(
+                c: &mut $Conn,
+                user_id: &str,
+                network: &str,
+                now: f64,
+                keep: i64,
+                forget_before: f64,
+            ) -> Result<()> {
+                sqlx::query(sql::REMEMBER_SIGN_IN_NETWORK)
+                    .bind(user_id)
+                    .bind(network)
+                    .bind(now)
+                    .execute(&mut *c)
+                    .await?;
+                sqlx::query(sql::FORGET_USER_NETWORKS_BEFORE)
+                    .bind(user_id)
+                    .bind(forget_before)
+                    .execute(&mut *c)
+                    .await?;
+                sqlx::query(sql::KEEP_RECENT_NETWORKS)
+                    .bind(user_id)
+                    .bind(keep)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn sign_in_network_known(
+                c: &mut $Conn,
+                user_id: &str,
+                network: &str,
+                since: f64,
+            ) -> Result<bool> {
+                let n: i64 = sqlx::query_scalar(sql::SIGN_IN_NETWORK_KNOWN)
+                    .bind(user_id)
+                    .bind(network)
+                    .bind(since)
+                    .fetch_one(c)
+                    .await?;
+                Ok(n > 0)
+            }
+
+            pub async fn forget_sign_in_networks(c: &mut $Conn, before: f64) -> Result<u64> {
+                let done = sqlx::query(sql::FORGET_SIGN_IN_NETWORKS)
+                    .bind(before)
+                    .execute(c)
+                    .await?;
+                Ok(done.rows_affected())
             }
 
             pub async fn org_document_ids(c: &mut $Conn, org_id: &str) -> Result<Vec<Id>> {
