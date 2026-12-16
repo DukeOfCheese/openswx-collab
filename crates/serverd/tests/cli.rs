@@ -158,6 +158,7 @@ fn help_names_the_commands_and_the_settings_and_version_the_version() {
         "OSWX_COLLAB_CLUSTER_SECRET",
         "OSWX_COLLAB_NODE_ADDRESS",
         "OSWX_COLLAB_NODE_DEAD_AFTER",
+        "OSWX_COLLAB_SIGN_IN_ALARM",
         "OSWX_COLLAB_LOG",
     ] {
         assert!(help.contains(word), "the help does not say {word}");

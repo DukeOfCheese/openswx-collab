@@ -7,6 +7,18 @@ protocol or the database; the change is listed here).
 ## Unreleased
 
 ### Added
+- Limits on sign-in, password reset and OAuth start that every server of a cluster counts alike: per network
+  (an IPv4 /24 or IPv6 /64: 100 failed sign-ins in 10 minutes, 20 while the alarm is on; 20 reset requests
+  an hour), per client address for OAuth start and link (600 in 10 minutes), and per account 100 failed
+  sign-ins from networks it has not signed in from (C1: 429 `too many failed sign-ins: reset your password,
+  or sign in from a network you have used before`, no `Retry-After`; a sign-in from a network used in the last
+  90 days, up to 20 remembered, bypasses it).
+- 429 answers from the sign-in, reset and OAuth limits carry `Retry-After` (the exact wait in seconds), except C1.
+- `OSWX_COLLAB_SIGN_IN_ALARM` (1 to 1000000, default 300): failed sign-ins in ten minutes over all accounts
+  at which the per-network limit tightens; metrics `oswx_collab_sign_in_alarm`,
+  `oswx_collab_sign_in_failures_total` and `oswx_collab_rate_limited_total{limit}`.
+- A node of a cluster may name the client it forwards for (`x-oswx-client-address`), believed only with the
+  cluster's secret (`x-oswx-cluster`); anyone else's copy of either header is ignored.
 - `OSWX_COLLAB_CLUSTER_SECRET`, `OSWX_COLLAB_NODE_ADDRESS` and `OSWX_COLLAB_NODE_DEAD_AFTER` (4 to 60 s,
   default 5), and a start guard: a server refuses to start while another is alive on its database, unless
   the database is PostgreSQL and the cluster secret and address are set, and refuses a server with another
@@ -19,6 +31,16 @@ protocol or the database; the change is listed here).
   `OSWX_COLLAB_NODE_DEAD_AFTER` never closes documents (only a heartbeat found lapsed does).
 
 ### Changed
+- Sign-in, reset and OAuth-start limits are kept in the database, not in memory, so every server shares them
+  (a restart no longer forgets them); the old in-memory OAuth limiter is gone. A limit can let one attempt
+  more than its maximum through per bucket boundary, or within the clock skew between servers. A database
+  error while counting refuses the request.
+- A refused sign-in costs the same time for any address, with or without an account.
+- A fourth migration, `0004_rate_limits`: `rate_counts` (keys are SHA-256 hashes; `key` is `VARCHAR(64)`,
+  not `CHAR(64)`), `users.failed_sign_ins` (`BIGINT`, not `INTEGER`) and `sign_in_networks`.
+- A completed password reset (link or `reset-password`) lifts the hourly limit on the address and the
+  account's C1 count, and the ten-minute limit only for the client completing it; other clients' counts expire
+  within ten minutes.
 - Internal: closing connections, forgetting cached sessions and telling a room's clients now go through
   `AppState::everywhere()` and a `Bus` (in one process, `LocalBus`), so that another server can be told too.
 - A room gives its document back (its lease) when it ends, so that another server can open it at once. A
