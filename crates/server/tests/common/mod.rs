@@ -594,6 +594,8 @@ impl TestServer {
         self.db.close().await;
         let mut state = self.state.clone();
         state.hub = Hub::default();
+        // (Its own board, and its own "publisher started" flag: a node starts its own.)
+        state.online_board = Arc::default();
         state.sessions = Sessions::default();
         // (A new process has a purger of its own, which starts with what is still marked.)
         state.purger = oswx_server::purge::Purger::new(
@@ -651,6 +653,8 @@ impl TestServer {
         state.cluster = self.state.cluster.renewed();
         state.node_task = Arc::default();
         state.hub = Hub::default();
+        // (Its own board, and its own "publisher started" flag: a node starts its own.)
+        state.online_board = Arc::default();
         state.sessions = Sessions::default();
         state.purger = oswx_server::purge::Purger::new(
             self.state.purger.chunk_rows(),

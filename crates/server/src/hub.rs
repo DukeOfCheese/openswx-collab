@@ -338,6 +338,15 @@ impl Hub {
         lock(&self.inner.calls).clone()
     }
 
+    /// Every room that is open and not unloading, with its document.
+    pub fn open_rooms(&self) -> Vec<(String, RoomHandle)> {
+        lock(&self.inner.rooms)
+            .iter()
+            .filter(|(_, r)| !r.is_closed() && !r.is_unloading())
+            .map(|(doc, r)| (doc.clone(), r.clone()))
+            .collect()
+    }
+
     /// The room of `doc` if it is open (and not unloading).
     pub fn loaded(&self, doc: &str) -> Option<RoomHandle> {
         lock(&self.inner.rooms)

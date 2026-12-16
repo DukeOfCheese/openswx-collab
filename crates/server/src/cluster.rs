@@ -15,6 +15,7 @@ use crate::bus::{Bus, BusMsg, Envelope};
 use crate::clock::Clock;
 use crate::config::{Database, Settings};
 use crate::hub::Hub;
+use crate::online::OnlineBoard;
 use crate::sessions::Sessions;
 use crate::state::AppState;
 use crate::store::{Id, NodeRow, Store};
@@ -224,10 +225,33 @@ impl Everywhere<'_> {
         })
         .await;
     }
+
+    /// Tells the other nodes who is online in a document this node holds (an empty list: nobody
+    /// any more). There is no effect here: this node reads its own rooms.
+    pub async fn online(&self, doc: &Id, people: Vec<crate::hub::Online>, count: u32) {
+        self.publish(BusMsg::Online {
+            doc: doc.clone(),
+            people,
+            count,
+        })
+        .await;
+    }
 }
 
-/// What this node does for a message another node sent: the local effect, nothing more.
-async fn apply(hub: &Hub, sessions: &Sessions, store: &dyn Store, msg: BusMsg) {
+/// What a node knows to apply what another sent: the effects' targets, and the clock that dates
+/// the lists.
+struct Listener {
+    node_id: String,
+    hub: Hub,
+    sessions: Sessions,
+    store: Arc<dyn Store>,
+    online: Arc<OnlineBoard>,
+    clock: Clock,
+}
+
+/// What this node does for a message `from` another node sent: the local effect, nothing more.
+async fn apply(l: &Listener, from: &str, msg: BusMsg) {
+    let (hub, sessions, store) = (&l.hub, &l.sessions, l.store.as_ref());
     match msg {
         BusMsg::DropAccount { user, code, reason } => {
             hub.drop_account_with(&user, code, &reason).await;
@@ -242,21 +266,19 @@ async fn apply(hub: &Hub, sessions: &Sessions, store: &dyn Store, msg: BusMsg) {
         BusMsg::Notify { doc, frame } => hub.notify_frame(&doc, Bytes::clone(&frame)).await,
         BusMsg::ForgetToken { token_hash } => sessions.forget_token(&token_hash),
         BusMsg::ForgetUser { user } => sessions.forget_user(&user),
+        BusMsg::Online { doc, people, count } => {
+            l.online
+                .put(from, &doc, people, count as usize, l.clock.now());
+        }
     }
 }
 
 /// Applies what the other nodes publish, until the bus ends.
-async fn listen(
-    mut inbox: tokio::sync::broadcast::Receiver<Envelope>,
-    node_id: String,
-    hub: Hub,
-    sessions: Sessions,
-    store: Arc<dyn Store>,
-) {
+async fn listen(mut inbox: tokio::sync::broadcast::Receiver<Envelope>, l: Listener) {
     loop {
         match inbox.recv().await {
-            Ok(envelope) if envelope.from == node_id => {}
-            Ok(envelope) => apply(&hub, &sessions, store.as_ref(), envelope.msg).await,
+            Ok(envelope) if envelope.from == l.node_id => {}
+            Ok(envelope) => apply(&l, &envelope.from, envelope.msg).await,
             Err(RecvError::Lagged(missed)) => {
                 tracing::warn!("this node missed {missed} messages of the other nodes");
             }
@@ -456,10 +478,14 @@ pub fn start_node(state: &AppState) {
     let inbox = state.cluster.bus().subscribe();
     let listener = listen(
         inbox,
-        state.node_id.clone(),
-        state.hub.clone(),
-        state.sessions.clone(),
-        state.store.clone(),
+        Listener {
+            node_id: state.node_id.clone(),
+            hub: state.hub.clone(),
+            sessions: state.sessions.clone(),
+            store: state.store.clone(),
+            online: state.online_board.clone(),
+            clock: state.cluster.timing().clock.clone(),
+        },
     );
     let store = state.store.clone();
     let hub = state.hub.clone();

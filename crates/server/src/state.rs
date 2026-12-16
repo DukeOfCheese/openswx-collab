@@ -29,6 +29,8 @@ pub struct AppState {
     pub store: Arc<dyn Store>,
     pub blobs: Arc<dyn Blobs>,
     pub hub: Hub,
+    /// Who is online in the documents the other nodes hold ([`crate::online`]).
+    pub online_board: Arc<crate::online::OnlineBoard>,
     pub mailer: Arc<dyn Mailer>,
     pub ext: Arc<dyn Extensions>,
     pub settings: Arc<Settings>,
@@ -209,6 +211,7 @@ impl AppState {
             store,
             blobs,
             hub: Hub::default(),
+            online_board: Arc::default(),
             mailer,
             ext: Arc::new(NoExtensions),
             settings: Arc::new(settings),
@@ -512,6 +515,7 @@ impl AppState {
 pub fn app(state: AppState) -> axum::Router {
     state.wake_purger();
     crate::cluster::start_node(&state);
+    crate::online::start_publisher(&state);
     crate::limits::start(&state);
     crate::routes::router(state)
 }
