@@ -113,6 +113,8 @@ Settings (environment variables; the default is in brackets):
                                    https://host[:port]; needed with a cluster secret []
     OSWX_COLLAB_NODE_DEAD_AFTER    seconds without a heartbeat before the other servers take this
                                    one for dead, 4 to 60; the same on every server [5]
+    OSWX_COLLAB_SIGN_IN_ALARM      failed sign-ins in ten minutes, over all accounts, at which the
+                                   limit per network tightens, 1 to 1000000 [300]
     OSWX_COLLAB_LOG                text or json [text]
     OSWX_COLLAB_LOG_LEVEL          error, warn, info, debug or trace, for the server's own
                                    crates (or `oswx=<level>`) [info]; other crates log warnings
