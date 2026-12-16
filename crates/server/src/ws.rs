@@ -330,8 +330,8 @@ async fn serve(state: AppState, document_id: String, mut socket: WebSocket) {
                 drop(registration);
                 return drain(stream).await;
             }
-            Err(OpenError::Failed(e)) => {
-                server_error(e);
+            Err(e @ (OpenError::Failed(_) | OpenError::LostPlace)) => {
+                server_error(e.into());
                 send_refusal(&outbox, "server_error", "try again", close::SERVER_ERROR);
                 drop(registration);
                 return drain(stream).await;

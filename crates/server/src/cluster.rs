@@ -319,6 +319,20 @@ fn refusal(other: &NodeRow, sqlite: bool, now: f64) -> StartRefused {
     ))
 }
 
+/// Whether the database takes one server only: SQLite, or PostgreSQL without a cluster secret
+/// (where [`may_start`] refuses a second live server). A node on such a database cannot lose its
+/// leases to another while its row lives, so only a lapsed row (after `dead_after`) fences it. (A
+/// database URL that does not read counts as one server: [`may_start`] refuses it first.)
+fn one_server_only(settings: &Settings) -> bool {
+    !matches!(settings.database(), Ok(Database::Postgres(_))) || settings.cluster_secret.is_empty()
+}
+
+/// How long after the one before a heartbeat is late (and said so once): a beat and half of what
+/// the node has in hand. (Never negative: [`ClusterTiming`]'s fields are public.)
+fn late_after(timing: &ClusterTiming) -> Duration {
+    timing.heartbeat_every + Duration::from_secs_f64((timing.self_fence_after / 2.0).max(0.0))
+}
+
 /// The guard of a start, after the store opens and before the listener: forgets nodes not seen
 /// for a day; waits (up to `dead_after` + 1 s) for a live node on a database that takes one
 /// server (a server that crashed only delays the start); registers this node; looks once more (two
@@ -333,7 +347,7 @@ pub async fn may_start(
         .forget_old_nodes(timing.clock.now() - FORGET_NODES_AFTER)
         .await?;
     let sqlite = matches!(settings.database()?, Database::Sqlite(_));
-    let one_server_only = sqlite || settings.cluster_secret.is_empty();
+    let one_server_only = one_server_only(settings);
     let give_up = tokio::time::Instant::now() + Duration::from_secs_f64(timing.dead_after + 1.0);
     while let Others::Busy(other) = others(store, node_id, timing, one_server_only).await? {
         if tokio::time::Instant::now() >= give_up {
@@ -375,14 +389,15 @@ async fn stop_own_row(store: &dyn Store, node_id: &str) {
 const FENCE_REASON: &str = "this server lost its place; reconnect";
 
 /// Runs one store call of the node's task, and answers its result. With `stall_fences` (a
-/// database that several servers may share): every `heartbeat_every` of real time, while the call
+/// database that several servers may share: PostgreSQL with a cluster secret): every `heartbeat_every` of real time, while the call
 /// runs, the cluster clock is read, and once `self_fence_after` seconds have passed since `last_ok`
 /// the rooms are closed (once per outage, `fenced`) whatever the call is doing, so that a call that
 /// hangs (a partitioned connection that never answers) cannot keep the node serving past its
 /// deadline; a call not answered after `self_fence_after` real seconds is given up (dropped) and
 /// counts as a failure. (Both clocks are needed: the cluster clock is what the other nodes judge
-/// by, and a manual one in a test does not move by itself.) Without it (SQLite takes one server, so
-/// no other node can take what this one holds) the call is awaited as long as it takes.
+/// by, and a manual one in a test does not move by itself.) Without it (SQLite, or PostgreSQL
+/// without a cluster secret: one server only, so no other node can take what this one holds
+/// while its row lives) the call is awaited as long as it takes.
 async fn watched<T>(
     call: impl std::future::Future<Output = anyhow::Result<T>>,
     hub: &Hub,
@@ -423,11 +438,12 @@ fn fence_for_outage(hub: &Hub, fenced: &mut bool, why: &str) {
 /// Starts the node's task, at most once per state: it finds the node's row (made by `may_start`,
 /// its `started_at` kept) or makes it, then every `heartbeat_every` records a heartbeat. A node
 /// whose row lapsed (another node may have taken its leases) closes every room with 4410 at once
-/// and registers again. On a database that several servers may share, a node that has had no
-/// successful heartbeat for `self_fence_after` seconds (counted from the `seen_at` of the last one,
-/// which is what the other nodes read) does the same, once per outage, even when the call hangs,
-/// and goes on trying. On SQLite (one server only) a slow or failing heartbeat fences nothing: only
-/// a row that has lapsed, unseen for `dead_after` seconds (when a second server that passed
+/// and registers again. On a database that several servers may share (PostgreSQL with a cluster
+/// secret), a node that has had no successful heartbeat for `self_fence_after` seconds (counted
+/// from the `seen_at` of the last one, which is what the other nodes read) does the same, once per
+/// outage, even when the call hangs, and goes on trying. On a database that takes one server
+/// (SQLite, or PostgreSQL without a cluster secret) a slow or failing heartbeat fences nothing:
+/// only a row that has lapsed, unseen for `dead_after` seconds (when a second server that passed
 /// [`may_start`] could have taken the leases), closes the rooms. The task also applies what the
 /// other nodes publish on the bus ([`Everywhere`]). It keeps beating until [`AppState::shutdown`]
 /// aborts it, after the rooms have closed. Must be
@@ -450,15 +466,18 @@ pub fn start_node(state: &AppState) {
     let timing = state.cluster.timing().clone();
     let node_id = state.node_id.clone();
     let address = state.settings.node_address.clone();
-    let stall_fences = !matches!(state.settings.database(), Ok(Database::Sqlite(_)));
+    // (As `may_start` judges it.)
+    let one_server_only = one_server_only(&state.settings);
+    let stall_fences = !one_server_only;
     // How long unseen makes the row lapsed (another node may have taken the leases): on a shared
-    // database what the node has in hand; on SQLite, where only a second server that passed
-    // `may_start` could take them, `dead_after` (a writer held for seconds by an upload or a
-    // purge delays a heartbeat, and must not close every document).
-    let lapsed_after = if stall_fences {
-        timing.self_fence_after
-    } else {
+    // database what the node has in hand; on one that takes one server, where only a second
+    // server that passed `may_start` could take them, `dead_after` (a writer held for seconds by
+    // an upload or a purge, or a database that stalls, delays a heartbeat, and must not close
+    // every document).
+    let lapsed_after = if one_server_only {
         timing.dead_after
+    } else {
+        timing.self_fence_after
     };
     let beats = async move {
         let mut last_ok = timing.clock.now();
@@ -514,9 +533,7 @@ pub fn start_node(state: &AppState) {
             let began = tokio::time::Instant::now();
             if let Some(before) = previous {
                 let gap = began.duration_since(before);
-                let late =
-                    timing.heartbeat_every + Duration::from_secs_f64(timing.self_fence_after / 2.0);
-                if gap > late {
+                if gap > late_after(&timing) {
                     if !std::mem::replace(&mut warned_late, true) {
                         tracing::warn!(
                             "a heartbeat came {:.1} s after the one before (every {:.1} s): this \
@@ -530,8 +547,9 @@ pub fn start_node(state: &AppState) {
                                 )
                             } else {
                                 format!(
-                                    "(a SQLite database takes one server, so it closes its \
-                                     documents only if its row lapses, after {:.1} s without one)",
+                                    "(this database takes one server (SQLite, or no cluster \
+                                     secret), so it closes its documents only if its row lapses, \
+                                     after {:.1} s without one)",
                                     timing.dead_after
                                 )
                             }
@@ -614,6 +632,38 @@ fn node_row(node_id: &str, address: &str, started_at: f64, timing: &ClusterTimin
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::time::Duration;
+
+    use super::{ClusterTiming, late_after, one_server_only};
+    use crate::config::Settings;
+
+    #[test]
+    fn a_late_beat_is_judged_even_with_no_time_in_hand() {
+        // (`for_dead_after` below `SKEW_AND_BEAT` leaves a negative `self_fence_after`.)
+        let mut timing = ClusterTiming::for_dead_after(1.0);
+        timing.heartbeat_every = Duration::from_millis(50);
+        assert!(timing.self_fence_after < 0.0);
+        assert_eq!(late_after(&timing), Duration::from_millis(50));
+        timing.self_fence_after = 3.0;
+        assert_eq!(late_after(&timing), Duration::from_millis(1550));
+    }
+
+    #[test]
+    fn only_postgres_with_a_secret_may_be_shared() {
+        let postgres = |secret: &str| Settings {
+            database_url: "postgres://u:p@db.invalid/x".into(),
+            cluster_secret: secret.into(),
+            ..Settings::default()
+        };
+        assert!(one_server_only(&postgres("")));
+        assert!(!one_server_only(&postgres(&"s".repeat(32))));
+        let sqlite = Settings {
+            database_url: "sqlite:///tmp/x.db".into(),
+            cluster_secret: "s".repeat(32),
+            ..Settings::default()
+        };
+        assert!(one_server_only(&sqlite));
+    }
 
     fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
         for entry in std::fs::read_dir(dir).unwrap() {

@@ -82,6 +82,9 @@ pub enum OpenError {
     /// A live node of the cluster holds the document.
     #[error("the document is open on another server")]
     HeldElsewhere { node_id: String, address: String },
+    /// The server lost its place (fenced) each time the document loaded: try again.
+    #[error("the server lost its place while the document loaded; try again")]
+    LostPlace,
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
 }
@@ -737,9 +740,7 @@ impl Hub {
                 }
             }
         }
-        Err(OpenError::Failed(anyhow::anyhow!(
-            "the server lost its place while the document loaded; try again"
-        )))
+        Err(OpenError::LostPlace)
     }
 
     /// Sends a message to everyone who has a document open; nobody when its room is not open

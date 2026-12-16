@@ -503,6 +503,13 @@ fn manual_cluster(state: &mut oswx_server::AppState) -> oswx_server::clock::Cloc
     clock
 }
 
+/// The settings of a server that shares its database with others (a cluster secret and an
+/// address): only such a node fences itself for a slow or failing heartbeat.
+fn shared(s: &mut Settings) {
+    s.cluster_secret = "s".repeat(32);
+    s.node_address = "http://first.example:8787".into();
+}
+
 async fn own_row(server: &TestServer) -> Option<NodeRow> {
     server
         .state
@@ -553,12 +560,9 @@ async fn a_node_beats_while_it_runs_and_stops_when_it_ends() {
 #[tokio::test]
 async fn a_node_whose_row_lapsed_fences_and_comes_back() {
     let mut clock = None;
-    let server = TestServer::start_custom(
-        |_| {},
-        |s| {
-            clock = Some(manual_cluster(s));
-        },
-    )
+    let server = TestServer::start_custom(shared, |s| {
+        clock = Some(manual_cluster(s));
+    })
     .await;
     let clock = clock.unwrap();
     let world = World::new(&server).await.unwrap();
@@ -579,19 +583,15 @@ async fn a_node_whose_row_lapsed_fences_and_comes_back() {
 
 #[tokio::test]
 async fn a_node_whose_heartbeats_fail_fences_and_recovers() {
-    // (A SQLite database takes one server, and its node never fences for a slow or failing
-    // heartbeat: see `a_sqlite_node_whose_heartbeats_fail_or_hang_keeps_its_rooms`.)
+    // (A database that takes one server (SQLite, or PostgreSQL without a cluster secret) never
+    // fences its node for a slow or failing heartbeat: see `a_one_server_node_keeps_its_rooms`.)
     if !common::on_postgres() {
         return;
     }
     let mut clock = None;
-    let (server, flaky) = TestServer::start_flaky_full(
-        |_| {},
-        new_journal,
-        |s| {
-            clock = Some(manual_cluster(s));
-        },
-    )
+    let (server, flaky) = TestServer::start_flaky_full(shared, new_journal, |s| {
+        clock = Some(manual_cluster(s));
+    })
     .await;
     let clock = clock.unwrap();
     let world = World::new(&server).await.unwrap();
@@ -623,19 +623,15 @@ async fn a_node_whose_heartbeats_fail_fences_and_recovers() {
 
 #[tokio::test]
 async fn a_node_whose_heartbeats_hang_fences_and_recovers() {
-    // (A SQLite database takes one server, and its node never fences for a slow or failing
-    // heartbeat: see `a_sqlite_node_whose_heartbeats_fail_or_hang_keeps_its_rooms`.)
+    // (A database that takes one server (SQLite, or PostgreSQL without a cluster secret) never
+    // fences its node for a slow or failing heartbeat: see `a_one_server_node_keeps_its_rooms`.)
     if !common::on_postgres() {
         return;
     }
     let mut clock = None;
-    let (server, flaky) = TestServer::start_flaky_full(
-        |_| {},
-        new_journal,
-        |s| {
-            clock = Some(manual_cluster(s));
-        },
-    )
+    let (server, flaky) = TestServer::start_flaky_full(shared, new_journal, |s| {
+        clock = Some(manual_cluster(s));
+    })
     .await;
     let clock = clock.unwrap();
     let world = World::new(&server).await.unwrap();
@@ -661,11 +657,10 @@ async fn a_node_whose_heartbeats_hang_fences_and_recovers() {
     again.close().await;
 }
 
-#[tokio::test]
-async fn a_sqlite_node_whose_heartbeats_fail_or_hang_keeps_its_rooms() {
-    if common::on_postgres() {
-        return;
-    }
+/// A node on a database that takes one server (SQLite, or PostgreSQL without a cluster secret)
+/// keeps its rooms through a failing or hanging heartbeat, and closes them only when its row
+/// lapses (after `dead_after`).
+async fn a_one_server_node_keeps_its_rooms() {
     let mut clock = None;
     let (server, flaky) = TestServer::start_flaky_full(
         |_| {},
@@ -690,27 +685,43 @@ async fn a_sqlite_node_whose_heartbeats_fail_or_hang_keeps_its_rooms() {
             tokio::time::timeout(Duration::from_millis(1200), live.closed())
                 .await
                 .is_err(),
-            "a slow or failing heartbeat fenced a SQLite node (hang: {hang})"
+            "a slow or failing heartbeat fenced a one-server node (hang: {hang})"
         );
     }
-    // A lapsed row does fence (there the others may have taken the leases).
+    // A lapsed row does fence (there the others may have taken the leases). (Real seconds to
+    // spare: a whole workspace's tests run beside it.)
     flaky.fail_heartbeats(false);
     flaky.hang_heartbeats(false);
-    assert_eq!(closed_within(&mut live, 4).await.0, 4410);
+    assert_eq!(closed_within(&mut live, 10).await.0, 4410);
+}
+
+#[tokio::test]
+async fn a_sqlite_node_whose_heartbeats_fail_or_hang_keeps_its_rooms() {
+    if common::on_postgres() {
+        return;
+    }
+    a_one_server_node_keeps_its_rooms().await;
+}
+
+#[tokio::test]
+async fn a_postgres_node_without_a_secret_whose_heartbeats_fail_or_hang_keeps_its_rooms() {
+    // (Without OSWX_COLLAB_CLUSTER_SECRET no second server may start on the database, as on
+    // SQLite.)
+    if !common::on_postgres() {
+        return;
+    }
+    a_one_server_node_keeps_its_rooms().await;
 }
 
 #[tokio::test]
 async fn a_busy_journal_does_not_fence_the_node() {
     let mut timing_set = false;
-    let server = TestServer::start_custom(
-        |_| {},
-        |s| {
-            let mut timing = ClusterTiming::for_dead_after(4.0);
-            timing.heartbeat_every = Duration::from_millis(50);
-            s.cluster = Cluster::new(s.cluster.bus().clone(), timing);
-            timing_set = true;
-        },
-    )
+    let server = TestServer::start_custom(shared, |s| {
+        let mut timing = ClusterTiming::for_dead_after(4.0);
+        timing.heartbeat_every = Duration::from_millis(50);
+        s.cluster = Cluster::new(s.cluster.bus().clone(), timing);
+        timing_set = true;
+    })
     .await;
     assert!(timing_set);
     let world = World::new(&server).await.unwrap();
@@ -783,15 +794,11 @@ async fn a_slow_commit_does_not_lengthen_what_the_node_has_in_hand() {
     if !common::on_postgres() {
         return;
     }
-    let (server, flaky) = TestServer::start_flaky_full(
-        |_| {},
-        new_journal,
-        |s| {
-            let mut timing = ClusterTiming::for_dead_after(4.0);
-            timing.heartbeat_every = Duration::from_millis(50);
-            s.cluster = Cluster::new(s.cluster.bus().clone(), timing);
-        },
-    )
+    let (server, flaky) = TestServer::start_flaky_full(shared, new_journal, |s| {
+        let mut timing = ClusterTiming::for_dead_after(4.0);
+        timing.heartbeat_every = Duration::from_millis(50);
+        s.cluster = Cluster::new(s.cluster.bus().clone(), timing);
+    })
     .await;
     let world = World::new(&server).await.unwrap();
     let doc = world.document(&server, None, None, None).await;

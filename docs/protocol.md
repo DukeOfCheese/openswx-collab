@@ -45,7 +45,7 @@ Times are float seconds since the epoch; ids are 32 lower-case hex characters.
 | `GET /api/documents/{id}/content?seq=\|version=` | `{document, seq, content}`: the document at any point (backups, pinned versions) |
 | `GET /api/documents/{id}/history?before=&after=&limit=` | newest first, at most `limit` and 16 MiB of operations a page; page on with `before=<the last seq>` until a page is empty |
 | `GET/POST /api/documents/{id}/versions` · `DELETE …/versions/{id}` | named versions |
-| `POST /api/documents/{id}/restore` `{seq \| version}` | one new change that makes the document what it was; 409 `{code: "locked", message, conflicts}` while someone else holds a lock; 409 `{code: "invalid", ...}` for a state from before the document's format was upgraded; 503 while the document is open on another server (try again) |
+| `POST /api/documents/{id}/restore` `{seq \| version}` | one new change that makes the document what it was; 409 `{code: "locked", message, conflicts}` while someone else holds a lock; 409 `{code: "invalid", ...}` for a state from before the document's format was upgraded; 503 while the document is open on another server, or this server is shutting down or lost its place while the document loaded (try again) |
 | `GET /api/documents/{id}/references` | assembly: what each component is pinned to (a part or a subassembly, with its `kind`) and whether it has moved on |
 | `GET /api/documents/{id}/used-in` | part or assembly: the assemblies that use it directly |
 | `WS /api/documents/{id}/ws` | live editing (below) |

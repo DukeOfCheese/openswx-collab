@@ -264,15 +264,16 @@ impl AppState {
     ///
     /// # Which hub call a route makes
     ///
-    /// Every route whose commit takes away access calls one of these among its revoking steps
-    /// (after any `sessions.forget_*`):
+    /// Every route whose commit takes away access calls one of these among its revoking steps,
+    /// always through [`AppState::everywhere`] (which does it on this node and tells the others
+    /// over the bus), never on the hub or the session cache directly:
     ///
     /// | the commit | revoking step |
     /// |---|---|
-    /// | ends every session of an account (password changed or reset, account disabled or deleted, signed out everywhere) | `sessions.forget_user`, then [`Hub::drop_account`] |
-    /// | ends one session (sign-out) | `sessions.forget_token`, then [`Hub::drop_session`] |
-    /// | changes or removes a role in an organisation or one of its projects (member role, member removal, project member set or removed) | [`Hub::drop_user`] for that user and organisation |
-    /// | deletes a document, or a project or organisation with its documents | [`Hub::close_document`] for each document |
+    /// | ends every session of an account (password changed or reset, account disabled or deleted, signed out everywhere) | `everywhere().forget_user`, then `everywhere().drop_account_with` |
+    /// | ends one session (sign-out) | `everywhere().forget_token`, then `everywhere().drop_session_with` |
+    /// | changes or removes a role in an organisation or one of its projects (member role, member removal, project member set or removed) | `everywhere().drop_user` for that user and organisation |
+    /// | deletes a document, or a project or organisation with its documents | `everywhere().close_document` for each document |
     ///
     /// Files in storage that a commit orphans (an organisation's blobs and snapshots) are removed
     /// among the `announcing` steps, never the `revoking` ones: only a commit known to have taken

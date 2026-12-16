@@ -544,7 +544,11 @@ async fn restore(
             Err(OpenError::NoDocument) => {
                 return Err(ApiError::NotFound(crate::access::NO_SUCH_DOCUMENT));
             }
-            Err(OpenError::HeldElsewhere { .. }) => {
+            // (Nothing was done: another node holds the document, this one is shutting down,
+            // or it lost its place while the document loaded.)
+            Err(
+                OpenError::HeldElsewhere { .. } | OpenError::ShuttingDown | OpenError::LostPlace,
+            ) => {
                 return Err(ApiError::Unavailable(crate::error::BUSY));
             }
             Err(e) => return Err(ApiError::Internal(e.into())),

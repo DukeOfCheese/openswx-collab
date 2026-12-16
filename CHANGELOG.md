@@ -11,10 +11,12 @@ protocol or the database; the change is listed here).
   default 5), and a start guard: a server refuses to start while another is alive on its database, unless
   the database is PostgreSQL and the cluster secret and address are set, and refuses a server with another
   `OSWX_COLLAB_NODE_DEAD_AFTER`. Several servers are not ready yet. The "listening" log line names the node.
-- Servers keep a heartbeat in the database. A server that loses it (its row lapsed, or the database did not
-  answer for `OSWX_COLLAB_NODE_DEAD_AFTER` minus 2 s) closes its documents with 4410 and takes new ones once
-  it is back; a server that stops marks itself stopped. On PostgreSQL the heartbeat has a connection of its own (one more
-  per server); on SQLite a slow write never closes documents (only a heartbeat found lapsed does).
+- Servers keep a heartbeat in the database. A server that loses it (its row lapsed, or, with a cluster
+  secret, the database did not answer for `OSWX_COLLAB_NODE_DEAD_AFTER` minus 2 s) closes its documents with
+  4410 and takes new ones once it is back; a server that stops marks itself stopped. On PostgreSQL the
+  heartbeat has a connection of its own (one more per server). On a database that takes one server (SQLite,
+  or PostgreSQL without a cluster secret) a slow write or a database stall shorter than
+  `OSWX_COLLAB_NODE_DEAD_AFTER` never closes documents (only a heartbeat found lapsed does).
 
 ### Changed
 - Internal: closing connections, forgetting cached sessions and telling a room's clients now go through
