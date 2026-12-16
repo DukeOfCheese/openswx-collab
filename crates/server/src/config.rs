@@ -19,6 +19,26 @@ pub const DEFAULT_S3_REGION: &str = "us-east-1";
 /// How long a metrics token may be, in characters.
 const METRICS_TOKEN_LEN: std::ops::RangeInclusive<usize> = 16..=256;
 
+/// How long a cluster secret may be, in characters.
+const CLUSTER_SECRET_LEN: std::ops::RangeInclusive<usize> = 32..=256;
+
+/// The values of `OSWX_COLLAB_NODE_DEAD_AFTER`, in seconds.
+const NODE_DEAD_AFTER_RANGE: std::ops::RangeInclusive<f64> = 4.0..=60.0;
+
+/// `http://` or `https://`, a host, an optional port and nothing after it, at most 512 characters.
+fn node_address_fits(address: &str) -> bool {
+    let Some(rest) = address
+        .strip_prefix("http://")
+        .or_else(|| address.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    address.len() <= 512
+        && !rest.is_empty()
+        && !rest.contains(|c: char| matches!(c, '/' | '?' | '#' | '@' | '\\') || c.is_whitespace())
+        && url::Url::parse(address).is_ok_and(|url| url.host_str().is_some())
+}
+
 /// The longest interval a setting in seconds may be: a year.
 const MAX_SECONDS: f64 = 365.0 * 86400.0;
 
@@ -289,6 +309,12 @@ pub struct Settings {
     pub google_client_secret: String,
     pub github_client_id: String,
     pub github_client_secret: String,
+    /// The secret every server of a cluster shares (32 to 256 characters); empty: one server.
+    pub cluster_secret: String,
+    /// How the other servers of a cluster reach this one (`http://host[:port]`).
+    pub node_address: String,
+    /// Seconds without a heartbeat before the other servers take a server for dead.
+    pub node_dead_after: f64,
 }
 
 impl Default for Settings {
@@ -357,6 +383,9 @@ impl Default for Settings {
             google_client_secret: String::new(),
             github_client_id: String::new(),
             github_client_secret: String::new(),
+            cluster_secret: String::new(),
+            node_address: String::new(),
+            node_dead_after: crate::cluster::DEAD_AFTER,
         }
     }
 }
@@ -537,7 +566,55 @@ impl Settings {
         e.string("GOOGLE_CLIENT_SECRET", &mut s.google_client_secret);
         e.string("GITHUB_CLIENT_ID", &mut s.github_client_id);
         e.string("GITHUB_CLIENT_SECRET", &mut s.github_client_secret);
-        s.database()?;
+        if let Some(raw) = e.get("CLUSTER_SECRET") {
+            let secret = raw.trim();
+            if !secret.is_empty() && !CLUSTER_SECRET_LEN.contains(&secret.chars().count()) {
+                return Err(ConfigError::new(
+                    "CLUSTER_SECRET",
+                    "32 to 256 characters (or empty: one server)",
+                ));
+            }
+            secret.clone_into(&mut s.cluster_secret);
+        }
+        if let Some(raw) = e.get("NODE_ADDRESS") {
+            let address = raw.trim();
+            if !address.is_empty() && !node_address_fits(address) {
+                return Err(ConfigError::new(
+                    "NODE_ADDRESS",
+                    "http://host[:port] or https://host[:port], at most 512 characters, with \
+                     nothing after the host and port",
+                ));
+            }
+            address.clone_into(&mut s.node_address);
+        }
+        if let Some(raw) = e.get("NODE_DEAD_AFTER") {
+            s.node_dead_after = raw
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| NODE_DEAD_AFTER_RANGE.contains(v))
+                .ok_or_else(|| {
+                    ConfigError::new(
+                        "NODE_DEAD_AFTER",
+                        "a number of seconds, 4 to 60 (the same on every server of a cluster)",
+                    )
+                })?;
+        }
+        let database = s.database()?;
+        if !s.cluster_secret.is_empty() {
+            if matches!(database, Database::Sqlite(_)) {
+                return Err(ConfigError::new(
+                    "CLUSTER_SECRET",
+                    "left empty with a SQLite database (it takes one server)",
+                ));
+            }
+            if s.node_address.is_empty() {
+                return Err(ConfigError::new(
+                    "NODE_ADDRESS",
+                    "set when OSWX_COLLAB_CLUSTER_SECRET is (how the other servers reach this one)",
+                ));
+            }
+        }
         if let Storage::S3 { .. } = s.storage()? {
             s.check_s3()?;
         }
@@ -752,6 +829,9 @@ impl fmt::Debug for Settings {
             .field("google_client_secret", &secret(&self.google_client_secret))
             .field("github_client_id", &self.github_client_id)
             .field("github_client_secret", &secret(&self.github_client_secret))
+            .field("cluster_secret", &secret(&self.cluster_secret))
+            .field("node_address", &self.node_address)
+            .field("node_dead_after", &self.node_dead_after)
             .finish()
     }
 }
@@ -1194,6 +1274,78 @@ mod tests {
         );
         let s = read(&[("METRICS_TOKEN", "0123456789abcdef")]);
         assert!(!format!("{s:?}").contains("0123456789abcdef"));
+    }
+
+    #[test]
+    fn a_cluster_secret_is_32_to_256_characters_and_needs_postgres_and_an_address() {
+        let pg = "postgres://u:p@db/x";
+        let addr = "http://10.0.0.5:8787";
+        let secret = "s".repeat(32);
+        for bad in ["s".repeat(31), "s".repeat(257)] {
+            let e = refused(&[
+                ("DATABASE_URL", pg),
+                ("NODE_ADDRESS", addr),
+                ("CLUSTER_SECRET", &bad),
+            ]);
+            assert_eq!(e.var, "OSWX_COLLAB_CLUSTER_SECRET");
+            assert!(!e.to_string().contains(&bad), "{e}");
+        }
+        let s = read(&[
+            ("DATABASE_URL", pg),
+            ("NODE_ADDRESS", addr),
+            ("CLUSTER_SECRET", &secret),
+        ]);
+        assert_eq!(s.cluster_secret, secret);
+        assert!(!format!("{s:?}").contains(&secret));
+        let e = refused(&[
+            ("DATABASE_URL", "sqlite:///x.db"),
+            ("NODE_ADDRESS", addr),
+            ("CLUSTER_SECRET", &secret),
+        ]);
+        assert_eq!(e.var, "OSWX_COLLAB_CLUSTER_SECRET");
+        let e = refused(&[("DATABASE_URL", pg), ("CLUSTER_SECRET", &secret)]);
+        assert_eq!(e.var, "OSWX_COLLAB_NODE_ADDRESS");
+    }
+
+    #[test]
+    fn a_node_address_is_a_scheme_a_host_and_maybe_a_port() {
+        for good in ["http://10.0.0.5:8787", "https://node-2.internal"] {
+            assert_eq!(read(&[("NODE_ADDRESS", good)]).node_address, good);
+        }
+        let long = format!("http://{}", "a".repeat(506));
+        assert_eq!(long.len(), 513);
+        for bad in [
+            "ftp://x",
+            "http://x/path",
+            "http://x/",
+            "http://x?q",
+            "http://x#f",
+            "http://u@x",
+            "http://",
+            "x:8787",
+            &long,
+        ] {
+            assert_eq!(
+                refused(&[("NODE_ADDRESS", bad)]).var,
+                "OSWX_COLLAB_NODE_ADDRESS",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_dead_after_of_a_node_is_4_to_60_seconds() {
+        assert_eq!(read(&[]).node_dead_after, 5.0);
+        for (good, v) in [("4", 4.0), ("60", 60.0), ("7.5", 7.5)] {
+            assert_eq!(read(&[("NODE_DEAD_AFTER", good)]).node_dead_after, v);
+        }
+        for bad in ["3.9", "61", "nan", "inf", "abc", ""] {
+            assert_eq!(
+                refused(&[("NODE_DEAD_AFTER", bad)]).var,
+                "OSWX_COLLAB_NODE_DEAD_AFTER",
+                "{bad}"
+            );
+        }
     }
 
     fn net(s: &str) -> IpNet {

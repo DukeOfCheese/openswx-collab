@@ -5,9 +5,13 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{Hello, Live, TestServer, World, new_journal, set_depth, world};
+use oswx_server::cluster::{ClusterTiming, may_start};
+use oswx_server::config::Settings;
 use oswx_server::lease::{HeldElsewhere, acquire, release};
+use oswx_server::store::Store;
 use oswx_server::store::{NodeRow, RoomLease};
 use serde_json::json;
+use std::sync::Arc;
 
 const DEAD_AFTER: f64 = 5.0;
 
@@ -327,4 +331,155 @@ async fn a_room_that_ends_after_its_successor_opened_keeps_the_successors_lease(
         (me.as_str(), (epoch + 2) as i64)
     );
     a2.close().await;
+}
+
+// The start guard.
+
+/// The timing of these tests: a beat every 50 ms, dead after half a second.
+fn quick() -> ClusterTiming {
+    let mut timing = ClusterTiming::for_dead_after(0.5);
+    timing.heartbeat_every = Duration::from_millis(50);
+    timing
+}
+
+/// Registers `id` (with `dead_after`) and keeps it beating every 50 ms until the task is aborted.
+async fn beating(
+    store: &Arc<dyn Store>,
+    timing: &ClusterTiming,
+    id: &str,
+    dead_after: f64,
+) -> tokio::task::JoinHandle<()> {
+    let now = timing.clock.now();
+    let mut row = node(id, "live", now);
+    row.dead_after = dead_after;
+    store.register_node(&row).await.unwrap();
+    let (store, clock, id) = (store.clone(), timing.clock.clone(), id.to_owned());
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = store.heartbeat_node(&id, clock.now(), 0.0).await;
+        }
+    })
+}
+
+fn cluster_settings() -> Settings {
+    Settings {
+        database_url: "postgres://u:p@db.invalid/x".into(),
+        cluster_secret: "s".repeat(32),
+        node_address: "http://second.example:8787".into(),
+        ..Settings::default()
+    }
+}
+
+async fn live_ids(store: &Arc<dyn Store>, timing: &ClusterTiming) -> Vec<String> {
+    let alive_since = timing.clock.now() - 60.0;
+    let mut ids: Vec<_> = store
+        .live_nodes(alive_since)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.node_id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn a_second_server_on_the_same_sqlite_database_is_refused() {
+    if common::on_postgres() {
+        return;
+    }
+    let server = TestServer::start().await;
+    let store = server.state.store.clone();
+    let timing = quick();
+    let first = beating(&store, &timing, "first", timing.dead_after).await;
+    let refused = may_start(store.as_ref(), &Settings::default(), "second", &timing)
+        .await
+        .unwrap_err()
+        .to_string();
+    first.abort();
+    assert!(refused.contains("first"), "{refused}");
+    assert!(
+        refused.contains("a SQLite database takes one server"),
+        "{refused}"
+    );
+    assert_eq!(live_ids(&store, &timing).await, ["first"]);
+}
+
+#[tokio::test]
+async fn a_crashed_servers_row_only_delays_a_start() {
+    let server = TestServer::start().await;
+    let store = server.state.store.clone();
+    let timing = quick();
+    let mut crashed = node("crashed", "live", timing.clock.now());
+    crashed.dead_after = timing.dead_after;
+    store.register_node(&crashed).await.unwrap();
+    let begun = Instant::now();
+    may_start(store.as_ref(), &Settings::default(), "second", &timing)
+        .await
+        .unwrap();
+    let took = begun.elapsed();
+    assert!(took >= Duration::from_millis(400), "{took:?}");
+    assert!(took <= Duration::from_secs(3), "{took:?}");
+    assert_eq!(live_ids(&store, &timing).await, ["crashed", "second"]);
+}
+
+#[tokio::test]
+async fn several_servers_need_the_secret() {
+    if !common::on_postgres() {
+        return;
+    }
+    let server = TestServer::start().await;
+    let store = server.state.store.clone();
+    let timing = quick();
+    let first = beating(&store, &timing, "first", timing.dead_after).await;
+
+    let mut no_secret = cluster_settings();
+    no_secret.cluster_secret.clear();
+    let refused = may_start(store.as_ref(), &no_secret, "second", &timing)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("first"), "{refused}");
+    assert!(
+        refused.contains("OSWX_COLLAB_CLUSTER_SECRET")
+            && refused.contains("OSWX_COLLAB_NODE_ADDRESS"),
+        "{refused}"
+    );
+    assert_eq!(live_ids(&store, &timing).await, ["first"]);
+
+    may_start(store.as_ref(), &cluster_settings(), "second", &timing)
+        .await
+        .unwrap();
+    first.abort();
+    assert_eq!(live_ids(&store, &timing).await, ["first", "second"]);
+    let nodes = store.live_nodes(timing.clock.now() - 60.0).await.unwrap();
+    let first_row = nodes.iter().find(|n| n.node_id == "first").unwrap();
+    assert_eq!(first_row.dead_after, 0.5);
+    let second_row = nodes.iter().find(|n| n.node_id == "second").unwrap();
+    assert_eq!(second_row.address, "http://second.example:8787");
+}
+
+#[tokio::test]
+async fn a_node_with_another_dead_after_is_refused() {
+    if !common::on_postgres() {
+        return;
+    }
+    let server = TestServer::start().await;
+    let store = server.state.store.clone();
+    let timing = quick();
+    let first = beating(&store, &timing, "first", 7.0).await;
+    let begun = Instant::now();
+    let refused = may_start(store.as_ref(), &cluster_settings(), "second", &timing)
+        .await
+        .unwrap_err()
+        .to_string();
+    first.abort();
+    assert!(begun.elapsed() < Duration::from_millis(300));
+    assert!(
+        refused.contains("OSWX_COLLAB_NODE_DEAD_AFTER=7"),
+        "{refused}"
+    );
+    assert!(refused.contains("first"), "{refused}");
+    assert_eq!(live_ids(&store, &timing).await, ["first"]);
 }

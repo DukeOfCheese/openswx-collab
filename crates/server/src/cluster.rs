@@ -7,6 +7,8 @@
 use std::time::Duration;
 
 use crate::clock::Clock;
+use crate::config::{Database, Settings};
+use crate::store::{NodeRow, Store};
 
 /// How often a node says it is alive.
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(1);
@@ -55,5 +57,111 @@ impl ClusterTiming {
             dead_after,
             clock: Clock::system(),
         }
+    }
+}
+
+/// A server that may not start: the text says why and what to do.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct StartRefused(pub String);
+
+/// What a start finds of the other servers on the database.
+enum Others {
+    /// None is alive, or those alive may share the database.
+    Free,
+    /// One is alive, and the database takes one server.
+    Busy(NodeRow),
+}
+
+/// Looks at the live nodes other than `node_id`: refuses at once one that has another
+/// `dead_after` (it will not change it); says whether one is alive where only one server may be.
+async fn others(
+    store: &dyn Store,
+    node_id: &str,
+    timing: &ClusterTiming,
+    one_server_only: bool,
+) -> anyhow::Result<Others> {
+    let now = timing.clock.now();
+    let live = store.live_nodes(now - timing.dead_after).await?;
+    let mut busy = None;
+    for other in live.into_iter().filter(|n| n.node_id != node_id) {
+        if (other.dead_after - timing.dead_after).abs() > 1e-9 {
+            return Err(StartRefused(format!(
+                "node {} uses OSWX_COLLAB_NODE_DEAD_AFTER={}; every server of a cluster needs the \
+                 same value",
+                other.node_id, other.dead_after
+            ))
+            .into());
+        }
+        busy.get_or_insert(other);
+    }
+    Ok(match busy {
+        Some(other) if one_server_only => Others::Busy(other),
+        _ => Others::Free,
+    })
+}
+
+fn refusal(other: &NodeRow, sqlite: bool, now: f64) -> StartRefused {
+    let ending = if sqlite {
+        "a SQLite database takes one server"
+    } else {
+        "set OSWX_COLLAB_CLUSTER_SECRET and OSWX_COLLAB_NODE_ADDRESS on every server to run several"
+    };
+    let ago = (now - other.seen_at).max(0.0).floor();
+    StartRefused(format!(
+        "another server (node {} at {}, seen {ago} s ago) is using this database; {ending}",
+        other.node_id, other.address
+    ))
+}
+
+/// The guard of a start, after the store opens and before the listener: forgets nodes not seen
+/// for a day; waits (up to `dead_after` + 1 s) for a live node on a database that takes one
+/// server (a server that crashed only delays the start); registers this node; looks once more (two
+/// servers starting together both refuse) and, on refusal, marks its own row `stopped`.
+pub async fn may_start(
+    store: &dyn Store,
+    settings: &Settings,
+    node_id: &str,
+    timing: &ClusterTiming,
+) -> anyhow::Result<()> {
+    store
+        .forget_old_nodes(timing.clock.now() - FORGET_NODES_AFTER)
+        .await?;
+    let sqlite = matches!(settings.database()?, Database::Sqlite(_));
+    let one_server_only = sqlite || settings.cluster_secret.is_empty();
+    let give_up = tokio::time::Instant::now() + Duration::from_secs_f64(timing.dead_after + 1.0);
+    while let Others::Busy(other) = others(store, node_id, timing, one_server_only).await? {
+        if tokio::time::Instant::now() >= give_up {
+            return Err(refusal(&other, sqlite, timing.clock.now()).into());
+        }
+        tokio::time::sleep(timing.heartbeat_every).await;
+    }
+    let now = timing.clock.now();
+    store
+        .register_node(&NodeRow {
+            node_id: node_id.to_owned(),
+            address: settings.node_address.clone(),
+            state: LIVE.to_owned(),
+            started_at: now,
+            seen_at: now,
+            dead_after: timing.dead_after,
+        })
+        .await?;
+    match others(store, node_id, timing, one_server_only).await {
+        Ok(Others::Free) => Ok(()),
+        Ok(Others::Busy(other)) => {
+            stop_own_row(store, node_id).await;
+            Err(refusal(&other, sqlite, timing.clock.now()).into())
+        }
+        Err(e) => {
+            stop_own_row(store, node_id).await;
+            Err(e)
+        }
+    }
+}
+
+async fn stop_own_row(store: &dyn Store, node_id: &str) {
+    if let Err(e) = store.set_node_state(node_id, STOPPED).await {
+        tracing::warn!("the node's row could not be marked stopped: {e:#}");
     }
 }

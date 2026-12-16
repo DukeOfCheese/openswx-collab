@@ -6,6 +6,12 @@ protocol or the database; the change is listed here).
 
 ## Unreleased
 
+### Added
+- `OSWX_COLLAB_CLUSTER_SECRET`, `OSWX_COLLAB_NODE_ADDRESS` and `OSWX_COLLAB_NODE_DEAD_AFTER` (4 to 60 s,
+  default 5), and a start guard: a server refuses to start while another is alive on its database, unless
+  the database is PostgreSQL and the cluster secret and address are set, and refuses a server with another
+  `OSWX_COLLAB_NODE_DEAD_AFTER`. Several servers are not ready yet. The "listening" log line names the node.
+
 ### Changed
 - A room gives its document back (its lease) when it ends, so that another server can open it at once. A
   document held by another live server is answered `moved` (close 4410) on the WebSocket and 503 on a REST

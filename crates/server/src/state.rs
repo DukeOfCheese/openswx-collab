@@ -185,6 +185,8 @@ impl AppState {
             settings.max_blob_uploads_per_user,
         );
         let exports = Arc::new(Exports::from_settings(&settings));
+        let cluster_timing =
+            crate::cluster::ClusterTiming::for_dead_after(settings.node_dead_after);
         Self {
             uploads: Arc::new(uploads),
             http: Arc::default(),
@@ -199,7 +201,7 @@ impl AppState {
             settings: Arc::new(settings),
             sessions: Sessions::default(),
             clock: Clock::system(),
-            cluster_timing: crate::cluster::ClusterTiming::default(),
+            cluster_timing,
             oauth: Arc::new(NoProviders),
             room_hooks: Arc::default(),
             after_commits: Arc::default(),
@@ -380,6 +382,14 @@ impl AppState {
         state.mailer = mailer;
         state.oauth = oauth;
         state.ext = ext;
+        // (After the store opens, before the listener: a second writer on the database is refused.)
+        crate::cluster::may_start(
+            state.store.as_ref(),
+            &state.settings,
+            &state.node_id,
+            &state.cluster_timing,
+        )
+        .await?;
         Ok(state)
     }
 
