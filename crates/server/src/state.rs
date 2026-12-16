@@ -417,8 +417,13 @@ impl AppState {
     /// false`); the messages on their way are waited for (a while) only after the journal is
     /// written out.
     pub async fn shutdown(&self) {
-        self.shutdown_with(AFTER_COMMIT_WAIT, PURGER_WAIT, MAIL_WAIT_AT_STOP)
-            .await;
+        self.shutdown_with(
+            AFTER_COMMIT_WAIT,
+            PURGER_WAIT,
+            MAIL_WAIT_AT_STOP,
+            NODE_STOP_WAIT,
+        )
+        .await;
     }
 
     /// [`AppState::shutdown`] for a server that has `bound` to stop in ([`crate::serve`]): the
@@ -431,6 +436,7 @@ impl AppState {
             AFTER_COMMIT_WAIT.min(bound / 2),
             PURGER_WAIT.min(bound / 10),
             MAIL_WAIT_AT_STOP.min(bound / 10),
+            NODE_STOP_WAIT.min(bound / 10),
         )
         .await;
     }
@@ -440,6 +446,7 @@ impl AppState {
         after_commit_wait: Duration,
         purger_wait: Duration,
         mail_wait: Duration,
+        stop_wait: Duration,
     ) {
         self.purger.signal_stop();
         // (So that no step after a commit waits for a mail server while the journal waits.)
@@ -466,11 +473,9 @@ impl AppState {
         }
         self.journal.close().await;
         // (Last of the writes, and bounded: a stuck database must not use up the stop's time.)
-        match tokio::time::timeout(
-            purger_wait.min(NODE_STOP_WAIT),
-            self.store.set_node_state(&self.node_id, STOPPED),
-        )
-        .await
+        // (A STOPPED that is skipped costs the others only `dead_after` seconds of waiting.)
+        match tokio::time::timeout(stop_wait, self.store.set_node_state(&self.node_id, STOPPED))
+            .await
         {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::warn!("the node's row could not be marked stopped: {e:#}"),

@@ -1695,7 +1695,8 @@ async fn a_node_row_is_read_in_a_transaction() {
 
 /// A heartbeat at `now` (a manual clock set to it), seen at least `within` seconds before.
 async fn beat(store: &impl Store, node: &str, now: f64, within: f64) -> anyhow::Result<bool> {
-    store
+    Ok(store
         .heartbeat_node(node, &oswx_server::clock::Clock::manual(now), within)
-        .await
+        .await?
+        .is_some())
 }

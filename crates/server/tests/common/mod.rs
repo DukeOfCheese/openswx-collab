@@ -95,9 +95,10 @@ fn test_settings(dir: &Path) -> Settings {
         database_url: format!("sqlite://{dir}/collab.db"),
         storage_url: format!("{dir}/storage"),
         public_url: "http://testserver".into(),
-        // (A node fences itself when its heartbeat stalls for `dead_after - 2` s: a test server
-        // under the load of a whole suite on a shared database must not. The tests of the cluster
-        // set their own timing.)
+        // (A node fences itself when its heartbeat stalls for `dead_after - 2` s. With the
+        // production 5 s the whole suite on one PostgreSQL still fenced a test server now and then
+        // (a test client that keeps its single-threaded runtime busy for seconds), so the servers
+        // of the tests take 60 s; the tests of the cluster set their own timing.)
         node_dead_after: 60.0,
         ..Settings::default()
     }
@@ -1013,6 +1014,7 @@ pub struct FlakyStore {
     fail_deleted_projects: AtomicBool,
     fail_heartbeats: AtomicBool,
     hang_heartbeats: AtomicBool,
+    heartbeat_commit_delay: Mutex<Duration>,
     deleted_projects_calls: AtomicUsize,
     /// How many [`Store`] calls were made (each goes through `inner`; transactions count once).
     calls: AtomicUsize,
@@ -1064,6 +1066,7 @@ impl FlakyStore {
             fail_deleted_projects: AtomicBool::new(false),
             fail_heartbeats: AtomicBool::new(false),
             hang_heartbeats: AtomicBool::new(false),
+            heartbeat_commit_delay: Mutex::new(Duration::ZERO),
             deleted_projects_calls: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
         }
@@ -1093,6 +1096,15 @@ impl FlakyStore {
     /// beat) or delegate again (`false`).
     pub fn fail_heartbeats(&self, fail: bool) {
         self.fail_heartbeats.store(fail, Ordering::SeqCst);
+    }
+
+    /// Makes every heartbeat commit slowly: the time it writes is read first, and the row changes
+    /// (and the call returns) `delay` later.
+    pub fn slow_heartbeat_commits(&self, delay: Duration) {
+        *self
+            .heartbeat_commit_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = delay;
     }
 
     /// Makes [`Store::heartbeat_node`] hang (`true`: a partitioned connection that never answers)
@@ -1638,12 +1650,20 @@ impl Store for FlakyStore {
         self.inner().register_node(node).await
     }
 
+    async fn refresh_node(
+        &self,
+        node: &NodeRow,
+        clock: &oswx_server::clock::Clock,
+    ) -> anyhow::Result<f64> {
+        self.inner().refresh_node(node, clock).await
+    }
+
     async fn heartbeat_node(
         &self,
         node_id: &str,
         clock: &oswx_server::clock::Clock,
         self_fence_after: f64,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<f64>> {
         if self.fail_heartbeats.load(Ordering::SeqCst) {
             anyhow::bail!("injected heartbeat failure");
         }
@@ -1651,8 +1671,24 @@ impl Store for FlakyStore {
         while self.hang_heartbeats.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let delay = *self
+            .heartbeat_commit_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if delay.is_zero() {
+            return self
+                .inner()
+                .heartbeat_node(node_id, clock, self_fence_after)
+                .await;
+        }
+        let read = clock.now();
+        tokio::time::sleep(delay).await;
         self.inner()
-            .heartbeat_node(node_id, clock, self_fence_after)
+            .heartbeat_node(
+                node_id,
+                &oswx_server::clock::Clock::manual(read),
+                self_fence_after,
+            )
             .await
     }
 

@@ -1067,16 +1067,26 @@ pub trait Store: Send + Sync + 'static {
     /// node coming back).
     async fn register_node(&self, node: &NodeRow) -> anyhow::Result<()>;
 
-    /// Records a heartbeat on the journal's connections; `false` when the node has no row, is
-    /// `stopped`, or was last seen more than `self_fence_after` seconds ago (others may have taken
-    /// its leases). The time is read from `clock` only once the connection is in hand, so that a
-    /// call that waited for one never writes a stale time (nor judges by one).
+    /// [`Store::register_node`] with `seen_at` read from `clock` once the connection is in hand
+    /// (the row's own `seen_at` is ignored); answers the `seen_at` written. On PostgreSQL the
+    /// node's own connection ([`Store::heartbeat_node`]).
+    async fn refresh_node(
+        &self,
+        node: &NodeRow,
+        clock: &crate::clock::Clock,
+    ) -> anyhow::Result<f64>;
+
+    /// Records a heartbeat; answers the time it wrote (`seen_at`), or `None` when the node has no
+    /// row, is `stopped`, or was last seen more than `self_fence_after` seconds ago (others may have
+    /// taken its leases). The time is read from `clock` only once the connection is in hand, so that
+    /// a call that waited for one never writes (nor judges by) a stale time. On PostgreSQL it runs
+    /// on a connection of its own, whose statements end within 1.5 s; on SQLite on the one writer.
     async fn heartbeat_node(
         &self,
         node_id: &str,
         clock: &crate::clock::Clock,
         self_fence_after: f64,
-    ) -> anyhow::Result<bool>;
+    ) -> anyhow::Result<Option<f64>>;
 
     /// Frees a document's lease (`node_id` becomes empty, the epoch stays) on the journal's
     /// connections, when it is still held by `node_id` under `epoch`; `true` when a row changed.

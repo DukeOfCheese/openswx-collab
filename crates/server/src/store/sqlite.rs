@@ -228,6 +228,12 @@ impl SqliteStore {
         self.begin_tx().await
     }
 
+    /// The node's own row: SQLite has one writer for everyone, and a node of a SQLite database
+    /// never fences itself for a slow write.
+    pub async fn begin_node_tx(&self) -> Result<SqliteTx<'static>> {
+        self.begin_tx().await
+    }
+
     /// Fails when the calling task holds the write transaction (it would wait for itself).
     fn refuse_nested(&self) -> Result<()> {
         if holder_get(&self.holder) == Some(Caller::current()) {

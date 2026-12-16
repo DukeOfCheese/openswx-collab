@@ -172,20 +172,26 @@ async fn stop_own_row(store: &dyn Store, node_id: &str) {
 /// What a node's clients are told when it loses its place.
 const FENCE_REASON: &str = "this server lost its place; reconnect";
 
-/// Runs one store call of the node's task under a watch, and answers its result. While it runs,
-/// every `heartbeat_every` (real time) the cluster clock is read: once `self_fence_after` seconds
-/// have passed since `last_ok`, the rooms are closed (once per outage, `fenced`) whatever the call
-/// is doing, so a call that hangs (a partitioned connection that never answers) cannot keep the node
-/// serving past its deadline. A call that has not answered after `self_fence_after` real seconds is
-/// given up (dropped) and counts as a failure. (Both clocks are needed: the cluster clock is what
-/// the other nodes judge by, and a manual one in a test does not move by itself.)
+/// Runs one store call of the node's task, and answers its result. With `stall_fences` (a
+/// database that several servers may share): every `heartbeat_every` of real time, while the call
+/// runs, the cluster clock is read, and once `self_fence_after` seconds have passed since `last_ok`
+/// the rooms are closed (once per outage, `fenced`) whatever the call is doing, so that a call that
+/// hangs (a partitioned connection that never answers) cannot keep the node serving past its
+/// deadline; a call not answered after `self_fence_after` real seconds is given up (dropped) and
+/// counts as a failure. (Both clocks are needed: the cluster clock is what the other nodes judge
+/// by, and a manual one in a test does not move by itself.) Without it (SQLite takes one server, so
+/// no other node can take what this one holds) the call is awaited as long as it takes.
 async fn watched<T>(
     call: impl std::future::Future<Output = anyhow::Result<T>>,
     hub: &Hub,
     timing: &ClusterTiming,
     last_ok: f64,
     fenced: &mut bool,
+    stall_fences: bool,
 ) -> anyhow::Result<T> {
+    if !stall_fences {
+        return call.await;
+    }
     tokio::pin!(call);
     let cap = tokio::time::sleep(Duration::from_secs_f64(timing.self_fence_after.max(0.05)));
     tokio::pin!(cap);
@@ -212,12 +218,15 @@ fn fence_for_outage(hub: &Hub, fenced: &mut bool, why: &str) {
     }
 }
 
-/// Starts the node's task, at most once per state: it registers the node if `may_start` did not
-/// (a row it finds is kept), then every `heartbeat_every` records a heartbeat. A node whose row
-/// lapsed (another node may have taken its leases) closes every room with 4410 at once and
-/// registers again; a node that has had no successful heartbeat for `self_fence_after` seconds
-/// does the same, once per outage, even when the call hangs, and goes on trying. It stops when the
-/// hub shuts down (or [`AppState::shutdown`] aborts it). Must be called inside a tokio runtime.
+/// Starts the node's task, at most once per state: it finds the node's row (made by `may_start`,
+/// its `started_at` kept) or makes it, then every `heartbeat_every` records a heartbeat. A node
+/// whose row lapsed (another node may have taken its leases) closes every room with 4410 at once
+/// and registers again. On a database that several servers may share, a node that has had no
+/// successful heartbeat for `self_fence_after` seconds (counted from the `seen_at` of the last one,
+/// which is what the other nodes read) does the same, once per outage, even when the call hangs,
+/// and goes on trying; on SQLite (one server only) a slow or failing heartbeat fences nothing. It
+/// keeps beating until [`AppState::shutdown`] aborts it, after the rooms have closed. Must be
+/// called inside a tokio runtime.
 pub fn start_node(state: &AppState) {
     if state.node_started.swap(true, Ordering::SeqCst) {
         return;
@@ -227,79 +236,94 @@ pub fn start_node(state: &AppState) {
     let timing = state.cluster_timing.clone();
     let node_id = state.node_id.clone();
     let address = state.settings.node_address.clone();
+    let stall_fences = !matches!(state.settings.database(), Ok(Database::Sqlite(_)));
     let task = tokio::spawn(async move {
         let mut last_ok = timing.clock.now();
         let mut started_at = last_ok;
         let mut fenced = false;
-        // The node's row: kept if `may_start` made it, made here if not.
-        let own = store
-            .live_nodes(0.0)
-            .await
-            .ok()
-            .and_then(|nodes| nodes.into_iter().find(|n| n.node_id == node_id));
-        match own {
-            Some(row) => started_at = row.started_at,
-            None => {
-                let row = node_row(&node_id, &address, started_at, &timing);
-                match watched(
-                    store.register_node(&row),
-                    &hub,
-                    &timing,
-                    last_ok,
-                    &mut fenced,
-                )
-                .await
-                {
-                    Ok(()) => last_ok = started_at,
-                    Err(e) => tracing::warn!("the node could not register: {e:#}"),
+        // The node's row: kept if `may_start` made it, made here if not. (An error is not "no
+        // row": it is tried again.)
+        let own = loop {
+            let found = watched(
+                store.live_nodes(0.0),
+                &hub,
+                &timing,
+                last_ok,
+                &mut fenced,
+                stall_fences,
+            )
+            .await;
+            match found {
+                Ok(nodes) => break nodes.into_iter().find(|n| n.node_id == node_id),
+                Err(e) => {
+                    tracing::warn!("the node's row could not be read: {e:#}");
+                    if stall_fences && timing.clock.now() - last_ok >= timing.self_fence_after {
+                        fence_for_outage(&hub, &mut fenced, "the database does not answer");
+                    }
+                    tokio::time::sleep(timing.heartbeat_every).await;
                 }
+            }
+        };
+        if let Some(row) = own {
+            started_at = row.started_at;
+            last_ok = row.seen_at;
+        } else {
+            let row = node_row(&node_id, &address, started_at, &timing);
+            let made = watched(
+                store.refresh_node(&row, &timing.clock),
+                &hub,
+                &timing,
+                last_ok,
+                &mut fenced,
+                stall_fences,
+            )
+            .await;
+            match made {
+                Ok(seen_at) => last_ok = seen_at,
+                Err(e) => tracing::warn!("the node could not register: {e:#}"),
             }
         }
         loop {
-            if hub.is_closing() {
-                return;
-            }
             let beat = watched(
                 store.heartbeat_node(&node_id, &timing.clock, timing.self_fence_after),
                 &hub,
                 &timing,
                 last_ok,
                 &mut fenced,
+                stall_fences,
             )
             .await;
-            let now = timing.clock.now();
             match beat {
-                Ok(true) => {
-                    last_ok = now;
+                // (The time the row says, not the time the call ended: a slow commit does not
+                // lengthen what the node has in hand.)
+                Ok(Some(seen_at)) => {
+                    last_ok = seen_at;
                     fenced = false;
                 }
-                Ok(false) => {
-                    // (A stopping server marks its row stopped: it must not come back.)
-                    if hub.is_closing() {
-                        return;
-                    }
+                Ok(None) => {
                     // Others may have taken its leases: every room goes, those opened during an
                     // outage too.
                     hub.fence(FENCE_REASON);
                     let row = node_row(&node_id, &address, started_at, &timing);
-                    match watched(
-                        store.register_node(&row),
+                    let again = watched(
+                        store.refresh_node(&row, &timing.clock),
                         &hub,
                         &timing,
                         last_ok,
                         &mut fenced,
+                        stall_fences,
                     )
-                    .await
-                    {
-                        Ok(()) => {
-                            last_ok = timing.clock.now();
+                    .await;
+                    match again {
+                        Ok(seen_at) => {
+                            last_ok = seen_at;
                             fenced = false;
                         }
                         Err(e) => tracing::warn!("the node could not register again: {e:#}"),
                     }
                 }
                 Err(e) => {
-                    if now - last_ok >= timing.self_fence_after {
+                    if stall_fences && timing.clock.now() - last_ok >= timing.self_fence_after {
                         fence_for_outage(&hub, &mut fenced, &format!("heartbeats fail ({e:#})"));
                     }
                 }
@@ -313,13 +337,14 @@ pub fn start_node(state: &AppState) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
 }
 
+/// The node's row (its `seen_at` is read by the store when it writes it).
 fn node_row(node_id: &str, address: &str, started_at: f64, timing: &ClusterTiming) -> NodeRow {
     NodeRow {
         node_id: node_id.to_owned(),
         address: address.to_owned(),
         state: LIVE.to_owned(),
         started_at,
-        seen_at: timing.clock.now(),
+        seen_at: started_at,
         dead_after: timing.dead_after,
     }
 }

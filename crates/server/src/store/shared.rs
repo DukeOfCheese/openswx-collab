@@ -444,9 +444,23 @@ macro_rules! store_impl {
             }
 
             async fn register_node(&self, node: &NodeRow) -> Result<()> {
-                let mut tx = self.begin_journal_tx().await?;
+                let mut tx = self.begin_node_tx().await?;
                 q::register_node(tx.conn(), node).await?;
                 tx.commit_tx().await
+            }
+
+            async fn refresh_node(
+                &self,
+                node: &NodeRow,
+                clock: &crate::clock::Clock,
+            ) -> Result<f64> {
+                let mut tx = self.begin_node_tx().await?;
+                // (After the connection is in hand: a wait for it must not age the time.)
+                let mut row = node.clone();
+                row.seen_at = clock.now();
+                q::register_node(tx.conn(), &row).await?;
+                tx.commit_tx().await?;
+                Ok(row.seen_at)
             }
 
             async fn heartbeat_node(
@@ -454,14 +468,14 @@ macro_rules! store_impl {
                 node_id: &str,
                 clock: &crate::clock::Clock,
                 self_fence_after: f64,
-            ) -> Result<bool> {
-                let mut tx = self.begin_journal_tx().await?;
+            ) -> Result<Option<f64>> {
+                let mut tx = self.begin_node_tx().await?;
                 // (After the connection is in hand: a wait for it must not age the time.)
                 let now = clock.now();
                 let lapsed_before = now - self_fence_after;
                 let beat = q::heartbeat_node(tx.conn(), node_id, now, lapsed_before).await?;
                 tx.commit_tx().await?;
-                Ok(beat)
+                Ok(beat.then_some(now))
             }
 
             async fn release_room_lease(
@@ -477,7 +491,7 @@ macro_rules! store_impl {
             }
 
             async fn set_node_state(&self, node_id: &str, state: &str) -> Result<()> {
-                let mut tx = self.begin_journal_tx().await?;
+                let mut tx = self.begin_node_tx().await?;
                 q::set_node_state(tx.conn(), node_id, state).await?;
                 tx.commit_tx().await
             }

@@ -583,6 +583,11 @@ async fn a_node_whose_row_lapsed_fences_and_comes_back() {
 
 #[tokio::test]
 async fn a_node_whose_heartbeats_fail_fences_and_recovers() {
+    // (A SQLite database takes one server, and its node never fences for a slow or failing
+    // heartbeat: see `a_sqlite_node_whose_heartbeats_fail_or_hang_keeps_its_rooms`.)
+    if !common::on_postgres() {
+        return;
+    }
     let mut clock = None;
     let (server, flaky) = TestServer::start_flaky_full(
         |_| {},
@@ -622,6 +627,11 @@ async fn a_node_whose_heartbeats_fail_fences_and_recovers() {
 
 #[tokio::test]
 async fn a_node_whose_heartbeats_hang_fences_and_recovers() {
+    // (A SQLite database takes one server, and its node never fences for a slow or failing
+    // heartbeat: see `a_sqlite_node_whose_heartbeats_fail_or_hang_keeps_its_rooms`.)
+    if !common::on_postgres() {
+        return;
+    }
     let mut clock = None;
     let (server, flaky) = TestServer::start_flaky_full(
         |_| {},
@@ -653,6 +663,137 @@ async fn a_node_whose_heartbeats_hang_fences_and_recovers() {
     assert_eq!(row.state, "live");
     let again = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
     again.close().await;
+}
+
+#[tokio::test]
+async fn a_sqlite_node_whose_heartbeats_fail_or_hang_keeps_its_rooms() {
+    if common::on_postgres() {
+        return;
+    }
+    let mut clock = None;
+    let (server, flaky) = TestServer::start_flaky_full(
+        |_| {},
+        new_journal,
+        |s| {
+            clock = Some(manual_cluster(s));
+        },
+    )
+    .await;
+    let clock = clock.unwrap();
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut live =
+        Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    row_where(&server, 2, |_| true).await;
+    for hang in [false, true] {
+        flaky.fail_heartbeats(!hang);
+        flaky.hang_heartbeats(hang);
+        clock.advance(4.0);
+        // (Past the 3 s the node has in hand, and a real second for the node to try.)
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1200), live.closed())
+                .await
+                .is_err(),
+            "a slow or failing heartbeat fenced a SQLite node (hang: {hang})"
+        );
+    }
+    // A lapsed row does fence (there the others may have taken the leases).
+    flaky.fail_heartbeats(false);
+    flaky.hang_heartbeats(false);
+    assert_eq!(closed_within(&mut live, 4).await.0, 4410);
+}
+
+#[tokio::test]
+async fn a_busy_journal_does_not_fence_the_node() {
+    let mut timing_set = false;
+    let server = TestServer::start_custom(
+        |_| {},
+        |s| {
+            s.cluster_timing = ClusterTiming::for_dead_after(4.0);
+            s.cluster_timing.heartbeat_every = Duration::from_millis(50);
+            timing_set = true;
+        },
+    )
+    .await;
+    assert!(timing_set);
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut live =
+        Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    row_where(&server, 2, |_| true).await;
+    // Every connection of the journal is held (on SQLite: the one writer) for longer than the
+    // 2 s the node has in hand.
+    let mut held = vec![server.state.store.begin_journal().await.unwrap()];
+    if common::on_postgres() {
+        held.push(server.state.store.begin_journal().await.unwrap());
+    }
+    let beaten = if common::on_postgres() {
+        row_where(&server, 2, |_| true).await.seen_at
+    } else {
+        0.0
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(3000), live.closed())
+            .await
+            .is_err(),
+        "a busy journal fenced the node"
+    );
+    if common::on_postgres() {
+        // (The node's heartbeats have their own connection.)
+        let row = row_where(&server, 2, |_| true).await;
+        assert!(row.seen_at > beaten + 2.0, "{} {}", row.seen_at, beaten);
+    }
+    for tx in held {
+        tx.rollback().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_slow_commit_does_not_lengthen_what_the_node_has_in_hand() {
+    if !common::on_postgres() {
+        return;
+    }
+    let (server, flaky) = TestServer::start_flaky_full(
+        |_| {},
+        new_journal,
+        |s| {
+            s.cluster_timing = ClusterTiming::for_dead_after(4.0);
+            s.cluster_timing.heartbeat_every = Duration::from_millis(50);
+        },
+    )
+    .await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut live =
+        Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    // Every heartbeat reads its time, and shows 0.8 s later.
+    flaky.slow_heartbeat_commits(Duration::from_millis(800));
+    let mut seen = row_where(&server, 3, |_| true).await.seen_at;
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let row = row_where(&server, 3, |_| true).await;
+        if row.seen_at != seen {
+            break;
+        }
+        seen = row.seen_at;
+        assert!(Instant::now() < until, "the row never changed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    flaky.hang_heartbeats(true);
+    assert_eq!(closed_within(&mut live, 6).await.0, 4410);
+    let fenced_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    let last = row_where(&server, 3, |_| true).await.seen_at;
+    // The others count from the time the row shows: the node is out by then (2 s in hand), not
+    // 0.8 s later.
+    assert!(
+        fenced_at <= last + 2.0 + 0.4,
+        "fenced {:.2} s after the last seen_at",
+        fenced_at - last
+    );
+    flaky.hang_heartbeats(false);
 }
 
 #[tokio::test]

@@ -196,7 +196,9 @@ error. Seconds may have a fraction. `openswx-collab-server --help` prints the sa
 | `OSWX_COLLAB_DATABASE_JOURNAL_LOCK_TIMEOUT` | `2` | seconds the journal waits for a row lock before it writes its batch again one document at a time; at most 7.5 |
 
 PostgreSQL runs every statement under a 30 s time limit, at READ COMMITTED with row locks; give the server
-`DATABASE_POOL` + `DATABASE_JOURNAL_POOL` connections (and `max_connections` in PostgreSQL to match).
+`DATABASE_POOL` + `DATABASE_JOURNAL_POOL` + 1 connections (and `max_connections` in PostgreSQL to match):
+the one more is the server's heartbeat (its own row in the `nodes` table), which has a connection to itself so
+that a busy journal never makes the server take itself for lost; its statements end after 1.5 s.
 
 ### Storage for blobs and snapshots
 

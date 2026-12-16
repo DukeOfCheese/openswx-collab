@@ -13,7 +13,8 @@ protocol or the database; the change is listed here).
   `OSWX_COLLAB_NODE_DEAD_AFTER`. Several servers are not ready yet. The "listening" log line names the node.
 - Servers keep a heartbeat in the database. A server that loses it (its row lapsed, or the database did not
   answer for `OSWX_COLLAB_NODE_DEAD_AFTER` minus 2 s) closes its documents with 4410 and takes new ones once
-  it is back; a server that stops marks itself stopped.
+  it is back; a server that stops marks itself stopped. On PostgreSQL the heartbeat has a connection of its own (one more
+  per server); on SQLite a slow write never closes documents (only a heartbeat found lapsed does).
 
 ### Changed
 - A room gives its document back (its lease) when it ends, so that another server can open it at once. A
