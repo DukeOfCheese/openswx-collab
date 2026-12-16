@@ -675,6 +675,21 @@ impl TestServer {
         .await
     }
 
+    /// Points this node's row at `address` (the row is read from `live_nodes`, changed, and
+    /// registered again), for a test that makes the node unreachable for the others.
+    pub async fn set_node_address(&self, address: &str) {
+        let store = &self.state.store;
+        let mut row = store
+            .live_nodes(0.0)
+            .await
+            .expect("the nodes are listed")
+            .into_iter()
+            .find(|n| n.node_id == self.state.node_id)
+            .expect("the node has a row");
+        row.address = address.to_owned();
+        store.register_node(&row).await.expect("the row is written");
+    }
+
     /// Two nodes on one database and one bus ([`clustered`], then `settings`, on both): the first
     /// and `second_node` of it. Returns once both nodes' rows are live.
     pub async fn start_cluster(settings: impl FnOnce(&mut Settings)) -> (TestServer, TestServer) {
@@ -920,6 +935,8 @@ impl TestServer {
 /// A node of the cluster that the test plays by hand: a live row that beats every 200 ms (a task,
 /// stopped when this is dropped) and, once told to, holds documents. Its address is whatever the test
 /// says, so a test can point the other nodes at a holder that does not exist, or at a [`TcpCut`].
+///
+/// Its address and state are fixed at [`FakeNode::start`]: the heartbeat re-registers the row.
 pub struct FakeNode {
     pub node_id: String,
     store: Arc<dyn Store>,
@@ -988,13 +1005,13 @@ impl Drop for FakeNode {
 }
 
 /// A crash between two nodes, for tests: a listener that copies bytes both ways to a server, and
-/// that on [`TcpCut::cut`] drops every connection it carries at once (no close frame; the peer sees
-/// a reset) and refuses new ones. A test points the holder's node row at it
-/// (`UPDATE nodes SET address = ..`) to make the holder vanish for the relay alone.
+/// that on [`TcpCut::cut`] drops every connection it carries at once (no close frame; a zero linger,
+/// so the peer sees a reset) and refuses new ones. A test points the holder's node row at it
+/// ([`TestServer::set_node_address`]) to make the holder vanish for the relay alone.
 pub struct TcpCut {
     addr: std::net::SocketAddr,
     cut: tokio::sync::watch::Sender<bool>,
-    listener: Mutex<Option<Arc<tokio::net::TcpListener>>>,
+    accepting: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl TcpCut {
@@ -1008,15 +1025,14 @@ impl TcpCut {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
         std_listener.set_nonblocking(true).expect("non-blocking");
         let addr = std_listener.local_addr().expect("an address");
-        let listener =
-            Arc::new(tokio::net::TcpListener::from_std(std_listener).expect("a listener"));
+        let listener = tokio::net::TcpListener::from_std(std_listener).expect("a listener");
         let (cut, cuts) = tokio::sync::watch::channel(false);
-        let accepting = listener.clone();
-        tokio::spawn(async move {
+        // (The task owns the listener: when it ends, the listener is closed.)
+        let accepting = tokio::spawn(async move {
             let mut stopped = cuts.clone();
             loop {
                 let accepted = tokio::select! {
-                    accepted = accepting.accept() => accepted,
+                    accepted = listener.accept() => accepted,
                     _ = stopped.changed() => return,
                 };
                 let Ok((client, _)) = accepted else { continue };
@@ -1026,7 +1042,7 @@ impl TcpCut {
         TcpCut {
             addr,
             cut,
-            listener: Mutex::new(Some(listener)),
+            accepting: Mutex::new(Some(accepting)),
         }
     }
 
@@ -1035,22 +1051,32 @@ impl TcpCut {
         format!("http://{}", self.addr)
     }
 
-    /// Drops every connection at once, with a reset, and refuses new ones.
-    pub fn cut(&self) {
-        // (The listener closes when the accepting task, told below, lets go of its share.)
-        drop(
-            self.listener
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
+    /// Drops every connection at once, with a reset, and refuses new ones: when this returns the
+    /// listener is closed.
+    pub async fn cut(&self) {
         let _ = self.cut.send(true);
+        let accepting = self
+            .accepting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(accepting) = accepting {
+            let _ = accepting.await;
+        }
     }
 }
 
 impl Drop for TcpCut {
     fn drop(&mut self) {
-        self.cut();
+        let _ = self.cut.send(true);
+        if let Some(accepting) = self
+            .accepting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            accepting.abort();
+        }
     }
 }
 
@@ -1064,7 +1090,14 @@ async fn carry(
         let _ = client.set_zero_linger();
         return;
     }
-    let Ok(mut upstream) = tokio::net::TcpStream::connect(&target).await else {
+    let connected = tokio::select! {
+        _ = cuts.wait_for(|cut| *cut) => {
+            let _ = client.set_zero_linger();
+            return;
+        }
+        connected = tokio::net::TcpStream::connect(&target) => connected,
+    };
+    let Ok(mut upstream) = connected else {
         return;
     };
     tokio::select! {

@@ -4,6 +4,8 @@ mod common;
 
 use std::time::Duration;
 
+use tokio::io::AsyncReadExt;
+
 use common::{FakeNode, Hello, Live, PASSWORD, TcpCut, TestServer, World};
 use oswx_server::lease::{HeldElsewhere, acquire};
 use oswx_server::store::NodeRow;
@@ -109,13 +111,31 @@ async fn a_cut_ends_every_connection_it_carries() {
         .expect("the cut carries a connection");
     let mut live = Live::connect_on(tcp, &server, &doc, &world.admin, Hello::default()).await;
 
-    cut.cut();
+    // A raw connection through the cut too: its read must be a reset, not an end of stream.
+    let mut raw = tokio::net::TcpStream::connect(cut.base().trim_start_matches("http://"))
+        .await
+        .expect("the cut carries a connection");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    cut.cut().await;
     let ended = tokio::time::timeout(Duration::from_secs(1), live.closed())
         .await
         .expect("the connection ends within 1 s");
     assert_eq!(ended.0, 1006, "an error, not a close frame: {ended:?}");
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(1), raw.read(&mut byte))
+        .await
+        .expect("the raw read ends within 1 s");
+    let kind = read.expect_err("a reset, not an end of stream").kind();
+    assert!(
+        matches!(
+            kind,
+            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+        ),
+        "{kind:?}"
+    );
+
     let again = tokio::net::TcpStream::connect(cut.base().trim_start_matches("http://")).await;
     assert!(again.is_err(), "a cut refuses new connections");
 }
