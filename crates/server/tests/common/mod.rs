@@ -1627,6 +1627,17 @@ impl Store for FlakyStore {
             .await
     }
 
+    async fn release_room_lease(
+        &self,
+        document_id: &str,
+        node_id: &str,
+        epoch: i64,
+    ) -> anyhow::Result<bool> {
+        self.inner()
+            .release_room_lease(document_id, node_id, epoch)
+            .await
+    }
+
     async fn set_node_state(&self, node_id: &str, state: &str) -> anyhow::Result<()> {
         self.inner().set_node_state(node_id, state).await
     }
@@ -2330,6 +2341,13 @@ impl Tx for FlakyTx<'_> {
 
     async fn lock_room_lease(&mut self, document_id: &str) -> anyhow::Result<Option<i64>> {
         self.inner.lock_room_lease(document_id).await
+    }
+
+    async fn lock_room_lease_row(
+        &mut self,
+        document_id: &str,
+    ) -> anyhow::Result<Option<RoomLease>> {
+        self.inner.lock_room_lease_row(document_id).await
     }
 
     async fn insert_room_lease(&mut self, lease: &RoomLease) -> anyhow::Result<bool> {

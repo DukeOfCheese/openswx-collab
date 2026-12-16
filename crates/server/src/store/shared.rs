@@ -461,6 +461,18 @@ macro_rules! store_impl {
                 Ok(beat)
             }
 
+            async fn release_room_lease(
+                &self,
+                document_id: &str,
+                node_id: &str,
+                epoch: i64,
+            ) -> Result<bool> {
+                let mut tx = self.begin_journal_tx().await?;
+                let done = q::release_room_lease(tx.conn(), document_id, node_id, epoch).await?;
+                tx.commit_tx().await?;
+                Ok(done)
+            }
+
             async fn set_node_state(&self, node_id: &str, state: &str) -> Result<()> {
                 let mut tx = self.begin_journal_tx().await?;
                 q::set_node_state(tx.conn(), node_id, state).await?;
@@ -1035,6 +1047,13 @@ macro_rules! store_impl {
 
             async fn lock_room_lease(&mut self, document_id: &str) -> Result<Option<i64>> {
                 q::lock_room_lease(self.conn(), document_id).await
+            }
+
+            async fn lock_room_lease_row(
+                &mut self,
+                document_id: &str,
+            ) -> Result<Option<RoomLease>> {
+                q::lock_room_lease_row(self.conn(), document_id).await
             }
 
             async fn insert_room_lease(&mut self, lease: &RoomLease) -> Result<bool> {
@@ -2737,6 +2756,31 @@ macro_rules! store_impl {
                     .bind(document_id)
                     .fetch_optional(c)
                     .await?)
+            }
+
+            pub async fn lock_room_lease_row(
+                c: &mut $Conn,
+                document_id: &str,
+            ) -> Result<Option<RoomLease>> {
+                Ok(sqlx::query_as(sql::$dialect::LOCK_ROOM_LEASE_ROW)
+                    .bind(document_id)
+                    .fetch_optional(c)
+                    .await?)
+            }
+
+            pub async fn release_room_lease(
+                c: &mut $Conn,
+                document_id: &str,
+                node_id: &str,
+                epoch: i64,
+            ) -> Result<bool> {
+                let done = sqlx::query(sql::RELEASE_ROOM_LEASE)
+                    .bind(document_id)
+                    .bind(node_id)
+                    .bind(epoch)
+                    .execute(c)
+                    .await?;
+                Ok(done.rows_affected() == 1)
             }
 
             pub async fn insert_room_lease(c: &mut $Conn, l: &RoomLease) -> Result<bool> {

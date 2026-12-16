@@ -1076,6 +1076,16 @@ pub trait Store: Send + Sync + 'static {
         lapsed_before: f64,
     ) -> anyhow::Result<bool>;
 
+    /// Frees a document's lease (`node_id` becomes empty, the epoch stays) on the journal's
+    /// connections, when it is still held by `node_id` under `epoch`; `true` when a row changed.
+    /// A room that ends after a newer one took the document leaves the newer lease alone.
+    async fn release_room_lease(
+        &self,
+        document_id: &str,
+        node_id: &str,
+        epoch: i64,
+    ) -> anyhow::Result<bool>;
+
     /// Sets a node's state.
     async fn set_node_state(&self, node_id: &str, state: &str) -> anyhow::Result<()>;
 
@@ -1552,6 +1562,11 @@ pub trait Tx: Send {
     /// Locks a document's lease row until the transaction ends and answers its epoch (`None`: no
     /// row).
     async fn lock_room_lease(&mut self, document_id: &str) -> anyhow::Result<Option<i64>>;
+
+    /// Locks a document's lease row until the transaction ends and answers all of it (`None`: no
+    /// row).
+    async fn lock_room_lease_row(&mut self, document_id: &str)
+    -> anyhow::Result<Option<RoomLease>>;
 
     /// Adds a document's lease row; `false` (nothing written, the transaction still usable) when
     /// it already has one: two rooms opening a document for the first time, or its first write

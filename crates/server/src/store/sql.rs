@@ -694,6 +694,10 @@ pub const INSERT_ROOM_LEASE: &str = "INSERT INTO room_leases (document_id, node_
 pub const TAKE_ROOM_LEASE: &str = "UPDATE room_leases SET node_id = $2, epoch = epoch + 1, \
      expires_at = $3 WHERE document_id = $1 RETURNING epoch";
 
+/// [`super::Store::release_room_lease`]: the lease is free (no holder), its epoch kept.
+pub const RELEASE_ROOM_LEASE: &str = "UPDATE room_leases SET node_id = '' \
+     WHERE document_id = $1 AND node_id = $2 AND epoch = $3";
+
 // ------------------------------------------------------------------ nodes
 
 /// [`super::Store::register_node`].
@@ -873,6 +877,12 @@ dialects! {
     LOCK_ROOM_LEASE:
         "SELECT epoch FROM room_leases WHERE document_id = $1",
         "SELECT epoch FROM room_leases WHERE document_id = $1 FOR UPDATE";
+
+    /// [`crate::store::Tx::lock_room_lease_row`], answering the whole row.
+    LOCK_ROOM_LEASE_ROW:
+        "SELECT document_id, node_id, epoch, expires_at FROM room_leases WHERE document_id = $1",
+        "SELECT document_id, node_id, epoch, expires_at FROM room_leases \
+         WHERE document_id = $1 FOR UPDATE";
 
     /// [`crate::store::Tx::change_broke`], answering the column.
     CHANGE_BROKE:

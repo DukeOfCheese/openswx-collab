@@ -6,9 +6,11 @@
 //!
 //! Every acquisition bumps the epoch, even by the node that holds it: a room loaded twice in one
 //! process (an unload racing a reload) cannot have two writers sharing an epoch, and the older one
-//! is refused from its next write. This plan runs one node: every lease row was written by this
-//! process or an earlier run of the server, so [`acquire`] always takes it. Refusing a live lease
-//! of another node (and forwarding the connection there) is project 3's.
+//! is refused from its next write. A lease held by another node that is alive (its row in `nodes`
+//! is not `stopped` and was seen within `dead_after`) is not taken: [`acquire`] answers
+//! [`HeldElsewhere`]. A holder with no node row, a stopped one or one that stopped beating is
+//! dead, and its leases are taken. A room that ends calls [`release`], which frees its lease
+//! unless a newer epoch has replaced it.
 
 use anyhow::Context;
 
@@ -17,11 +19,24 @@ use anyhow::Context;
 #[error("there is no such document (or it is deleted)")]
 pub struct NoDocument;
 
+/// [`acquire`] found the document's lease held by another node that is alive.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the document is open on another server")]
+pub struct HeldElsewhere {
+    pub node_id: String,
+    pub address: String,
+}
+
 use crate::store::{RoomLease, Store};
 
-/// Takes the room lease of `doc` for `node_id` until `now + ttl`, in one transaction, and answers
-/// the new epoch: 1 for a document that never had a lease (a new document's snapshot was written
-/// under epoch 0), the previous epoch plus one otherwise.
+/// A node's state once it has shut down (`nodes.state`).
+const STOPPED: &str = "stopped";
+
+/// Takes the room lease of `doc` for `node_id` until `now + dead_after`, in one transaction, and
+/// answers the new epoch: 1 for a document that never had a lease (a new document's snapshot was
+/// written under epoch 0), the previous epoch plus one otherwise. Fails with [`HeldElsewhere`]
+/// when another node that is alive holds it: the lease row is locked before its holder is read,
+/// so of two nodes opening a free document at once, one holds it and the other is refused.
 ///
 /// The transaction is the journal's ([`Store::begin_journal`]), with its pool and its short lock
 /// timeout (`DATABASE_JOURNAL_LOCK_TIMEOUT`, 2 s on PostgreSQL): while a REST transaction holds the
@@ -32,14 +47,28 @@ pub async fn acquire(
     doc: &str,
     node_id: &str,
     now: f64,
-    ttl: f64,
+    dead_after: f64,
 ) -> anyhow::Result<u64> {
-    let expires_at = now + ttl;
+    let expires_at = now + dead_after;
     let mut tx = store.begin_journal().await?;
     // The document's row first (the lock order of `crate::store`): nobody takes the lease of a
     // document that is deleted, so no room opens on one that slipped in around its deletion.
     if !tx.lock_live_document(doc).await? {
         return Err(NoDocument.into());
+    }
+    if let Some(row) = tx.lock_room_lease_row(doc).await?
+        && !row.node_id.is_empty()
+        && row.node_id != node_id
+        && let Some(holder) = tx.node(&row.node_id).await?
+        && holder.state != STOPPED
+        && holder.seen_at >= now - dead_after
+    {
+        tx.rollback().await?;
+        return Err(HeldElsewhere {
+            node_id: holder.node_id,
+            address: holder.address,
+        }
+        .into());
     }
     let epoch = match tx.take_room_lease(doc, node_id, expires_at).await? {
         Some(epoch) => epoch,
@@ -64,4 +93,17 @@ pub async fn acquire(
     };
     tx.commit().await.context("taking a room lease")?;
     Ok(u64::try_from(epoch)?)
+}
+
+/// Frees the lease of `doc` held by `node_id` under `epoch` (a room ending); `true` when it did.
+/// A lease that moved on to a newer epoch, or to another node, is left alone.
+pub async fn release(
+    store: &dyn Store,
+    doc: &str,
+    node_id: &str,
+    epoch: u64,
+) -> anyhow::Result<bool> {
+    store
+        .release_room_lease(doc, node_id, i64::try_from(epoch)?)
+        .await
 }
