@@ -771,6 +771,21 @@ impl Hub {
         self.inner.closing.load(Ordering::SeqCst)
     }
 
+    /// Takes every room out of the hub and closes each with 4410 (`MOVED`) and `reason`, without a
+    /// snapshot and without waiting; connections not yet in a room are closed too. Unlike
+    /// [`Hub::shutdown`] it leaves the hub open: new rooms may open afterwards. Answers how many
+    /// rooms it closed.
+    pub fn fence(&self, reason: &str) -> usize {
+        let rooms: Vec<RoomHandle> = lock(&self.inner.rooms).drain().map(|(_, r)| r).collect();
+        self.close_where(close::MOVED, reason, false, |_| true);
+        let n = rooms.len();
+        for room in rooms {
+            let reason = reason.to_owned();
+            tokio::spawn(async move { room.close(close::MOVED, &reason, false).await });
+        }
+        n
+    }
+
     /// Closes every room: each stops taking frames, waits briefly for the journal's answers to
     /// changes in flight, closes its connections with `GOING_AWAY` and writes a final snapshot if
     /// it has new changes. No room opens and no connection registers afterwards. Calling it again
@@ -890,6 +905,37 @@ mod tests {
             token_hash: "h",
             outbox: Outbox::new(1024),
         }
+    }
+
+    #[tokio::test]
+    async fn fencing_closes_every_room_and_lets_new_ones_open() {
+        let hub = Hub::new();
+        let (user, doc) = ("u".to_owned(), "d".to_owned());
+        let client: Arc<str> = Arc::from("u.desk");
+        let outbox = Outbox::new(1024);
+        let place = hub
+            .register(
+                Connecting {
+                    conn: 1,
+                    user: &user,
+                    doc: &doc,
+                    client: &client,
+                    token_hash: "h",
+                    outbox: outbox.clone(),
+                },
+                2,
+            )
+            .unwrap();
+        assert!(place.settle(&"p".to_owned(), ProjectRole::Editor));
+        assert_eq!(hub.fence("reconnect"), 0, "no room was open");
+        assert_eq!(outbox.close_code(), Some(close::MOVED));
+        assert!(!hub.is_closing());
+        drop(place);
+        let other: Arc<str> = Arc::from("u.laptop");
+        assert!(
+            hub.register(connecting(2, &user, &doc, &other), 2).is_ok(),
+            "a connection may register after a fence"
+        );
     }
 
     #[test]

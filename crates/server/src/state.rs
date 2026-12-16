@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::blobs::{self, Blobs, LocalBlobs, S3Blobs, S3Config};
 use crate::clock::Clock;
+use crate::cluster::STOPPED;
 use crate::config::{Settings, Storage};
 use crate::error::ApiError;
 use crate::export::Exports;
@@ -41,6 +42,9 @@ pub struct AppState {
     pub journal: JournalWriter,
     /// This process, as room leases name it: random per process.
     pub node_id: String,
+    /// Whether the node's heartbeat task was started ([`crate::cluster::start_node`]).
+    #[doc(hidden)]
+    pub node_started: Arc<std::sync::atomic::AtomicBool>,
     /// Knobs of the rooms that tests turn (defaults otherwise).
     #[doc(hidden)]
     pub room_hooks: Arc<crate::room::Hooks>,
@@ -193,6 +197,7 @@ impl AppState {
             mail: Arc::new(MailSends::new(settings.max_mail_sends)),
             journal,
             node_id: new_id(),
+            node_started: Arc::default(),
             store,
             blobs,
             hub: Hub::default(),
@@ -434,6 +439,9 @@ impl AppState {
         // (So that no step after a commit waits for a mail server while the journal waits.)
         self.mail.stop_waiting();
         self.hub.shutdown().await;
+        if let Err(e) = self.store.set_node_state(&self.node_id, STOPPED).await {
+            tracing::warn!("the node's row could not be marked stopped: {e:#}");
+        }
         if tokio::time::timeout(after_commit_wait, self.after_commits.idle())
             .await
             .is_err()
@@ -469,5 +477,6 @@ impl AppState {
 /// tokio runtime.
 pub fn app(state: AppState) -> axum::Router {
     state.wake_purger();
+    crate::cluster::start_node(&state);
     crate::routes::router(state)
 }

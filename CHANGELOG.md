@@ -11,6 +11,9 @@ protocol or the database; the change is listed here).
   default 5), and a start guard: a server refuses to start while another is alive on its database, unless
   the database is PostgreSQL and the cluster secret and address are set, and refuses a server with another
   `OSWX_COLLAB_NODE_DEAD_AFTER`. Several servers are not ready yet. The "listening" log line names the node.
+- Servers keep a heartbeat in the database. A server that loses it (its row lapsed, or the database did not
+  answer for `OSWX_COLLAB_NODE_DEAD_AFTER` minus 2 s) closes its documents with 4410 and takes new ones once
+  it is back; a server that stops marks itself stopped.
 
 ### Changed
 - A room gives its document back (its lease) when it ends, so that another server can open it at once. A

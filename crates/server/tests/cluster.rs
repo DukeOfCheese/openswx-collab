@@ -32,8 +32,21 @@ async fn setup() -> (TestServer, String) {
     (server, doc)
 }
 
+/// A server whose node task never runs: the tests of the guard and of the leases play the other
+/// nodes (and this one) by hand.
+async fn start_quiet() -> TestServer {
+    TestServer::start_custom(
+        |_| {},
+        |s| {
+            s.node_started
+                .store(true, std::sync::atomic::Ordering::SeqCst)
+        },
+    )
+    .await
+}
+
 async fn setup_world() -> (TestServer, World) {
-    let server = TestServer::start().await;
+    let server = start_quiet().await;
     let world = World::new(&server).await.unwrap();
     (server, world)
 }
@@ -389,7 +402,7 @@ async fn a_second_server_on_the_same_sqlite_database_is_refused() {
     if common::on_postgres() {
         return;
     }
-    let server = TestServer::start().await;
+    let server = start_quiet().await;
     let store = server.state.store.clone();
     let timing = quick();
     let first = beating(&store, &timing, "first", timing.dead_after).await;
@@ -408,7 +421,7 @@ async fn a_second_server_on_the_same_sqlite_database_is_refused() {
 
 #[tokio::test]
 async fn a_crashed_servers_row_only_delays_a_start() {
-    let server = TestServer::start().await;
+    let server = start_quiet().await;
     let store = server.state.store.clone();
     let timing = quick();
     let mut crashed = node("crashed", "live", timing.clock.now());
@@ -429,7 +442,7 @@ async fn several_servers_need_the_secret() {
     if !common::on_postgres() {
         return;
     }
-    let server = TestServer::start().await;
+    let server = start_quiet().await;
     let store = server.state.store.clone();
     let timing = quick();
     let first = beating(&store, &timing, "first", timing.dead_after).await;
@@ -465,7 +478,7 @@ async fn a_node_with_another_dead_after_is_refused() {
     if !common::on_postgres() {
         return;
     }
-    let server = TestServer::start().await;
+    let server = start_quiet().await;
     let store = server.state.store.clone();
     let timing = quick();
     let first = beating(&store, &timing, "first", 7.0).await;
@@ -482,4 +495,145 @@ async fn a_node_with_another_dead_after_is_refused() {
     );
     assert!(refused.contains("first"), "{refused}");
     assert_eq!(live_ids(&store, &timing).await, ["first"]);
+}
+
+// The heartbeat and fencing.
+
+/// A manual cluster clock and a beat every 50 ms.
+fn manual_cluster(state: &mut oswx_server::AppState) -> oswx_server::clock::Clock {
+    let clock = oswx_server::clock::Clock::manual(1_000_000.0);
+    state.cluster_timing.clock = clock.clone();
+    state.cluster_timing.heartbeat_every = Duration::from_millis(50);
+    clock
+}
+
+async fn own_row(server: &TestServer) -> Option<NodeRow> {
+    server
+        .state
+        .store
+        .live_nodes(0.0)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|n| n.node_id == server.state.node_id)
+}
+
+/// Waits (at most `secs`) until the node's row satisfies `ok`.
+async fn row_where(server: &TestServer, secs: u64, ok: impl Fn(&NodeRow) -> bool) -> NodeRow {
+    let until = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(row) = own_row(server).await
+            && ok(&row)
+        {
+            return row;
+        }
+        assert!(Instant::now() < until, "the node's row never came right");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn closed_within(live: &mut Live, secs: u64) -> (u16, String) {
+    tokio::time::timeout(Duration::from_secs(secs), live.closed())
+        .await
+        .expect("the socket was closed in time")
+}
+
+#[tokio::test]
+async fn a_node_beats_while_it_runs_and_stops_when_it_ends() {
+    let server = TestServer::start().await;
+    let old = server.state.node_id.clone();
+    let row = row_where(&server, 1, |_| true).await;
+    assert_eq!(row.state, "live");
+    let server = server.restart().await;
+    assert_ne!(server.state.node_id, old);
+    let nodes = server.state.store.live_nodes(0.0).await.unwrap();
+    assert!(
+        nodes.iter().all(|n| n.node_id != old),
+        "the old node's row is stopped"
+    );
+    row_where(&server, 1, |_| true).await;
+}
+
+#[tokio::test]
+async fn a_node_whose_row_lapsed_fences_and_comes_back() {
+    let mut clock = None;
+    let server = TestServer::start_custom(
+        |_| {},
+        |s| {
+            clock = Some(manual_cluster(s));
+        },
+    )
+    .await;
+    let clock = clock.unwrap();
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut live =
+        Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    let epoch = lease_row(&server, &doc).await.epoch;
+    let before = row_where(&server, 2, |_| true).await.seen_at;
+    clock.advance(4.0);
+    assert_eq!(closed_within(&mut live, 2).await.0, 4410);
+    let row = row_where(&server, 2, |r| r.seen_at >= before + 4.0).await;
+    assert_eq!(row.state, "live");
+    let again = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    assert_eq!(lease_row(&server, &doc).await.epoch, epoch + 1);
+    again.close().await;
+}
+
+#[tokio::test]
+async fn a_node_whose_heartbeats_fail_fences_and_recovers() {
+    let mut clock = None;
+    let (server, flaky) = TestServer::start_flaky_full(
+        |_| {},
+        new_journal,
+        |s| {
+            clock = Some(manual_cluster(s));
+        },
+    )
+    .await;
+    let clock = clock.unwrap();
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut live =
+        Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    let before = row_where(&server, 2, |_| true).await.seen_at;
+    flaky.fail_heartbeats(true);
+    clock.advance(2.0);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), live.closed())
+            .await
+            .is_err(),
+        "no close before the node has gone unseen for 3 s"
+    );
+    clock.advance(1.5);
+    assert_eq!(closed_within(&mut live, 2).await.0, 4410);
+    flaky.fail_heartbeats(false);
+    let row = row_where(&server, 2, |r| r.seen_at >= before + 3.5).await;
+    assert_eq!(row.state, "live");
+    let again = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    again.close().await;
+}
+
+#[tokio::test]
+async fn moving_the_app_clock_does_not_fence() {
+    let mut app_clock = None;
+    let server = TestServer::start_custom(
+        |_| {},
+        |s| {
+            let clock = oswx_server::clock::Clock::manual(1_000_000.0);
+            s.clock = clock.clone();
+            app_clock = Some(clock);
+        },
+    )
+    .await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut live =
+        Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    app_clock.unwrap().advance(30.0 * 86_400.0);
+    // (Sessions did expire on the app clock: whatever closes it is not a fence.)
+    if let Ok((code, _)) = tokio::time::timeout(Duration::from_secs(2), live.closed()).await {
+        assert_ne!(code, 4410, "the node fenced itself");
+    }
+    assert_eq!(own_row(&server).await.unwrap().state, "live");
 }

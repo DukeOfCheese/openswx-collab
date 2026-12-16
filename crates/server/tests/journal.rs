@@ -27,7 +27,16 @@ fn p(segs: &[&str]) -> Path {
 }
 
 async fn setup() -> (TestServer, Arc<FlakyStore>, World) {
-    let (server, flaky) = TestServer::start_flaky(|_| {}).await;
+    // (No node task: these tests play the other holders of a lease by hand.)
+    let (server, flaky) = TestServer::start_flaky_full(
+        |_| {},
+        new_journal,
+        |s| {
+            s.node_started
+                .store(true, std::sync::atomic::Ordering::SeqCst)
+        },
+    )
+    .await;
     let world = World::new(&server).await.expect("the world is made");
     (server, flaky, world)
 }

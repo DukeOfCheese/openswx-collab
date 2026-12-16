@@ -4,10 +4,12 @@
 //! default), never `AppState::clock`: tests move that one by days (sessions, invites), which must
 //! not fence the node.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::clock::Clock;
 use crate::config::{Database, Settings};
+use crate::state::AppState;
 use crate::store::{NodeRow, Store};
 
 /// How often a node says it is alive.
@@ -164,4 +166,78 @@ async fn stop_own_row(store: &dyn Store, node_id: &str) {
     if let Err(e) = store.set_node_state(node_id, STOPPED).await {
         tracing::warn!("the node's row could not be marked stopped: {e:#}");
     }
+}
+
+/// What a node says to the other nodes and to its own clients when it loses its place.
+const FENCE_REASON: &str = "this server lost its place; reconnect";
+
+/// Starts the node's task, at most once per state: it registers the node if `may_start` did not
+/// (a row it finds is kept), then every `heartbeat_every` records a heartbeat. A node whose row
+/// lapsed (another node may have taken its leases) closes every room with 4410 at once and
+/// registers again; a node whose heartbeats fail for `self_fence_after` seconds does the same, once
+/// per outage, and goes on trying. It stops when the hub shuts down. Must be called inside a tokio
+/// runtime.
+pub fn start_node(state: &AppState) {
+    if state.node_started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let store = state.store.clone();
+    let hub = state.hub.clone();
+    let timing = state.cluster_timing.clone();
+    let node_id = state.node_id.clone();
+    let address = state.settings.node_address.clone();
+    tokio::spawn(async move {
+        let started_at = timing.clock.now();
+        let mut last_ok = started_at;
+        let mut fenced = false;
+        loop {
+            if hub.is_closing() {
+                return;
+            }
+            let now = timing.clock.now();
+            match store
+                .heartbeat_node(&node_id, now, now - timing.self_fence_after)
+                .await
+            {
+                Ok(true) => {
+                    last_ok = now;
+                    fenced = false;
+                }
+                Ok(false) => {
+                    // (A stopping server marks its row stopped: it must not come back.)
+                    if hub.is_closing() {
+                        return;
+                    }
+                    if !fenced {
+                        hub.fence(FENCE_REASON);
+                    }
+                    let row = NodeRow {
+                        node_id: node_id.clone(),
+                        address: address.clone(),
+                        state: LIVE.to_owned(),
+                        started_at,
+                        seen_at: now,
+                        dead_after: timing.dead_after,
+                    };
+                    match store.register_node(&row).await {
+                        Ok(()) => {
+                            last_ok = now;
+                            fenced = false;
+                        }
+                        Err(e) => tracing::warn!("the node could not register again: {e:#}"),
+                    }
+                }
+                Err(e) => {
+                    if !fenced && now - last_ok >= timing.self_fence_after {
+                        fenced = true;
+                        tracing::warn!(
+                            "heartbeats keep failing, so this server closes its documents: {e:#}"
+                        );
+                        hub.fence(FENCE_REASON);
+                    }
+                }
+            }
+            tokio::time::sleep(timing.heartbeat_every).await;
+        }
+    });
 }
