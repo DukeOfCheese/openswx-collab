@@ -40,7 +40,7 @@ use oswx_server::sessions::Sessions;
 use oswx_server::store::postgres::PgConfig;
 use oswx_server::store::{
     AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
-    Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef, NewChange,
+    Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef, NewChange, NodeRow,
     OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow, PasswordReset, PgStore,
     PinnedComponent, Project, ProjectMember, ProjectWithRole, RoomLease, SchemaStatus, Session,
     SnapshotRow, SqliteStore, Store, Tx, UndoTarget, User, Version, VersionWithAuthor,
@@ -998,6 +998,7 @@ pub struct FlakyStore {
     nested_reads: AtomicUsize,
     fail_part_reads: AtomicBool,
     fail_deleted_projects: AtomicBool,
+    fail_heartbeats: AtomicBool,
     deleted_projects_calls: AtomicUsize,
     /// How many [`Store`] calls were made (each goes through `inner`; transactions count once).
     calls: AtomicUsize,
@@ -1044,6 +1045,7 @@ impl FlakyStore {
             nested_reads: AtomicUsize::new(0),
             fail_part_reads: AtomicBool::new(false),
             fail_deleted_projects: AtomicBool::new(false),
+            fail_heartbeats: AtomicBool::new(false),
             deleted_projects_calls: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
         }
@@ -1067,6 +1069,12 @@ impl FlakyStore {
     /// Makes [`Store::parts_by_ids`] fail (`true`) or delegate again (`false`).
     pub fn fail_part_reads(&self, fail: bool) {
         self.fail_part_reads.store(fail, Ordering::SeqCst);
+    }
+
+    /// Makes [`Store::heartbeat_node`] fail (`true`: the database is out of reach for the node's
+    /// beat) or delegate again (`false`).
+    pub fn fail_heartbeats(&self, fail: bool) {
+        self.fail_heartbeats.store(fail, Ordering::SeqCst);
     }
 
     /// Makes [`Store::deleted_projects`] fail at once (`true`) or delegate again (`false`).
@@ -1599,6 +1607,36 @@ impl Store for FlakyStore {
 
     async fn room_lease(&self, document_id: &str) -> anyhow::Result<Option<RoomLease>> {
         self.inner().room_lease(document_id).await
+    }
+
+    async fn register_node(&self, node: &NodeRow) -> anyhow::Result<()> {
+        self.inner().register_node(node).await
+    }
+
+    async fn heartbeat_node(
+        &self,
+        node_id: &str,
+        now: f64,
+        lapsed_before: f64,
+    ) -> anyhow::Result<bool> {
+        if self.fail_heartbeats.load(Ordering::SeqCst) {
+            anyhow::bail!("injected heartbeat failure");
+        }
+        self.inner()
+            .heartbeat_node(node_id, now, lapsed_before)
+            .await
+    }
+
+    async fn set_node_state(&self, node_id: &str, state: &str) -> anyhow::Result<()> {
+        self.inner().set_node_state(node_id, state).await
+    }
+
+    async fn live_nodes(&self, alive_since: f64) -> anyhow::Result<Vec<NodeRow>> {
+        self.inner().live_nodes(alive_since).await
+    }
+
+    async fn forget_old_nodes(&self, before: f64) -> anyhow::Result<u64> {
+        self.inner().forget_old_nodes(before).await
     }
 
     async fn assembly_refs(&self, assembly_id: &str) -> anyhow::Result<Vec<AssemblyRefRow>> {
@@ -2284,6 +2322,10 @@ impl Tx for FlakyTx<'_> {
 
     async fn room_lease(&mut self, document_id: &str) -> anyhow::Result<Option<RoomLease>> {
         self.inner.room_lease(document_id).await
+    }
+
+    async fn node(&mut self, node_id: &str) -> anyhow::Result<Option<NodeRow>> {
+        self.inner.node(node_id).await
     }
 
     async fn lock_room_lease(&mut self, document_id: &str) -> anyhow::Result<Option<i64>> {

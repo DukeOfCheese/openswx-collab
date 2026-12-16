@@ -694,6 +694,31 @@ pub const INSERT_ROOM_LEASE: &str = "INSERT INTO room_leases (document_id, node_
 pub const TAKE_ROOM_LEASE: &str = "UPDATE room_leases SET node_id = $2, epoch = epoch + 1, \
      expires_at = $3 WHERE document_id = $1 RETURNING epoch";
 
+// ------------------------------------------------------------------ nodes
+
+/// [`super::Store::register_node`].
+pub const REGISTER_NODE: &str = "INSERT INTO nodes (node_id, address, state, started_at, seen_at, \
+     dead_after) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (node_id) DO UPDATE SET \
+     address = $2, state = $3, started_at = $4, seen_at = $5, dead_after = $6";
+
+/// [`super::Store::heartbeat_node`].
+pub const HEARTBEAT_NODE: &str = "UPDATE nodes SET seen_at = $2 WHERE node_id = $1 \
+     AND state <> 'stopped' AND seen_at >= $3";
+
+/// [`super::Store::set_node_state`].
+pub const SET_NODE_STATE: &str = "UPDATE nodes SET state = $2 WHERE node_id = $1";
+
+/// [`super::Store::live_nodes`].
+pub const LIVE_NODES: &str = "SELECT node_id, address, state, started_at, seen_at, dead_after \
+     FROM nodes WHERE state <> 'stopped' AND seen_at >= $1 ORDER BY node_id";
+
+/// [`super::Store::forget_old_nodes`].
+pub const FORGET_OLD_NODES: &str = "DELETE FROM nodes WHERE seen_at < $1";
+
+/// [`super::Tx::node`].
+pub const NODE: &str = "SELECT node_id, address, state, started_at, seen_at, dead_after \
+     FROM nodes WHERE node_id = $1";
+
 // ------------------------------------------------------------------ leaving
 
 /// [`super::Tx::orgs_owned_alone`] (bind the account, then `"owner"`).

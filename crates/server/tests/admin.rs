@@ -108,7 +108,7 @@ impl Place {
         if self.schema.is_some() {
             let said = said.unwrap();
             assert!(
-                said.starts_with("database at none (an empty database); this server needs 2"),
+                said.starts_with("database at none (an empty database); this server needs 3"),
                 "{said}"
             );
             let ours = ext.migrations(Dialect::Postgres).len();
@@ -218,7 +218,7 @@ async fn an_empty_database_gets_the_servers_schema_and_then_the_extensions() {
             admin::db_status(&place.settings(auto_migrate), &ext)
                 .await
                 .unwrap(),
-            "database at 2; this server needs 2; extension migrations at 2, this server needs 2"
+            "database at 3; this server needs 3; extension migrations at 2, this server needs 2"
         );
     }
 }
@@ -232,14 +232,14 @@ async fn an_older_database_gets_them_from_migrate_or_at_start_when_that_is_allow
         admin::db_status(&place.settings(true), &NoExtensions)
             .await
             .unwrap(),
-        "database at 2; this server needs 2"
+        "database at 3; this server needs 3"
     );
     let ext = Ext(vec![FIRST, SECOND]);
     assert_eq!(
         admin::db_status(&place.settings(false), &ext)
             .await
             .unwrap(),
-        "database at 2; this server needs 2; extension migrations at 0, this server needs 2"
+        "database at 3; this server needs 3; extension migrations at 0, this server needs 2"
     );
     // A server that may not upgrade by itself does not start, and says what to do.
     let refused = schema_error(start(&place, false, &ext).await);
@@ -260,13 +260,13 @@ async fn an_older_database_gets_them_from_migrate_or_at_start_when_that_is_allow
     // `migrate` applies them whatever the setting says.
     assert_eq!(
         admin::migrate(&place.settings(false), &ext).await.unwrap(),
-        "schema 2: up to date; extension migrations 0 -> 2"
+        "schema 3: up to date; extension migrations 0 -> 2"
     );
     assert_eq!(place.recorded().await, vec![1, 2]);
     start(&place, false, &ext).await.unwrap();
     assert_eq!(
         admin::migrate(&place.settings(false), &ext).await.unwrap(),
-        "schema 2: up to date; extension migrations 2: up to date"
+        "schema 3: up to date; extension migrations 2: up to date"
     );
 
     // A later version of the extension brings a third: only that one is applied (the first two
@@ -294,7 +294,7 @@ async fn migrate_builds_an_empty_database_with_both() {
     place.nothing_yet(&ext).await;
     assert_eq!(
         admin::migrate(&place.settings(false), &ext).await.unwrap(),
-        "schema none -> 2; extension migrations 0 -> 2"
+        "schema none -> 3; extension migrations 0 -> 2"
     );
     assert_eq!(place.recorded().await, vec![1, 2]);
     // Without an extension nothing is said of extensions.
@@ -304,13 +304,13 @@ async fn migrate_builds_an_empty_database_with_both() {
         admin::migrate(&plain.settings(false), &NoExtensions)
             .await
             .unwrap(),
-        "schema none -> 2"
+        "schema none -> 3"
     );
     assert_eq!(
         admin::migrate(&plain.settings(false), &NoExtensions)
             .await
             .unwrap(),
-        "schema 2: up to date"
+        "schema 3: up to date"
     );
 }
 
@@ -401,7 +401,7 @@ async fn a_database_an_extension_cannot_stand_on_is_refused() {
         admin::db_status(&place.settings(false), &NoExtensions)
             .await
             .unwrap(),
-        "database at 2; this server needs 2; extension migrations at 2, this server needs 0"
+        "database at 3; this server needs 3; extension migrations at 2, this server needs 0"
     );
 
     // A record with a gap, or one somebody wrote by hand.

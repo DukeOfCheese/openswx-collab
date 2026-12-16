@@ -51,9 +51,10 @@ use sqlx::{Acquire, Sqlite, Transaction};
 use super::{
     AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
     ExtensionSchema, Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef,
-    NewChange, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow, PasswordReset,
-    PinnedComponent, Project, ProjectMember, ProjectWithRole, RoomLease, SchemaError, SchemaStatus,
-    Session, SnapshotRow, Store, Tx, UndoTarget, User, Version, VersionWithAuthor, sql,
+    NewChange, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow,
+    PasswordReset, PinnedComponent, Project, ProjectMember, ProjectWithRole, RoomLease,
+    SchemaError, SchemaStatus, Session, SnapshotRow, Store, Tx, UndoTarget, User, Version,
+    VersionWithAuthor, sql,
 };
 use crate::config::{Database, parse_database_url};
 use crate::metrics::{self, DbPool};

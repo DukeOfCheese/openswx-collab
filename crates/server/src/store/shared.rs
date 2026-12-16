@@ -443,6 +443,41 @@ macro_rules! store_impl {
                 q::room_lease(&mut *self.reader().await?, document_id).await
             }
 
+            async fn register_node(&self, node: &NodeRow) -> Result<()> {
+                let mut tx = self.begin_journal_tx().await?;
+                q::register_node(tx.conn(), node).await?;
+                tx.commit_tx().await
+            }
+
+            async fn heartbeat_node(
+                &self,
+                node_id: &str,
+                now: f64,
+                lapsed_before: f64,
+            ) -> Result<bool> {
+                let mut tx = self.begin_journal_tx().await?;
+                let beat = q::heartbeat_node(tx.conn(), node_id, now, lapsed_before).await?;
+                tx.commit_tx().await?;
+                Ok(beat)
+            }
+
+            async fn set_node_state(&self, node_id: &str, state: &str) -> Result<()> {
+                let mut tx = self.begin_journal_tx().await?;
+                q::set_node_state(tx.conn(), node_id, state).await?;
+                tx.commit_tx().await
+            }
+
+            async fn live_nodes(&self, alive_since: f64) -> Result<Vec<NodeRow>> {
+                q::live_nodes(&mut *self.reader().await?, alive_since).await
+            }
+
+            async fn forget_old_nodes(&self, before: f64) -> Result<u64> {
+                let mut tx = self.begin_journal_tx().await?;
+                let forgotten = q::forget_old_nodes(tx.conn(), before).await?;
+                tx.commit_tx().await?;
+                Ok(forgotten)
+            }
+
             async fn assembly_refs(&self, assembly_id: &str) -> Result<Vec<AssemblyRefRow>> {
                 q::assembly_refs(&mut *self.reader().await?, assembly_id).await
             }
@@ -992,6 +1027,10 @@ macro_rules! store_impl {
 
             async fn room_lease(&mut self, document_id: &str) -> Result<Option<RoomLease>> {
                 q::room_lease(self.conn(), document_id).await
+            }
+
+            async fn node(&mut self, node_id: &str) -> Result<Option<NodeRow>> {
+                q::node(self.conn(), node_id).await
             }
 
             async fn lock_room_lease(&mut self, document_id: &str) -> Result<Option<i64>> {
@@ -2630,6 +2669,65 @@ macro_rules! store_impl {
             pub async fn room_lease(c: &mut $Conn, document_id: &str) -> Result<Option<RoomLease>> {
                 Ok(sqlx::query_as(sql::ROOM_LEASE)
                     .bind(document_id)
+                    .fetch_optional(c)
+                    .await?)
+            }
+
+            pub async fn register_node(c: &mut $Conn, n: &NodeRow) -> Result<()> {
+                sqlx::query(sql::REGISTER_NODE)
+                    .bind(&n.node_id)
+                    .bind(&n.address)
+                    .bind(&n.state)
+                    .bind(n.started_at)
+                    .bind(n.seen_at)
+                    .bind(n.dead_after)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn heartbeat_node(
+                c: &mut $Conn,
+                node_id: &str,
+                now: f64,
+                lapsed_before: f64,
+            ) -> Result<bool> {
+                let done = sqlx::query(sql::HEARTBEAT_NODE)
+                    .bind(node_id)
+                    .bind(now)
+                    .bind(lapsed_before)
+                    .execute(c)
+                    .await?;
+                Ok(done.rows_affected() == 1)
+            }
+
+            pub async fn set_node_state(c: &mut $Conn, node_id: &str, state: &str) -> Result<()> {
+                sqlx::query(sql::SET_NODE_STATE)
+                    .bind(node_id)
+                    .bind(state)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn live_nodes(c: &mut $Conn, alive_since: f64) -> Result<Vec<NodeRow>> {
+                Ok(sqlx::query_as(sql::LIVE_NODES)
+                    .bind(alive_since)
+                    .fetch_all(c)
+                    .await?)
+            }
+
+            pub async fn forget_old_nodes(c: &mut $Conn, before: f64) -> Result<u64> {
+                let done = sqlx::query(sql::FORGET_OLD_NODES)
+                    .bind(before)
+                    .execute(c)
+                    .await?;
+                Ok(done.rows_affected())
+            }
+
+            pub async fn node(c: &mut $Conn, node_id: &str) -> Result<Option<NodeRow>> {
+                Ok(sqlx::query_as(sql::NODE)
+                    .bind(node_id)
                     .fetch_optional(c)
                     .await?)
             }

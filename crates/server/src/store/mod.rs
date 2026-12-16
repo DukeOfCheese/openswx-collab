@@ -792,6 +792,21 @@ pub struct RoomLease {
     pub expires_at: f64,
 }
 
+/// One server node sharing the database (`nodes`).
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct NodeRow {
+    pub node_id: String,
+    /// Where the other nodes reach it.
+    pub address: String,
+    /// `live`, `draining` or `stopped`.
+    pub state: String,
+    pub started_at: f64,
+    /// The last heartbeat.
+    pub seen_at: f64,
+    /// The node's `OSWX_COLLAB_NODE_DEAD_AFTER`, so that the others can check it.
+    pub dead_after: f64,
+}
+
 /// One of an account's organisations, as its own export lists it ([`Store::user_memberships`]).
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct Membership {
@@ -1047,6 +1062,28 @@ pub trait Store: Send + Sync + 'static {
 
     /// A document's room lease.
     async fn room_lease(&self, document_id: &str) -> anyhow::Result<Option<RoomLease>>;
+
+    /// Adds a node's row, or overwrites every other column of the one it has (a restart, or a
+    /// node coming back).
+    async fn register_node(&self, node: &NodeRow) -> anyhow::Result<()>;
+
+    /// Records a heartbeat at `now` on the journal's connections; `false` when the node has no row,
+    /// is `stopped`, or was last seen before `lapsed_before` (others may have taken its leases).
+    async fn heartbeat_node(
+        &self,
+        node_id: &str,
+        now: f64,
+        lapsed_before: f64,
+    ) -> anyhow::Result<bool>;
+
+    /// Sets a node's state.
+    async fn set_node_state(&self, node_id: &str, state: &str) -> anyhow::Result<()>;
+
+    /// The nodes that are not `stopped` and were seen at or after `alive_since`, by id.
+    async fn live_nodes(&self, alive_since: f64) -> anyhow::Result<Vec<NodeRow>>;
+
+    /// Deletes the nodes last seen before `before`; answers how many.
+    async fn forget_old_nodes(&self, before: f64) -> anyhow::Result<u64>;
 
     /// An assembly's component references, by component id.
     async fn assembly_refs(&self, assembly_id: &str) -> anyhow::Result<Vec<AssemblyRefRow>>;
@@ -1508,6 +1545,9 @@ pub trait Tx: Send {
 
     /// [`Store::room_lease`], seeing this transaction's writes.
     async fn room_lease(&mut self, document_id: &str) -> anyhow::Result<Option<RoomLease>>;
+
+    /// A node's row.
+    async fn node(&mut self, node_id: &str) -> anyhow::Result<Option<NodeRow>>;
 
     /// Locks a document's lease row until the transaction ends and answers its epoch (`None`: no
     /// row).
