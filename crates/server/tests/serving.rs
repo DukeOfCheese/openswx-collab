@@ -1214,7 +1214,8 @@ async fn sign_in_from(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_completed_password_reset_lifts_the_sign_in_limits_on_the_address() {
+async fn a_completed_password_reset_lifts_the_address_limits_and_the_failure_count_for_the_account()
+{
     let (server, mailer) = TestServer::start_mailing(|s| {
         s.trusted_proxies = vec!["127.0.0.0/8".parse().unwrap()];
         s.open_registration = true;
@@ -1265,13 +1266,22 @@ async fn a_completed_password_reset_lifts_the_sign_in_limits_on_the_address() {
         )
         .await;
     assert_eq!(s, StatusCode::OK, "{body}");
-    for from in ["203.0.113.1", "198.51.100.7"] {
-        assert_eq!(
-            sign_in_from(&server, "ada@example.com", "a brand new one", from).await,
-            StatusCode::OK,
-            "{from}"
-        );
-    }
+    // The count of the address and the account's failures are lifted: a client that never
+    // guessed gets in. The guessing client's own count (and its network's) stands.
+    assert_eq!(
+        sign_in_from(
+            &server,
+            "ada@example.com",
+            "a brand new one",
+            "198.51.100.7"
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        sign_in_from(&server, "ada@example.com", "a brand new one", "203.0.113.1").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
     // Somebody else's count, from one of those clients, stands.
     assert_eq!(
         sign_in_from(&server, "bob@example.com", PASSWORD, "203.0.113.1").await,

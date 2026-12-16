@@ -72,8 +72,6 @@ impl FromRequestParts<AppState> for Vouched {
 /// The network a client address belongs to, as text: `a.b.c.0/24` for IPv4 (also an IPv4 address
 /// written as IPv6), the /64 as `xxxx:xxxx:xxxx:xxxx::/64` for IPv6. `""` for `""` or anything
 /// that is not an address.
-// Read by the sign-in limits (a later task).
-#[allow(dead_code)]
 pub(crate) fn network_of(address: &str) -> String {
     let Ok(ip) = address.parse::<IpAddr>() else {
         return String::new();
