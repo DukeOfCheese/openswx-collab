@@ -57,8 +57,6 @@ use crate::snapshot::{LoadError, load_head};
 use crate::state::AppState;
 use crate::store::{Id, Store};
 
-/// How long a room lease is said to last (a hint for other nodes; the epoch is the guard).
-const LEASE_TTL: f64 = 60.0;
 /// How long shutdown waits for the rooms to close.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(60);
 
@@ -78,6 +76,9 @@ pub enum OpenError {
     /// The server is shutting down and opens no rooms.
     #[error("the server is shutting down")]
     ShuttingDown,
+    /// A live node of the cluster holds the document.
+    #[error("the document is open on another server")]
+    HeldElsewhere { node_id: String, address: String },
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
 }
@@ -813,14 +814,20 @@ async fn load(state: &AppState, doc: &str) -> Result<RoomInit, OpenError> {
         state.store.as_ref(),
         doc,
         &state.node_id,
-        state.clock.now(),
-        LEASE_TTL,
+        state.cluster_timing.clock.now(),
+        state.cluster_timing.dead_after,
     )
     .await
     // (Deleted between the read above and the lease: as if it had been found deleted.)
     .map_err(|e| match e.downcast::<lease::NoDocument>() {
         Ok(_) => OpenError::NoDocument,
-        Err(other) => OpenError::Failed(other),
+        Err(other) => match other.downcast::<lease::HeldElsewhere>() {
+            Ok(held) => OpenError::HeldElsewhere {
+                node_id: held.node_id,
+                address: held.address,
+            },
+            Err(other) => OpenError::Failed(other),
+        },
     })?;
     let (head, _) = load_head(state.store.as_ref(), state.blobs.as_ref(), doc)
         .await

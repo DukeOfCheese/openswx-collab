@@ -243,6 +243,7 @@ with the connection kept. Every `code` an `error` frame carries:
 | `server_full` | 4429 | the server holds as many document connections as it may (`max_connections` less an eighth, and less at least 256, kept for REST); sent at once, before the `hello` is read. Try again later, with back-off |
 | `not_found` | 4404 | the document does not exist, was deleted, or is not yours to open (the same answer) |
 | `busy` | 4408 | the server could not take the join in time; reconnect |
+| `moved` | 4410 | the document is open on another server: reconnect; the load balancer may send you elsewhere |
 | `shutting_down` | 1001 | |
 | `server_error` | 1011 | try again |
 | `bad_message` | none | after the `welcome`: a text frame, or one that is not a valid message; it was ignored |
@@ -582,7 +583,7 @@ use.
 | 4404 | the document is gone (or not yours) | close it; locks were released |
 | 4408 | too slow, or the server could not take you now | reconnect at once and resend |
 | 4409 | the same client id connected again | do not reconnect from this connection (another one of yours has the document) |
-| 4410 | **moved / reconnect**: the document was reloaded (the journal could not say whether a change was stored, the server lost the document's lease, its room stopped unexpectedly, or it had to start the join again) | reconnect at once and resend everything unanswered; resends that were stored are answered with their seq |
+| 4410 | **moved / reconnect**: the document was reloaded (the journal could not say whether a change was stored, the server lost the document's lease, its room stopped unexpectedly, or it had to start the join again, or it is open on another server) | reconnect at once and resend everything unanswered; resends that were stored are answered with their seq |
 | 4426 | protocol version | update the app |
 | 4429 | too many document connections for this account (`error` `too_many_connections`), or on this server (`server_full`) | for the account: close another; reconnecting at once will not help (a reconnect that races its own old connection at the cap can get it too: try again after a moment). For the server: try again later, with back-off |
 

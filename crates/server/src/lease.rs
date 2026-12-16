@@ -29,9 +29,6 @@ pub struct HeldElsewhere {
 
 use crate::store::{RoomLease, Store};
 
-/// A node's state once it has shut down (`nodes.state`).
-const STOPPED: &str = "stopped";
-
 /// Takes the room lease of `doc` for `node_id` until `now + dead_after`, in one transaction, and
 /// answers the new epoch: 1 for a document that never had a lease (a new document's snapshot was
 /// written under epoch 0), the previous epoch plus one otherwise. Fails with [`HeldElsewhere`]
@@ -60,7 +57,7 @@ pub async fn acquire(
         && !row.node_id.is_empty()
         && row.node_id != node_id
         && let Some(holder) = tx.node(&row.node_id).await?
-        && holder.state != STOPPED
+        && holder.state != crate::cluster::STOPPED
         && holder.seen_at >= now - dead_after
     {
         tx.rollback().await?;

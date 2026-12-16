@@ -2,9 +2,12 @@
 
 mod common;
 
-use common::{TestServer, World};
+use std::time::{Duration, Instant};
+
+use common::{Hello, Live, TestServer, World, set_depth, world};
 use oswx_server::lease::{HeldElsewhere, acquire, release};
 use oswx_server::store::{NodeRow, RoomLease};
+use serde_json::json;
 
 const DEAD_AFTER: f64 = 5.0;
 
@@ -201,4 +204,113 @@ async fn two_acquires_at_once_leave_one_holder() {
             "{a:?} {b:?}"
         );
     }
+}
+
+async fn wait_unloaded(server: &TestServer, doc: &str) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while server.state.hub.loaded(doc).is_some() {
+        assert!(Instant::now() < until, "the room never unloaded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_document_held_by_a_live_node_is_answered_moved() {
+    let server = TestServer::start_with(|s| s.room_idle = 0.2).await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let store = server.state.store.as_ref();
+    let now = server.state.cluster_timing.clock.now();
+    store
+        .register_node(&node("other", "live", now))
+        .await
+        .unwrap();
+    acquire(store, &doc, "other", now, DEAD_AFTER)
+        .await
+        .unwrap();
+
+    let refused = Live::try_connect(&server, &doc, &world.admin, Hello::client("ada-desktop"))
+        .await
+        .err()
+        .expect("refused");
+    assert_eq!(refused.code(), "moved");
+    assert_eq!(refused.close, Some(4410));
+    let (status, _) = server
+        .post(
+            &format!("/api/documents/{doc}/restore"),
+            Some(&world.admin),
+            json!({"seq": 0}),
+        )
+        .await;
+    assert_eq!(status.as_u16(), 503);
+
+    store.set_node_state("other", "stopped").await.unwrap();
+    let live = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    assert_eq!(server.room_status(&doc).await.epoch, 2);
+    live.close().await;
+}
+
+#[tokio::test]
+async fn an_idle_room_gives_its_lease_back() {
+    let server = TestServer::start_with(|s| s.room_idle = 0.2).await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut a = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    a.change(vec![set_depth(1)], vec![], vec![]).await;
+    let epoch = lease_row(&server, &doc).await.epoch;
+    a.close().await;
+    wait_unloaded(&server, &doc).await;
+    // (`loaded` stops answering once the room begins to unload; the release comes at its end.)
+    let until = Instant::now() + Duration::from_secs(10);
+    while !lease_row(&server, &doc).await.node_id.is_empty() {
+        assert!(Instant::now() < until, "the lease was never released");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let row = lease_row(&server, &doc).await;
+    assert_eq!(row.node_id, "");
+    assert_eq!(row.epoch, epoch as i64);
+}
+
+#[tokio::test]
+async fn a_closed_server_gives_its_leases_back() {
+    let (server, world) = world().await;
+    let doc = world.document(&server, None, None, None).await;
+    let live = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    assert_eq!(lease_row(&server, &doc).await.node_id, server.state.node_id);
+    let server = server.restart().await;
+    assert_eq!(lease_row(&server, &doc).await.node_id, "");
+    drop(live);
+}
+
+#[tokio::test]
+async fn a_room_that_ends_after_its_successor_opened_keeps_the_successors_lease() {
+    let (server, world) = world().await;
+    let doc = world.document(&server, None, None, None).await;
+    let mut a = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    assert_eq!(a.change(vec![set_depth(1)], vec![], vec![]).await.seq(), 1);
+    let epoch = server.room_status(&doc).await.epoch;
+    let taken = acquire(
+        server.state.store.as_ref(),
+        &doc,
+        "another-node",
+        server.state.cluster_timing.clock.now(),
+        DEAD_AFTER,
+    )
+    .await
+    .unwrap();
+    assert_eq!(taken, epoch + 1);
+    let change = a.make_change(1, vec![set_depth(2)]);
+    a.send_change(&change).await;
+    assert_eq!(a.closed().await.0, 4410);
+    let a2 = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    let me = server.state.node_id.clone();
+    assert_eq!(server.room_status(&doc).await.epoch, epoch + 2);
+    // The old room has finished by now (it closed its connection first, then released).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let row = lease_row(&server, &doc).await;
+    assert_eq!(
+        (row.node_id.as_str(), row.epoch),
+        (me.as_str(), (epoch + 2) as i64)
+    );
+    a2.close().await;
 }

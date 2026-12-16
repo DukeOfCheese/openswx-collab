@@ -544,6 +544,9 @@ async fn restore(
             Err(OpenError::NoDocument) => {
                 return Err(ApiError::NotFound(crate::access::NO_SUCH_DOCUMENT));
             }
+            Err(OpenError::HeldElsewhere { .. }) => {
+                return Err(ApiError::Unavailable(crate::error::BUSY));
+            }
             Err(e) => return Err(ApiError::Internal(e.into())),
         };
         let Some(head) = room.durable_head().await else {

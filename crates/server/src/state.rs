@@ -33,6 +33,8 @@ pub struct AppState {
     pub settings: Arc<Settings>,
     pub sessions: Sessions,
     pub clock: Clock,
+    /// How nodes of a cluster keep time (heartbeats, liveness); its own clock.
+    pub cluster_timing: crate::cluster::ClusterTiming,
     /// Google and GitHub, for browser sign-in ([`HttpProviders`] in a running server).
     pub oauth: Arc<dyn OAuthHttp>,
     /// Makes accepted changes durable; started on `store` by [`AppState::new`].
@@ -197,6 +199,7 @@ impl AppState {
             settings: Arc::new(settings),
             sessions: Sessions::default(),
             clock: Clock::system(),
+            cluster_timing: crate::cluster::ClusterTiming::default(),
             oauth: Arc::new(NoProviders),
             room_hooks: Arc::default(),
             after_commits: Arc::default(),

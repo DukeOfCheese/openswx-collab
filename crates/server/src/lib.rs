@@ -9,6 +9,7 @@ pub mod admin;
 pub mod assemblies;
 pub mod blobs;
 pub mod clock;
+pub mod cluster;
 pub mod config;
 pub mod content;
 pub mod error;

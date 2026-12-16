@@ -7,6 +7,9 @@ protocol or the database; the change is listed here).
 ## Unreleased
 
 ### Changed
+- A room gives its document back (its lease) when it ends, so that another server can open it at once. A
+  document held by another live server is answered `moved` (close 4410) on the WebSocket and 503 on a REST
+  restore.
 - A third migration, `0003_nodes` (the servers sharing a database).
 - Dependencies: tokio-tungstenite 0.30, rustls 0.23.48 and seven patch releases.
 - sqlx 0.9 (SQLite 3.54 bundled; fixes RUSTSEC-2026-0459). Building the server needs Rust 1.94 or later, and so does building
