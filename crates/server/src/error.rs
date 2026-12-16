@@ -181,7 +181,7 @@ impl IntoResponse for ApiError {
         if let Self::LimitedFor(seconds) = &self {
             response
                 .headers_mut()
-                .insert(axum::http::header::RETRY_AFTER, (*seconds).into());
+                .insert(axum::http::header::RETRY_AFTER, (*seconds).max(1).into());
         }
         response
     }
@@ -288,6 +288,11 @@ mod tests {
             serde_json::json!({"detail": "too many attempts; try again in a few minutes"})
         );
         assert_eq!(ApiError::LimitedFor(1).kind(), "rate_limited");
+
+        // Never `Retry-After: 0`.
+        let response = ApiError::LimitedFor(0).into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "1");
 
         let response = ApiError::TooManyFailedSignIns.into_response();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);

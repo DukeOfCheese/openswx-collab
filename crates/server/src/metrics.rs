@@ -231,19 +231,19 @@ const DB_POOLS: [(DbPool, &str); 4] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LimitName {
     /// Sign-ins per email address and client address.
-    L1,
+    L1 = 0,
     /// Sign-ins per email address.
-    L2,
+    L2 = 1,
     /// Reset requests per email address.
-    R1,
+    R1 = 2,
     /// OAuth starts per client address.
-    O1,
+    O1 = 3,
     /// Failed sign-ins per network.
-    N1,
+    N1 = 4,
     /// Reset requests per network.
-    N2,
+    N2 = 5,
     /// Failed sign-ins on one account from unknown networks.
-    C1,
+    C1 = 6,
 }
 
 impl LimitName {
@@ -884,6 +884,12 @@ pub fn render(state: &AppState) -> String {
         c.presence_owed_sent,
     );
 
+    t.gauge(
+        "sign_in_alarm",
+        "Whether the sign-in alarm is on (1) or off (0): failed sign-ins across the cluster are at \
+         the alarm's threshold, and the per-network limit is lowered.",
+        usize::from(state.limits.alarm_on()),
+    );
     t.gauge(
         "purge_running",
         "Whether the purger has, or may have, something left to remove (1) or not (0).",

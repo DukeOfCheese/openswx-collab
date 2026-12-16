@@ -596,12 +596,56 @@ impl TestServer {
         state.node_id = oswx_server::store::new_id();
         state.cluster = state.cluster.renewed();
         state.node_task = Arc::default();
+        state.limits = Arc::new(oswx_server::limits::Limits::new(
+            state.settings.sign_in_alarm,
+        ));
         let providers = self.providers.clone();
         Self::serve(
             state,
             providers,
             db,
             self.store_kind.clone(),
+            self.storage.clone(),
+            self.dir.clone(),
+            self.schema.clone(),
+        )
+        .await
+    }
+
+    /// A second server on the **same database** (and storage, directory and clock): the first's
+    /// settings changed by `settings`, its own store opened on that database, journal, node id,
+    /// hub, sessions, purger, queues, limits and port. Its cluster is the first's
+    /// ([`Cluster::renewed`]: the same bus, the node task not started) and it keeps the first's
+    /// fake OAuth providers, mailer and extensions. On SQLite it is a second pool on the same file,
+    /// fit only for tests that say so.
+    pub async fn second_node(&self, settings: impl FnOnce(&mut Settings)) -> TestServer {
+        let mut s = (*self.state.settings).clone();
+        settings(&mut s);
+        let db = open_store(&s).await;
+        let mut state = self.state.clone();
+        state.store = db.store();
+        state.journal = new_journal(&state.store);
+        state.node_id = oswx_server::store::new_id();
+        state.cluster = self.state.cluster.renewed();
+        state.node_task = Arc::default();
+        state.hub = Hub::default();
+        state.sessions = Sessions::default();
+        state.purger = oswx_server::purge::Purger::new(
+            self.state.purger.chunk_rows(),
+            oswx_server::purge::RETRY,
+        );
+        state.org_queue = oswx_server::org_queue::OrgQueue::default();
+        state.after_commits = Arc::default();
+        state.http = Arc::default();
+        state.mail = Arc::new(oswx_server::mail::MailSends::new(s.max_mail_sends));
+        state.room_hooks = Arc::default();
+        state.limits = Arc::new(oswx_server::limits::Limits::new(s.sign_in_alarm));
+        state.settings = Arc::new(s);
+        Self::serve(
+            state,
+            self.providers.clone(),
+            db,
+            StoreKind::Plain,
             self.storage.clone(),
             self.dir.clone(),
             self.schema.clone(),

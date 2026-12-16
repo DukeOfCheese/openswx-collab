@@ -20,6 +20,7 @@ pub mod ext;
 pub mod hub;
 pub mod journal;
 pub mod lease;
+pub mod limits;
 pub mod mail;
 pub mod metrics;
 pub mod oauth;
