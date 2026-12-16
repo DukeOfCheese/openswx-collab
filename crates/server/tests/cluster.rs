@@ -4,7 +4,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Hello, Live, TestServer, World, set_depth, world};
+use common::{Hello, Live, TestServer, World, new_journal, set_depth, world};
 use oswx_server::lease::{HeldElsewhere, acquire, release};
 use oswx_server::store::{NodeRow, RoomLease};
 use serde_json::json;
@@ -284,15 +284,20 @@ async fn a_closed_server_gives_its_leases_back() {
 
 #[tokio::test]
 async fn a_room_that_ends_after_its_successor_opened_keeps_the_successors_lease() {
-    let (server, world) = world().await;
+    let (server, flaky) = TestServer::start_flaky_full(|_| {}, new_journal, |_| {}).await;
+    let world = World::new(&server).await.unwrap();
     let doc = world.document(&server, None, None, None).await;
     let mut a = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
     assert_eq!(a.change(vec![set_depth(1)], vec![], vec![]).await.seq(), 1);
     let epoch = server.room_status(&doc).await.epoch;
+    let me = server.state.node_id.clone();
+    // The old room's release waits; meanwhile this node takes the document again (its own second
+    // load), which stops the old room.
+    flaky.release_gate.shut();
     let taken = acquire(
         server.state.store.as_ref(),
         &doc,
-        "another-node",
+        &me,
         server.state.cluster_timing.clock.now(),
         DEAD_AFTER,
     )
@@ -302,11 +307,20 @@ async fn a_room_that_ends_after_its_successor_opened_keeps_the_successors_lease(
     let change = a.make_change(1, vec![set_depth(2)]);
     a.send_change(&change).await;
     assert_eq!(a.closed().await.0, 4410);
+    flaky.release_gate.until_waiting(1).await;
+    // The successor room opens (epoch + 2) while the old room still has to release.
     let a2 = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
-    let me = server.state.node_id.clone();
     assert_eq!(server.room_status(&doc).await.epoch, epoch + 2);
-    // The old room has finished by now (it closed its connection first, then released).
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    flaky.release_gate.open();
+    let until = Instant::now() + Duration::from_secs(10);
+    while flaky
+        .releases_done
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == 0
+    {
+        assert!(Instant::now() < until, "the old room never released");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let row = lease_row(&server, &doc).await;
     assert_eq!(
         (row.node_id.as_str(), row.epoch),

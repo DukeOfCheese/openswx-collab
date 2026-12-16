@@ -966,6 +966,10 @@ pub struct FlakyStore {
     pub user_gate: Arc<oswx_server::room::Gate>,
     /// Shut: every `erase_user` parks here (an account's deletion then holds its locks).
     pub erase_gate: Arc<oswx_server::room::Gate>,
+    /// Shut: every `release_room_lease` parks here (before it runs) until opened.
+    pub release_gate: Arc<oswx_server::room::Gate>,
+    /// How many `release_room_lease` calls have returned.
+    pub releases_done: AtomicUsize,
     /// Set: every `insert_oauth_identity` inserts its row twice, so that the database refuses the
     /// second as a duplicate key (a sign-in that meets a taken key on every try).
     duplicate_identities: Arc<AtomicBool>,
@@ -1031,6 +1035,8 @@ impl FlakyStore {
             head_gate: Arc::default(),
             user_gate: Arc::default(),
             erase_gate: Arc::default(),
+            release_gate: Arc::default(),
+            releases_done: AtomicUsize::new(0),
             duplicate_identities: Arc::default(),
             mark_gate: Arc::default(),
             org_gate: Arc::default(),
@@ -1633,9 +1639,13 @@ impl Store for FlakyStore {
         node_id: &str,
         epoch: i64,
     ) -> anyhow::Result<bool> {
-        self.inner()
+        self.release_gate.pass().await;
+        let done = self
+            .inner()
             .release_room_lease(document_id, node_id, epoch)
-            .await
+            .await;
+        self.releases_done.fetch_add(1, Ordering::SeqCst);
+        done
     }
 
     async fn set_node_state(&self, node_id: &str, state: &str) -> anyhow::Result<()> {
