@@ -10,6 +10,7 @@ use common::*;
 use oswx_server::Clock;
 use oswx_server::admin;
 use oswx_server::ext::NoExtensions;
+use oswx_server::limits;
 use oswx_server::mail::MemoryMailer;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -69,7 +70,7 @@ async fn two_hundred_addresses_stop_at_100(nodes: &[&TestServer]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_email_from_200_addresses_stops_at_100() {
-    let server = TestServer::start().await;
+    let (server, _) = timed_server().await;
     two_hundred_addresses_stop_at_100(&[&server]).await;
 }
 
@@ -78,7 +79,9 @@ async fn one_email_from_200_addresses_in_20_networks_on_two_nodes_stops_at_100()
     if !on_postgres() {
         return; // two nodes need one database that both can write to
     }
-    let first = TestServer::start().await;
+    // One clock for both nodes, standing still: no attempt falls either side of a bucket
+    // boundary, where two nodes may let one attempt too many through (limits.rs).
+    let (first, _) = timed_server().await;
     let second = first.second_node(|_| {}).await;
     two_hundred_addresses_stop_at_100(&[&first, &second]).await;
 }
@@ -459,11 +462,7 @@ async fn a_failing_limit_check_refuses_the_sign_in() {
     let before = sessions().await;
     flaky.fail_rate_counts(true);
     let (status, ..) = attempt(&server, "ada@example.com", PASSWORD, None).await;
-    assert!(
-        status.is_client_error() || status.is_server_error(),
-        "{status}"
-    );
-    assert_ne!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(sessions().await, before);
     flaky.fail_rate_counts(false);
     assert_eq!(
@@ -563,4 +562,94 @@ async fn the_alarm_counts_only_failures() {
         wrong(&server, "ada@example.com", None).await;
     }
     assert_eq!(store.rate_total("A", 0).await.unwrap(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_costs_the_same_store_calls_whether_or_not_the_account_exists() {
+    let (server, flaky) = TestServer::start_flaky(|_| {}).await;
+    server.register("ada@example.com").await;
+    for email in ["ada@example.com", "nobody@example.com"] {
+        for _ in 0..10 {
+            assert_eq!(wrong(&server, email, None).await, StatusCode::UNAUTHORIZED);
+        }
+    }
+    let mut probes = Vec::new();
+    for email in ["ada@example.com", "nobody@example.com"] {
+        let before = flaky.sign_in_probes();
+        assert_eq!(
+            wrong(&server, email, None).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let after = flaky.sign_in_probes();
+        probes.push((after.0 - before.0, after.1 - before.1));
+    }
+    // (A known-network read and a C1 update each: neither says whether there is an account.)
+    assert_eq!(probes, [(1, 1), (1, 1)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_sign_in_from_a_known_network_does_not_count_in_c1_but_l1_and_n1_hold() {
+    let server = TestServer::start().await;
+    let (_, id) = server.register("ada@example.com").await;
+    attempt(&server, "ada@example.com", PASSWORD, Some("192.0.2.10")).await;
+    for k in 0..10 {
+        assert_eq!(
+            wrong(&server, "ada@example.com", Some("192.0.2.10")).await,
+            StatusCode::UNAUTHORIZED,
+            "{k}"
+        );
+    }
+    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 0);
+    // L1 of (ada, 192.0.2.10) holds.
+    assert_eq!(
+        wrong(&server, "ada@example.com", Some("192.0.2.10")).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // So does N1 of the network: others fill it up to 100 and the owner is refused too.
+    for k in 0..90 {
+        let from = format!("192.0.2.{}", 100 + k % 100);
+        assert_eq!(
+            wrong(&server, &format!("o{k}@example.com"), Some(&from)).await,
+            StatusCode::UNAUTHORIZED,
+            "{k}"
+        );
+    }
+    let (status, retry, _) =
+        attempt(&server, "ada@example.com", PASSWORD, Some("192.0.2.50")).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(retry.is_some());
+    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_operators_reset_deletes_the_l2_count_of_the_address() {
+    let server = TestServer::start().await;
+    server.register("ada@example.com").await;
+    for k in 0..3 {
+        wrong(
+            &server,
+            "ada@example.com",
+            Some(&format!("203.0.113.{}", k + 1)),
+        )
+        .await;
+    }
+    let l2 = limits::key(&["ada@example.com"]);
+    let count = || async {
+        server
+            .scalar::<i64>(&format!(
+                "SELECT COUNT(*) FROM rate_counts WHERE kind = 'L2' AND key = '{l2}'"
+            ))
+            .await
+    };
+    assert_eq!(count().await, 1);
+    let settings = (*server.state.settings).clone();
+    admin::reset_password(
+        &settings,
+        &NoExtensions,
+        "ada@example.com",
+        "an operator's one",
+    )
+    .await
+    .unwrap();
+    assert_eq!(count().await, 0);
 }

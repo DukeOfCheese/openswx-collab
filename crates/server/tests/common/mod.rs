@@ -1053,6 +1053,9 @@ pub struct FlakyStore {
     /// How many times `replace_assembly_refs` ran (in a transaction or savepoint).
     ref_writes: Arc<AtomicUsize>,
     fail_rate_counts: Arc<AtomicBool>,
+    /// How many `sign_in_network_known` reads and C1 `count_failed_sign_in` updates ran.
+    known_reads: Arc<AtomicUsize>,
+    c1_counts: Arc<AtomicUsize>,
     /// How many times [`Store::nested_states`] was asked.
     nested_reads: AtomicUsize,
     fail_part_reads: AtomicBool,
@@ -1107,6 +1110,8 @@ impl FlakyStore {
             journal_gate: Arc::default(),
             ref_writes: Arc::new(AtomicUsize::new(0)),
             fail_rate_counts: Arc::new(AtomicBool::new(false)),
+            known_reads: Arc::new(AtomicUsize::new(0)),
+            c1_counts: Arc::new(AtomicUsize::new(0)),
             nested_reads: AtomicUsize::new(0),
             fail_part_reads: AtomicBool::new(false),
             fail_deleted_projects: AtomicBool::new(false),
@@ -1140,6 +1145,14 @@ impl FlakyStore {
 
     /// Makes [`Tx::add_rate_count`] fail (`true`: the limit check cannot count) or delegate again
     /// (`false`).
+    /// (`sign_in_network_known` reads, C1 updates) made so far.
+    pub fn sign_in_probes(&self) -> (usize, usize) {
+        (
+            self.known_reads.load(Ordering::SeqCst),
+            self.c1_counts.load(Ordering::SeqCst),
+        )
+    }
+
     pub fn fail_rate_counts(&self, fail: bool) {
         self.fail_rate_counts.store(fail, Ordering::SeqCst);
     }
@@ -1305,6 +1318,8 @@ impl FlakyStore {
             commit_patience: self.commit_patience.clone(),
             ref_writes: self.ref_writes.clone(),
             fail_rate_counts: self.fail_rate_counts.clone(),
+            known_reads: self.known_reads.clone(),
+            c1_counts: self.c1_counts.clone(),
         })
     }
 
@@ -1802,6 +1817,7 @@ impl Store for FlakyStore {
         network: &str,
         since: f64,
     ) -> anyhow::Result<bool> {
+        self.known_reads.fetch_add(1, Ordering::SeqCst);
         self.inner()
             .sign_in_network_known(user_id, network, since)
             .await
@@ -1907,6 +1923,9 @@ pub struct FlakyTx<'a> {
     commit_patience: Arc<Mutex<Option<Duration>>>,
     ref_writes: Arc<AtomicUsize>,
     fail_rate_counts: Arc<AtomicBool>,
+    /// How many `sign_in_network_known` reads and C1 `count_failed_sign_in` updates ran.
+    known_reads: Arc<AtomicUsize>,
+    c1_counts: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -1980,6 +1999,8 @@ impl Tx for FlakyTx<'_> {
             commit_patience: self.commit_patience.clone(),
             ref_writes: self.ref_writes.clone(),
             fail_rate_counts: self.fail_rate_counts.clone(),
+            known_reads: self.known_reads.clone(),
+            c1_counts: self.c1_counts.clone(),
         }))
     }
 
@@ -2576,6 +2597,7 @@ impl Tx for FlakyTx<'_> {
     }
 
     async fn count_failed_sign_in(&mut self, user_id: &str, max: i64) -> anyhow::Result<bool> {
+        self.c1_counts.fetch_add(1, Ordering::SeqCst);
         self.inner.count_failed_sign_in(user_id, max).await
     }
 

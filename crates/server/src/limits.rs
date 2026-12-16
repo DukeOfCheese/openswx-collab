@@ -68,6 +68,11 @@ pub const N1_UNDER_ALARM: i64 = 20;
 pub const N2: Rule = Rule::new(LimitName::N2, "N2", 20, 3_600.0); // network
 /// Failed sign-ins of one account from networks it has not used before (no window).
 pub const C1_MAX: i64 = 100;
+/// A stand-in account id that matches no row (ids are 32 hexadecimal characters): a sign-in for an
+/// address with no usable account asks the same questions of the database as one for a real
+/// account, so that how long a refusal takes does not say whether there is one. As the C1
+/// subject it is counted against and never full.
+pub const NOBODY: &str = "-";
 /// The kind under which the alarm counts failed sign-ins (key: SHA-256 of the node id).
 pub const ALARM_KIND: &str = "A";
 /// The alarm's window, in seconds.
@@ -385,6 +390,11 @@ impl Limits {
             }
         }
         let c1_full = match c1_user {
+            Some(NOBODY) => {
+                // (Asked, so that it costs what a real account's does; the answer is not used.)
+                tx.count_failed_sign_in(NOBODY, C1_MAX).await?;
+                false
+            }
             Some(user) => !tx.count_failed_sign_in(user, C1_MAX).await?,
             None => false,
         };

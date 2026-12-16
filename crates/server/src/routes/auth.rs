@@ -249,15 +249,18 @@ async fn login(
     let network_key = limits::key(&[&network]);
     let active = user.as_ref().filter(|u| u.active());
     // A network the account has signed in from lately is the owner's (an address-less request
-    // is nobody's): it is not held back by what others guessed from elsewhere.
-    let known = match active {
-        Some(u) if !network.is_empty() => {
-            state
-                .store
-                .sign_in_network_known(&u.id, &network_key, now - limits::KNOWN_NETWORK_FOR)
-                .await?
-        }
-        _ => false,
+    // is nobody's): it is not held back by what others guessed from elsewhere. Asked for every
+    // sign-in, of a stand-in account when there is none, so that a refusal does not take longer
+    // for an address that has an account.
+    let subject = active.map_or(limits::NOBODY, |u| u.id.as_str());
+    let known = if network.is_empty() {
+        false
+    } else {
+        state
+            .store
+            .sign_in_network_known(subject, &network_key, now - limits::KNOWN_NETWORK_FOR)
+            .await?
+            && active.is_some()
     };
     let login_key = limits::key(&[&email, &ip]);
     let email_key = limits::key(&[&email]);
@@ -270,14 +273,16 @@ async fn login(
         );
     }
     checks.push(Check::new(limits::N1, network_key.clone()).max(state.limits.n1_max()));
+    // (Always counted: for an account that is not active, has no password, or is signed in
+    // from a known network, the stand-in account is, and nothing is.)
     let c1_user = active
         .filter(|u| u.password_hash.is_some() && !known)
-        .map(|u| u.id.as_str());
+        .map_or(limits::NOBODY, |u| u.id.as_str());
     // The attempt is counted before the (slow) password check, in one transaction: parallel
     // requests cannot all find the count below the limit. A database error refuses the attempt.
     let (verdict, counted) = state
         .limits
-        .check(&*state.store, now, &checks, c1_user)
+        .check(&*state.store, now, &checks, Some(c1_user))
         .await?;
     limits::refused(&verdict)?;
     // Every refusal costs one scrypt run, so the timing does not tell them apart.
@@ -672,14 +677,15 @@ async fn confirm_reset(
                 let (code, reason) = committed.session_close();
                 // Only when the password is known to be set: after an uncertain commit it may not
                 // be, and the counts then stand (a later reset that commits lifts them).
-                if matches!(committed, Committed::Yes) {
-                    forget_sign_in_failures(&revoker, &signed_in_as, &ip).await;
-                }
                 revoker.everywhere().forget_user(&revoked).await;
                 revoker
                     .everywhere()
                     .drop_account_with(&revoked, code, reason)
                     .await;
+                // (After the revocation, which does not wait for housekeeping.)
+                if matches!(committed, Committed::Yes) {
+                    forget_sign_in_failures(&revoker, &signed_in_as, &ip).await;
+                }
             },
             async move {
                 tracing::info!(user = %user.id, "password set through a reset link");
