@@ -120,6 +120,7 @@ impl KeyedList {
         };
         out.order.insert((pos.clone(), id.clone()), value.clone());
         out.items.insert(id, (pos, value));
+        debug_assert_eq!(out.items.len(), out.order.len());
         out
     }
 
@@ -128,6 +129,7 @@ impl KeyedList {
         let mut out = self.clone();
         let (key, (pos, value)) = out.items.remove_with_key(id)?;
         out.order.remove(&(pos.clone(), key));
+        debug_assert_eq!(out.items.len(), out.order.len());
         Some((out, pos, value))
     }
 
@@ -138,10 +140,12 @@ impl KeyedList {
 
     pub fn updated(&self, id: &str, value: Value) -> Option<KeyedList> {
         let mut out = self.clone();
-        let (pos, slot) = out.items.get_mut(id)?;
-        *slot = value.clone();
-        let key = (pos.clone(), Arc::from(id));
+        let (key_id, (pos, _)) = out.items.get_key_value(id)?;
+        let key = (pos.clone(), key_id.clone());
+        let pos = pos.clone();
+        out.items.insert(key_id.clone(), (pos, value.clone()));
         out.order.insert(key, value);
+        debug_assert_eq!(out.items.len(), out.order.len());
         Some(out)
     }
 }

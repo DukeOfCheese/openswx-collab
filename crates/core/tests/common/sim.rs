@@ -650,7 +650,8 @@ impl SimClient {
 
     /// Positions are written only by drags, never in reply to others' changes: every component
     /// position a `rename` change writes was written by one of this client's own changes rolled
-    /// back with the refused one.
+    /// back with the refused one (a rename made after a restart that lost answers: by any it rolled
+    /// back, which the restart showed again).
     pub fn check_rename_positions(&self, ctx: &str) {
         for id in &self.made {
             let change = &self.changes[id];
@@ -658,9 +659,22 @@ impl SimClient {
                 continue;
             }
             let allowed = self.rename_may_move.get(id);
+            // A rename made after a restart that lost answers (tainted) may be made on a document
+            // that shows again what an earlier rollback took away (the answers it lost): then it
+            // writes the positions of what those rolled-back changes inserted too.
+            let shown_again: HashSet<Arc<str>> = if self.tainted.contains(id) {
+                self.made
+                    .iter()
+                    .take_while(|m| *m != id)
+                    .filter(|m| self.rolled_back.contains(*m))
+                    .flat_map(|m| positions_written(&self.changes[m].ops))
+                    .collect()
+            } else {
+                HashSet::new()
+            };
             for c in positions_written(&change.ops) {
                 assert!(
-                    allowed.is_some_and(|a| a.contains(&c)),
+                    allowed.is_some_and(|a| a.contains(&c)) || shown_again.contains(&c),
                     "{ctx}: {}'s rename {id} writes the position of {c}, which no change rolled \
                      back with the refused one wrote: {:?}",
                     self.id(),
@@ -780,7 +794,8 @@ impl SimClient {
 /// - `invalid`, for an upgrade: an upgrade was accepted already (one judged again after a
 ///   restart);
 /// - `invalid`, otherwise: it touches an item an accepted change removed (one taken after being
-///   rolled back with a `too_old` change, or one the client showed again after a restart).
+///   rolled back with a `too_old` change, or one the client showed again after a restart), or it
+///   re-pins a component that a change of the same client taken after its base re-pinned already.
 pub fn explained(me: &str, change: &Change, code: RejectCode, log: &[ChangeEvent]) -> bool {
     match code {
         RejectCode::IdTaken => inserted(&change.ops)
@@ -819,13 +834,27 @@ pub fn explained(me: &str, change: &Change, code: RejectCode, log: &[ChangeEvent
                     return true;
                 }
             }
-            touched(&change.ops).iter().any(|id| {
+            let removed = touched(&change.ops).iter().any(|id| {
                 log.iter().any(|e| {
                     e.ops
                         .iter()
                         .any(|op| matches!(op, Op::Remove { id: gone, .. } if gone == id))
                 })
-            })
+            });
+            // A re-pin of a component whose `ref` an earlier change of the same client re-pinned:
+            // the server does not count a client's own earlier writes as conflicts (the later
+            // change is taken to have seen them), but this one was made on a document that did
+            // not show them (their answer lost to a restart, or the change rolled back before
+            // its answer came), so it unsets a `version` already gone, or writes one field of a
+            // pin whose other fields now name another document.
+            let pins = pinned(&change.ops);
+            removed
+                || log.iter().any(|e| {
+                    &*e.client_id == me
+                        && e.change_id != change.change_id
+                        && e.seq > change.base
+                        && pinned(&e.ops).iter().any(|id| pins.contains(id))
+                })
         }
         _ => false,
     }
@@ -866,6 +895,19 @@ fn touched(ops: &[Op]) -> Vec<Arc<str>> {
             }
             Op::Move { id, .. } | Op::Remove { id, .. } => Some(id.clone()),
             Op::Insert { .. } => None,
+        })
+        .collect()
+}
+
+/// The ids of the components whose `ref` (or a field of it) `ops` write.
+fn pinned(ops: &[Op]) -> Vec<Arc<str>> {
+    ops.iter()
+        .filter_map(|op| match op {
+            Op::Set { path, .. } | Op::Unset { path } => {
+                (path.len() >= 3 && is_components(&path[..1]) && &*path[2] == "ref")
+                    .then(|| path[1].clone())
+            }
+            _ => None,
         })
         .collect()
 }

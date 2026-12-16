@@ -561,3 +561,14 @@ proptest! {
         prop_assert_eq!(v.is_canonical(), round_trips(&v), "{:?}", v);
     }
 }
+
+#[test]
+fn updating_an_item_keeps_its_id_shared() {
+    let v = load(json!([{"id": "a", "x": 1}])).unwrap();
+    let list = keyed(&v);
+    let before = list.iter().next().unwrap().0.clone();
+    let after_list = list.updated("a", Value::Int(2)).unwrap();
+    assert!(Arc::ptr_eq(&before, after_list.iter().next().unwrap().0));
+    assert_eq!(after_list.get("a"), Some(&Value::Int(2)));
+    assert_eq!(after_list.len(), 1);
+}

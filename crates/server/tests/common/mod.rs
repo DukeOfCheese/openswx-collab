@@ -143,7 +143,7 @@ impl PgSchema {
         let mut conn = sqlx::PgConnection::connect(&admin)
             .await
             .expect("the test PostgreSQL database answers");
-        sqlx::query(&format!("CREATE SCHEMA {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {name}")))
             .execute(&mut conn)
             .await
             .expect("the test's schema is created");
@@ -171,9 +171,12 @@ impl Drop for PgSchema {
                 let dropping = async {
                     use sqlx::Connection as _;
                     let mut conn = sqlx::PgConnection::connect(&self.admin).await?;
-                    sqlx::query(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.name))
-                        .execute(&mut conn)
-                        .await?;
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DROP SCHEMA IF EXISTS {} CASCADE",
+                        self.name
+                    )))
+                    .execute(&mut conn)
+                    .await?;
                     conn.close().await
                 };
                 let dropped = rt.block_on(async {
@@ -222,12 +225,16 @@ impl TestDb {
         match self {
             Self::Sqlite(db) => {
                 let mut tx = db.begin_tx().await?;
-                sqlx::query(statement).execute(tx.conn()).await?;
+                sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+                    .execute(tx.conn())
+                    .await?;
                 tx.commit_tx().await
             }
             Self::Postgres(db) => {
                 let mut tx = db.begin_tx().await?;
-                sqlx::query(statement).execute(tx.conn()).await?;
+                sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+                    .execute(tx.conn())
+                    .await?;
                 tx.commit_tx().await
             }
         }
@@ -244,11 +251,11 @@ impl TestDb {
             + sqlx::Type<sqlx::Postgres>,
     {
         match self {
-            Self::Sqlite(db) => sqlx::query_scalar(query)
+            Self::Sqlite(db) => sqlx::query_scalar(sqlx::AssertSqlSafe(query.to_owned()))
                 .fetch_one(&mut *db.reader().await.expect("a connection"))
                 .await
                 .unwrap_or_else(|e| panic!("{query}: {e}")),
-            Self::Postgres(db) => sqlx::query_scalar(query)
+            Self::Postgres(db) => sqlx::query_scalar(sqlx::AssertSqlSafe(query.to_owned()))
                 .fetch_one(&mut *db.reader().await.expect("a connection"))
                 .await
                 .unwrap_or_else(|e| panic!("{query}: {e}")),

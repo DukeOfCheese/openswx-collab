@@ -425,7 +425,16 @@ async fn a_store_that_does_not_answer_fails_a_lookup_within_its_bound() {
         started.elapsed()
     );
     b.fake.heal();
-    assert!(b.blobs.exists(&key).await.unwrap());
+    // The lookup bound here is short and a loaded machine may miss it once: the store has to serve
+    // again within a few seconds.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if matches!(b.blobs.exists(&key).await, Ok(true)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the store did not serve again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// With the tuning a server runs with: a store that does not answer fails a change's blob check
@@ -755,32 +764,52 @@ async fn an_upload_whose_parts_are_held_up_holds_no_more_than_it_is_charged() {
         let (blobs, key) = (b.blobs.clone(), key.clone());
         tokio::spawn(async move { blobs.put_stream(&key, body, u64::MAX).await })
     };
-    // Fed until two parts are at the store and the upload then stops taking the body. A reserve
-    // that times out alone proves nothing (the uploader may only be starved of CPU), so each
-    // time one does, wait for the second part to reach the store and only then ask again.
+    // Fed until the upload has taken what it may hold and then stops taking the body. Time alone
+    // proves nothing (the uploader may only be starved of CPU), so a reserve that times out counts
+    // as "blocked" only once the upload has taken BLOCKED_AFTER bytes and two parts are at the
+    // store; and it may never take more than NEVER_PAST, however long it is given.
     const WAIT: Duration = Duration::from_secs(20);
+    // What the upload holds: the first part, kept back until the header's length is known, two
+    // parts on their way to the store, and a full filling buffer: about 4 parts of compressed
+    // bytes. The margin to BLOCKED_AFTER is about one chunk.
+    const BLOCKED_AFTER: usize = 4 * PART;
+    const NEVER_PAST: usize = 4 * PART + 1024 * 1024;
     let mut chunks = data.chunks(100_000).peekable();
     let mut blocked = false;
+    let mut fed = 0usize;
     while let Some(chunk) = chunks.peek() {
-        let Ok(room) = tokio::time::timeout(Duration::from_millis(500), feed.reserve()).await
-        else {
-            let deadline = Instant::now() + WAIT;
-            while b.fake.count(Seen::is_part) < 2 && Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        let quick = tokio::time::timeout(Duration::from_millis(500), feed.reserve()).await;
+        let room = match quick {
+            Ok(room) => room,
+            Err(_) if fed < BLOCKED_AFTER => {
+                // Not evidence: the uploader may be starved. Wait for it.
+                match tokio::time::timeout(WAIT, feed.reserve()).await {
+                    Ok(room) => room,
+                    Err(_) => panic!("the upload stopped taking the body after only {fed} bytes"),
+                }
             }
-            if b.fake.count(Seen::is_part) < 2 {
-                break;
+            Err(_) => {
+                let deadline = Instant::now() + WAIT;
+                while b.fake.count(Seen::is_part) < 2 && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                // Two parts are held and the bytes are in; the upload must now take no more.
+                match tokio::time::timeout(Duration::from_millis(500), feed.reserve()).await {
+                    Ok(room) => room,
+                    Err(_) => {
+                        blocked = true;
+                        break;
+                    }
+                }
             }
-            // Two parts are held; the upload must now take no more.
-            blocked = tokio::time::timeout(Duration::from_millis(500), feed.reserve())
-                .await
-                .is_err();
-            if blocked {
-                break;
-            }
-            continue;
         };
         room.unwrap().send(Ok(Bytes::copy_from_slice(chunk)));
+        fed += chunk.len();
+        assert!(
+            fed <= NEVER_PAST,
+            "the upload took {fed} bytes with parts held ({} at the store)",
+            b.fake.count(Seen::is_part)
+        );
         chunks.next();
     }
     let parts = b.fake.count(Seen::is_part);

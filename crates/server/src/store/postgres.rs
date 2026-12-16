@@ -240,8 +240,7 @@ impl PgStore {
         let options = PgConnectOptions::from_str(&url)
             .map_err(|e| anyhow!("the PostgreSQL database URL cannot be read: {e}"))?
             .statement_cache_capacity(STATEMENT_CACHE)
-            // (A space in a startup option's value is written `\ `.)
-            .options([("default_transaction_isolation", "read\\ committed")])
+            .options([("default_transaction_isolation", "read committed")])
             .options([
                 ("statement_timeout", STATEMENT_TIMEOUT_MS),
                 (
@@ -280,7 +279,7 @@ impl PgStore {
             .map_err(|e| cannot_connect(&options, &e))?;
         // The lock timeouts are tried on it: a database that will not take them says so now.
         for ms in [lock_timeout_ms, journal_lock_timeout_ms] {
-            sqlx::query(&format!("SET lock_timeout = {ms}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("SET lock_timeout = {ms}")))
                 .execute(&mut probe)
                 .await
                 .context("the database did not take the lock timeout")?;

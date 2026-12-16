@@ -533,7 +533,12 @@ fn node_from_wire(p: &Plain, depth: usize) -> Option<Node> {
             return None;
         };
         for (seg, child) in pairs {
-            let seg: Arc<str> = Arc::from(seg.as_str()?);
+            let seg = seg.as_str()?;
+            // The same rule as a path in an operation; derived paths (`~`) are never recorded.
+            if crate::path::check_name(seg, "a path segment").is_err() || seg.starts_with('~') {
+                return None;
+            }
+            let seg: Arc<str> = Arc::from(seg);
             let child = Arc::new(node_from_wire(child, depth + 1)?);
             if children.insert(seg, child).is_some() {
                 return None;

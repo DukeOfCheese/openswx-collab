@@ -178,18 +178,86 @@ async fn an_uncertain_reset_keeps_the_sign_in_counts() {
     flaky.fail_commit(true);
     let (s, _) = confirm(&server, &token, "a brand new one").await;
     assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    flaky.fail_commit(false);
     assert_eq!(
         login("a brand new one").await,
         StatusCode::TOO_MANY_REQUESTS,
         "the counts stay after an uncertain reset"
     );
 
-    flaky.fail_commit(false);
     assert_eq!(
         confirm(&server, &token, "a brand new one").await.0,
         StatusCode::OK
     );
     assert_eq!(login("a brand new one").await, StatusCode::OK);
+}
+
+/// A reset whose commit takes effect but is reported as an error: the password was set and the
+/// link used up, yet the request cannot know it, so the sign-in counts stand until a later reset.
+#[tokio::test]
+async fn a_reset_that_commits_but_reports_an_error_keeps_the_counts_until_a_later_reset() {
+    let mailer = Arc::new(MemoryMailer::new(true));
+    let kept = mailer.clone();
+    let (server, flaky) = TestServer::start_flaky_full(
+        |s| {
+            s.smtp_host = "127.0.0.1".into();
+            s.smtp_from = "collab@example.org".into();
+        },
+        common::new_journal,
+        |s| s.mailer = kept,
+    )
+    .await;
+    server.register("ada@example.com").await;
+    assert_eq!(
+        reset(&server, "ada@example.com").await.0,
+        StatusCode::ACCEPTED
+    );
+    let (_, token) = link_in(&mailer.sent()[0].text);
+    let login = |password: &'static str| {
+        let server = &server;
+        async move {
+            server
+                .post(
+                    "/api/auth/login",
+                    None,
+                    json!({"email": "ada@example.com", "password": password}),
+                )
+                .await
+                .0
+        }
+    };
+    for _ in 0..10 {
+        assert_eq!(login("wrong").await, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(login("wrong").await, StatusCode::TOO_MANY_REQUESTS);
+
+    flaky.commit_then_fail(true);
+    assert_eq!(
+        confirm(&server, &token, "a brand new one").await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    flaky.commit_then_fail(false);
+    // The password was set, but the request could not know it: the counts stand.
+    assert_eq!(
+        login("a brand new one").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // The link was used up by the commit that took effect.
+    assert_eq!(
+        confirm(&server, &token, "another one").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    // A later reset that commits lifts the counts.
+    assert_eq!(
+        reset(&server, "ada@example.com").await.0,
+        StatusCode::ACCEPTED
+    );
+    let (_, token2) = link_in(&mailer.sent().last().unwrap().text);
+    assert_eq!(
+        confirm(&server, &token2, "the newest one").await.0,
+        StatusCode::OK
+    );
+    assert_eq!(login("the newest one").await, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -778,6 +846,9 @@ async fn take_mail(mut stream: MailStream, taken: Arc<std::sync::Mutex<Vec<Strin
 async fn tls_mail_server(ca: &Authority) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
     use tokio_rustls::rustls;
     let (cert, key) = ca.issue("localhost");
+    // rustls 0.23.48 deprecates ring's provider for lacking post-quantum key exchange; a test
+    // mail server on 127.0.0.1 does not need it.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

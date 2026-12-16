@@ -39,12 +39,14 @@ fn schema_error(result: anyhow::Result<SqliteStore>) -> SchemaError {
 /// Runs one statement in its own transaction.
 async fn exec(store: &SqliteStore, statement: &str) -> anyhow::Result<()> {
     let mut tx = store.begin_tx().await?;
-    sqlx::query(statement).execute(tx.conn()).await?;
+    sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+        .execute(tx.conn())
+        .await?;
     Box::new(tx).commit().await
 }
 
 async fn count(store: &SqliteStore, table: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
         .fetch_one(&mut *store.reader().await.unwrap())
         .await
         .unwrap()
@@ -486,14 +488,14 @@ async fn a_transaction_is_all_or_nothing_and_savepoints_roll_back_alone() {
     // Dropped without commit: nothing.
     {
         let mut tx = store.begin_tx().await.unwrap();
-        sqlx::query(&org("dropped"))
+        sqlx::query(sqlx::AssertSqlSafe(org("dropped")))
             .execute(tx.conn())
             .await
             .unwrap();
     }
     // Rolled back: nothing.
     let mut tx = store.begin_tx().await.unwrap();
-    sqlx::query(&org("rolled"))
+    sqlx::query(sqlx::AssertSqlSafe(org("rolled")))
         .execute(tx.conn())
         .await
         .unwrap();
@@ -501,22 +503,39 @@ async fn a_transaction_is_all_or_nothing_and_savepoints_roll_back_alone() {
     assert_eq!(count(&store, "orgs").await, 0);
 
     let mut tx = store.begin_tx().await.unwrap();
-    sqlx::query(&org("a")).execute(tx.conn()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(org("a")))
+        .execute(tx.conn())
+        .await
+        .unwrap();
     {
         let mut sp = tx.savepoint_tx().await.unwrap();
-        sqlx::query(&org("b")).execute(sp.conn()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(org("b")))
+            .execute(sp.conn())
+            .await
+            .unwrap();
         Box::new(sp).rollback().await.unwrap();
     }
     {
         let mut sp = tx.savepoint_tx().await.unwrap();
-        sqlx::query(&org("c")).execute(sp.conn()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(org("c")))
+            .execute(sp.conn())
+            .await
+            .unwrap();
         // A failing statement inside a savepoint, rolled back, leaves the rest intact.
-        assert!(sqlx::query(&org("c")).execute(sp.conn()).await.is_err());
+        assert!(
+            sqlx::query(sqlx::AssertSqlSafe(org("c")))
+                .execute(sp.conn())
+                .await
+                .is_err()
+        );
         drop(sp); // dropping rolls back too
     }
     {
         let mut sp = tx.savepoint_tx().await.unwrap();
-        sqlx::query(&org("d")).execute(sp.conn()).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(org("d")))
+            .execute(sp.conn())
+            .await
+            .unwrap();
         Box::new(sp).commit().await.unwrap();
     }
     // Uncommitted writes are invisible to readers.
@@ -738,23 +757,26 @@ async fn two_level_savepoints_through_the_trait() {
     // With data: the writes go through each level's connection, commit and rollback through
     // `Box<dyn Tx>`.
     let mut tx = store.begin_tx().await.unwrap();
-    sqlx::query(&org("top")).execute(tx.conn()).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(org("top")))
+        .execute(tx.conn())
+        .await
+        .unwrap();
     {
         let mut outer = tx.savepoint_tx().await.unwrap();
-        sqlx::query(&org("outer"))
+        sqlx::query(sqlx::AssertSqlSafe(org("outer")))
             .execute(outer.conn())
             .await
             .unwrap();
         {
             let mut inner = outer.savepoint_tx().await.unwrap();
-            sqlx::query(&org("inner"))
+            sqlx::query(sqlx::AssertSqlSafe(org("inner")))
                 .execute(inner.conn())
                 .await
                 .unwrap();
             let inner: Box<dyn oswx_server::store::Tx + '_> = Box::new(inner);
             inner.rollback().await.unwrap();
         }
-        sqlx::query(&org("outer2"))
+        sqlx::query(sqlx::AssertSqlSafe(org("outer2")))
             .execute(outer.conn())
             .await
             .unwrap();
@@ -1534,4 +1556,43 @@ versions.created_at DOUBLE PRECISION NN";
     ];
     expected_keys.sort_unstable();
     assert_eq!(keys, expected_keys);
+}
+
+/// sqlx records a migration's checksum in `_sqlx_migrations`; a database made by 0.2.0 opens only if the
+/// embedded migrations still hash to what it recorded.
+#[test]
+fn the_embedded_migrations_keep_their_released_checksums() {
+    const SQLITE: [(i64, &str); 2] = [
+        (
+            1,
+            "c42c38ecc60f697cecc58b95c7fb6b9ef885a01dab6a41911727a5b8c687ce6fa804d86e5d532bab5fdc7772a6c9c055",
+        ),
+        (
+            2,
+            "51263ed4e6a1140229d2e3b6b24cc8e76be788ce70aadeda0dc6cdc715f6fada109849e6787cec272a94711b690865e7",
+        ),
+    ];
+    const POSTGRES: [(i64, &str); 2] = [
+        (
+            1,
+            "a64cb4d5d43ad3db4da1b18419b7df54e2c38aa1165ca649fd7b8b5604154bec5e9704344ff7c6e5e61e5e4df72ae515",
+        ),
+        (
+            2,
+            "60773445f47e4574031a6a2aad3a8662dabfe7131f8224ae3a73b8c80987ae3ae8730a87ecd66674e92076c1745e28c0",
+        ),
+    ];
+    let got = |m: &sqlx::migrate::Migrator| -> Vec<(i64, String)> {
+        m.iter()
+            .map(|m| (m.version, hex::encode(&*m.checksum)))
+            .collect()
+    };
+    assert_eq!(
+        got(&oswx_server::store::sqlite::MIGRATOR),
+        SQLITE.map(|(v, c)| (v, c.to_owned()))
+    );
+    assert_eq!(
+        got(&oswx_server::store::postgres::MIGRATOR),
+        POSTGRES.map(|(v, c)| (v, c.to_owned()))
+    );
 }
