@@ -52,6 +52,19 @@ use tempfile::TempDir;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
+/// The cluster secret of the tests' clustered servers (32 characters).
+pub const TEST_CLUSTER_SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+/// A `node_address` that means "this server's own": [`TestServer`] replaces it, once its listener is
+/// bound and before the app starts, with its own `base`.
+pub const OWN_PORT: &str = "http://127.0.0.1:0";
+
+/// Makes a server a node of a cluster: a cluster secret and its own address.
+pub fn clustered(s: &mut Settings) {
+    s.cluster_secret = TEST_CLUSTER_SECRET.to_owned();
+    s.node_address = OWN_PORT.to_owned();
+}
+
 /// A session token as the server hands it out.
 pub type Token = String;
 
@@ -74,6 +87,9 @@ pub struct TestServer {
     /// On PostgreSQL: the test's schema, kept across `restart` and dropped with the last server on
     /// it (declared after `db`, whose connections `Drop` closes first).
     schema: Option<Arc<PgSchema>>,
+    /// Whether `node_address` was [`OWN_PORT`] (replaced by `base` once the port is known), so that
+    /// `restart` and `second_node` put it back for the port they get.
+    own_port: bool,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -599,6 +615,9 @@ impl TestServer {
         state.limits = Arc::new(oswx_server::limits::Limits::new(
             state.settings.sign_in_alarm,
         ));
+        if self.own_port {
+            Arc::make_mut(&mut state.settings).node_address = OWN_PORT.to_owned();
+        }
         let providers = self.providers.clone();
         Self::serve(
             state,
@@ -620,6 +639,9 @@ impl TestServer {
     /// fit only for tests that say so.
     pub async fn second_node(&self, settings: impl FnOnce(&mut Settings)) -> TestServer {
         let mut s = (*self.state.settings).clone();
+        if self.own_port {
+            s.node_address = OWN_PORT.to_owned();
+        }
         settings(&mut s);
         let db = open_store(&s).await;
         let mut state = self.state.clone();
@@ -653,6 +675,40 @@ impl TestServer {
         .await
     }
 
+    /// Two nodes on one database and one bus ([`clustered`], then `settings`, on both): the first
+    /// and `second_node` of it. Returns once both nodes' rows are live.
+    pub async fn start_cluster(settings: impl FnOnce(&mut Settings)) -> (TestServer, TestServer) {
+        let mut settings = Some(settings);
+        let first = Self::start_with(|s| {
+            clustered(s);
+            (settings.take().expect("called once"))(s);
+        })
+        .await;
+        // (The settings of the first are the second's: `second_node` starts from them.)
+        let second = first.second_node(clustered).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let live = first
+                .state
+                .store
+                .live_nodes(0.0)
+                .await
+                .expect("the nodes are listed");
+            let both = [&first, &second]
+                .iter()
+                .all(|n| live.iter().any(|row| row.node_id == n.state.node_id));
+            if both {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "both nodes' rows are live"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (first, second)
+    }
+
     async fn serve(
         state: AppState,
         providers: Arc<FakeProviders>,
@@ -666,6 +722,14 @@ impl TestServer {
             .await
             .expect("a free port");
         let base = format!("http://{}", listener.local_addr().expect("an address"));
+        let mut state = state;
+        // (Before the app starts, so that the node registers the port it listens on.)
+        let own_port = state.settings.node_address == OWN_PORT;
+        if own_port {
+            Arc::make_mut(&mut state.settings)
+                .node_address
+                .clone_from(&base);
+        }
         let (stop, stopped) = oneshot::channel::<()>();
         let serving = state.clone();
         let task = tokio::spawn(async move {
@@ -684,6 +748,7 @@ impl TestServer {
             storage,
             dir,
             schema,
+            own_port,
             stop: Some(stop),
             task: Some(task),
         }
@@ -849,6 +914,166 @@ impl TestServer {
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         body["token"].as_str().expect("a token").to_owned()
+    }
+}
+
+/// A node of the cluster that the test plays by hand: a live row that beats every 200 ms (a task,
+/// stopped when this is dropped) and, once told to, holds documents. Its address is whatever the test
+/// says, so a test can point the other nodes at a holder that does not exist, or at a [`TcpCut`].
+pub struct FakeNode {
+    pub node_id: String,
+    store: Arc<dyn Store>,
+    clock: oswx_server::Clock,
+    dead_after: f64,
+    beating: JoinHandle<()>,
+}
+
+impl FakeNode {
+    /// Registers `node_id` at `address` as a live node of `server`'s database and starts its beat.
+    pub async fn start(server: &TestServer, node_id: &str, address: &str) -> FakeNode {
+        let store = server.state.store.clone();
+        let clock = server.state.cluster.timing().clock.clone();
+        let dead_after = server.state.settings.node_dead_after;
+        let now = clock.now();
+        let row = NodeRow {
+            node_id: node_id.to_owned(),
+            address: address.to_owned(),
+            state: oswx_server::cluster::LIVE.to_owned(),
+            started_at: now,
+            seen_at: now,
+            dead_after,
+        };
+        store.register_node(&row).await.expect("the node registers");
+        let beating = {
+            let (store, clock) = (store.clone(), clock.clone());
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let _ = store.refresh_node(&row, &clock).await;
+                }
+            })
+        };
+        FakeNode {
+            node_id: node_id.to_owned(),
+            store,
+            clock,
+            dead_after,
+            beating,
+        }
+    }
+
+    /// Takes the room lease of `doc` for this node.
+    pub async fn hold(&self, doc: &str) {
+        oswx_server::lease::acquire(
+            self.store.as_ref(),
+            doc,
+            &self.node_id,
+            self.clock.now(),
+            self.dead_after,
+        )
+        .await
+        .expect("the fake node takes the lease");
+    }
+
+    /// Stops the heartbeat: the row lapses after `dead_after`.
+    pub fn stop_beating(&self) {
+        self.beating.abort();
+    }
+}
+
+impl Drop for FakeNode {
+    fn drop(&mut self) {
+        self.beating.abort();
+    }
+}
+
+/// A crash between two nodes, for tests: a listener that copies bytes both ways to a server, and
+/// that on [`TcpCut::cut`] drops every connection it carries at once (no close frame; the peer sees
+/// a reset) and refuses new ones. A test points the holder's node row at it
+/// (`UPDATE nodes SET address = ..`) to make the holder vanish for the relay alone.
+pub struct TcpCut {
+    addr: std::net::SocketAddr,
+    cut: tokio::sync::watch::Sender<bool>,
+    listener: Mutex<Option<Arc<tokio::net::TcpListener>>>,
+}
+
+impl TcpCut {
+    /// Listens on `127.0.0.1:0` and carries every connection to `target_base`
+    /// (`http://127.0.0.1:<port>`).
+    pub fn start(target_base: &str) -> TcpCut {
+        let target = target_base
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_owned();
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        std_listener.set_nonblocking(true).expect("non-blocking");
+        let addr = std_listener.local_addr().expect("an address");
+        let listener =
+            Arc::new(tokio::net::TcpListener::from_std(std_listener).expect("a listener"));
+        let (cut, cuts) = tokio::sync::watch::channel(false);
+        let accepting = listener.clone();
+        tokio::spawn(async move {
+            let mut stopped = cuts.clone();
+            loop {
+                let accepted = tokio::select! {
+                    accepted = accepting.accept() => accepted,
+                    _ = stopped.changed() => return,
+                };
+                let Ok((client, _)) = accepted else { continue };
+                tokio::spawn(carry(client, target.clone(), cuts.clone()));
+            }
+        });
+        TcpCut {
+            addr,
+            cut,
+            listener: Mutex::new(Some(listener)),
+        }
+    }
+
+    /// `http://127.0.0.1:<port>`.
+    pub fn base(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Drops every connection at once, with a reset, and refuses new ones.
+    pub fn cut(&self) {
+        // (The listener closes when the accepting task, told below, lets go of its share.)
+        drop(
+            self.listener
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        let _ = self.cut.send(true);
+    }
+}
+
+impl Drop for TcpCut {
+    fn drop(&mut self) {
+        self.cut();
+    }
+}
+
+/// One connection of a [`TcpCut`]: bytes both ways until either side ends or the cut comes.
+async fn carry(
+    mut client: tokio::net::TcpStream,
+    target: String,
+    mut cuts: tokio::sync::watch::Receiver<bool>,
+) {
+    if *cuts.borrow() {
+        let _ = client.set_zero_linger();
+        return;
+    }
+    let Ok(mut upstream) = tokio::net::TcpStream::connect(&target).await else {
+        return;
+    };
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+        _ = cuts.wait_for(|cut| *cut) => {
+            // (A zero linger makes dropping a socket reset it instead of closing it in order.)
+            let _ = client.set_zero_linger();
+            let _ = upstream.set_zero_linger();
+        }
     }
 }
 
