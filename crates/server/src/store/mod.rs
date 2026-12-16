@@ -1077,15 +1077,15 @@ pub trait Store: Send + Sync + 'static {
     ) -> anyhow::Result<f64>;
 
     /// Records a heartbeat; answers the time it wrote (`seen_at`), or `None` when the node has no
-    /// row, is `stopped`, or was last seen more than `self_fence_after` seconds ago (others may have
-    /// taken its leases). The time is read from `clock` only once the connection is in hand, so that
+    /// row, is `stopped`, or was last seen more than `lapsed_after` seconds ago (the caller's
+    /// reading of "others may have taken its leases"). The time is read from `clock` only once the connection is in hand, so that
     /// a call that waited for one never writes (nor judges by) a stale time. On PostgreSQL it runs
     /// on a connection of its own, whose statements end within 1.5 s; on SQLite on the one writer.
     async fn heartbeat_node(
         &self,
         node_id: &str,
         clock: &crate::clock::Clock,
-        self_fence_after: f64,
+        lapsed_after: f64,
     ) -> anyhow::Result<Option<f64>>;
 
     /// Frees a document's lease (`node_id` becomes empty, the epoch stays) on the journal's

@@ -228,8 +228,9 @@ impl SqliteStore {
         self.begin_tx().await
     }
 
-    /// The node's own row: SQLite has one writer for everyone, and a node of a SQLite database
-    /// never fences itself for a slow write.
+    /// The node's own row: SQLite has one writer for everyone, so a heartbeat waits behind every
+    /// other write (a long one delays it; the node's task never fences for that, and judges its row
+    /// lapsed only after `dead_after`, not `self_fence_after`: see `cluster::start_node`).
     pub async fn begin_node_tx(&self) -> Result<SqliteTx<'static>> {
         self.begin_tx().await
     }

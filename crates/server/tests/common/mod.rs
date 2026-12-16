@@ -1662,7 +1662,7 @@ impl Store for FlakyStore {
         &self,
         node_id: &str,
         clock: &oswx_server::clock::Clock,
-        self_fence_after: f64,
+        lapsed_after: f64,
     ) -> anyhow::Result<Option<f64>> {
         if self.fail_heartbeats.load(Ordering::SeqCst) {
             anyhow::bail!("injected heartbeat failure");
@@ -1678,7 +1678,7 @@ impl Store for FlakyStore {
         if delay.is_zero() {
             return self
                 .inner()
-                .heartbeat_node(node_id, clock, self_fence_after)
+                .heartbeat_node(node_id, clock, lapsed_after)
                 .await;
         }
         let read = clock.now();
@@ -1687,7 +1687,7 @@ impl Store for FlakyStore {
             .heartbeat_node(
                 node_id,
                 &oswx_server::clock::Clock::manual(read),
-                self_fence_after,
+                lapsed_after,
             )
             .await
     }

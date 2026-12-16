@@ -69,7 +69,7 @@ static JOURNAL_FALLBACK_DOCUMENTS_FAILED: AtomicU64 = AtomicU64::new(0);
 static PURGE_REMOVED: AtomicU64 = AtomicU64::new(0);
 static PURGE_FAILURES: AtomicU64 = AtomicU64::new(0);
 static ORG_QUEUE_REFUSALS: AtomicU64 = AtomicU64::new(0);
-static DB_ACQUIRE_TIMEOUTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static DB_ACQUIRE_TIMEOUTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static UPLOADS_REFUSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static MAIL_SENT: AtomicU64 = AtomicU64::new(0);
 static MAIL_FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -136,7 +136,8 @@ const ACQUIRE_BOUNDS: &[u64] = &[
     secs(5.0),
     secs(30.0),
 ];
-static DB_ACQUIRE_SECONDS: [Histogram; 3] = [
+static DB_ACQUIRE_SECONDS: [Histogram; 4] = [
+    Histogram::new(ACQUIRE_BOUNDS, 1e9),
     Histogram::new(ACQUIRE_BOUNDS, 1e9),
     Histogram::new(ACQUIRE_BOUNDS, 1e9),
     Histogram::new(ACQUIRE_BOUNDS, 1e9),
@@ -212,12 +213,15 @@ pub enum DbPool {
     Reads = 1,
     /// For the journal writer, leases and snapshot rows (PostgreSQL only).
     Journal = 2,
+    /// For the node's own row, its heartbeats (PostgreSQL only; on SQLite they use the writer).
+    Nodes = 3,
 }
 
-const DB_POOLS: [(DbPool, &str); 3] = [
+const DB_POOLS: [(DbPool, &str); 4] = [
     (DbPool::Transactions, "transactions"),
     (DbPool::Reads, "reads"),
     (DbPool::Journal, "journal"),
+    (DbPool::Nodes, "nodes"),
 ];
 
 /// Which limit refused a blob upload, in the order [`Counters::uploads_refused`] counts them.
@@ -479,7 +483,7 @@ pub struct Counters {
     /// Requests answered 503 for their organisation's queue.
     pub org_queue_refusals: u64,
     /// Waits for a database connection that ran out, by [`DbPool`].
-    pub db_acquire_timeouts: [u64; 3],
+    pub db_acquire_timeouts: [u64; 4],
     /// Blob uploads refused, by [`UploadLimit`].
     pub uploads_refused: [u64; 3],
     /// Messages handed to the mail server, and messages it did not take.

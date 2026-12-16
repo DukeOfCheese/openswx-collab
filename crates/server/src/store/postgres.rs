@@ -404,7 +404,7 @@ impl PgStore {
     /// with the journal, and its statements end within [`NODE_TIMEOUT_MS`].
     pub async fn begin_node_tx(&self) -> Result<PgTx<'static>> {
         Ok(PgTx {
-            tx: metrics::acquiring(DbPool::Journal, self.nodes.begin()).await?,
+            tx: metrics::acquiring(DbPool::Nodes, self.nodes.begin()).await?,
         })
     }
 

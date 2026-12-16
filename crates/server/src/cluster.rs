@@ -237,6 +237,15 @@ pub fn start_node(state: &AppState) {
     let node_id = state.node_id.clone();
     let address = state.settings.node_address.clone();
     let stall_fences = !matches!(state.settings.database(), Ok(Database::Sqlite(_)));
+    // How long unseen makes the row lapsed (another node may have taken the leases): on a shared
+    // database what the node has in hand; on SQLite, where only a second server that passed
+    // `may_start` could take them, `dead_after` (a writer held for seconds by an upload or a
+    // purge delays a heartbeat, and must not close every document).
+    let lapsed_after = if stall_fences {
+        timing.self_fence_after
+    } else {
+        timing.dead_after
+    };
     let task = tokio::spawn(async move {
         let mut last_ok = timing.clock.now();
         let mut started_at = last_ok;
@@ -283,9 +292,34 @@ pub fn start_node(state: &AppState) {
                 Err(e) => tracing::warn!("the node could not register: {e:#}"),
             }
         }
+        let mut previous = None::<tokio::time::Instant>;
+        let mut warned_late = false;
         loop {
+            // (Real time: the beat that comes well after the one before is the sign of a node
+            // near its fence, and said once until the beats are on time again.)
+            let began = tokio::time::Instant::now();
+            if let Some(before) = previous {
+                let gap = began.duration_since(before);
+                let late =
+                    timing.heartbeat_every + Duration::from_secs_f64(timing.self_fence_after / 2.0);
+                if gap > late {
+                    if !std::mem::replace(&mut warned_late, true) {
+                        tracing::warn!(
+                            "a heartbeat came {:.1} s after the one before (every {:.1} s): this \
+                             server or its database is slow; it closes its documents after {:.1} s \
+                             without one",
+                            gap.as_secs_f64(),
+                            timing.heartbeat_every.as_secs_f64(),
+                            timing.self_fence_after
+                        );
+                    }
+                } else if gap <= timing.heartbeat_every * 2 {
+                    warned_late = false;
+                }
+            }
+            previous = Some(began);
             let beat = watched(
-                store.heartbeat_node(&node_id, &timing.clock, timing.self_fence_after),
+                store.heartbeat_node(&node_id, &timing.clock, lapsed_after),
                 &hub,
                 &timing,
                 last_ok,

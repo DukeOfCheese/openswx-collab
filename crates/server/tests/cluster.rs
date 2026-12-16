@@ -572,9 +572,10 @@ async fn a_node_whose_row_lapsed_fences_and_comes_back() {
         Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
     let epoch = lease_row(&server, &doc).await.epoch;
     let before = row_where(&server, 2, |_| true).await.seen_at;
-    clock.advance(4.0);
+    // (Past `dead_after` (5 s): on SQLite a row is lapsed only then.)
+    clock.advance(6.0);
     assert_eq!(closed_within(&mut live, 2).await.0, 4410);
-    let row = row_where(&server, 2, |r| r.seen_at >= before + 4.0).await;
+    let row = row_where(&server, 2, |r| r.seen_at >= before + 6.0).await;
     assert_eq!(row.state, "live");
     let again = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
     assert_eq!(lease_row(&server, &doc).await.epoch, epoch + 1);
@@ -689,7 +690,7 @@ async fn a_sqlite_node_whose_heartbeats_fail_or_hang_keeps_its_rooms() {
         flaky.fail_heartbeats(!hang);
         flaky.hang_heartbeats(hang);
         clock.advance(4.0);
-        // (Past the 3 s the node has in hand, and a real second for the node to try.)
+        // (Past the 3 s a node on a shared database has in hand, and a real second to try.)
         assert!(
             tokio::time::timeout(Duration::from_millis(1200), live.closed())
                 .await
@@ -746,6 +747,38 @@ async fn a_busy_journal_does_not_fence_the_node() {
     for tx in held {
         tx.rollback().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_sqlite_writer_held_past_the_fence_time_does_not_fence() {
+    if common::on_postgres() {
+        return;
+    }
+    let server = TestServer::start_custom(
+        |_| {},
+        |s| {
+            // (2 s in hand, and 4 s until the row is taken for lapsed.)
+            s.cluster_timing = ClusterTiming::for_dead_after(4.0);
+            s.cluster_timing.heartbeat_every = Duration::from_millis(50);
+        },
+    )
+    .await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut live =
+        Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    row_where(&server, 2, |_| true).await;
+    // The one writer is held for 3 s (an upload, a purge): longer than the node has in hand,
+    // shorter than `dead_after`. The first heartbeat after it finds the row 3 s old.
+    let held = server.state.store.begin_journal().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    held.rollback().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), live.closed())
+            .await
+            .is_err(),
+        "a writer held for 3 s fenced a SQLite node"
+    );
 }
 
 #[tokio::test]
