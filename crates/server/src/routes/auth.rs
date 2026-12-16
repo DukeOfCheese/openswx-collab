@@ -396,8 +396,11 @@ async fn logout(State(state): State<AppState>, user: CurrentUser) -> Result<Stat
             tx,
             move |committed: Committed| async move {
                 let (code, reason) = committed.session_close();
-                revoker.sessions.forget_token(&hash);
-                revoker.hub.drop_session_with(&hash, code, reason).await;
+                revoker.everywhere().forget_token(&hash).await;
+                revoker
+                    .everywhere()
+                    .drop_session_with(&hash, code, reason)
+                    .await;
             },
             async move { emit(&ext, Event::SignedOut { user: user.id }).await },
         )
@@ -516,8 +519,11 @@ async fn update_me(
             move |committed: Committed| async move {
                 if changed {
                     let (code, reason) = committed.session_close();
-                    revoker.sessions.forget_user(&revoked);
-                    revoker.hub.drop_account_with(&revoked, code, reason).await;
+                    revoker.everywhere().forget_user(&revoked).await;
+                    revoker
+                        .everywhere()
+                        .drop_account_with(&revoked, code, reason)
+                        .await;
                 }
             },
             async move {
@@ -684,8 +690,11 @@ async fn confirm_reset(
                 if matches!(committed, Committed::Yes) {
                     limits.forget_sign_in_failures(&signed_in_as);
                 }
-                revoker.sessions.forget_user(&revoked);
-                revoker.hub.drop_account_with(&revoked, code, reason).await;
+                revoker.everywhere().forget_user(&revoked).await;
+                revoker
+                    .everywhere()
+                    .drop_account_with(&revoked, code, reason)
+                    .await;
             },
             async move {
                 tracing::info!(user = %user.id, "password set through a reset link");

@@ -388,7 +388,7 @@ async fn create_version(
             // (The assemblies first: that step reads the store, so that once the document's own
             // room has heard of the version, only the event is left.)
             announce_newer(&after, &doc.id, seq).await;
-            after.hub.notify(&doc.id, created).await;
+            after.everywhere().notify(&doc.id, created).await;
             emit(&after.ext, event).await;
         })
         .await?;
@@ -423,7 +423,7 @@ async fn announce_newer(state: &AppState, part: &str, seq: i64) {
             document: part.to_owned(),
             components,
         };
-        state.hub.notify(&assembly, msg).await;
+        state.everywhere().notify(&assembly, msg).await;
     }
 }
 

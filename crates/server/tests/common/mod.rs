@@ -594,7 +594,7 @@ impl TestServer {
         }
         state.journal = new_journal(&state.store);
         state.node_id = oswx_server::store::new_id();
-        state.node_started = Arc::default();
+        state.cluster = state.cluster.renewed();
         state.node_task = Arc::default();
         let providers = self.providers.clone();
         Self::serve(

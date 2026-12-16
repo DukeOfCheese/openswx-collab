@@ -436,7 +436,7 @@ async fn delete_folder(
             |_| async move {
                 for doc in &deleted_documents {
                     revoker
-                        .hub
+                        .everywhere()
                         .close_document(doc, "the document was deleted")
                         .await;
                 }

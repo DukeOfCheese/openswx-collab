@@ -34,17 +34,15 @@ pub struct AppState {
     pub settings: Arc<Settings>,
     pub sessions: Sessions,
     pub clock: Clock,
-    /// How nodes of a cluster keep time (heartbeats, liveness); its own clock.
-    pub cluster_timing: crate::cluster::ClusterTiming,
+    /// The bus to the other nodes, how they keep time (heartbeats, liveness; its own clock) and
+    /// whether this node's task runs.
+    pub cluster: crate::cluster::Cluster,
     /// Google and GitHub, for browser sign-in ([`HttpProviders`] in a running server).
     pub oauth: Arc<dyn OAuthHttp>,
     /// Makes accepted changes durable; started on `store` by [`AppState::new`].
     pub journal: JournalWriter,
     /// This process, as room leases name it: random per process.
     pub node_id: String,
-    /// Whether the node's heartbeat task was started ([`crate::cluster::start_node`]).
-    #[doc(hidden)]
-    pub node_started: Arc<std::sync::atomic::AtomicBool>,
     /// The heartbeat task, ended by [`AppState::shutdown`] before the node is marked stopped.
     #[doc(hidden)]
     pub node_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -194,15 +192,16 @@ impl AppState {
             settings.max_blob_uploads_per_user,
         );
         let exports = Arc::new(Exports::from_settings(&settings));
-        let cluster_timing =
-            crate::cluster::ClusterTiming::for_dead_after(settings.node_dead_after);
+        let cluster = crate::cluster::Cluster::new(
+            crate::bus::LocalBus::new(),
+            crate::cluster::ClusterTiming::for_dead_after(settings.node_dead_after),
+        );
         Self {
             uploads: Arc::new(uploads),
             http: Arc::default(),
             mail: Arc::new(MailSends::new(settings.max_mail_sends)),
             journal,
             node_id: new_id(),
-            node_started: Arc::default(),
             node_task: Arc::default(),
             store,
             blobs,
@@ -212,7 +211,7 @@ impl AppState {
             settings: Arc::new(settings),
             sessions: Sessions::default(),
             clock: Clock::system(),
-            cluster_timing,
+            cluster,
             oauth: Arc::new(NoProviders),
             room_hooks: Arc::default(),
             after_commits: Arc::default(),
@@ -398,7 +397,7 @@ impl AppState {
             state.store.as_ref(),
             &state.settings,
             &state.node_id,
-            &state.cluster_timing,
+            state.cluster.timing(),
         )
         .await?;
         Ok(state)

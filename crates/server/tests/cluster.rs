@@ -5,7 +5,8 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{Hello, Live, TestServer, World, new_journal, set_depth, world};
-use oswx_server::cluster::{ClusterTiming, may_start};
+use oswx_server::bus::LocalBus;
+use oswx_server::cluster::{Cluster, ClusterTiming, may_start};
 use oswx_server::config::Settings;
 use oswx_server::lease::{HeldElsewhere, acquire, release};
 use oswx_server::store::Store;
@@ -35,14 +36,7 @@ async fn setup() -> (TestServer, String) {
 /// A server whose node task never runs: the tests of the guard and of the leases play the other
 /// nodes (and this one) by hand.
 async fn start_quiet() -> TestServer {
-    TestServer::start_custom(
-        |_| {},
-        |s| {
-            s.node_started
-                .store(true, std::sync::atomic::Ordering::SeqCst)
-        },
-    )
-    .await
+    TestServer::start_custom(|_| {}, |s| s.cluster.mark_started()).await
 }
 
 async fn setup_world() -> (TestServer, World) {
@@ -237,7 +231,7 @@ async fn a_document_held_by_a_live_node_is_answered_moved() {
     let world = World::new(&server).await.unwrap();
     let doc = world.document(&server, None, None, None).await;
     let store = server.state.store.as_ref();
-    let now = server.state.cluster_timing.clock.now();
+    let now = server.state.cluster.timing().clock.now();
     store
         .register_node(&node("other", "live", now))
         .await
@@ -315,7 +309,7 @@ async fn a_room_that_ends_after_its_successor_opened_keeps_the_successors_lease(
         server.state.store.as_ref(),
         &doc,
         &me,
-        server.state.cluster_timing.clock.now(),
+        server.state.cluster.timing().clock.now(),
         DEAD_AFTER,
     )
     .await
@@ -502,9 +496,10 @@ async fn a_node_with_another_dead_after_is_refused() {
 /// A manual cluster clock and a beat every 50 ms.
 fn manual_cluster(state: &mut oswx_server::AppState) -> oswx_server::clock::Clock {
     let clock = oswx_server::clock::Clock::manual(1_000_000.0);
-    state.cluster_timing = ClusterTiming::for_dead_after(DEAD_AFTER);
-    state.cluster_timing.clock = clock.clone();
-    state.cluster_timing.heartbeat_every = Duration::from_millis(50);
+    let mut timing = ClusterTiming::for_dead_after(DEAD_AFTER);
+    timing.clock = clock.clone();
+    timing.heartbeat_every = Duration::from_millis(50);
+    state.cluster = Cluster::new(state.cluster.bus().clone(), timing);
     clock
 }
 
@@ -710,8 +705,9 @@ async fn a_busy_journal_does_not_fence_the_node() {
     let server = TestServer::start_custom(
         |_| {},
         |s| {
-            s.cluster_timing = ClusterTiming::for_dead_after(4.0);
-            s.cluster_timing.heartbeat_every = Duration::from_millis(50);
+            let mut timing = ClusterTiming::for_dead_after(4.0);
+            timing.heartbeat_every = Duration::from_millis(50);
+            s.cluster = Cluster::new(s.cluster.bus().clone(), timing);
             timing_set = true;
         },
     )
@@ -758,8 +754,9 @@ async fn a_sqlite_writer_held_past_the_fence_time_does_not_fence() {
         |_| {},
         |s| {
             // (2 s in hand, and 4 s until the row is taken for lapsed.)
-            s.cluster_timing = ClusterTiming::for_dead_after(4.0);
-            s.cluster_timing.heartbeat_every = Duration::from_millis(50);
+            let mut timing = ClusterTiming::for_dead_after(4.0);
+            timing.heartbeat_every = Duration::from_millis(50);
+            s.cluster = Cluster::new(s.cluster.bus().clone(), timing);
         },
     )
     .await;
@@ -790,8 +787,9 @@ async fn a_slow_commit_does_not_lengthen_what_the_node_has_in_hand() {
         |_| {},
         new_journal,
         |s| {
-            s.cluster_timing = ClusterTiming::for_dead_after(4.0);
-            s.cluster_timing.heartbeat_every = Duration::from_millis(50);
+            let mut timing = ClusterTiming::for_dead_after(4.0);
+            timing.heartbeat_every = Duration::from_millis(50);
+            s.cluster = Cluster::new(s.cluster.bus().clone(), timing);
         },
     )
     .await;
@@ -831,15 +829,8 @@ async fn a_slow_commit_does_not_lengthen_what_the_node_has_in_hand() {
 
 #[tokio::test]
 async fn a_room_that_loaded_across_a_fence_is_loaded_again() {
-    let (server, flaky) = TestServer::start_flaky_full(
-        |_| {},
-        new_journal,
-        |s| {
-            s.node_started
-                .store(true, std::sync::atomic::Ordering::SeqCst)
-        },
-    )
-    .await;
+    let (server, flaky) =
+        TestServer::start_flaky_full(|_| {}, new_journal, |s| s.cluster.mark_started()).await;
     let world = World::new(&server).await.unwrap();
     let doc = world.document(&server, None, None, None).await;
     flaky.snapshot_gate.shut();
@@ -869,7 +860,11 @@ async fn a_room_that_loaded_across_a_fence_is_loaded_again() {
 async fn a_stopped_node_stays_stopped() {
     let server = TestServer::start_custom(
         |_| {},
-        |s| s.cluster_timing.heartbeat_every = Duration::from_millis(50),
+        |s| {
+            let mut timing = s.cluster.timing().clone();
+            timing.heartbeat_every = Duration::from_millis(50);
+            s.cluster = Cluster::new(s.cluster.bus().clone(), timing);
+        },
     )
     .await;
     let old = server.state.node_id.clone();
@@ -905,4 +900,97 @@ async fn moving_the_app_clock_does_not_fence() {
         assert_ne!(code, 4410, "the node fenced itself");
     }
     assert_eq!(own_row(&server).await.unwrap().state, "live");
+}
+
+// The bus.
+
+#[tokio::test]
+async fn effects_reach_the_other_node_over_the_bus() {
+    let bus = LocalBus::new();
+    let on_bus = |s: &mut oswx_server::AppState| {
+        s.cluster = Cluster::new(bus.clone(), ClusterTiming::default());
+    };
+    let a = TestServer::start_custom(|_| {}, on_bus).await;
+    // (B beats once an hour: its heartbeats do not count among the store calls below.)
+    let (b, flaky) = TestServer::start_flaky_full(
+        |_| {},
+        new_journal,
+        |s| {
+            let timing = ClusterTiming {
+                heartbeat_every: Duration::from_secs(3600),
+                ..ClusterTiming::default()
+            };
+            s.cluster = Cluster::new(bus.clone(), timing);
+        },
+    )
+    .await;
+    let world = World::new(&b).await.unwrap();
+    let doc = world.document(&b, None, None, None).await;
+    let b_user = world.admin_id.clone();
+
+    // An account dropped on A is dropped on B.
+    let mut live = Live::connect_with(&b, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    a.state
+        .everywhere()
+        .drop_account_with(&b_user, 4401, "sign in again")
+        .await;
+    assert_eq!(closed_within(&mut live, 2).await.0, 4401);
+    // ... and what A did once it did once (the local effect is not applied again on A).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let own = format!("drop_account {b_user}");
+    let recorded = a.state.hub.recorded();
+    assert_eq!(
+        recorded.iter().filter(|c| **c == own).count(),
+        1,
+        "{recorded:?}"
+    );
+
+    // A message A sends to a document's clients reaches the clients of B.
+    let mut live = Live::connect_with(&b, &doc, &world.admin, Hello::client("ada-tablet")).await;
+    let msg = oswx_core::wire::ServerMsg::ReferenceUpdate {
+        document: "part".into(),
+        components: vec!["c1".into()],
+    };
+    a.state.everywhere().notify(&doc, msg.clone()).await;
+    let got = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let m = live.recv().await;
+            if matches!(m, oswx_core::wire::ServerMsg::ReferenceUpdate { .. }) {
+                break m;
+            }
+        }
+    })
+    .await
+    .expect("the message reached B's client");
+    assert_eq!(got, msg);
+    drop(live);
+
+    // A document closed on A is closed on B.
+    let mut live = Live::connect_with(&b, &doc, &world.admin, Hello::client("ada-laptop")).await;
+    a.state
+        .everywhere()
+        .close_document(&doc, "the document was deleted")
+        .await;
+    assert_eq!(closed_within(&mut live, 2).await.0, 4404);
+
+    // A session forgotten on A is forgotten on B: its cache reads the database again (a request
+    // costs the same number of store calls every time until then, and more after).
+    async fn calls_of_a_request(b: &TestServer, flaky: &common::FlakyStore, token: &str) -> usize {
+        let before = flaky.store_calls();
+        assert_eq!(b.get("/api/me", Some(token)).await.0, 200);
+        flaky.store_calls() - before
+    }
+    calls_of_a_request(&b, &flaky, &world.admin).await;
+    let cached = calls_of_a_request(&b, &flaky, &world.admin).await;
+    assert_eq!(
+        calls_of_a_request(&b, &flaky, &world.admin).await,
+        cached,
+        "a cached session costs the same every time"
+    );
+    a.state.everywhere().forget_user(&b_user).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while calls_of_a_request(&b, &flaky, &world.admin).await <= cached {
+        assert!(Instant::now() < deadline, "B read the session again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

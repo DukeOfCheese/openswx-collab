@@ -17,6 +17,8 @@ protocol or the database; the change is listed here).
   per server); on SQLite a slow write never closes documents (only a heartbeat found lapsed does).
 
 ### Changed
+- Internal: closing connections, forgetting cached sessions and telling a room's clients now go through
+  `AppState::everywhere()` and a `Bus` (in one process, `LocalBus`), so that another server can be told too.
 - A room gives its document back (its lease) when it ends, so that another server can open it at once. A
   document held by another live server is answered `moved` (close 4410) on the WebSocket and 503 on a REST
   restore.

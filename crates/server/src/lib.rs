@@ -8,6 +8,7 @@ pub mod access;
 pub mod admin;
 pub mod assemblies;
 pub mod blobs;
+pub mod bus;
 pub mod clock;
 pub mod cluster;
 pub mod config;

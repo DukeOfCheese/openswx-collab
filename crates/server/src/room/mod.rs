@@ -554,6 +554,8 @@ pub enum RoomCmd {
     ServerChange(Box<ServerChange>),
     /// A message for every connection (`version.created`, and `reference.update` from Task 13).
     Notify(Box<ServerMsg>),
+    /// [`RoomCmd::Notify`] for a message another node encoded.
+    NotifyFrame(Bytes),
     /// A sweep, as the room's own timer makes every `sweep_interval` seconds: locks expire, a
     /// snapshot still owed (one that failed) is tried again, and connections whose session expired
     /// close.
@@ -835,6 +837,11 @@ impl RoomHandle {
     /// Sends a message to every connection of the room (none if the room is gone).
     pub async fn notify(&self, msg: ServerMsg) {
         let _ = self.send(RoomCmd::Notify(Box::new(msg))).await;
+    }
+
+    /// [`RoomHandle::notify`] for a message that is already encoded.
+    pub async fn notify_frame(&self, frame: Bytes) {
+        let _ = self.send(RoomCmd::NotifyFrame(frame)).await;
     }
 
     /// Tells the room a connection went (it then closes the connection's queue); `false` if the
@@ -1383,6 +1390,7 @@ impl Room {
                 let frame = self.encode(&msg);
                 self.broadcast(&frame, &[]);
             }
+            RoomCmd::NotifyFrame(frame) => self.broadcast(&frame, &[]),
             RoomCmd::Tick => self.on_tick(),
             RoomCmd::Sweep => self.on_sweep(),
             RoomCmd::Revoked {

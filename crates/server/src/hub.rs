@@ -750,6 +750,14 @@ impl Hub {
         }
     }
 
+    /// [`Hub::notify`] with the message already encoded (what another node sent): nobody when the
+    /// room is not open.
+    pub async fn notify_frame(&self, doc: &str, frame: bytes::Bytes) {
+        if let Some(room) = self.loaded(doc) {
+            room.notify_frame(frame).await;
+        }
+    }
+
     /// The first people connected to a document (one entry per person, in the order they joined,
     /// at most [`room::MAX_ONLINE`]), and how many people are connected in all. Nobody when the
     /// document's room is not open; never opens one, never waits for one.
@@ -865,8 +873,8 @@ async fn load(state: &AppState, doc: &str) -> Result<RoomInit, OpenError> {
         state.store.as_ref(),
         doc,
         &state.node_id,
-        state.cluster_timing.clock.now(),
-        state.cluster_timing.dead_after,
+        state.cluster.timing().clock.now(),
+        state.cluster.timing().dead_after,
     )
     .await
     // (Deleted between the read above and the lease: as if it had been found deleted.)

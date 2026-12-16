@@ -712,7 +712,7 @@ async fn delete_document(
             (tx, turn),
             |_| async move {
                 revoker
-                    .hub
+                    .everywhere()
                     .close_document(&doc.id, "the document was deleted")
                     .await;
             },

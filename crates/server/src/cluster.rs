@@ -4,14 +4,20 @@
 //! default), never `AppState::clock`: tests move that one by days (sessions, invites), which must
 //! not fence the node.
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use bytes::Bytes;
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::bus::{Bus, BusMsg, Envelope};
 use crate::clock::Clock;
 use crate::config::{Database, Settings};
 use crate::hub::Hub;
+use crate::sessions::Sessions;
 use crate::state::AppState;
-use crate::store::{NodeRow, Store};
+use crate::store::{Id, NodeRow, Store};
 
 /// How often a node says it is alive.
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(1);
@@ -59,6 +65,202 @@ impl ClusterTiming {
             self_fence_after: dead_after - SKEW_AND_BEAT,
             dead_after,
             clock: Clock::system(),
+        }
+    }
+}
+
+/// What a node knows of its cluster: the bus to the other nodes, how it keeps time, and whether its
+/// node task runs.
+#[derive(Clone)]
+pub struct Cluster {
+    bus: Arc<dyn Bus>,
+    timing: ClusterTiming,
+    started: Arc<AtomicBool>,
+}
+
+impl Cluster {
+    /// A cluster over `bus`; the node task is not started.
+    pub fn new(bus: Arc<dyn Bus>, timing: ClusterTiming) -> Cluster {
+        Cluster {
+            bus,
+            timing,
+            started: Arc::default(),
+        }
+    }
+
+    /// The same bus and timing, with the node task not started (a server started again in the same
+    /// process).
+    #[must_use]
+    pub fn renewed(&self) -> Cluster {
+        Cluster::new(self.bus.clone(), self.timing.clone())
+    }
+
+    /// How the node keeps time.
+    pub fn timing(&self) -> &ClusterTiming {
+        &self.timing
+    }
+
+    /// The bus to the other nodes.
+    pub fn bus(&self) -> &Arc<dyn Bus> {
+        &self.bus
+    }
+
+    /// Says the node task runs, so that [`start_node`] starts none (for tests that play the node
+    /// by hand).
+    #[doc(hidden)]
+    pub fn mark_started(&self) {
+        self.started.store(true, Ordering::SeqCst);
+    }
+}
+
+impl std::fmt::Debug for Cluster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cluster")
+            .field("timing", &self.timing)
+            .field("started", &self.started.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+/// Effects on this node and on the others: each does what it does here, then publishes it on the
+/// bus ([`AppState::everywhere`]). A publish that fails is logged and goes unheeded: what this node
+/// did stands.
+pub struct Everywhere<'a> {
+    state: &'a AppState,
+}
+
+impl AppState {
+    /// What must happen on every node (closing connections, forgetting sessions, telling a room's
+    /// clients) goes through this, never straight to the hub or the session cache.
+    pub fn everywhere(&self) -> Everywhere<'_> {
+        Everywhere { state: self }
+    }
+}
+
+impl Everywhere<'_> {
+    async fn publish(&self, msg: BusMsg) {
+        let envelope = Envelope {
+            from: self.state.node_id.clone(),
+            msg,
+        };
+        if let Err(e) = self.state.cluster.bus().publish(envelope).await {
+            tracing::warn!("the other nodes could not be told: {e:#}");
+        }
+    }
+
+    /// [`Hub::drop_account_with`] here and on the other nodes.
+    pub async fn drop_account_with(&self, user: &Id, code: u16, reason: &str) {
+        self.state.hub.drop_account_with(user, code, reason).await;
+        self.publish(BusMsg::DropAccount {
+            user: user.clone(),
+            code,
+            reason: reason.to_owned(),
+        })
+        .await;
+    }
+
+    /// [`Hub::drop_session_with`] here and on the other nodes.
+    pub async fn drop_session_with(&self, token_hash: &str, code: u16, reason: &str) {
+        self.state
+            .hub
+            .drop_session_with(token_hash, code, reason)
+            .await;
+        self.publish(BusMsg::DropSession {
+            token_hash: token_hash.to_owned(),
+            code,
+            reason: reason.to_owned(),
+        })
+        .await;
+    }
+
+    /// [`Hub::drop_user`] here and on the other nodes.
+    pub async fn drop_user(&self, user: &Id, org: &Id) {
+        self.state
+            .hub
+            .drop_user(self.state.store.as_ref(), user, org)
+            .await;
+        self.publish(BusMsg::DropUser {
+            user: user.clone(),
+            org: org.clone(),
+        })
+        .await;
+    }
+
+    /// [`Hub::close_document`] here and on the other nodes.
+    pub async fn close_document(&self, doc: &Id, reason: &str) {
+        self.state.hub.close_document(doc, reason).await;
+        self.publish(BusMsg::CloseDocument {
+            doc: doc.clone(),
+            reason: reason.to_owned(),
+        })
+        .await;
+    }
+
+    /// [`Hub::notify`] here and on the other nodes (which are handed the encoded message).
+    pub async fn notify(&self, doc: &str, msg: oswx_core::wire::ServerMsg) {
+        let frame = oswx_core::wire::encode_server(&msg);
+        self.state.hub.notify(doc, msg).await;
+        self.publish(BusMsg::Notify {
+            doc: doc.to_owned(),
+            frame,
+        })
+        .await;
+    }
+
+    /// [`Sessions::forget_token`] here and on the other nodes.
+    pub async fn forget_token(&self, token_hash: &str) {
+        self.state.sessions.forget_token(token_hash);
+        self.publish(BusMsg::ForgetToken {
+            token_hash: token_hash.to_owned(),
+        })
+        .await;
+    }
+
+    /// [`Sessions::forget_user`] here and on the other nodes.
+    pub async fn forget_user(&self, user: &str) {
+        self.state.sessions.forget_user(user);
+        self.publish(BusMsg::ForgetUser {
+            user: user.to_owned(),
+        })
+        .await;
+    }
+}
+
+/// What this node does for a message another node sent: the local effect, nothing more.
+async fn apply(hub: &Hub, sessions: &Sessions, store: &dyn Store, msg: BusMsg) {
+    match msg {
+        BusMsg::DropAccount { user, code, reason } => {
+            hub.drop_account_with(&user, code, &reason).await;
+        }
+        BusMsg::DropSession {
+            token_hash,
+            code,
+            reason,
+        } => hub.drop_session_with(&token_hash, code, &reason).await,
+        BusMsg::DropUser { user, org } => hub.drop_user(store, &user, &org).await,
+        BusMsg::CloseDocument { doc, reason } => hub.close_document(&doc, &reason).await,
+        BusMsg::Notify { doc, frame } => hub.notify_frame(&doc, Bytes::clone(&frame)).await,
+        BusMsg::ForgetToken { token_hash } => sessions.forget_token(&token_hash),
+        BusMsg::ForgetUser { user } => sessions.forget_user(&user),
+    }
+}
+
+/// Applies what the other nodes publish, until the bus ends.
+async fn listen(
+    mut inbox: tokio::sync::broadcast::Receiver<Envelope>,
+    node_id: String,
+    hub: Hub,
+    sessions: Sessions,
+    store: Arc<dyn Store>,
+) {
+    loop {
+        match inbox.recv().await {
+            Ok(envelope) if envelope.from == node_id => {}
+            Ok(envelope) => apply(&hub, &sessions, store.as_ref(), envelope.msg).await,
+            Err(RecvError::Lagged(missed)) => {
+                tracing::warn!("this node missed {missed} messages of the other nodes");
+            }
+            Err(RecvError::Closed) => return,
         }
     }
 }
@@ -224,16 +426,28 @@ fn fence_for_outage(hub: &Hub, fenced: &mut bool, why: &str) {
 /// and registers again. On a database that several servers may share, a node that has had no
 /// successful heartbeat for `self_fence_after` seconds (counted from the `seen_at` of the last one,
 /// which is what the other nodes read) does the same, once per outage, even when the call hangs,
-/// and goes on trying; on SQLite (one server only) a slow or failing heartbeat fences nothing. It
-/// keeps beating until [`AppState::shutdown`] aborts it, after the rooms have closed. Must be
+/// and goes on trying. On SQLite (one server only) a slow or failing heartbeat fences nothing: only
+/// a row that has lapsed, unseen for `dead_after` seconds (when a second server that passed
+/// [`may_start`] could have taken the leases), closes the rooms. The task also applies what the
+/// other nodes publish on the bus ([`Everywhere`]). It keeps beating until [`AppState::shutdown`]
+/// aborts it, after the rooms have closed. Must be
 /// called inside a tokio runtime.
 pub fn start_node(state: &AppState) {
-    if state.node_started.swap(true, Ordering::SeqCst) {
+    if state.cluster.started.swap(true, Ordering::SeqCst) {
         return;
     }
+    // (Subscribed now, so that nothing published after this call is missed.)
+    let inbox = state.cluster.bus().subscribe();
+    let listener = listen(
+        inbox,
+        state.node_id.clone(),
+        state.hub.clone(),
+        state.sessions.clone(),
+        state.store.clone(),
+    );
     let store = state.store.clone();
     let hub = state.hub.clone();
-    let timing = state.cluster_timing.clone();
+    let timing = state.cluster.timing().clone();
     let node_id = state.node_id.clone();
     let address = state.settings.node_address.clone();
     let stall_fences = !matches!(state.settings.database(), Ok(Database::Sqlite(_)));
@@ -246,7 +460,7 @@ pub fn start_node(state: &AppState) {
     } else {
         timing.dead_after
     };
-    let task = tokio::spawn(async move {
+    let beats = async move {
         let mut last_ok = timing.clock.now();
         let mut started_at = last_ok;
         let mut fenced = false;
@@ -306,11 +520,21 @@ pub fn start_node(state: &AppState) {
                     if !std::mem::replace(&mut warned_late, true) {
                         tracing::warn!(
                             "a heartbeat came {:.1} s after the one before (every {:.1} s): this \
-                             server or its database is slow; it closes its documents after {:.1} s \
-                             without one",
+                             server or its database is slow; {}",
                             gap.as_secs_f64(),
                             timing.heartbeat_every.as_secs_f64(),
-                            timing.self_fence_after
+                            if stall_fences {
+                                format!(
+                                    "it closes its documents after {:.1} s without one",
+                                    timing.self_fence_after
+                                )
+                            } else {
+                                format!(
+                                    "(a SQLite database takes one server, so it closes its \
+                                     documents only if its row lapses, after {:.1} s without one)",
+                                    timing.dead_after
+                                )
+                            }
                         );
                     }
                 } else if gap <= timing.heartbeat_every * 2 {
@@ -364,6 +588,10 @@ pub fn start_node(state: &AppState) {
             }
             tokio::time::sleep(timing.heartbeat_every).await;
         }
+    };
+    let task = tokio::spawn(async move {
+        // (Neither ends by itself; shutdown aborts the task.)
+        tokio::join!(beats, listener);
     });
     *state
         .node_task
@@ -380,5 +608,57 @@ fn node_row(node_id: &str, address: &str, started_at: f64, timing: &ClusterTimin
         started_at,
         seen_at: started_at,
         dead_after: timing.dead_after,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    fn sources(dir: &Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "room" {
+                    sources(&path, out);
+                }
+            } else if name.ends_with(".rs")
+                && !["hub.rs", "sessions.rs", "cluster.rs"].contains(&name.as_str())
+            {
+                out.push((
+                    path.display().to_string(),
+                    std::fs::read_to_string(&path).unwrap(),
+                ));
+            }
+        }
+    }
+
+    /// What the other nodes must hear goes through `AppState::everywhere()`; a call straight to the
+    /// hub or the session cache reaches this node only.
+    #[test]
+    fn no_route_reaches_the_hub_or_the_session_cache_directly() {
+        let mut files = Vec::new();
+        sources(
+            Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")),
+            &mut files,
+        );
+        assert!(files.len() > 20, "the sources were found");
+        let mut found = Vec::new();
+        for (path, text) in files {
+            // (Without whitespace: a call split over lines is a call all the same.)
+            let squeezed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            for pattern in [
+                ".hub.drop_",
+                ".hub.close_document(",
+                ".hub.notify(",
+                ".sessions.forget_",
+            ] {
+                if squeezed.contains(pattern) {
+                    found.push(format!("{path}: {pattern}"));
+                }
+            }
+        }
+        assert!(found.is_empty(), "{found:#?}");
     }
 }
