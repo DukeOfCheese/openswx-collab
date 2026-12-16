@@ -1180,7 +1180,8 @@ async fn o1_is_shared_by_two_nodes_and_says_how_long() {
     if !common::on_postgres() {
         return;
     }
-    let first = TestServer::start_with(google).await;
+    // a manual clock (shared by the second node), 40 s into a 60 s bucket: the wait is exact
+    let first = TestServer::start_custom(google, |s| s.clock = Clock::manual(T0 + 40.0)).await;
     let second = first.second_node(|_| {}).await;
     let c = challenge(VERIFIER);
     let params = [("redirect_uri", REDIRECT), ("code_challenge", c.as_str())];
@@ -1193,19 +1194,29 @@ async fn o1_is_shared_by_two_nodes_and_says_how_long() {
             );
         }
     }
+    // all 600 are in one bucket: it leaves the window at T0 + 60 + 600, 620 s after now
     for server in [&first, &second] {
         let r = start(server, "google", &params).await;
         assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
-        let wait: u64 = r
-            .headers()
-            .get("retry-after")
-            .expect("a refusal says how long to wait")
-            .to_str()
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!((1..=660).contains(&wait), "{wait}");
+        assert_eq!(r.headers().get("retry-after").unwrap(), "620");
     }
+}
+
+#[tokio::test]
+async fn a_failing_limit_check_refuses_a_start_without_redirecting() {
+    let (server, flaky) = TestServer::start_flaky(google).await;
+    let c = challenge(VERIFIER);
+    let params = [("redirect_uri", REDIRECT), ("code_challenge", c.as_str())];
+    flaky.fail_rate_counts(true);
+    let r = start(&server, "google", &params).await;
+    assert!(r.status().is_server_error(), "{}", r.status());
+    assert!(r.headers().get("location").is_none());
+    // and it recovers
+    flaky.fail_rate_counts(false);
+    assert_eq!(
+        start(&server, "google", &params).await.status(),
+        StatusCode::FOUND
+    );
 }
 
 #[tokio::test]

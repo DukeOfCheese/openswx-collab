@@ -58,11 +58,11 @@
 //! # Limits
 //!
 //! `start` and `link` together are limited by O1 ([`limits::O1`]: 600 requests per ten minutes per
-//! client address, counted in the database so that every node shares it; 429 with `Retry-After`; the
-//! address worked out as for password sign-in, and only hashed into the key), so they cannot be
-//! used to make this server hammer the providers; a database error in the check refuses the request.
-//! Each `start` allows at most one callback, so the
-//! callback needs no limit of its own. `exchange` and `link/finish` are not limited: codes are 32
+//! client address, counted in the database so that every node shares it; 429 with `Retry-After`).
+//! The address is worked out as for password sign-in and only its hash goes into the key. The limit
+//! keeps these routes from being used to make this server hammer the providers; a database error in
+//! the check refuses the request. Each `start` allows at most one callback, so the callback needs no
+//! limit of its own. `exchange` and `link/finish` are not limited: codes are 32
 //! random bytes and used once, so guessing is hopeless, and behind a proxy that hides client
 //! addresses a limit would be one budget for everybody.
 
