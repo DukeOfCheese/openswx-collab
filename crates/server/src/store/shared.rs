@@ -452,10 +452,13 @@ macro_rules! store_impl {
             async fn heartbeat_node(
                 &self,
                 node_id: &str,
-                now: f64,
-                lapsed_before: f64,
+                clock: &crate::clock::Clock,
+                self_fence_after: f64,
             ) -> Result<bool> {
                 let mut tx = self.begin_journal_tx().await?;
+                // (After the connection is in hand: a wait for it must not age the time.)
+                let now = clock.now();
+                let lapsed_before = now - self_fence_after;
                 let beat = q::heartbeat_node(tx.conn(), node_id, now, lapsed_before).await?;
                 tx.commit_tx().await?;
                 Ok(beat)

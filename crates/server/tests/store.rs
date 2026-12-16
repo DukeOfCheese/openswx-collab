@@ -1633,21 +1633,21 @@ async fn a_node_registers_beats_and_stops() {
     assert_eq!(node_in(&store, "n1").await, Some(node("n1", 100.0)));
     assert_eq!(store.live_nodes(95.0).await.unwrap(), [node("n1", 100.0)]);
 
-    assert!(store.heartbeat_node("n1", 102.0, 99.0).await.unwrap());
+    assert!(beat(&store, "n1", 102.0, 3.0).await.unwrap());
     assert_eq!(node_in(&store, "n1").await.unwrap().seen_at, 102.0);
     // Seen at 102, and 107 is the earliest it may have been seen: it lapsed.
-    assert!(!store.heartbeat_node("n1", 110.0, 107.0).await.unwrap());
+    assert!(!beat(&store, "n1", 110.0, 3.0).await.unwrap());
     assert_eq!(node_in(&store, "n1").await.unwrap().seen_at, 102.0);
 
     // Registering again (a restart, or a node that fenced itself) brings it back.
     store.register_node(&node("n1", 110.0)).await.unwrap();
-    assert!(store.heartbeat_node("n1", 111.0, 107.0).await.unwrap());
+    assert!(beat(&store, "n1", 111.0, 4.0).await.unwrap());
 
     store.set_node_state("n1", "stopped").await.unwrap();
     assert!(store.live_nodes(0.0).await.unwrap().is_empty());
-    assert!(!store.heartbeat_node("n1", 112.0, 107.0).await.unwrap());
+    assert!(!beat(&store, "n1", 112.0, 5.0).await.unwrap());
     // Unknown nodes are not beaten into existence.
-    assert!(!store.heartbeat_node("nx", 112.0, 107.0).await.unwrap());
+    assert!(!beat(&store, "nx", 112.0, 5.0).await.unwrap());
     store.close().await;
 }
 
@@ -1691,4 +1691,11 @@ async fn a_node_row_is_read_in_a_transaction() {
     assert_eq!(tx.node("nope").await.unwrap(), None);
     tx.rollback().await.unwrap();
     store.close().await;
+}
+
+/// A heartbeat at `now` (a manual clock set to it), seen at least `within` seconds before.
+async fn beat(store: &impl Store, node: &str, now: f64, within: f64) -> anyhow::Result<bool> {
+    store
+        .heartbeat_node(node, &oswx_server::clock::Clock::manual(now), within)
+        .await
 }

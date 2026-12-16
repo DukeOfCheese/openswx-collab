@@ -370,7 +370,7 @@ async fn beating(
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let _ = store.heartbeat_node(&id, clock.now(), 0.0).await;
+            let _ = store.heartbeat_node(&id, &clock, 1e12).await;
         }
     })
 }
@@ -502,6 +502,7 @@ async fn a_node_with_another_dead_after_is_refused() {
 /// A manual cluster clock and a beat every 50 ms.
 fn manual_cluster(state: &mut oswx_server::AppState) -> oswx_server::clock::Clock {
     let clock = oswx_server::clock::Clock::manual(1_000_000.0);
+    state.cluster_timing = ClusterTiming::for_dead_after(DEAD_AFTER);
     state.cluster_timing.clock = clock.clone();
     state.cluster_timing.heartbeat_every = Duration::from_millis(50);
     clock
@@ -607,11 +608,105 @@ async fn a_node_whose_heartbeats_fail_fences_and_recovers() {
     );
     clock.advance(1.5);
     assert_eq!(closed_within(&mut live, 2).await.0, 4410);
+    // A room opened during the outage may hold a lease another node already took: when the row
+    // is found lapsed again, it goes too.
+    let mut during =
+        Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
     flaky.fail_heartbeats(false);
+    assert_eq!(closed_within(&mut during, 2).await.0, 4410);
     let row = row_where(&server, 2, |r| r.seen_at >= before + 3.5).await;
     assert_eq!(row.state, "live");
     let again = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
     again.close().await;
+}
+
+#[tokio::test]
+async fn a_node_whose_heartbeats_hang_fences_and_recovers() {
+    let mut clock = None;
+    let (server, flaky) = TestServer::start_flaky_full(
+        |_| {},
+        new_journal,
+        |s| {
+            clock = Some(manual_cluster(s));
+        },
+    )
+    .await;
+    let clock = clock.unwrap();
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut live =
+        Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    let before = row_where(&server, 2, |_| true).await.seen_at;
+    flaky.hang_heartbeats(true);
+    clock.advance(2.0);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), live.closed())
+            .await
+            .is_err(),
+        "no close before the node has gone unseen for 3 s"
+    );
+    clock.advance(1.5);
+    // (The call never answers: the fence does not wait for it.)
+    assert_eq!(closed_within(&mut live, 2).await.0, 4410);
+    flaky.hang_heartbeats(false);
+    let row = row_where(&server, 4, |r| r.seen_at >= before + 3.5).await;
+    assert_eq!(row.state, "live");
+    let again = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    again.close().await;
+}
+
+#[tokio::test]
+async fn a_room_that_loaded_across_a_fence_is_loaded_again() {
+    let (server, flaky) = TestServer::start_flaky_full(
+        |_| {},
+        new_journal,
+        |s| {
+            s.node_started
+                .store(true, std::sync::atomic::Ordering::SeqCst)
+        },
+    )
+    .await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    flaky.snapshot_gate.shut();
+    let opening = {
+        let (state, doc) = (server.state.clone(), doc.clone());
+        tokio::spawn(async move { state.hub.open(&state, &doc).await })
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        flaky.snapshot_gate.until_waiting(1),
+    )
+    .await
+    .expect("the load reached the gate");
+    assert_eq!(server.state.hub.fence("reconnect"), 0);
+    flaky.snapshot_gate.open();
+    let room = tokio::time::timeout(Duration::from_secs(10), opening)
+        .await
+        .expect("the open ended")
+        .unwrap()
+        .expect("the document opened");
+    // The first load (epoch 1) is stale; the room kept is the second (epoch 2).
+    assert_eq!(room.status().await.unwrap().epoch, 2);
+    assert!(server.state.hub.loaded(&doc).is_some());
+}
+
+#[tokio::test]
+async fn a_stopped_node_stays_stopped() {
+    let server = TestServer::start_custom(
+        |_| {},
+        |s| s.cluster_timing.heartbeat_every = Duration::from_millis(50),
+    )
+    .await;
+    let old = server.state.node_id.clone();
+    row_where(&server, 1, |_| true).await;
+    let server = server.restart().await;
+    // (Beats of the old node would have written its row live again within a few intervals.)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut tx = server.state.store.begin().await.unwrap();
+    let row = tx.node(&old).await.unwrap().expect("the old row is kept");
+    tx.rollback().await.unwrap();
+    assert_eq!(row.state, "stopped");
 }
 
 #[tokio::test]

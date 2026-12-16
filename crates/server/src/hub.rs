@@ -42,7 +42,7 @@
 //! does not answer is asked again next time; no room can hold up the others.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -56,6 +56,9 @@ use crate::security::ProjectRole;
 use crate::snapshot::{LoadError, load_head};
 use crate::state::AppState;
 use crate::store::{Id, Store};
+
+/// How many times a load that a fence made stale is made again.
+const STALE_LOADS: usize = 3;
 
 /// How long shutdown waits for the rooms to close.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(60);
@@ -207,6 +210,9 @@ struct Inner {
     /// One per document being opened, so that it is loaded once.
     gates: Mutex<HashMap<Id, Arc<tokio::sync::Mutex<()>>>>,
     closing: AtomicBool,
+    /// How many times the hub was fenced ([`Hub::fence`]): a room that began to load before a
+    /// fence and is ready after it is stale.
+    fences: AtomicU64,
     registry: Mutex<Registry>,
     /// The document sockets open ([`Hub::take_socket`]).
     sockets: AtomicUsize,
@@ -369,29 +375,7 @@ impl Hub {
             match self.current(doc).await {
                 Some(room) => Ok(room),
                 None if self.inner.closing.load(Ordering::SeqCst) => Err(OpenError::ShuttingDown),
-                None => match load(state, doc).await {
-                    Ok(init) => {
-                        let room = room::spawn(state.clone(), init);
-                        let kept = {
-                            let mut rooms = lock(&self.inner.rooms);
-                            let closing = self.inner.closing.load(Ordering::SeqCst);
-                            if !closing {
-                                rooms.insert(doc.to_owned(), room.clone());
-                            }
-                            !closing
-                        };
-                        if kept {
-                            self.ensure_sweeper(state.settings.sweep_interval);
-                            Ok(room)
-                        } else {
-                            // Shutdown began while it loaded: it closes at once, unseen.
-                            room.close(close::GOING_AWAY, "the server is shutting down", false)
-                                .await;
-                            Err(OpenError::ShuttingDown)
-                        }
-                    }
-                    Err(e) => Err(e),
-                },
+                None => self.load_and_insert(state, doc).await,
             }
         };
         let mut gates = lock(&self.inner.gates);
@@ -713,6 +697,51 @@ impl Hub {
         }
     }
 
+    /// Loads the room of `doc` and puts it in the hub (the document's gate is held). A room whose
+    /// load began before a fence is stale (its lease may be one another node took meanwhile): it
+    /// is closed with 4410 and the load is made again (a few times, then answered as a failure).
+    async fn load_and_insert(&self, state: &AppState, doc: &str) -> Result<RoomHandle, OpenError> {
+        for _ in 0..STALE_LOADS {
+            let generation = self.inner.fences.load(Ordering::SeqCst);
+            let init = load(state, doc).await?;
+            let room = room::spawn(state.clone(), init);
+            enum Placed {
+                Kept,
+                Closing,
+                Stale,
+            }
+            let placed = {
+                let mut rooms = lock(&self.inner.rooms);
+                if self.inner.closing.load(Ordering::SeqCst) {
+                    Placed::Closing
+                } else if self.inner.fences.load(Ordering::SeqCst) != generation {
+                    Placed::Stale
+                } else {
+                    rooms.insert(doc.to_owned(), room.clone());
+                    Placed::Kept
+                }
+            };
+            match placed {
+                Placed::Kept => {
+                    self.ensure_sweeper(state.settings.sweep_interval);
+                    return Ok(room);
+                }
+                Placed::Closing => {
+                    // Shutdown began while it loaded: it closes at once, unseen.
+                    room.close(close::GOING_AWAY, "the server is shutting down", false)
+                        .await;
+                    return Err(OpenError::ShuttingDown);
+                }
+                Placed::Stale => {
+                    room.close(close::MOVED, "reconnect", false).await;
+                }
+            }
+        }
+        Err(OpenError::Failed(anyhow::anyhow!(
+            "the server lost its place while the document loaded; try again"
+        )))
+    }
+
     /// Sends a message to everyone who has a document open; nobody when its room is not open
     /// (never opens one).
     pub async fn notify(&self, doc: &str, msg: oswx_core::wire::ServerMsg) {
@@ -772,11 +801,18 @@ impl Hub {
     }
 
     /// Takes every room out of the hub and closes each with 4410 (`MOVED`) and `reason`, without a
-    /// snapshot and without waiting; connections not yet in a room are closed too. Unlike
-    /// [`Hub::shutdown`] it leaves the hub open: new rooms may open afterwards. Answers how many
-    /// rooms it closed.
+    /// snapshot and without waiting. The connections that have settled are closed through their
+    /// outboxes at once; one still in its handshake is told to look again and joins a room opened
+    /// after the fence; a room that began to load before the fence is closed when it is ready
+    /// instead of being kept. Unlike [`Hub::shutdown`] it leaves the hub open: new rooms may open
+    /// afterwards. Answers how many rooms it closed.
     pub fn fence(&self, reason: &str) -> usize {
-        let rooms: Vec<RoomHandle> = lock(&self.inner.rooms).drain().map(|(_, r)| r).collect();
+        let rooms: Vec<RoomHandle> = {
+            let mut rooms = lock(&self.inner.rooms);
+            // (Under the lock: a room placed after this sees another generation, or is drained.)
+            self.inner.fences.fetch_add(1, Ordering::SeqCst);
+            rooms.drain().map(|(_, r)| r).collect()
+        };
         self.close_where(close::MOVED, reason, false, |_| true);
         let n = rooms.len();
         for room in rooms {

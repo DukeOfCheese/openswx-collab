@@ -1231,12 +1231,19 @@ async fn nodes_register_beat_stop_and_are_forgotten() {
     assert_eq!(tx.node("nope").await.unwrap(), None);
     tx.rollback().await.unwrap();
 
-    assert!(store.heartbeat_node("n1", 102.0, 99.0).await.unwrap());
-    assert!(!store.heartbeat_node("n1", 110.0, 107.0).await.unwrap());
+    assert!(beat(&store, "n1", 102.0, 3.0).await.unwrap());
+    assert!(!beat(&store, "n1", 110.0, 3.0).await.unwrap());
     store.register_node(&node("n1", 110.0)).await.unwrap();
-    assert!(store.heartbeat_node("n1", 111.0, 107.0).await.unwrap());
+    assert!(beat(&store, "n1", 111.0, 4.0).await.unwrap());
     store.set_node_state("n1", "stopped").await.unwrap();
     assert_eq!(store.live_nodes(0.0).await.unwrap(), [node("n0", 10.0)]);
-    assert!(!store.heartbeat_node("n1", 112.0, 107.0).await.unwrap());
+    assert!(!beat(&store, "n1", 112.0, 5.0).await.unwrap());
     assert_eq!(store.forget_old_nodes(50.0).await.unwrap(), 1);
+}
+
+/// A heartbeat at `now` (a manual clock set to it), seen at least `within` seconds before.
+async fn beat(store: &impl Store, node: &str, now: f64, within: f64) -> anyhow::Result<bool> {
+    store
+        .heartbeat_node(node, &oswx_server::clock::Clock::manual(now), within)
+        .await
 }

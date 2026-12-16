@@ -95,6 +95,10 @@ fn test_settings(dir: &Path) -> Settings {
         database_url: format!("sqlite://{dir}/collab.db"),
         storage_url: format!("{dir}/storage"),
         public_url: "http://testserver".into(),
+        // (A node fences itself when its heartbeat stalls for `dead_after - 2` s: a test server
+        // under the load of a whole suite on a shared database must not. The tests of the cluster
+        // set their own timing.)
+        node_dead_after: 60.0,
         ..Settings::default()
     }
 }
@@ -590,6 +594,7 @@ impl TestServer {
         state.journal = new_journal(&state.store);
         state.node_id = oswx_server::store::new_id();
         state.node_started = Arc::default();
+        state.node_task = Arc::default();
         let providers = self.providers.clone();
         Self::serve(
             state,
@@ -977,6 +982,9 @@ pub struct FlakyStore {
     /// Shut: every `mark_org_deleted` parks here once it has marked (a deletion then holds the
     /// rows of the organisation's documents).
     pub mark_gate: Arc<oswx_server::room::Gate>,
+    /// Shut: every [`Store::snapshot_at_or_before`] parks here (a room load has then its lease and
+    /// its head, and is not yet in the hub).
+    pub snapshot_gate: Arc<oswx_server::room::Gate>,
     /// Shut: every `set_document_head` parks here (the journal has then locked and written what a
     /// batch writes, and not yet committed).
     pub head_gate: Arc<oswx_server::room::Gate>,
@@ -1004,6 +1012,7 @@ pub struct FlakyStore {
     fail_part_reads: AtomicBool,
     fail_deleted_projects: AtomicBool,
     fail_heartbeats: AtomicBool,
+    hang_heartbeats: AtomicBool,
     deleted_projects_calls: AtomicUsize,
     /// How many [`Store`] calls were made (each goes through `inner`; transactions count once).
     calls: AtomicUsize,
@@ -1034,6 +1043,7 @@ impl FlakyStore {
             commit_delay: Arc::new(Mutex::new(Duration::ZERO)),
             commit_gate: Arc::default(),
             head_gate: Arc::default(),
+            snapshot_gate: Arc::default(),
             user_gate: Arc::default(),
             erase_gate: Arc::default(),
             release_gate: Arc::default(),
@@ -1053,6 +1063,7 @@ impl FlakyStore {
             fail_part_reads: AtomicBool::new(false),
             fail_deleted_projects: AtomicBool::new(false),
             fail_heartbeats: AtomicBool::new(false),
+            hang_heartbeats: AtomicBool::new(false),
             deleted_projects_calls: AtomicUsize::new(0),
             calls: AtomicUsize::new(0),
         }
@@ -1082,6 +1093,12 @@ impl FlakyStore {
     /// beat) or delegate again (`false`).
     pub fn fail_heartbeats(&self, fail: bool) {
         self.fail_heartbeats.store(fail, Ordering::SeqCst);
+    }
+
+    /// Makes [`Store::heartbeat_node`] hang (`true`: a partitioned connection that never answers)
+    /// until the call is dropped or this is turned off again.
+    pub fn hang_heartbeats(&self, hang: bool) {
+        self.hang_heartbeats.store(hang, Ordering::SeqCst);
     }
 
     /// Makes [`Store::deleted_projects`] fail at once (`true`) or delegate again (`false`).
@@ -1600,6 +1617,7 @@ impl Store for FlakyStore {
         document_id: &str,
         seq: i64,
     ) -> anyhow::Result<Option<SnapshotRow>> {
+        self.snapshot_gate.pass().await;
         self.inner().snapshot_at_or_before(document_id, seq).await
     }
 
@@ -1623,14 +1641,18 @@ impl Store for FlakyStore {
     async fn heartbeat_node(
         &self,
         node_id: &str,
-        now: f64,
-        lapsed_before: f64,
+        clock: &oswx_server::clock::Clock,
+        self_fence_after: f64,
     ) -> anyhow::Result<bool> {
         if self.fail_heartbeats.load(Ordering::SeqCst) {
             anyhow::bail!("injected heartbeat failure");
         }
+        // (A partitioned connection: the call waits, and gives up only when it is dropped.)
+        while self.hang_heartbeats.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         self.inner()
-            .heartbeat_node(node_id, now, lapsed_before)
+            .heartbeat_node(node_id, clock, self_fence_after)
             .await
     }
 

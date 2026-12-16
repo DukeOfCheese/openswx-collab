@@ -45,6 +45,9 @@ pub struct AppState {
     /// Whether the node's heartbeat task was started ([`crate::cluster::start_node`]).
     #[doc(hidden)]
     pub node_started: Arc<std::sync::atomic::AtomicBool>,
+    /// The heartbeat task, ended by [`AppState::shutdown`] before the node is marked stopped.
+    #[doc(hidden)]
+    pub node_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// Knobs of the rooms that tests turn (defaults otherwise).
     #[doc(hidden)]
     pub room_hooks: Arc<crate::room::Hooks>,
@@ -119,6 +122,8 @@ impl From<(Box<dyn Tx>, Option<OrgTurn>)> for Commit {
 
 /// How long shutdown waits for the purger to end by itself before it is aborted.
 const PURGER_WAIT: Duration = Duration::from_secs(2);
+/// How long shutdown waits to mark the node stopped.
+const NODE_STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// How long shutdown waits for the steps after REST commits that are still running.
 const AFTER_COMMIT_WAIT: Duration = Duration::from_secs(10);
@@ -198,6 +203,7 @@ impl AppState {
             journal,
             node_id: new_id(),
             node_started: Arc::default(),
+            node_task: Arc::default(),
             store,
             blobs,
             hub: Hub::default(),
@@ -439,8 +445,15 @@ impl AppState {
         // (So that no step after a commit waits for a mail server while the journal waits.)
         self.mail.stop_waiting();
         self.hub.shutdown().await;
-        if let Err(e) = self.store.set_node_state(&self.node_id, STOPPED).await {
-            tracing::warn!("the node's row could not be marked stopped: {e:#}");
+        // (The task ends first: it must not register the node live again after it is stopped.)
+        let task = self
+            .node_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
         }
         if tokio::time::timeout(after_commit_wait, self.after_commits.idle())
             .await
@@ -452,6 +465,17 @@ impl AppState {
             );
         }
         self.journal.close().await;
+        // (Last of the writes, and bounded: a stuck database must not use up the stop's time.)
+        match tokio::time::timeout(
+            purger_wait.min(NODE_STOP_WAIT),
+            self.store.set_node_state(&self.node_id, STOPPED),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("the node's row could not be marked stopped: {e:#}"),
+            Err(_) => tracing::warn!("the node's row could not be marked stopped in time"),
+        }
         if tokio::time::timeout(mail_wait, self.mail.idle())
             .await
             .is_err()

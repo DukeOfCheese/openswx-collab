@@ -1067,13 +1067,15 @@ pub trait Store: Send + Sync + 'static {
     /// node coming back).
     async fn register_node(&self, node: &NodeRow) -> anyhow::Result<()>;
 
-    /// Records a heartbeat at `now` on the journal's connections; `false` when the node has no row,
-    /// is `stopped`, or was last seen before `lapsed_before` (others may have taken its leases).
+    /// Records a heartbeat on the journal's connections; `false` when the node has no row, is
+    /// `stopped`, or was last seen more than `self_fence_after` seconds ago (others may have taken
+    /// its leases). The time is read from `clock` only once the connection is in hand, so that a
+    /// call that waited for one never writes a stale time (nor judges by one).
     async fn heartbeat_node(
         &self,
         node_id: &str,
-        now: f64,
-        lapsed_before: f64,
+        clock: &crate::clock::Clock,
+        self_fence_after: f64,
     ) -> anyhow::Result<bool>;
 
     /// Frees a document's lease (`node_id` becomes empty, the epoch stays) on the journal's
