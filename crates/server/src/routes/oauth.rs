@@ -80,12 +80,12 @@ use subtle::ConstantTimeEq;
 use url::Url;
 
 use crate::access::CurrentUser;
+use crate::client_addr::ClientAddr;
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
 use crate::ext::{Event, emit};
 use crate::oauth::{Identity, OAuthError, Provider};
 use crate::routes::auth::{
-    CHECKED_PASSWORD_MAX, ClientAddr, EMAIL_MAX, NAME_MAX, TOKEN_MAX, confirm, max_len, me_out,
-    start_session,
+    CHECKED_PASSWORD_MAX, EMAIL_MAX, NAME_MAX, TOKEN_MAX, confirm, max_len, me_out, start_session,
 };
 use crate::routes::meta::{Registration, registration_for};
 use crate::routes::orgs::{
