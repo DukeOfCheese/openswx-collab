@@ -191,13 +191,15 @@ async fn a_forged_client_address_without_the_secret_counts_as_the_peer() {
             assert_eq!(
                 send(k).await,
                 StatusCode::UNAUTHORIZED,
-                "{server_secret:?} {k}"
+                "with a secret: {} {k}",
+                !server_secret.is_empty()
             );
         }
         assert_eq!(
             send(10).await,
             StatusCode::TOO_MANY_REQUESTS,
-            "{server_secret:?}"
+            "with a secret: {}",
+            !server_secret.is_empty()
         );
     }
 }
