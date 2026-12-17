@@ -181,7 +181,17 @@ pub async fn relay(
     };
     let up = async {
         loop {
-            let message = match stream.next().await {
+            let next = stream.next().await;
+            // (A test's bug: the flag is taken, so that it panics once.)
+            if matches!(next, Some(Ok(_)))
+                && state
+                    .room_hooks
+                    .panic_in_relay
+                    .swap(false, Ordering::SeqCst)
+            {
+                panic!("the relay failed (a test)");
+            }
+            let message = match next {
                 Some(Ok(ClientMessage::Binary(frame))) => Message::Binary(frame),
                 Some(Ok(ClientMessage::Text(text))) => {
                     Message::Text(Utf8Bytes::from(text.as_str()))

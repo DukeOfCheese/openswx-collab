@@ -218,6 +218,8 @@ pub struct Hooks {
     pub slowest_reader: usize,
     /// How often a room relays presence and drafts at most ([`LIVE_TICK`]).
     pub live_tick: Duration,
+    /// Set: the relay panics (once, the flag taken) at its next frame from the client (a bug).
+    pub panic_in_relay: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A gate tests shut to hold work at a point and open to let it go on.
@@ -374,6 +376,7 @@ impl Default for Hooks {
             frozen_after: FROZEN_AFTER,
             slowest_reader: conn::SLOWEST_READER,
             live_tick: LIVE_TICK,
+            panic_in_relay: Arc::default(),
         }
     }
 }

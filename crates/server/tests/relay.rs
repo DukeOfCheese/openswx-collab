@@ -769,3 +769,47 @@ async fn a_holder_that_is_heard_from_is_not_pinged() {
     );
     holder.abort();
 }
+
+#[tokio::test]
+async fn a_relay_that_panics_closes_its_client_and_lets_go() {
+    let Some(p) = pair(|_| {}).await else { return };
+    let ada = Live::connect(&p.a, &p.doc, &p.world.admin).await;
+    let mut bob = Live::connect(&p.b, &p.doc, &p.bob).await;
+    assert_eq!(p.b.state.hub.gauges().connections, 1);
+    let (_, n) = p.a.room(&p.doc).online();
+    assert_eq!(n, 2, "bob is in a's room");
+
+    // The relay on b fails at bob's next frame.
+    p.b.state
+        .room_hooks
+        .panic_in_relay
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    bob.presence(serde_json::json!({"x": 1})).await;
+    let (code, reason) = bob.closed().await;
+    assert_eq!((code, reason.as_str()), (1011, "try again"));
+
+    within(Duration::from_secs(2), "b lets go", async || {
+        p.b.state.hub.gauges().connections == 0 && p.b.state.hub.sockets() == 0
+    })
+    .await;
+    within(Duration::from_secs(3), "a's room lost bob", async || {
+        p.a.room(&p.doc).online().1 == 1
+    })
+    .await;
+    assert!(
+        !p.b.state
+            .room_hooks
+            .panic_in_relay
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the flag was taken"
+    );
+
+    // Bob connects again through b and is relayed.
+    let mut again = Live::connect(&p.b, &p.doc, &p.bob).await;
+    assert_eq!(again.welcome.role, "editor");
+    let outcome = again.change(vec![set_depth(33)], vec![], vec![]).await;
+    assert_eq!(outcome.seq(), 1);
+    assert!(p.b.state.hub.loaded(&p.doc).is_none(), "still relayed");
+    again.close().await;
+    ada.close().await;
+}

@@ -61,9 +61,10 @@ pub(crate) enum Step {
     },
 }
 
-/// What to publish this tick: first the changes (a new or different list, an empty list for a
-/// document no longer in `rooms`), then the lists last published [`ONLINE_REFRESH`] ago or more, the
-/// oldest first; at most `cap` in all. What is left over is decided again next tick. `rooms` holds
+/// What to publish this tick: first the retractions (an empty list for a document no longer in
+/// `rooms`, by id: a stale list stays visible until it is taken back), then the new or different
+/// lists, then the lists last published [`ONLINE_REFRESH`] ago or more, the oldest first; at most
+/// `cap` in all. What is left over is decided again next tick. `rooms` holds
 /// the rooms with someone in them.
 pub(crate) fn plan(
     published: &HashMap<Id, Sent>,
@@ -72,7 +73,13 @@ pub(crate) fn plan(
     cap: usize,
 ) -> Vec<Step> {
     let refresh = ONLINE_REFRESH.as_secs_f64();
-    let mut steps = Vec::new();
+    let mut retractions: Vec<&Id> = published
+        .keys()
+        .filter(|doc| !rooms.contains_key(*doc))
+        .collect();
+    // (By id, so that a tick is the same whatever the map's order, and a cut one comes next.)
+    retractions.sort();
+    let mut changes = Vec::new();
     let mut due = Vec::new();
     for (doc, (people, count)) in rooms {
         match published.get(doc) {
@@ -81,31 +88,27 @@ pub(crate) fn plan(
                     due.push((sent.at, doc));
                 }
             }
-            _ => steps.push(Step::Put {
-                doc: doc.clone(),
-                people: people.clone(),
-                count: *count,
-            }),
+            _ => changes.push(doc),
         }
     }
-    for doc in published.keys().filter(|doc| !rooms.contains_key(*doc)) {
-        steps.push(Step::Retract { doc: doc.clone() });
-    }
-    // (The oldest first; ties by id, so that a tick is the same whatever the map's order.)
+    changes.sort();
+    // (The oldest first; ties by id.)
     due.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    steps.truncate(cap);
-    for (_, doc) in due {
-        if steps.len() >= cap {
-            break;
-        }
+    let put = |doc: &Id| {
         let (people, count) = rooms[doc].clone();
-        steps.push(Step::Put {
+        Step::Put {
             doc: doc.clone(),
             people,
             count,
-        });
-    }
-    steps
+        }
+    };
+    retractions
+        .into_iter()
+        .map(|doc| Step::Retract { doc: doc.clone() })
+        .chain(changes.into_iter().map(put))
+        .chain(due.into_iter().map(|(_, doc)| put(doc)))
+        .take(cap)
+        .collect()
 }
 
 /// Who is online in the documents the other nodes hold.
@@ -414,6 +417,70 @@ mod tests {
         assert_eq!(published.len(), 1_000);
         // Nothing changed: nothing to say.
         assert!(plan(&published, &rooms, 5.0, 256).is_empty());
+    }
+
+    /// Ids of the steps of one kind.
+    fn ids(steps: &[Step], retract: bool) -> Vec<Id> {
+        steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Retract { doc } if retract => Some(doc.clone()),
+                Step::Put { doc, .. } if !retract => Some(doc.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_plan_sends_retractions_before_changes() {
+        // 300 documents published and no longer open; 300 new rooms.
+        let mut published = HashMap::new();
+        let old = rooms(300, 1);
+        let first = plan(&published, &old, 0.0, 1_000);
+        apply(&mut published, &first, 0.0);
+        let open: HashMap<Id, (Vec<Online>, usize)> = (0..300)
+            .map(|i| (format!("n{i}"), (vec![ada()], 1)))
+            .collect();
+        let steps = plan(&published, &open, 1.0, 256);
+        assert_eq!(ids(&steps, true).len(), 256, "tick 1: retractions only");
+        assert!(ids(&steps, false).is_empty(), "tick 1: no put");
+        apply(&mut published, &steps, 1.0);
+        let steps = plan(&published, &open, 2.0, 256);
+        assert_eq!(
+            ids(&steps, true).len(),
+            44,
+            "tick 2: the rest of the retractions"
+        );
+        assert_eq!(ids(&steps, false).len(), 212, "tick 2: then the puts");
+        assert!(
+            steps[..44]
+                .iter()
+                .all(|s| matches!(s, Step::Retract { .. })),
+            "the retractions come first"
+        );
+    }
+
+    #[test]
+    fn a_retraction_cut_by_the_cap_is_sent_next_tick() {
+        let mut published = HashMap::new();
+        let all = rooms(257, 1);
+        let first = plan(&published, &all, 0.0, 1_000);
+        apply(&mut published, &first, 0.0);
+        let none = HashMap::new();
+        let steps = plan(&published, &none, 1.0, 256);
+        let sent = ids(&steps, true);
+        assert_eq!(sent.len(), 256);
+        let mut sorted = sent.clone();
+        sorted.sort();
+        assert_eq!(sent, sorted, "by id");
+        apply(&mut published, &steps, 1.0);
+        let steps = plan(&published, &none, 2.0, 256);
+        assert_eq!(steps.len(), 1, "the last one, by id");
+        let last = ids(&steps, true).remove(0);
+        assert!(!sent.contains(&last));
+        assert!(sent.iter().all(|id| *id < last));
+        apply(&mut published, &steps, 2.0);
+        assert!(plan(&published, &none, 3.0, 256).is_empty());
     }
 
     #[test]

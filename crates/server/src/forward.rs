@@ -43,7 +43,10 @@ fn http_client() -> Option<&'static reqwest::Client> {
                 .no_proxy()
                 // (A connect that hangs is a connect error: 503, nothing reached the holder.)
                 .connect_timeout(CONNECT_WAIT);
-            for root in crate::tls::machine_roots() {
+            for root in crate::tls::machine_roots()
+                .into_iter()
+                .chain(crate::tls::extra_roots())
+            {
                 // (A root that does not parse is left out.)
                 if let Ok(root) = reqwest::Certificate::from_der(&root) {
                     client = client.add_root_certificate(root);
