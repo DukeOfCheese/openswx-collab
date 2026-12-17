@@ -1,0 +1,19 @@
+# The proxy of deploy/docker-compose.rust-cluster.yml: plain HTTP on :8787 inside the Compose network
+# (put TLS in front of it, or replace this with a site address and let Caddy get a certificate), spread
+# over both servers round robin. A server that is draining or has lost its place answers /api/ready 503
+# and leaves the rotation within a second. WebSockets are proxied as they are; the servers relay a
+# document's connection to the one that holds it, so any server will do.
+{
+	admin off
+	auto_https off
+}
+
+:8787 {
+	reverse_proxy node1:8787 node2:8787 {
+		lb_policy round_robin
+		health_uri /api/ready
+		health_interval 1s
+		health_timeout 2s
+		fail_duration 10s
+	}
+}

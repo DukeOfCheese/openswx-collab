@@ -1,0 +1,132 @@
+# Two Rust servers of one cluster behind a Caddy proxy, on PostgreSQL, with files in Garage (S3). Both
+# servers share the database and the bucket; either takes any connection and relays it to the server that
+# holds the document. Stopping one hands its documents to the other; a crashed one is replaced within
+# OSWX_COLLAB_NODE_DEAD_AFTER seconds (plus one refresh).
+#   cp deploy/.env.example deploy/.env   # then edit it; set OSWX_COLLAB_CLUSTER_SECRET (openssl rand -hex 32)
+#   docker compose -f deploy/docker-compose.rust-cluster.yml --env-file deploy/.env up -d --build
+# This file stands alone (do not combine it with the other docker-compose.rust*.yml files). The proxy
+# publishes HOST_PORT on 127.0.0.1 only: put a TLS-terminating proxy in front (see docs/self-hosting.md).
+name: openswx-collab-cluster
+
+x-node: &node
+  image: openswx-collab-server-rust:local
+  restart: unless-stopped
+  # An orderly stop drains first (OSWX_COLLAB_DRAIN_GRACE, 5 s), then takes at most
+  # OSWX_COLLAB_SHUTDOWN_TIMEOUT (8 s); keep this above their sum.
+  stop_grace_period: 20s
+  ulimits:
+    nofile:
+      soft: 65536
+      hard: 65536
+  depends_on:
+    db:
+      condition: service_healthy
+    garage:
+      condition: service_started
+  networks:
+    - cluster
+
+x-node-env: &node-env
+  OSWX_COLLAB_DATABASE_URL: postgres://collab:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db/collab
+  OSWX_COLLAB_STORAGE_URL: s3://${S3_BUCKET:-openswx-collab}
+  OSWX_COLLAB_S3_ENDPOINT: http://garage:3900
+  AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY}
+  AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY}
+  AWS_DEFAULT_REGION: garage
+  OSWX_COLLAB_PUBLIC_URL: ${PUBLIC_URL:?set PUBLIC_URL}
+  OSWX_COLLAB_OPEN_REGISTRATION: ${OPEN_REGISTRATION:-false}
+  OSWX_COLLAB_SMTP_HOST: ${SMTP_HOST:-}
+  OSWX_COLLAB_SMTP_PORT: ${SMTP_PORT:-587}
+  OSWX_COLLAB_SMTP_SECURITY: ${SMTP_SECURITY:-starttls}
+  OSWX_COLLAB_SMTP_USER: ${SMTP_USER:-}
+  OSWX_COLLAB_SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  OSWX_COLLAB_SMTP_FROM: ${SMTP_FROM:-}
+  OSWX_COLLAB_GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+  OSWX_COLLAB_GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+  OSWX_COLLAB_GITHUB_CLIENT_ID: ${GITHUB_CLIENT_ID:-}
+  OSWX_COLLAB_GITHUB_CLIENT_SECRET: ${GITHUB_CLIENT_SECRET:-}
+  OSWX_COLLAB_METRICS_TOKEN: ${METRICS_TOKEN:-}
+  # What the servers share: the cluster's secret (openssl rand -hex 32; 32 to 256 characters) and
+  # the time without a heartbeat after which the others take a server's documents (the same everywhere).
+  OSWX_COLLAB_CLUSTER_SECRET: ${OSWX_COLLAB_CLUSTER_SECRET:?set OSWX_COLLAB_CLUSTER_SECRET}
+  OSWX_COLLAB_NODE_DEAD_AFTER: "5"
+  # The proxy reaches the servers from this network, so the client address it appends to
+  # X-Forwarded-For is believed from this subnet only.
+  OSWX_COLLAB_TRUSTED_PROXIES: 172.30.87.0/24
+
+services:
+  node1:
+    <<: *node
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.rust
+      args:
+        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
+    environment:
+      <<: *node-env
+      OSWX_COLLAB_NODE_ADDRESS: http://node1:8787
+
+  node2:
+    <<: *node
+    environment:
+      <<: *node-env
+      OSWX_COLLAB_NODE_ADDRESS: http://node2:8787
+
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - node1
+      - node2
+    volumes:
+      - ./Caddyfile.cluster:/etc/caddy/Caddyfile:ro
+    ports:
+      - "127.0.0.1:${HOST_PORT:-8787}:8787"  # only this machine: put a TLS proxy in front
+    networks:
+      - cluster
+
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: collab
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: collab
+    volumes:
+      - cluster-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U collab"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - cluster
+
+  garage:
+    image: dxflrs/garage:v2.5.0@sha256:677e5b758e4425a325b811c425c026bf35a4bf42f7ddbaa773de3f4fd779a5a5
+    restart: unless-stopped
+    command: ["/garage", "server", "--single-node", "--default-bucket"]
+    environment:
+      GARAGE_RPC_SECRET: ${GARAGE_RPC_SECRET:?set GARAGE_RPC_SECRET}
+      GARAGE_DEFAULT_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY}
+      GARAGE_DEFAULT_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY}
+      GARAGE_DEFAULT_BUCKET: ${S3_BUCKET:-openswx-collab}
+    volumes:
+      - ./garage.toml:/etc/garage.toml:ro
+      - cluster-garage-meta:/var/lib/garage/meta
+      - cluster-garage-data:/var/lib/garage/data
+    networks:
+      - cluster
+    # no ports: only the servers talk to it, over the Compose network
+
+# A fixed subnet, so that the servers can be told which addresses are their proxy's (above).
+networks:
+  cluster:
+    ipam:
+      config:
+        - subnet: 172.30.87.0/24
+
+volumes:
+  cluster-db:
+  cluster-garage-meta:
+  cluster-garage-data:
