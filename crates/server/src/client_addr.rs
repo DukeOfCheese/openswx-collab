@@ -51,8 +51,6 @@ pub(crate) fn cluster_vouched(headers: &HeaderMap, secret: &str) -> bool {
 
 /// Whether the request came from a node of this cluster ([`cluster_vouched`] with this server's
 /// secret). A handler that must not forward again asks this ("no second hop").
-// Read by the forwarding of requests between nodes (a later task).
-#[allow(dead_code)]
 pub(crate) struct Vouched(pub(crate) bool);
 
 impl FromRequestParts<AppState> for Vouched {

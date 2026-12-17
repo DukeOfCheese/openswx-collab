@@ -22,7 +22,7 @@
 //! | the server holds as many document connections as it may ([`crate::Settings::max_document_connections`]; checked at once, before the hello) | `server_full` | 4429 |
 //! | the account has `max_connections_per_user` document connections open already | `too_many_connections` | 4429 |
 //! | the document is missing or deleted, or the account has no role in its project | `not_found` | 4404 |
-//! | the document is open on another server of the cluster | `moved` | 4410 |
+//! | the document is open on another server that this server may not relay to (the request came from a server already, or the cluster has no secret) | `moved` | 4410 |
 //! | the server is stopping | `shutting_down` | 1001 |
 //! | the server failed | `server_error` | 1011 |
 //!
@@ -30,6 +30,10 @@
 //! connection's client id is `<user id>.<client id of the hello>`; a second connection with the same
 //! one replaces the first (4409). After the welcome, a text frame or a malformed one is answered with
 //! `error` (`bad_message`) and the connection kept; a second hello is ignored.
+//!
+//! A document held by another node of a cluster is not refused: this node relays the socket to the
+//! holder ([`crate::relay`]), after its own checks (session, role). Only when it may not relay does
+//! the client get `moved`.
 //!
 //! From the session check on, the connection is registered with the hub ([`crate::hub`]), which
 //! closes it when its access ends; if that happens while its role is being read, the session and
@@ -42,11 +46,13 @@ use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use axum::routing::get;
+use bytes::Bytes;
 use futures_util::StreamExt;
 use oswx_core::wire::{self, ClientMsg, PROTOCOL_VERSION};
 use std::sync::Arc;
 
 use crate::access::project_role;
+use crate::client_addr::{ClientAddr, Vouched};
 use crate::error::ApiPath;
 use crate::hub::{Connecting, OpenError, RegisterError};
 use crate::room::conn::{self, Outbox, error_frame};
@@ -69,7 +75,7 @@ const MAX_REASON: usize = 120;
 /// filled with zeros for every connection at its first read: with it an idle connection cost the
 /// server about 170 KB, with this about 25 KB (`bench/results/README.md`). Messages here are
 /// mostly far smaller; a larger frame grows the buffer while it is read.
-const READ_BUFFER: usize = 8 * 1024;
+pub(crate) const READ_BUFFER: usize = 8 * 1024;
 
 /// The largest frame a client may send: `max_change_bytes` plus room for the envelope.
 pub fn frame_limit(settings: &crate::Settings) -> usize {
@@ -83,6 +89,8 @@ pub(crate) fn router() -> Router<AppState> {
 async fn document_ws(
     State(state): State<AppState>,
     ApiPath(document_id): ApiPath<String>,
+    Vouched(vouched): Vouched,
+    ClientAddr(client_addr): ClientAddr,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     let max = frame_limit(&state.settings);
@@ -90,7 +98,7 @@ async fn document_ws(
         .max_message_size(conn::read_limit(max))
         .max_frame_size(conn::read_limit(max))
         .read_buffer_size(READ_BUFFER)
-        .on_upgrade(move |socket| serve(state, document_id, socket))
+        .on_upgrade(move |socket| serve(state, document_id, vouched, client_addr, socket))
 }
 
 /// Sends an `error` and closes.
@@ -116,14 +124,16 @@ async fn refuse(mut socket: WebSocket, code: &str, message: &str, close_code: u1
     .await;
 }
 
-/// The first frame's message; `None` if it was not a usable hello (or the client went away).
-async fn first_frame(socket: &mut WebSocket, max: usize) -> Option<Result<ClientMsg, ()>> {
+/// The first frame's bytes and message; `None` if it was not a usable hello (or the client went
+/// away). The bytes hold the token: they are only ever relayed, never logged.
+async fn first_frame(socket: &mut WebSocket, max: usize) -> Option<(Bytes, Result<ClientMsg, ()>)> {
     loop {
         match socket.next().await? {
             Ok(Message::Binary(frame)) => {
-                return Some(wire::decode_client(&frame, max).map_err(|_| ()));
+                let decoded = wire::decode_client(&frame, max).map_err(|_| ());
+                return Some((frame, decoded));
             }
-            Ok(Message::Text(_)) => return Some(Err(())),
+            Ok(Message::Text(_)) => return Some((Bytes::new(), Err(()))),
             Ok(Message::Ping(_) | Message::Pong(_)) => continue,
             Ok(Message::Close(_)) | Err(_) => return None,
         }
@@ -134,7 +144,16 @@ async fn first_frame(socket: &mut WebSocket, max: usize) -> Option<Result<Client
 const SERVER_FULL: &str =
     "the server holds as many document connections as it can; try again later";
 
-async fn serve(state: AppState, document_id: String, mut socket: WebSocket) {
+/// What a client is told when its document is open on another server (that it is not relayed to).
+pub(crate) const HELD_ELSEWHERE: &str = "the document is open on another server; reconnect";
+
+async fn serve(
+    state: AppState,
+    document_id: String,
+    vouched: bool,
+    client_addr: String,
+    mut socket: WebSocket,
+) {
     // Counted from the upgrade, before the hello: a socket that never says hello holds a place.
     // Held until the socket closes: by the reader and, once the socket is split, by the writer
     // too, which may still be flushing to the socket after the reader has ended.
@@ -147,12 +166,15 @@ async fn serve(state: AppState, document_id: String, mut socket: WebSocket) {
     let max = frame_limit(&state.settings);
     let bad_hello = "the first message must be a valid hello";
     let hello = match tokio::time::timeout(HELLO_TIMEOUT, first_frame(&mut socket, max)).await {
-        Ok(Some(Ok(hello @ ClientMsg::Hello { .. }))) => hello,
+        Ok(Some((frame, Ok(hello @ ClientMsg::Hello { .. })))) => (frame, hello),
         Ok(None) => return,
         Ok(Some(_)) | Err(_) => {
             return refuse(socket, "bad_hello", bad_hello, close::BAD_HELLO).await;
         }
     };
+    let (hello_bytes, hello) = hello;
+    // Kept only for a relay: it holds the token.
+    let mut hello_bytes = Some(hello_bytes);
     let ClientMsg::Hello {
         protocol,
         token,
@@ -293,6 +315,9 @@ async fn serve(state: AppState, document_id: String, mut socket: WebSocket) {
         conn::write(sink, writer_outbox).await;
         drop(writer_place);
     });
+    // The writer ends only when the outbox is closed: whichever way this function ends from here
+    // on (a panic included), the outbox is closed, so that the socket and its place go.
+    let _closes = CloseOutbox(outbox.clone());
     let heard = conn::Heard::new(state.clock.clone());
     let mut request = JoinRequest {
         conn,
@@ -324,11 +349,26 @@ async fn serve(state: AppState, document_id: String, mut socket: WebSocket) {
                 drop(registration);
                 return drain(stream).await;
             }
-            Err(OpenError::HeldElsewhere { .. }) => {
-                let message = "the document is open on another server; reconnect";
-                send_refusal(&outbox, "moved", message, close::MOVED);
+            Err(OpenError::HeldElsewhere { node_id, address }) => {
+                // One hop only, and none without a cluster secret (the holder could not tell
+                // this node's relay from a client's).
+                if vouched || state.settings.cluster_secret.is_empty() {
+                    send_refusal(&outbox, "moved", HELD_ELSEWHERE, close::MOVED);
+                    drop(registration);
+                    return drain(stream).await;
+                }
+                crate::relay::relay(
+                    &state,
+                    (&node_id, &address),
+                    &document_id,
+                    (hello_bytes.take().unwrap_or_default(), &client_addr),
+                    outbox,
+                    stream,
+                    &registration,
+                )
+                .await;
                 drop(registration);
-                return drain(stream).await;
+                return;
             }
             Err(e @ (OpenError::Failed(_) | OpenError::LostPlace)) => {
                 server_error(e.into());
@@ -395,19 +435,35 @@ async fn serve(state: AppState, document_id: String, mut socket: WebSocket) {
         drop(registration);
         return drain(stream).await;
     };
+    // (It holds the token, and shares the read buffer: not for the connection's life.)
+    drop(hello_bytes);
     conn::read(stream, conn, outbox, heard, room, max).await;
     drop(registration);
 }
 
+/// Closes a connection's queue when dropped, if nothing closed it before (a close that is already
+/// there is kept): 1011 after a panic, a normal close otherwise.
+pub(crate) struct CloseOutbox(pub(crate) Arc<Outbox>);
+
+impl Drop for CloseOutbox {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.close(close::SERVER_ERROR, "try again");
+        } else {
+            self.0.close(close::NORMAL, "");
+        }
+    }
+}
+
 /// An `error` and a close, through a connection's queue (whose writer is already running).
-fn send_refusal(outbox: &Outbox, code: &str, message: &str, close_code: u16) {
+pub(crate) fn send_refusal(outbox: &Outbox, code: &str, message: &str, close_code: u16) {
     outbox.release(error_frame(code, message));
     let reason: String = message.chars().take(MAX_REASON).collect();
     outbox.close(close_code, &reason);
 }
 
 /// Reads (and drops) what a refused client still sends until it answers the close.
-async fn drain(mut stream: futures_util::stream::SplitStream<WebSocket>) {
+pub(crate) async fn drain(mut stream: futures_util::stream::SplitStream<WebSocket>) {
     let _ = tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(Ok(msg)) = stream.next().await {
             if matches!(msg, Message::Close(_)) {
@@ -416,4 +472,33 @@ async fn drain(mut stream: futures_util::stream::SplitStream<WebSocket>) {
         }
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_closes_the_outbox_server_error() {
+        let outbox = Outbox::new(1 << 20);
+        let guarded = outbox.clone();
+        let result = std::panic::catch_unwind(move || {
+            let _closes = CloseOutbox(guarded);
+            panic!("the relay failed");
+        });
+        assert!(result.is_err());
+        assert!(outbox.is_closed());
+        assert_eq!(outbox.close_code(), Some(close::SERVER_ERROR));
+    }
+
+    #[test]
+    fn an_ordinary_exit_closes_the_outbox_but_keeps_an_earlier_close() {
+        let outbox = Outbox::new(1 << 20);
+        drop(CloseOutbox(outbox.clone()));
+        assert_eq!(outbox.close_code(), Some(close::NORMAL));
+        let moved = Outbox::new(1 << 20);
+        moved.close(close::MOVED, "elsewhere");
+        drop(CloseOutbox(moved.clone()));
+        assert_eq!(moved.close_code(), Some(close::MOVED));
+    }
 }

@@ -7,7 +7,8 @@
 //! and [`Hub::open`] waits for it to end rather than load the document beside it; it never hands
 //! out a room that has begun to unload.
 //!
-//! [`Hub::online`] reads what each open room publishes (never loading a room or waiting for one).
+//! [`crate::online::online`] reads what each open room publishes (never loading a room or waiting
+//! for one).
 //!
 //! # Connections and drops
 //!
@@ -277,6 +278,17 @@ impl Registration {
         true
     }
 
+    /// Records that the connection is relayed to the node that holds its document, and that the
+    /// holder has welcomed it: the counterpart of [`Registration::joined`] for a connection that
+    /// has no room here. Its take-over (if it replaced one at the connection limit) is done, so the
+    /// next one of its client may come.
+    pub fn relayed(&self) {
+        let mut registry = lock(&self.hub.inner.registry);
+        if let Some(entry) = registry.entries.get_mut(&self.conn) {
+            entry.taking_over = None;
+        }
+    }
+
     /// Records the room that took the connection. If a drop closed the connection before, the
     /// room is told now (so that it removes it and releases its locks at once).
     pub fn joined(&self, room: &RoomHandle) {
@@ -336,6 +348,15 @@ impl Hub {
     #[doc(hidden)]
     pub fn recorded(&self) -> Vec<String> {
         lock(&self.inner.calls).clone()
+    }
+
+    /// Every room that is open and not unloading, with its document.
+    pub fn open_rooms(&self) -> Vec<(String, RoomHandle)> {
+        lock(&self.inner.rooms)
+            .iter()
+            .filter(|(_, r)| !r.is_closed() && !r.is_unloading())
+            .map(|(doc, r)| (doc.clone(), r.clone()))
+            .collect()
     }
 
     /// The room of `doc` if it is open (and not unloading).
@@ -759,14 +780,6 @@ impl Hub {
         }
     }
 
-    /// The first people connected to a document (one entry per person, in the order they joined,
-    /// at most [`room::MAX_ONLINE`]), and how many people are connected in all. Nobody when the
-    /// document's room is not open; never opens one, never waits for one.
-    pub async fn online(&self, doc: &Id) -> (Vec<Online>, usize) {
-        self.loaded(doc)
-            .map_or_else(|| (Vec::new(), 0), |room| room.online())
-    }
-
     // ------------------------------------------------------------------ sweeper
 
     /// Starts the sweeper unless it runs already. It holds the hub weakly: it stops when the hub
@@ -1019,5 +1032,24 @@ mod tests {
             hub.register(connecting(7, &user, &elsewhere, &laptop), 2),
             Err(RegisterError::TooMany)
         ));
+    }
+
+    #[test]
+    fn a_relayed_connection_that_is_welcomed_ends_its_take_over() {
+        let hub = Hub::new();
+        let (user, doc) = ("u".to_owned(), "d".to_owned());
+        let (desk, laptop): (Arc<str>, Arc<str>) = (Arc::from("u.desk"), Arc::from("u.laptop"));
+        let _a = hub.register(connecting(1, &user, &doc, &desk), 2).unwrap();
+        let _b = hub
+            .register(connecting(2, &user, &doc, &laptop), 2)
+            .unwrap();
+        let first = hub.register(connecting(3, &user, &doc, &desk), 2).unwrap();
+        assert!(matches!(
+            hub.register(connecting(4, &user, &doc, &desk), 2),
+            Err(RegisterError::TooMany)
+        ));
+        // It was relayed and welcomed (it never joins a room here): the next one may come.
+        first.relayed();
+        assert!(hub.register(connecting(5, &user, &doc, &desk), 2).is_ok());
     }
 }

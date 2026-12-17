@@ -39,6 +39,14 @@ pub enum BusMsg {
     ForgetToken { token_hash: String },
     /// Forget every cached session of an account.
     ForgetUser { user: Id },
+    /// Who is online in a document the sender holds (at most [`crate::room::MAX_ONLINE`] people,
+    /// names cut to [`crate::online::ONLINE_NAME_MAX`] characters) and how many people in all. An
+    /// empty list takes the document off the receivers' boards.
+    Online {
+        doc: Id,
+        people: Vec<crate::hub::Online>,
+        count: u32,
+    },
 }
 
 // (By hand: a token hash is a secret, and a frame is document content; neither is printed.)
@@ -77,6 +85,12 @@ impl fmt::Debug for BusMsg {
                 .field("token_hash", &"<redacted>")
                 .finish(),
             Self::ForgetUser { user } => f.debug_struct("ForgetUser").field("user", user).finish(),
+            // (Names are people's: only how many.)
+            Self::Online { doc, count, .. } => f
+                .debug_struct("Online")
+                .field("doc", doc)
+                .field("count", count)
+                .finish(),
         }
     }
 }
@@ -183,6 +197,23 @@ mod tests {
             assert!(!printed.contains("5ecre7"), "{printed}");
             assert!(printed.contains("<redacted>"), "{printed}");
         }
+    }
+
+    #[test]
+    fn online_messages_never_print_names() {
+        let printed = format!(
+            "{:?}",
+            BusMsg::Online {
+                doc: "d".into(),
+                people: vec![crate::hub::Online {
+                    name: "Ada Lovelace".into(),
+                    colour: "#abcdef".into(),
+                }],
+                count: 1,
+            }
+        );
+        assert!(!printed.contains("Ada"), "{printed}");
+        assert!(printed.contains("count"), "{printed}");
     }
 
     #[test]

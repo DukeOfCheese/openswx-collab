@@ -76,10 +76,12 @@ One PR, after the limits PR.
 2. **The relay node keeps its own registration** for the relayed connection: per-account connection limits,
    `server_full`, and the hub's drops (`everywhere()` reaches every node) close it there too. Access is
    checked on the relay node before relaying (a stranger never reaches the holder) and again by the holder.
-3. **Holder → client frames go through the client's `Outbox` with `push`** (must arrive). The holder
-   already applied its own soft-frame rules to the relay; the relay node applies the same bounds again
-   (`MAX_QUEUED`, `4 × max_change_bytes`), so a client that stops reading is closed `TOO_SLOW` here, the
-   relay closes its upstream, and neither node holds more than its bounds.
+3. **Holder → client frames: back-pressure, not a second set of bounds** (preflight F7, after spec D6 "the
+   holder's slow-reader rules apply to the relay as to any client"). The welcome is `release`d; each later
+   frame waits for `Outbox::room_for` (the client's queue under half its limits) and is then `push`ed. The
+   relay stops reading the holder while the client is behind, so the holder's own rules (soft frames dropped,
+   a close `TOO_SLOW` that passes through) apply, and the relay node never closes a client `TOO_SLOW` itself.
+   A client that takes nothing at all is closed there by `write_timeout`, as a direct one is.
 4. **Per-address connection limit on the holder:** relayed connections arrive from the relaying node's
    address. `docs/self-hosting.md` says to list the nodes' private network in `OSWX_COLLAB_TRUSTED_PROXIES`
    (its connections are then not limited per address; the relay sends no `X-Forwarded-For`). No code.
@@ -362,3 +364,13 @@ cargo test -p oswx-server --test performance -j 2 -- --ignored   # the publisher
 ```
 
 All pass. The PR says several servers still need 3c (`PgBus`, drain, crash takeover) before they are ready.
+
+## Follow-ups (as ruled)
+
+- **F8 (3c):** the relay bounds every write to the holder by `write_timeout` and gives up on a holder that
+  is silent after the welcome (pings every `RELAY_PING_EVERY`, 4410 after `RELAY_SILENT_AFTER` without a
+  frame or pong, not while it waits for the client's queue) or never sends one (`RELAY_WELCOME_WAIT`). What
+  remains for 3c's crash takeover is a holder that stays alive but stops serving one document.
+- **F25 (3c):** a relayed connection never calls `Registration::joined`, so `taking_over` is never cleared
+  on the relay node: a client that reconnects twice quickly at `max_connections_per_user` can get 4429
+  there. Clearing it needs a `Registration::relayed()` in `hub.rs`.

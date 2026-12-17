@@ -7,6 +7,18 @@ protocol or the database; the change is listed here).
 ## Unreleased
 
 ### Added
+- Several servers relay a client to the server that holds its document: a client may connect to any
+  server, which carries the WebSocket to the holder (the `hello` as it came, closes with their code and
+  reason, back-pressure from a slow client to the holder). A holder that cannot be reached or goes quiet
+  closes the client 4410 (`the document is open on another server; reconnect`); `moved` / 4410 now means
+  the document could not be relayed. Needs the cluster secret; list the servers' private network in
+  `OSWX_COLLAB_TRUSTED_PROXIES`. Several servers are still not ready (PgBus, drain and crash takeover next).
+- `POST /api/documents/{id}/restore` on a server that does not hold the document is forwarded to the one
+  that does (its answer, refusals included, comes back unchanged; 503 `busy` when it cannot be reached;
+  504 `outcome_unknown` when it timed out or failed after the request was sent: the restore may have been
+  done, so reload the document).
+- Who is online in a document is shown whichever server holds it: servers publish their rooms' lists to the
+  others (with a cluster secret only), refreshed every 30 s and dropped for a server that is not alive.
 - Limits on sign-in, password reset and OAuth start that every server of a cluster counts alike: per network
   (an IPv4 /24 or IPv6 /64: 100 failed sign-ins in 10 minutes, 20 while the alarm is on; 20 reset requests
   an hour), per client address for OAuth start and link (600 in 10 minutes), and per account 100 failed
@@ -30,7 +42,16 @@ protocol or the database; the change is listed here).
   or PostgreSQL without a cluster secret) a slow write or a database stall shorter than
   `OSWX_COLLAB_NODE_DEAD_AFTER` never closes documents (only a heartbeat found lapsed does).
 
+### Fixed
+- A relay to a node at an `https://` address no longer panics (and leaves its socket open): its TLS settings
+  name the `ring` provider and trust Mozilla's roots and the machine's, and a forwarded restore trusts the
+  same roots. Every exit of a document connection (a panic included) now closes it.
+- A relayed connection clears its take-over at the connection limit once the holder has welcomed it, and the
+  relay pings a holder only when it has sent nothing for 2 s.
+- With a cluster secret the start-up check of open files counts the second socket of each relayed client.
+
 ### Changed
+- `moved` / close 4410 now also means a document open on another server could not be relayed (it is no longer sent just because another server holds it).
 - Sign-in, reset and OAuth-start limits are kept in the database, not in memory, so every server shares them
   (a restart no longer forgets them); the old in-memory OAuth limiter is gone. A limit can let one attempt
   more than its maximum through per bucket boundary, or within the clock skew between servers. A database

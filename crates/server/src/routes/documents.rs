@@ -121,7 +121,7 @@ async fn list_documents(
         Some(ROOT_FOLDER) => d.folder_id.is_none(),
         Some(folder) => d.folder_id.as_deref() == Some(folder),
     }) {
-        let (online, online_count) = state.hub.online(&d.id).await;
+        let (online, online_count) = crate::online::online(&state, &d.id).await;
         let mut item = doc_out(d, Some(role));
         item["online"] = json!(online);
         item["online_count"] = json!(online_count);

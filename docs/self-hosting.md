@@ -497,8 +497,45 @@ database"). A server that crashed only delays the next start, by at most `OSWX_C
 
 Several servers on one PostgreSQL database need `OSWX_COLLAB_CLUSTER_SECRET` and `OSWX_COLLAB_NODE_ADDRESS`
 on each, the same `OSWX_COLLAB_NODE_DEAD_AFTER`, and clocks within 1 s of each other. This is **not ready
-yet**: forwarding between servers arrives in a later release; until then a client may be told to reconnect
-repeatedly.
+yet**: PgBus (a bus between servers that crosses processes), draining and crash takeover arrive in the next
+release. Until then one server's revocations (a session that ends, a role that changes) reach the others only
+through their 30 s backstops.
+
+A client may reach any server (a load balancer needs no stickiness). When the document is open on another
+server, the one the client reached **relays** its WebSocket to the holder, and forwards a document restore
+(`POST /api/documents/{id}/restore`) the same way. Both need the cluster secret; a server without it
+answers as before (4410 `moved` for a WebSocket, 503 `busy` for REST). So:
+
+- `OSWX_COLLAB_NODE_ADDRESS` must be reachable from **every other server** (their private address, not the
+  public URL), and the servers must be able to open a connection to it. A server whose address is empty or
+  unreachable cannot be relayed to: the clients waiting on it are closed 4410 and reconnect.
+- List the servers' private network in `OSWX_COLLAB_TRUSTED_PROXIES`. A relayed connection reaches the
+  holder from the relaying server's address; the holder reads the client's real address from a header it
+  believes only with the cluster secret, but the per-address connection limit still counts the relaying
+  server unless its address is trusted (the relay sends no `X-Forwarded-For`).
+- A request a server relayed or forwarded is never passed on again: the receiving server answers 4410 or
+  503 `busy` if it no longer holds the document (the next attempt lands on the right server).
+- Who is online in documents held by other servers is published on the bus (only with the cluster secret):
+  at most once a second per document, every list again every 30 s, retracted when a server stops (best
+  effort) and dropped when a server is no longer alive. Past roughly 15,000 occupied documents on one server
+  a refresh takes longer than the lists live (256 messages a second, lists last 60 s), and other servers show
+  some of its lists intermittently; nothing else is affected.
+- The hello (it holds the session token) and the secret are never logged. A relayed client costs the relaying
+  server one more connection (its socket to the holder, one more open file; the client's own counts against
+  `max_connections` here, and its socket to the holder counts there). With a cluster secret the server
+  therefore asks for as many open files as `max_connections`, its reserve and the most document connections
+  it takes (`max_connections` less an eighth, and less at least 256) add up to, plus 256, and warns at
+  start-up if its limit (`ulimit -n`) is lower.
+- A holder whose queue for a document is full stops reading its sockets and so stops answering the relay's
+  pings: a relayed client is then closed 4410 after 8 s of silence, where a client connected to the holder
+  itself would wait. It reconnects at once. (The relay pings a holder only when nothing has come from it for
+  2 s.)
+- A node address that starts with `https://` is relayed to over TLS, and the certificate must lead to one of
+  Mozilla's roots or to the machine's trust store, as for the mail server; a forwarded restore trusts the
+  same roots.
+- A forwarded restore that fails before it reached the holder (the holder cannot be reached) is 503 `busy`:
+  nothing was done. One that times out or fails after the request was sent is 504 `outcome_unknown`: the
+  restore may have been done, so the client should reload the document before it tries again.
 
 ## Seat limits and other extensions
 

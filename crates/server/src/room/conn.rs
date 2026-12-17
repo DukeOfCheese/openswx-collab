@@ -45,6 +45,11 @@
 //! since. It holds nothing more meanwhile: its queues keep their limits, and a frame that must
 //! arrive still closes it when they are broken.
 //!
+//! A document held by another node is relayed to the client through its [`Outbox`] ([`crate::relay`]), which
+//! waits for [`Outbox::room_for`] before each frame: a relayed client that takes nothing is therefore
+//! closed by `write_timeout` on its own node (the holder's `TOO_SLOW` bounds only what the relay has
+//! read), not by `TOO_SLOW` here.
+//!
 //! A connection already closing gracefully ([`Outbox::close`]: its queued frames, then the close
 //! frame) is never taken for frozen: a client that stops reading then is ended by the server's
 //! socket write timeout (`write_timeout`, 60 s by default), which closes any connection whose
@@ -230,6 +235,8 @@ struct State {
 pub struct Outbox {
     state: Mutex<State>,
     wake: Notify,
+    /// Woken when the writer has flushed frames (what [`Outbox::room_for`] waits for).
+    drained: Notify,
     life: watch::Sender<Life>,
     max_behind: usize,
 }
@@ -272,6 +279,7 @@ impl Outbox {
                 life: Life::Open,
             }),
             wake: Notify::new(),
+            drained: Notify::new(),
             life: watch::Sender::new(Life::Open),
             max_behind,
         })
@@ -420,6 +428,34 @@ impl Outbox {
         s.held = false;
         drop(s);
         self.wake.notify_one();
+    }
+
+    /// Waits until a frame of `len` bytes can be queued with the connection less than half way to
+    /// its limits (half of the byte limit and of [`MAX_QUEUED`] frames; a frame bigger than that
+    /// waits for an empty queue), or until the connection is closed. The relay of a document held by
+    /// another node awaits this before each frame it takes from the holder, so that it stops reading
+    /// the holder while the client is behind: the holder's own slow-reader rules then apply to the
+    /// client as if it were connected to the holder.
+    pub async fn room_for(&self, len: usize) {
+        let mut life = self.life.subscribe();
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.lock().life != Life::Open {
+                return;
+            }
+            let queued = self.queued_bytes();
+            if queued == 0
+                || (queued + len <= self.max_behind / 2 && self.queued_frames() < MAX_QUEUED / 2)
+            {
+                return;
+            }
+            tokio::select! {
+                () = &mut notified => {}
+                _ = life.wait_for(|l| *l != Life::Open) => return,
+            }
+        }
     }
 
     /// Closes after the frames already queued are written. Later pushes are dropped.
@@ -571,6 +607,8 @@ impl Outbox {
         let now = Instant::now();
         let cap = now + Self::reading_time(MAX_UNREAD_AFTER_FLUSH, s.slowest_reader);
         s.read_by = s.read_by.map(|at| at.min(cap));
+        drop(s);
+        self.drained.notify_waiters();
     }
 
     /// How long a link of `per_second` bytes a second takes to read `len` bytes.
@@ -1316,5 +1354,28 @@ mod tests {
         assert!(matches!(outbox.next().await, Next::Frame(f) if f.len() == 1));
         outbox.written();
         assert!(matches!(outbox.next().await, Next::Close(1000, _)));
+    }
+
+    #[tokio::test]
+    async fn room_for_waits_for_the_queue_to_drain_and_ends_with_the_connection() {
+        let outbox = Outbox::new(1000);
+        outbox.release(Bytes::from_static(b"w"));
+        assert_eq!(outbox.push(Bytes::from(vec![0u8; 400])), Pushed::Queued);
+        // 400 + 200 > 500 (half of 1000): it must wait.
+        let waiting = tokio::time::timeout(Duration::from_millis(100), outbox.room_for(200)).await;
+        assert!(waiting.is_err(), "no room yet");
+        outbox.drain_for_tests();
+        tokio::time::timeout(Duration::from_secs(1), outbox.room_for(200))
+            .await
+            .expect("room once written");
+        assert_eq!(outbox.push(Bytes::from(vec![0u8; 400])), Pushed::Queued);
+        let closing = outbox.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            closing.close_now(close::MOVED, "x");
+        });
+        tokio::time::timeout(Duration::from_secs(1), outbox.room_for(200))
+            .await
+            .expect("a closed connection stops the wait");
     }
 }
