@@ -1823,3 +1823,140 @@ async fn two_first_sign_ins_that_both_count_nobody_make_one_admin() {
     );
     assert_eq!(count(&server, "SELECT COUNT(*) FROM users").await, 1);
 }
+
+// ------------------------------------------------------------------ sign-in limits
+
+/// A password sign-in of `email` from the client address `from`.
+async fn password_from(server: &TestServer, email: &str, password: &str, from: &str) -> StatusCode {
+    reqwest::Client::new()
+        .post(server.url("/api/auth/login"))
+        .header("x-forwarded-for", from)
+        .json(&json!({"email": email, "password": password}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+/// The exchange of `back`, sent from the client address `from`.
+async fn exchange_from(server: &TestServer, back: &Back, from: &str) -> (StatusCode, Value) {
+    let r = reqwest::Client::new()
+        .post(server.url("/api/auth/exchange"))
+        .header("x-forwarded-for", from)
+        .json(&json!({"code": back["code"][0], "code_verifier": VERIFIER}))
+        .send()
+        .await
+        .unwrap();
+    (r.status(), r.json().await.unwrap_or(Value::Null))
+}
+
+/// A server with Google, and `ada` (a password account whose address Google vouches for).
+async fn ada_with_a_password() -> (TestServer, Id) {
+    let server = TestServer::start_with(google).await;
+    server.providers.person("ada", "ada@example.com");
+    let (_, id) = server.register("ada@example.com").await;
+    server
+        .sql("UPDATE users SET email_verified = TRUE WHERE email = 'ada@example.com'")
+        .await;
+    (server, id)
+}
+
+async fn l2_rows(server: &TestServer) -> i64 {
+    let key = server.state.limits.key(&["ada@example.com"]);
+    count(
+        server,
+        &format!("SELECT COUNT(*) FROM rate_counts WHERE kind = 'L2' AND key = '{key}'"),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oauth_sign_in_lifts_c1_and_the_email_counts() {
+    let (server, id) = ada_with_a_password().await;
+    for k in 0..100 {
+        let from = format!("203.0.{}.{}", k / 10, k % 10 + 1);
+        let status = password_from(&server, "ada@example.com", "not the password", &from).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "try {k}");
+    }
+    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 100);
+    assert_eq!(l2_rows(&server).await, 1);
+    // C1 (and L2) are full: the owner cannot get in by password from a network never used.
+    assert_eq!(
+        password_from(&server, "ada@example.com", common::PASSWORD, "198.51.100.7").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let (back, _) = oauth(&server, "google", "ada", None).await;
+    let (s, body) = exchange_from(&server, &back, "198.51.100.7").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["user"]["id"], id.as_str());
+    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 0);
+    assert_eq!(l2_rows(&server).await, 0);
+    assert_eq!(
+        password_from(&server, "ada@example.com", common::PASSWORD, "198.51.101.7").await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oauth_sign_in_makes_its_network_known() {
+    let (server, id) = ada_with_a_password().await;
+    let (back, _) = oauth(&server, "google", "ada", None).await;
+    let (s, body) = exchange_from(&server, &back, "192.0.2.10").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    // Wrong passwords from that network do not count against the account (L1 stops them at 10).
+    for k in 0..10 {
+        let status =
+            password_from(&server, "ada@example.com", "not the password", "192.0.2.77").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "try {k}");
+    }
+    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 0);
+    // From a network it has not used they do.
+    let status = password_from(
+        &server,
+        "ada@example.com",
+        "not the password",
+        "203.0.113.9",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_or_refused_oauth_sign_in_lifts_nothing() {
+    let (server, id) = ada_with_a_password().await;
+    for k in 0..3 {
+        let from = format!("203.0.113.{}", k + 1);
+        password_from(&server, "ada@example.com", "not the password", &from).await;
+    }
+    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 3);
+    assert_eq!(l2_rows(&server).await, 1);
+
+    // The provider refuses the code, or the person declines: no code comes back.
+    let (back, _) = oauth(&server, "google", "nobody", None).await;
+    assert_eq!(error(&back), "provider_refused");
+    let (back, _) = oauth(&server, "google", "", None).await;
+    assert_eq!(error(&back), "cancelled");
+    // A code that is another program's (wrong verifier), unknown, or a replay.
+    let (back, _) = oauth(&server, "google", "ada", None).await;
+    assert_eq!(
+        exchange_with(&server, &back, OTHER_VERIFIER).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        exchange_from(&server, &back, "192.0.2.10").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let junk = json!({"code": "no-such-code", "code_verifier": VERIFIER});
+    assert_eq!(
+        server.post("/api/auth/exchange", None, junk).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 3);
+    assert_eq!(l2_rows(&server).await, 1);
+    assert_eq!(
+        count(&server, "SELECT COUNT(*) FROM sign_in_networks").await,
+        0
+    );
+}

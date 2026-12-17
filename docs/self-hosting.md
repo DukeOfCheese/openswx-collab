@@ -162,6 +162,9 @@ openswx-collab-server reset-password someone@example.org
 
 `reset-password` lifts the hourly sign-in limit (L2) on the address and its ceiling on failed sign-ins from new
 networks (429), as a reset by email does: see [What the error answers mean](#what-the-error-answers-mean).
+(The limits' hashes are keyed; without `OSWX_COLLAB_CLUSTER_SECRET` the running server's key lives in its memory
+alone, so the command cannot find the address's L2 count and it expires on its own within the hour. With the
+secret set, give the command the same one.)
 
 ## Sign-in with Google or GitHub
 
@@ -407,17 +410,24 @@ address (an IPv6 address counts as its /64); a network is its IPv4 /24 or IPv6 /
 | O1 | OAuth starts and links from one client | 600 in 10 minutes |
 
 A success clears L1 and L2 for the address (and takes back its count in
-N1) and C1 for the account. A sign-in from a network the account signed in from in the last 90 days (up to
+N1) and C1 for the account; a sign-in with Google or GitHub to an existing account (the browser's code traded at
+`exchange`) is such a success too. A sign-in from a network the account signed in from in the last 90 days (up to
 20 networks are remembered) bypasses C1 and does not count in it; L2 is counted there but not enforced (L1 and N1 still apply).
 Reset requests over R1 or N2 still answer 202, and nothing is sent. C1 answers 429 `too many failed
 sign-ins: reset your password, or sign in from a network you have used before`, **without `Retry-After`**,
 as waiting does not end it. The same refusal costs the same time for an address with an account and for one
 without. The wait named is exact except at a bucket boundary or across clock skew (see below). If the database
 fails while a limit is checked, the request is refused (500, or the error's own status): a limit is never skipped.
-`rate_counts` holds only hashes (SHA-256) of the address, client and network, never the text; likewise
-`sign_in_networks`. The hashes keep the text out of the tables and logs, but they are **not anonymous**: they are
-unkeyed, so anyone with the database can recover a network (there are only 2^24 IPv4 /24s) or an address from
-its hash. `sign_in_networks` is personal data: it is kept 90 days and erased with the account. Over a million
+`rate_counts` holds only keyed hashes (HMAC-SHA256) of the address, client and network, never the text; likewise
+`sign_in_networks`. The key is never stored in the database, so a copy of the database cannot be used to find out
+whose address or network is in it by trying the likely ones (there are only 2^24 IPv4 /24s). With
+`OSWX_COLLAB_CLUSTER_SECRET` set the key is derived from the secret (HMAC-SHA256 of the secret over
+`openswx-collab limits key v1`), so every server of the cluster agrees. Without it (one server) the key is 32
+random bytes made at start and kept in memory only, so **counts and known networks start afresh when the
+server restarts**: a user's next failed sign-ins from a network the server no longer knows count towards C1
+(ceiling 100) until they sign in again. **Changing the cluster secret does the same**, on every server. The
+hashes are still personal data (whoever has the key and the database can test a guess): `sign_in_networks` is
+kept 90 days and erased with the account. Over a million
 rows the alarm turns on and keys not yet counted for L1, L2 and R1 are neither recorded nor enforced.
 
 **The limits are not exact to the attempt.** Each count is kept in buckets of a tenth of its window (60 s
@@ -432,14 +442,16 @@ an account (an admin's too) from signing in with its password, by guessing wrong
 still works:
 
 - **sessions already open** (openswx stays signed in): the limits apply only to signing in;
-- **a sign-in with Google or GitHub**, if the account has one linked: it is not counted against the address;
+- **a sign-in with Google or GitHub**, if the account has one linked: it is not counted against the address,
+  and when it ends in a session it lifts C1, L2 and the client's L1 for the account and makes the client's
+  network known (the provider has vouched for the person, which is as strong as a reset by email);
 - **a sign-in from a network the account has used** (in the last 90 days): C1 does not apply there;
 - **a password reset**, by email or with `openswx-collab-server reset-password`: L2 and C1 for the account
   are lifted, and so is L1 for the client that completes the reset (the command is not a client of its own
   address, so it lifts L2 and C1 only). Other clients' L1 counts, and N1, cannot be found from the account and
   expire within 10 minutes;
 - **waiting**: L1, L2 and N1 count only their window, so the refusals stop an hour at most after the guessing
-  stops (C1 has no window: it ends with a reset, or a sign-in from a known network).
+  stops (C1 has no window: it ends with a reset, a sign-in with a provider, or a sign-in from a known network).
 
 ## Leaving
 
