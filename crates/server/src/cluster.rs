@@ -6,7 +6,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::bus::Bus;
@@ -253,41 +253,50 @@ const FENCE_REASON: &str = "this server lost its place; reconnect";
 
 /// How often, in real time, the node looks at its fence deadline (`last_ok + self_fence_after` on
 /// the cluster clock) while a call runs and while it waits between beats.
-const FENCE_CHECK: Duration = Duration::from_millis(50);
+const FENCE_CHECK: Duration = Duration::from_millis(100);
 
 /// How long a part of the node task that ended or panicked waits before it starts again.
-const RESTART_AFTER: Duration = Duration::from_millis(500);
+const RESTART_AFTER: Duration = Duration::from_secs(1);
 
-/// Aborts its task when dropped.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+/// The longest a part that keeps ending waits before it starts again.
+const RESTART_AFTER_MAX: Duration = Duration::from_secs(30);
 
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
+/// A run this long counts as having worked: the waits before a restart begin again.
+const RAN_WELL: Duration = Duration::from_secs(30);
 
-/// Runs `make()` in a task, and when it panics or ends (neither should happen: a part of the node
-/// task runs as long as the node does) says so at error level and starts it again after
-/// [`RESTART_AFTER`]. Aborting the handle aborts the part running (it is held in a guard that
-/// aborts it when dropped).
-pub(crate) fn supervise<F, Fut>(name: &'static str, make: F) -> tokio::task::JoinHandle<()>
+/// Runs `make()` as one part of the node task, and when it panics or ends (neither should happen:
+/// a part runs as long as the node does) says so at error level and starts it again after
+/// [`RESTART_AFTER`]. A part that keeps ending without a panic (a bus that is closed for good)
+/// waits twice as long each time, up to [`RESTART_AFTER_MAX`], until a run lasts [`RAN_WELL`]. The
+/// part runs inside this future, so dropping it (aborting the task that owns it) drops the part
+/// before the abort is done.
+pub(crate) async fn supervise<F, Fut>(name: &'static str, make: F)
 where
     F: Fn() -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    tokio::spawn(async move {
-        loop {
-            let mut child = AbortOnDrop(tokio::spawn(make()));
-            let ended = match (&mut child.0).await {
-                Ok(()) => "ended",
-                Err(e) if e.is_cancelled() => return,
-                Err(_) => "panicked",
-            };
-            tracing::error!("the node's {name} task {ended}; it starts again");
-            tokio::time::sleep(RESTART_AFTER).await;
+    use futures_util::FutureExt as _;
+    let mut ended_in_a_row = 0u32;
+    loop {
+        let began = tokio::time::Instant::now();
+        let ended = match std::panic::AssertUnwindSafe(make()).catch_unwind().await {
+            Ok(()) => "ended",
+            Err(_) => "panicked",
+        };
+        if ended == "ended" {
+            if began.elapsed() >= RAN_WELL {
+                ended_in_a_row = 0;
+            }
+            ended_in_a_row += 1;
+        } else {
+            ended_in_a_row = 0;
         }
-    })
+        let wait = RESTART_AFTER
+            .saturating_mul(1 << ended_in_a_row.saturating_sub(1).min(5))
+            .min(RESTART_AFTER_MAX);
+        tracing::error!("the node's {name} task {ended}; it starts again");
+        tokio::time::sleep(wait).await;
+    }
 }
 
 /// Runs one store call of the node's task, and answers its result. With `stall_fences` (a
@@ -376,6 +385,9 @@ struct Beats {
     address: String,
     one_server_only: bool,
     panic_beat: Arc<AtomicBool>,
+    /// The `seen_at` (f64 bits; 0: none yet) of the last successful beat, kept across restarts of
+    /// the part, so that a restart does not push the fence deadline back.
+    last_good: Arc<AtomicU64>,
 }
 
 impl Beats {
@@ -390,6 +402,7 @@ impl Beats {
             address,
             one_server_only,
             panic_beat,
+            last_good,
         } = self;
         let stall_fences = !one_server_only;
         // How long unseen makes the row lapsed (another node may have taken the leases): on a
@@ -402,9 +415,17 @@ impl Beats {
         } else {
             timing.self_fence_after
         };
-        let mut last_ok = timing.clock.now();
-        let mut started_at = last_ok;
-        let mut fenced = false;
+        // (A restart goes on from the last good beat: only the very first run starts at now, where
+        // `may_start` has just written the row.)
+        let remembered = f64::from_bits(last_good.load(Ordering::SeqCst));
+        let mut last_ok = if remembered > 0.0 {
+            remembered
+        } else {
+            timing.clock.now()
+        };
+        let mut started_at = timing.clock.now();
+        let mut fenced = hub.is_out_of_place();
+        let remember = |seen_at: f64| last_good.store(seen_at.to_bits(), Ordering::SeqCst);
         // The node's row: kept if `may_start` made it, made here if not. (An error is not "no
         // row": it is tried again.)
         let own = loop {
@@ -428,6 +449,7 @@ impl Beats {
         if let Some(row) = own {
             started_at = row.started_at;
             last_ok = row.seen_at;
+            remember(last_ok);
         } else {
             let row = node_row(&node_id, &address, started_at, &timing);
             let made = watched(
@@ -440,13 +462,19 @@ impl Beats {
             )
             .await;
             match made {
-                Ok(seen_at) => last_ok = seen_at,
+                Ok(seen_at) => {
+                    last_ok = seen_at;
+                    remember(seen_at);
+                    hub.set_out_of_place(false);
+                }
                 Err(e) => tracing::warn!("the node could not register: {e:#}"),
             }
         }
         let mut previous = None::<tokio::time::Instant>;
         let mut warned_late = false;
         let mut warned_busy = false;
+        let mut warned_others = false;
+        let mut warned_beat = false;
         loop {
             assert!(
                 !panic_beat.swap(false, Ordering::SeqCst),
@@ -498,6 +526,8 @@ impl Beats {
                 // lengthen what the node has in hand.)
                 Ok(Some(seen_at)) => {
                     last_ok = seen_at;
+                    remember(seen_at);
+                    warned_beat = false;
                     fenced = false;
                     hub.set_out_of_place(false);
                 }
@@ -512,6 +542,7 @@ impl Beats {
                         || match others(store.as_ref(), &node_id, &timing, true).await {
                             Ok(Others::Free) => {
                                 warned_busy = false;
+                                warned_others = false;
                                 true
                             }
                             Ok(Others::Busy(other)) => {
@@ -526,7 +557,11 @@ impl Beats {
                                 false
                             }
                             Err(e) => {
-                                tracing::warn!("the node could not look for other servers: {e:#}");
+                                if !std::mem::replace(&mut warned_others, true) {
+                                    tracing::warn!(
+                                        "the node could not look for other servers: {e:#}"
+                                    );
+                                }
                                 false
                             }
                         };
@@ -544,6 +579,8 @@ impl Beats {
                         match again {
                             Ok(seen_at) => {
                                 last_ok = seen_at;
+                                remember(seen_at);
+                                warned_beat = false;
                                 fenced = false;
                                 hub.set_out_of_place(false);
                             }
@@ -551,16 +588,32 @@ impl Beats {
                         }
                     }
                 }
-                Err(e) => tracing::debug!("a heartbeat failed: {e:#}"),
+                Err(e) => {
+                    // (Said once per outage, so that an operator sees that the node cannot
+                    // beat, and why; the next good beat says it is over.)
+                    if !std::mem::replace(&mut warned_beat, true) {
+                        tracing::warn!(
+                            "a heartbeat failed ({e:#}); this server keeps trying{}",
+                            if stall_fences {
+                                format!(
+                                    " and closes its documents after {:.1} s without one",
+                                    timing.self_fence_after
+                                )
+                            } else {
+                                String::new()
+                            }
+                        );
+                    }
+                }
             }
             pause(&hub, &timing, last_ok, &mut fenced, stall_fences).await;
         }
     }
 }
 
-/// Starts the node's task, at most once per state. One outer task owns three parts, each
+/// Starts the node's task, at most once per state. One task runs three parts, each
 /// [supervised](supervise) (one that panics or ends starts again): the heartbeat, the bus listener
-/// and the periodic access recheck. Aborting the task ([`AppState::shutdown`]) aborts them all.
+/// and the periodic access recheck. Aborting the task ([`AppState::shutdown`]) drops them all.
 ///
 /// - The heartbeat finds the node's row (made by `may_start`, its `started_at` kept) or makes it,
 ///   then every `heartbeat_every` records a heartbeat. A node whose row lapsed (another node may
@@ -596,6 +649,7 @@ pub fn start_node(state: &AppState) {
         // (As `may_start` judges it.)
         one_server_only: one_server_only(&state.settings),
         panic_beat: state.cluster.panic_beat.clone(),
+        last_good: Arc::default(),
     };
     // (Subscribed now, so that nothing published after this call is missed.)
     let first = std::sync::Mutex::new(Some(crate::everywhere::listener(state)));
@@ -630,13 +684,13 @@ pub fn start_node(state: &AppState) {
         }
     };
     let task = tokio::spawn(async move {
-        let _parts = [
-            AbortOnDrop(supervise("heartbeat", move || beats.clone().run())),
-            AbortOnDrop(supervise("bus listener", listening)),
-            AbortOnDrop(supervise("access recheck", rechecking)),
-        ];
-        // (None ends by itself; shutdown aborts this task, and the guards the parts.)
-        std::future::pending::<()>().await;
+        // (The parts run inside this task: aborting it drops every one of them before the abort
+        // is done. None ends by itself.)
+        tokio::join!(
+            supervise("heartbeat", move || beats.clone().run()),
+            supervise("bus listener", listening),
+            supervise("access recheck", rechecking),
+        );
     });
     *state
         .node_task
@@ -679,7 +733,7 @@ mod tests {
         let stopped = Arc::new(AtomicBool::new(false));
         let handle = {
             let (runs, stopped) = (runs.clone(), stopped.clone());
-            supervise("test", move || {
+            tokio::spawn(supervise("test", move || {
                 let run = runs.fetch_add(1, Ordering::SeqCst) + 1;
                 let stopped = stopped.clone();
                 async move {
@@ -692,7 +746,7 @@ mod tests {
                         }
                     }
                 }
-            })
+            }))
         };
         let until = tokio::time::Instant::now() + Duration::from_millis(2500);
         while runs.load(Ordering::SeqCst) < 3 {

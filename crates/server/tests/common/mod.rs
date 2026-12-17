@@ -1423,6 +1423,7 @@ pub struct FlakyStore {
     fail_part_reads: AtomicBool,
     fail_deleted_projects: AtomicBool,
     fail_heartbeats: AtomicBool,
+    fail_node_reads: AtomicBool,
     hang_heartbeats: AtomicBool,
     heartbeat_commit_delay: Mutex<Duration>,
     deleted_projects_calls: AtomicUsize,
@@ -1480,6 +1481,7 @@ impl FlakyStore {
             fail_part_reads: AtomicBool::new(false),
             fail_deleted_projects: AtomicBool::new(false),
             fail_heartbeats: AtomicBool::new(false),
+            fail_node_reads: AtomicBool::new(false),
             hang_heartbeats: AtomicBool::new(false),
             heartbeat_commit_delay: Mutex::new(Duration::ZERO),
             deleted_projects_calls: AtomicUsize::new(0),
@@ -1519,6 +1521,12 @@ impl FlakyStore {
     /// (`false`).
     pub fn fail_rate_counts(&self, fail: bool) {
         self.fail_rate_counts.store(fail, Ordering::SeqCst);
+    }
+
+    /// Makes [`Store::live_nodes`] fail (`true`: the node's row cannot be read) or delegate again
+    /// (`false`).
+    pub fn fail_node_reads(&self, fail: bool) {
+        self.fail_node_reads.store(fail, Ordering::SeqCst);
     }
 
     /// Makes [`Store::heartbeat_node`] fail (`true`: the database is out of reach for the node's
@@ -2165,6 +2173,9 @@ impl Store for FlakyStore {
     }
 
     async fn live_nodes(&self, alive_since: f64) -> anyhow::Result<Vec<NodeRow>> {
+        if self.fail_node_reads.load(Ordering::SeqCst) {
+            anyhow::bail!("the node rows cannot be read (a test)");
+        }
         self.inner().live_nodes(alive_since).await
     }
 

@@ -1053,6 +1053,14 @@ async fn effects_reach_the_other_node_over_the_bus() {
 /// (P12): on one PostgreSQL the tests of a binary run in parallel threads.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Beats every 1.4 s: a fence that waits for the next beat comes at 4.2 s, a fence that lands on
+/// time at 3.0 s.
+fn slow_beats(state: &mut oswx_server::AppState) {
+    let mut timing = state.cluster.timing().clone();
+    timing.heartbeat_every = Duration::from_millis(1400);
+    state.cluster = Cluster::new(state.cluster.bus().clone(), timing);
+}
+
 /// The settings of a clustered node that fences itself after 3 s (`dead_after` 5).
 fn five_seconds(s: &mut Settings) {
     clustered(s);
@@ -1106,18 +1114,60 @@ async fn the_fence_lands_on_time() {
         return;
     }
     let _serial = SERIAL.lock().await;
-    let (server, flaky) = TestServer::start_flaky_full(five_seconds, new_journal, |_| {}).await;
+    let logs = LogCapture::start();
+    let (server, flaky) = TestServer::start_flaky_full(five_seconds, new_journal, slow_beats).await;
     let world = World::new(&server).await.unwrap();
     let doc = world.document(&server, None, None, None).await;
     let mut live =
         Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
-    row_where(&server, 2, |_| true).await;
+    row_where(&server, 3, |_| true).await;
     flaky.fail_heartbeats(true);
     let closed = closed_within(&mut live, 8).await;
     let at = server.state.cluster.timing().clock.now();
     assert_eq!(closed.0, 4410);
     // (No beat has been written since the failing began: the row is the last good one.)
     let last = own_row(&server).await.expect("the node's row").seen_at;
+    let after = at - last;
+    assert!(
+        (3.0..3.6).contains(&after),
+        "the fence came {after:.3} s after the last good beat"
+    );
+    // The operator is told why, once for the outage.
+    let text = logs.text();
+    let told: Vec<_> = text
+        .lines()
+        .filter(|l| l.contains("a heartbeat failed"))
+        .collect();
+    assert_eq!(told.len(), 1, "{told:#?}");
+}
+
+#[tokio::test]
+async fn a_restarted_heartbeat_keeps_the_fence_deadline() {
+    if !common::on_postgres() {
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let (server, flaky) = TestServer::start_flaky_full(five_seconds, new_journal, |_| {}).await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut live =
+        Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    row_where(&server, 3, |_| true).await;
+    // The database is out of reach, and the heartbeat part panics: when it starts again, its
+    // deadline is still the one the last good beat set.
+    flaky.fail_heartbeats(true);
+    flaky.fail_node_reads(true);
+    server.state.cluster.panic_next_beat();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let last: f64 = server
+        .scalar(&format!(
+            "SELECT seen_at FROM nodes WHERE node_id = '{}'",
+            server.state.node_id
+        ))
+        .await;
+    let closed = closed_within(&mut live, 10).await;
+    let at = server.state.cluster.timing().clock.now();
+    assert_eq!(closed.0, 4410);
     let after = at - last;
     assert!(
         (3.0..3.6).contains(&after),
@@ -1131,7 +1181,7 @@ async fn the_fence_lands_before_another_node_may_take() {
         return;
     }
     let _serial = SERIAL.lock().await;
-    let (a, flaky) = TestServer::start_flaky_full(five_seconds, new_journal, |_| {}).await;
+    let (a, flaky) = TestServer::start_flaky_full(five_seconds, new_journal, slow_beats).await;
     let clock = a.state.cluster.timing().clock.clone();
     let world = World::new(&a).await.unwrap();
     let doc = world.document(&a, None, None, None).await;
@@ -1147,7 +1197,7 @@ async fn the_fence_lands_before_another_node_may_take() {
         )
         .await;
     let mut live = Live::connect_with(&a, &doc, &world.admin, Hello::client("ada-desktop")).await;
-    row_where(&a, 2, |_| true).await;
+    row_where(&a, 3, |_| true).await;
     flaky.hang_heartbeats(true);
     let closing = {
         let clock = clock.clone();
@@ -1158,21 +1208,35 @@ async fn the_fence_lands_before_another_node_may_take() {
             (closed.0, clock.now())
         })
     };
-    // A client keeps asking b for the document; the lease row says when b took it.
-    let until = Instant::now() + Duration::from_secs(12);
-    let taken = loop {
-        if let Ok(other) =
-            Live::try_connect(&b, &doc, &world.admin, Hello::client("ada-laptop")).await
-        {
-            other.close().await;
+    // A client keeps asking b for the document; a loop of its own reads the lease row every 20 ms
+    // (so that a late reading cannot favour a pass), and says when b held it.
+    let knocking = async {
+        loop {
+            if let Ok(other) =
+                Live::try_connect(&b, &doc, &world.admin, Hello::client("ada-laptop")).await
+            {
+                other.close().await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let lease = a.state.store.room_lease(&doc).await.unwrap();
-        if lease.is_some_and(|l| l.node_id == b.state.node_id) {
-            break clock.now();
-        }
-        assert!(Instant::now() < until, "b never took the document");
-        tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    let reading = async {
+        loop {
+            let lease = a.state.store.room_lease(&doc).await.unwrap();
+            if lease.is_some_and(|l| l.node_id == b.state.node_id) {
+                return clock.now();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let taken = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::select! {
+            at = reading => at,
+            () = knocking => unreachable!("the knocking never ends"),
+        }
+    })
+    .await
+    .expect("b took the document");
     let (code, closed_at) = closing.await.unwrap();
     assert_eq!(code, 4410);
     assert!(
