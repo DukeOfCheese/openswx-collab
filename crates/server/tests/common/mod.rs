@@ -666,8 +666,13 @@ impl TestServer {
         state.http = Arc::default();
         state.mail = Arc::new(oswx_server::mail::MailSends::new(s.max_mail_sends));
         state.room_hooks = Arc::default();
-        // (The first's key: a node of a real cluster derives it from the cluster secret.)
-        state.limits = Arc::new(self.state.limits.sharing_key(s.sign_in_alarm));
+        // With a cluster secret the node derives its key from it, as a real one does; without
+        // one it takes the first's (nodes of a real cluster always have a secret).
+        state.limits = Arc::new(if s.cluster_secret.is_empty() {
+            self.state.limits.sharing_key(s.sign_in_alarm)
+        } else {
+            oswx_server::limits::Limits::with_secret(s.sign_in_alarm, &s.cluster_secret)
+        });
         state.settings = Arc::new(s);
         Self::serve(
             state,

@@ -337,9 +337,14 @@ pub async fn reset_password(
                 tracing::warn!("the sign-in count of the address could not be cleared: {e:#}");
             }
         }
-        Ok(format!(
-            "the password of {email} is set; its sessions are ended"
-        ))
+        let mut said = format!("the password of {email} is set; its sessions are ended");
+        if settings.cluster_secret.is_empty() {
+            said.push_str(
+                "\nthe hourly sign-in limit on the address expires on its own within the hour \
+                 (set OSWX_COLLAB_CLUSTER_SECRET, the same as the server's, to lift it from here)",
+            );
+        }
+        Ok(said)
     }
     .await;
     db.close().await;

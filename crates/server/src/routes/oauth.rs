@@ -66,7 +66,8 @@
 //!
 //! A sign-in that ends in a session at `exchange` counts as a successful password sign-in for the
 //! sign-in limits: the account's failed sign-ins (C1) are cleared, the client's network becomes
-//! known to the account, and the email's L1 and L2 counts are forgotten ([`exchange_for_session`]).
+//! known to the account, and the email's L2 count and the L1 count of that email with the exchanging
+//! client's address are forgotten ([`exchange_for_session`]).
 //! `exchange` and `link/finish` are not limited: codes are 32
 //! random bytes and used once, so guessing is hopeless, and behind a proxy that hides client
 //! addresses a limit would be one budget for everybody.
@@ -961,7 +962,7 @@ async fn exchange(
 
 /// The session of a sign-in through a provider. Like a password sign-in it lifts the account's
 /// failed sign-ins (C1) in the same transaction, makes the client's network known to the account
-/// and, after the commit, forgets the address's L1 and L2 counts: the provider has vouched for
+/// and, after the commit, forgets the email's L2 count and its L1 count with this client's address: the provider has vouched for
 /// the person, which is as strong as the reset by email that lifts C1, and whoever controls it
 /// has the account anyway. Nothing before this point (a refused or failed callback, a code that
 /// is not exchanged) lifts anything.

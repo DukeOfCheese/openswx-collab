@@ -301,8 +301,8 @@ impl Limits {
         }
     }
 
-    /// Limits with this one's hash key (for tests: a second node of a cluster that has no secret
-    /// to derive it from).
+    /// Limits with this one's hash key. For the test harness's two-node case without a cluster
+    /// secret only: a real node derives its key from the secret ([`Limits::with_secret`]).
     #[doc(hidden)]
     pub fn sharing_key(&self, alarm_threshold: u64) -> Limits {
         Limits::keyed(alarm_threshold, self.hash_key.clone())
@@ -689,7 +689,8 @@ mod tests {
             k.bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         );
-        assert!(!k.contains("ada") && !k.contains("203"));
+        // (Hex only, so no "@" or "." of the text: "ada" could occur by chance.)
+        assert!(!k.contains('@') && !k.contains('.'));
         assert_eq!(limits.key(&["a", "b"]), limits.key(&["a", "b"]));
         assert_ne!(limits.key(&["a", "b"]), limits.key(&["b", "a"]));
         assert_ne!(limits.key(&["a", "b"]), limits.key(&["ab"]));

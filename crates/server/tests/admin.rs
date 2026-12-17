@@ -640,7 +640,9 @@ async fn reset_password_sets_it_and_ends_the_sessions_of_an_account_that_exists(
         .unwrap();
     assert_eq!(
         said,
-        "the password of ada@example.com is set; its sessions are ended"
+        "the password of ada@example.com is set; its sessions are ended\n\
+         the hourly sign-in limit on the address expires on its own within the hour \
+         (set OSWX_COLLAB_CLUSTER_SECRET, the same as the server's, to lift it from here)"
     );
     assert!(
         server

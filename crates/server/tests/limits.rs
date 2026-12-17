@@ -471,9 +471,8 @@ async fn two_nodes_with_one_secret_count_the_same_keys() {
     )
     .await;
     let second = first.second_node(|_| {}).await;
-    // (The second node derives its own key, as a node of a real cluster does.)
-    let b = Limits::with_secret(300, SECRET);
-    let (a, b) = (&first.state.limits, &b);
+    // (The second node derived its key from the same secret, as a node of a real cluster does.)
+    let (a, b) = (&first.state.limits, &second.state.limits);
     assert_eq!(
         a.key(&["ada@example.com", "203.0.113.9"]),
         b.key(&["ada@example.com", "203.0.113.9"])

@@ -1852,7 +1852,11 @@ async fn exchange_from(server: &TestServer, back: &Back, from: &str) -> (StatusC
 
 /// A server with Google, and `ada` (a password account whose address Google vouches for).
 async fn ada_with_a_password() -> (TestServer, Id) {
-    let server = TestServer::start_with(google).await;
+    let server = TestServer::start_with(|s| {
+        google(s);
+        s.open_registration = true;
+    })
+    .await;
     server.providers.person("ada", "ada@example.com");
     let (_, id) = server.register("ada@example.com").await;
     server
@@ -1952,6 +1956,37 @@ async fn a_failed_or_refused_oauth_sign_in_lifts_nothing() {
     assert_eq!(
         server.post("/api/auth/exchange", None, junk).await.0,
         StatusCode::BAD_REQUEST
+    );
+    // A link code, traded at exchange, signs nobody in.
+    server.providers.person("mal", "mallory@example.com");
+    let (mallory, _) = server.register("mallory@example.com").await;
+    let link = json!({"redirect_uri": REDIRECT, "code_challenge": challenge(VERIFIER),
+        "current_password": common::PASSWORD});
+    let (s, body) = server
+        .post("/api/auth/oauth/google/link", Some(&mallory), link)
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let state = query(body["url"].as_str().unwrap())["state"][0].clone();
+    let r = callback(
+        &server,
+        "google",
+        &[("code", "mal"), ("state", state.as_str())],
+    )
+    .await;
+    let link_back = query(&location(&r));
+    assert!(link_back.contains_key("code"), "{link_back:?}");
+    assert_eq!(
+        exchange_from(&server, &link_back, "192.0.2.10").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    // A disabled account's code is refused.
+    let (back, _) = oauth(&server, "google", "ada", None).await;
+    server
+        .sql("UPDATE users SET disabled = TRUE WHERE email = 'ada@example.com'")
+        .await;
+    assert_eq!(
+        exchange_from(&server, &back, "192.0.2.10").await.0,
+        StatusCode::FORBIDDEN
     );
     assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 3);
     assert_eq!(l2_rows(&server).await, 1);

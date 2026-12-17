@@ -68,7 +68,7 @@ protocol or the database; the change is listed here).
   secret does the same. Without a secret `reset-password` can no longer lift the running server's L2 count
   (it expires within the hour). New dependency: `hmac` (already in the lock file through sqlx).
 - A sign-in with Google or GitHub that ends in a session counts as a successful sign-in for the limits: it
-  clears the account's failed sign-ins (C1) and the address's L1 and L2 counts, and makes the client's
+  clears the account's failed sign-ins (C1) and the email's L2 count and the L1 count of that email with the exchanging client's address, and makes the client's
   network known to the account (a refused or failed callback clears nothing).
 - A completed password reset (link or `reset-password`) lifts the hourly sign-in limit (L2) on the address and the
   account's C1 count, and the ten-minute limit only for the client completing it; other clients' counts expire
