@@ -1764,6 +1764,7 @@ impl Room {
             }
             Err(JournalError::Refused(why)) => self.refused_record(seq, &why),
             Err(JournalError::Unknown) => {
+                self.state.hub.note_unknown(&self.doc);
                 self.lose("the journal could not say whether a change was written");
             }
         }
@@ -1777,6 +1778,10 @@ impl Room {
         let Some(p) = self.pending.pop_front() else {
             return;
         };
+        if !self.backoff_cleared {
+            self.backoff_cleared = true;
+            self.state.hub.note_durable(&self.doc);
+        }
         let a = &p.accepted;
         self.durable = Head {
             seq,

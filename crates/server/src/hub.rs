@@ -67,6 +67,29 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(60);
 /// How many reads an access recheck ([`Hub::recheck_access`]) has in flight at once.
 pub const RECHECK_AT_ONCE: usize = 8;
 
+/// A document whose journal answered `Unknown` may open again this long after the first such
+/// answer; each further one doubles it ([`Hub::note_unknown`]).
+pub const BACKOFF_FIRST: Duration = Duration::from_millis(100);
+
+/// The longest a document waits before it may open again.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// A back-off not renewed for this long is forgotten.
+pub const BACKOFF_FORGET: Duration = Duration::from_secs(60);
+
+/// How many documents the back-off table holds; past it the oldest entry goes.
+pub const BACKOFF_DOCS: usize = 10_000;
+
+/// A document's back-off: how long it waits now and since when.
+#[derive(Debug, Clone, Copy)]
+struct Backoff {
+    delay: Duration,
+    /// It may open again from here.
+    until: tokio::time::Instant,
+    /// When it was last renewed.
+    renewed: tokio::time::Instant,
+}
+
 /// Someone connected to a document, as the document list shows them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Online {
@@ -265,6 +288,8 @@ struct Inner {
     /// One per document being opened, so that it is loaded once.
     gates: Mutex<HashMap<Id, Arc<tokio::sync::Mutex<()>>>>,
     closing: AtomicBool,
+    /// Documents whose journal answered `Unknown`, and when each may open again.
+    backoffs: Mutex<HashMap<Id, Backoff>>,
     /// How many times the hub was fenced ([`Hub::fence`]): a room that began to load before a
     /// fence and is ready after it is stale.
     fences: AtomicU64,
@@ -464,7 +489,19 @@ impl Hub {
                 Some(room) => Ok(room),
                 None if self.is_out_of_place() => Err(OpenError::LostPlace),
                 None if self.inner.closing.load(Ordering::SeqCst) => Err(OpenError::ShuttingDown),
-                None => self.load_and_insert(state, doc).await,
+                None => {
+                    // (Under the gate, so the clients reconnecting at once wait together.)
+                    if let Some(until) = self.backoff_until(doc) {
+                        tokio::time::sleep_until(until).await;
+                    }
+                    if self.is_out_of_place() {
+                        Err(OpenError::LostPlace)
+                    } else if self.inner.closing.load(Ordering::SeqCst) {
+                        Err(OpenError::ShuttingDown)
+                    } else {
+                        self.load_and_insert(state, doc).await
+                    }
+                }
             }
         };
         let mut gates = lock(&self.inner.gates);
@@ -475,6 +512,58 @@ impl Hub {
             gates.remove(doc);
         }
         opened
+    }
+
+    /// The document's journal answered `Unknown`: it may open again after a delay of
+    /// [`BACKOFF_FIRST`], or twice the last (at most [`BACKOFF_MAX`]). An entry not renewed for
+    /// [`BACKOFF_FORGET`] is forgotten; past [`BACKOFF_DOCS`] entries the oldest goes.
+    pub fn note_unknown(&self, doc: &str) {
+        let now = tokio::time::Instant::now();
+        let mut table = lock(&self.inner.backoffs);
+        table.retain(|_, b| now.saturating_duration_since(b.renewed) < BACKOFF_FORGET);
+        let delay = table
+            .get(doc)
+            .map_or(BACKOFF_FIRST, |b| (b.delay * 2).min(BACKOFF_MAX));
+        if !table.contains_key(doc)
+            && table.len() >= BACKOFF_DOCS
+            && let Some(oldest) = table
+                .iter()
+                .min_by_key(|(_, b)| b.renewed)
+                .map(|(k, _)| k.clone())
+        {
+            table.remove(&oldest);
+        }
+        table.insert(
+            doc.to_owned(),
+            Backoff {
+                delay,
+                until: now + delay,
+                renewed: now,
+            },
+        );
+    }
+
+    /// The document's journal wrote: its back-off is forgotten.
+    pub fn note_durable(&self, doc: &str) {
+        lock(&self.inner.backoffs).remove(doc);
+    }
+
+    /// The document's current back-off delay, if it has one (for tests).
+    pub fn backoff_of(&self, doc: &str) -> Option<Duration> {
+        let now = tokio::time::Instant::now();
+        lock(&self.inner.backoffs)
+            .get(doc)
+            .filter(|b| now.saturating_duration_since(b.renewed) < BACKOFF_FORGET)
+            .map(|b| b.delay)
+    }
+
+    /// When the document may open again, if that is still ahead.
+    fn backoff_until(&self, doc: &str) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        lock(&self.inner.backoffs)
+            .get(doc)
+            .filter(|b| b.until > now && now.saturating_duration_since(b.renewed) < BACKOFF_FORGET)
+            .map(|b| b.until)
     }
 
     /// Takes the room `id` of `doc` out of the hub (a room ending); a newer room of the same
@@ -1172,6 +1261,32 @@ async fn load(state: &AppState, doc: &str) -> Result<RoomInit, OpenError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_backoff_doubles_to_its_cap_and_is_forgotten() {
+        let hub = Hub::new();
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            hub.note_unknown("d");
+            seen.push(hub.backoff_of("d").unwrap().as_millis());
+        }
+        assert_eq!(seen, [100, 200, 400, 800, 1600, 3200, 5000, 5000]);
+        hub.note_durable("d");
+        assert_eq!(hub.backoff_of("d"), None);
+
+        hub.note_unknown("d");
+        assert!(hub.backoff_of("d").is_some());
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert_eq!(hub.backoff_of("d"), None);
+
+        for i in 0..=BACKOFF_DOCS {
+            hub.note_unknown(&format!("doc{i}"));
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        assert_eq!(hub.backoff_of("doc0"), None);
+        assert!(hub.backoff_of(&format!("doc{BACKOFF_DOCS}")).is_some());
+        assert!(hub.backoff_of("doc1").is_some());
+    }
 
     #[test]
     fn a_registry_entry_never_prints_its_token_hash() {

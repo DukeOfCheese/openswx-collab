@@ -1116,6 +1116,8 @@ struct Room {
     behind: std::collections::HashSet<ConnId>,
     /// Connections that caught up and are still owed presence or drafts.
     owing: std::collections::HashSet<ConnId>,
+    /// The hub's back-off for this document was cleared by this room's first durable change.
+    backoff_cleared: bool,
     /// Counts the room as loaded for as long as it lives, however its task ends (a panic too).
     _loaded: Loaded,
 }
@@ -1222,6 +1224,7 @@ pub(crate) fn spawn(state: AppState, init: RoomInit) -> RoomHandle {
         behind: std::collections::HashSet::new(),
         owing: std::collections::HashSet::new(),
         state,
+        backoff_cleared: false,
         _loaded: Loaded::new(),
     };
     tokio::spawn(room.run(control_rx, frames_rx, internal_rx));
