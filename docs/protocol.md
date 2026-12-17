@@ -243,7 +243,7 @@ with the connection kept. Every `code` an `error` frame carries:
 | `server_full` | 4429 | the server holds as many document connections as it may (`max_connections` less an eighth, and less at least 256, kept for REST); sent at once, before the `hello` is read. Try again later, with back-off |
 | `not_found` | 4404 | the document does not exist, was deleted, or is not yours to open (the same answer) |
 | `busy` | 4408 | the server could not take the join in time; reconnect |
-| `moved` | 4410 | the document is open on another server: reconnect; the load balancer may send you elsewhere |
+| `moved` | 4410 | the document is open on another server and could not be relayed to it (the holder is unreachable, or the request came from another server; see 4410 below): reconnect |
 | `shutting_down` | 1001 | |
 | `server_error` | 1011 | try again |
 | `bad_message` | none | after the `welcome`: a text frame, or one that is not a valid message; it was ignored |
@@ -490,6 +490,41 @@ project went or changed (reconnect to get the new one) or another client upgrade
 4404 when the document, its project or its organisation was deleted. Sessions and roles are also checked
 against the database every 30 s.
 
+### Several servers
+
+In a cluster (the server runs with `OSWX_COLLAB_CLUSTER_SECRET`) a client may connect to any server. When
+the document is open on another one, the server the client reached **relays** the connection to the holder:
+the client sees one WebSocket and the same messages as on a direct connection, and the holder checks
+the session and role again. Nothing in a client changes. What a client can notice:
+
+- The `hello` is carried to the holder as it came in. The `welcome` is the holder's, and goes out first;
+  everything after it follows, and a client that reads slowly is treated as the holder treats any slow
+  client (soft frames dropped, then 4408 `too_slow`, or the connection closed when `write_timeout` passes
+  with nothing of what it was sent read).
+- A close from the holder reaches the client with its code and reason (a reason is cut at 123 bytes, the
+  most a close frame holds); a close from the client reaches the holder the same way. A client frame that
+  cannot be read (too large, malformed) closes with 1002.
+- A holder that cannot be reached within 5 s, sends no `welcome` within the `hello` timeout, goes silent
+  for 8 s after it (the server pings it every 2 s), or drops the connection without a close frame, ends
+  the connection with **4410** and the reason `the document is open on another server; reconnect`. Reconnect
+  at once: the next connection lands on whichever server holds the document by then.
+- One hop: a request that proves the cluster secret (another server's) is never relayed again, and a
+  server without a cluster secret relays nothing. In both cases a document held elsewhere is answered
+  `error` `moved` and closed 4410 as before.
+
+`POST /api/documents/{id}/restore` is forwarded likewise: the server that is not the holder sends the
+client's `Authorization` and `Content-Type` (and nothing else of its headers) to the holder and passes the
+answer back with its status and body unchanged, including its refusals (409 `locked` with its conflicts, 404,
+422) and its `Content-Type` and `Retry-After`. The forward follows no redirect and takes at most 0.8 times
+`request_timeout`; a holder that cannot be reached, does not answer in time, redirects, answers with
+something that is not an HTTP response, or answers with more than 1 MiB is 503 `busy` (as is a request from
+another server, or any request on a server without a cluster secret, for a document held elsewhere).
+
+Who is online (`online` in `GET /api/projects/{id}/documents` and the document list) covers documents held by
+other servers too: each server publishes its rooms' lists to the others (names cut to 64 characters, at most
+once a second per room, every list again every 30 s, retracted when the server stops), and drops those of a
+server that is no longer alive. A list may be up to a second or two behind. One server publishes nothing.
+
 ### Reconnecting
 
 Reconnect with `last_seq`. Apply `welcome.changes` (or replace everything with `welcome.content`), then
@@ -583,7 +618,7 @@ use.
 | 4404 | the document is gone (or not yours) | close it; locks were released |
 | 4408 | too slow, or the server could not take you now | reconnect at once and resend |
 | 4409 | the same client id connected again | do not reconnect from this connection (another one of yours has the document) |
-| 4410 | **moved / reconnect**: the document was reloaded (the journal could not say whether a change was stored, the server lost the document's lease, its room stopped unexpectedly, it had to start the join again, or it is open on another server) | reconnect at once and resend everything unanswered; resends that were stored are answered with their seq |
+| 4410 | **moved / reconnect**: the document was reloaded (the journal could not say whether a change was stored, the server lost the document's lease, its room stopped unexpectedly, it had to start the join again), or it is open on another server that the relay could not reach or that went quiet (see [Several servers](#several-servers)), or, without a cluster secret or on a request from another server, it is open elsewhere and was not relayed | reconnect at once and resend everything unanswered; resends that were stored are answered with their seq |
 | 4426 | protocol version | update the app |
 | 4429 | too many document connections for this account (`error` `too_many_connections`), or on this server (`server_full`) | for the account: close another; reconnecting at once will not help (a reconnect that races its own old connection at the cap can get it too: try again after a moment). For the server: try again later, with back-off |
 

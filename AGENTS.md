@@ -33,6 +33,9 @@ client speaks protocol 2, and is changed only for fixes to that line.
   - `client_addr.rs` (who the client is: the peer, `X-Forwarded-For` from trusted proxies, or the node
     forwarding for it; `network_of`), `limits.rs` (the sign-in, reset and OAuth-start limits, counted in
     `rate_counts` so every node counts alike; **the numbers live there**, docs quote them).
+  - `relay.rs` (a client's WebSocket carried to the node that holds the document), `forward.rs` (a REST
+    call forwarded to the holder: restore; `holder_url`), `online.rs` (who is online in documents held by
+    other nodes, published on the bus).
   - `bus.rs` (the `Bus` trait and `LocalBus`: how a node tells the others what to do),
     `cluster.rs` (nodes, heartbeat, fencing, the start guard, `AppState::everywhere()`).
   - `journal.rs` (the one writer that makes changes durable, in batches), `lease.rs` (who holds a
@@ -99,7 +102,9 @@ client speaks protocol 2, and is changed only for fixes to that line.
    add anything that assumes another process can see or change that memory. A node takes a lease only from
    a node that is not alive (`cluster.rs`: `DEAD_AFTER`) or that released it, and fences itself when its
    heartbeat lapses. Anything another node must act on goes through `AppState::everywhere()` (the Bus),
-   never straight to the hub or the session cache (a test fails on a route that does). A second server on a
+   never straight to the hub or the session cache (a test fails on a route that does). A request that
+   proves the cluster secret (a relayed WebSocket, a forwarded REST call) is never relayed or forwarded
+   again: one hop, then 4410 or 503 `busy`. Without a secret nothing is relayed. A second server on a
    SQLite database, or on PostgreSQL without `OSWX_COLLAB_CLUSTER_SECRET`, is refused at start.
 
 ## Before you finish

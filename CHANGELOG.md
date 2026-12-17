@@ -7,6 +7,16 @@ protocol or the database; the change is listed here).
 ## Unreleased
 
 ### Added
+- Several servers relay a client to the server that holds its document: a client may connect to any
+  server, which carries the WebSocket to the holder (the `hello` as it came, closes with their code and
+  reason, back-pressure from a slow client to the holder). A holder that cannot be reached or goes quiet
+  closes the client 4410 (`the document is open on another server; reconnect`); `moved` / 4410 now means
+  the document could not be relayed. Needs the cluster secret; list the servers' private network in
+  `OSWX_COLLAB_TRUSTED_PROXIES`. Several servers are still not ready (PgBus, drain and crash takeover next).
+- `POST /api/documents/{id}/restore` on a server that does not hold the document is forwarded to the one
+  that does (its answer, refusals included, comes back unchanged; 503 `busy` when it cannot be reached).
+- Who is online in a document is shown whichever server holds it: servers publish their rooms' lists to the
+  others (with a cluster secret only), refreshed every 30 s and dropped for a server that is not alive.
 - Limits on sign-in, password reset and OAuth start that every server of a cluster counts alike: per network
   (an IPv4 /24 or IPv6 /64: 100 failed sign-ins in 10 minutes, 20 while the alarm is on; 20 reset requests
   an hour), per client address for OAuth start and link (600 in 10 minutes), and per account 100 failed
