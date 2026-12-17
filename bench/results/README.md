@@ -4,7 +4,9 @@ Three sets, taken on the same machine with the same load generator: the Python s
 [the Rust server on the same scenarios](#rust-server-020-dev-the-same-scenarios), with a side-by-side
 table and what this laptop can say about the proposed targets, and
 [the Rust server again after the follow-up](#rust-server-after-task-19b-the-same-scenarios-again), which
-found and removed the causes of the first set's findings (before and after tables there).
+found and removed the causes of the first set's findings (before and after tables there). A fourth section,
+[Two nodes (3c)](#two-nodes-3c-one-node-and-two-on-postgresql), runs the comparison scenarios on one node and on
+two nodes of the cluster, both on PostgreSQL.
 
 # Baseline: Python server 0.1.2 on SQLite
 
@@ -865,3 +867,155 @@ nothing about the collaboration server. No other run failed.
 | target-manydocs-1000x5 | 1 | 30000 / 30000 / 0 / 0 / 0 / 0 | 0 | 2.759 / 6.359 / 202.111 | 6.327 / 18.351 / 266.239 | 497.2 | 60.3 | - | 15 / 268 / 191 | 1.89 | 25 | 0.3 / 1.3 / 5.3 | 0 / 0 | x |
 | target-manydocs-1000x5 | 2 | 30000 / 30000 / 0 / 0 / 0 / 0 | 0 | 2.773 / 6.467 / 223.231 | 6.495 / 18.671 / 265.471 | 497.1 | 60.4 | - | 15 / 267 / 191 | 1.95 | 31 | 0.7 / 1.4 / 6.5 | 0 / 0 |  |
 | target-manydocs-1000x5 | 3 | 30000 / 30000 / 0 / 0 / 0 / 0 | 0 | 2.719 / 6.235 / 214.911 | 6.347 / 18.367 / 267.775 | 496.9 | 60.4 | - | 14 / 270 / 192 | 2.56 | 37 | 4.3 / 1.4 / 5.3 | 0 / 0 |  |
+
+
+---
+
+# Two nodes (3c): one node and two on PostgreSQL
+
+The server can now run as several nodes on one database (plan "several machines 3c": a document is held by
+one node, a socket opened on another node is relayed to the holder). This section is the same comparison
+scenarios against **one node and against two**, both on PostgreSQL, to see what a second node costs. The
+reports are in [`rust-3c-postgres-1node/`](rust-3c-postgres-1node/) and
+[`rust-3c-postgres-2nodes/`](rust-3c-postgres-2nodes/), in the same shape as before; the earlier folders are
+untouched. **Both nodes ran on this one machine. This is not a measure of scaling out** (see the caveats).
+
+## What was measured
+
+| | |
+|---|---|
+| Date | 2026-12-18, 01:59 to 03:13 local time (both folders, one after the other) |
+| Machine, OS | the same laptop: i7-11800H @ 2.30 GHz, 8 cores / 16 threads, 15.8 GB RAM; Windows 11 Education 10.0.22631 |
+| Commit | `c4e2bdf` (branch `cluster/3c`, every code task of 3c merged), release build with `cargo build --release -j 2 -p oswx-loadgen -p oswx-serverd` |
+| Server | `openswx-collab-server` 0.2.0; loadgen `--dialect v2` |
+| PostgreSQL | 16.15 from pixeltable-pgserver, started by the script, defaults (`shared_buffers` 128MB, `max_connections` 100, `fsync` on, `synchronous_commit` on); one instance, a fresh database per run |
+| Server settings | `OSWX_COLLAB_MAX_CONNECTIONS_PER_USER=20000`, `OSWX_COLLAB_MAX_CONNECTIONS=20000` (as in the 19b runs). With 2 nodes also `OSWX_COLLAB_CLUSTER_SECRET` (random, per run), `OSWX_COLLAB_TRUSTED_PROXIES=127.0.0.1/32` and each node's `OSWX_COLLAB_NODE_ADDRESS`; ports 8791 and 8792; one storage folder (files in a folder), both nodes on the one database |
+| Command | `bench/run_rust.py run --database postgres --nodes 1 --out bench/results/rust-3c-postgres-1node`, and the same with `--nodes 2 --out bench/results/rust-3c-postgres-2nodes`; 13 comparison scenarios x 3 runs, 60 s, 5 s between runs |
+| How loadgen spreads connections | loadgen gets both URLs; connection *n* opens document `n % docs` on node `(n / docs) % nodes`. In `one-doc` (1 document) that is `n % 2`: half of the editors are on the node that does not hold the document, and their traffic is relayed. In `many-docs` (200 documents, 3 editors each) connection *n* is on node 0, 1, 0 for a document's three editors, so every document has editors on both nodes and about a third to two thirds of the connections are relayed, depending on which node's connection opened the document first (not measured per document). The plan's first spreading rule, `n % nodes`, would have put every connection of a document on the same node whenever the number of documents is even, and `many-docs` would never have relayed; Task 5 implemented `(n / docs) % nodes` instead, which avoids that. |
+| Also running | the desktop session (browser, Discord, Spotify, Defender) and the Claude Code session that waited; no build or test ran during the runs. Machine CPU in the two seconds before each run: at most 20 % in all 78 runs (see "A first attempt") |
+
+## Results (median runs)
+
+The median run of a scenario is the middle one by service p99 (by peak memory for `idle`), as before. *RSS MB*
+and *server CPU s* of the two-node folder are the sum over both nodes (`runs.json` has each node's own).
+
+#### One node (PostgreSQL)
+
+| Run | connections | changes (sent / accepted / rejected / timeouts / errors / dropped) | service p50 / p99 / max | schedule p50 / p99 / max | accepted per s | run s | doc bytes | welcome bytes | first open | RSS MB | server CPU s |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| one-doc 10 editors, rate 2, 200 features | 10 | 1200 / 1200 / 0 / 0 / 0 / 0 | 1.962 / 3.329 / 47.039 | 10.079 / 18.591 / 59.231 | 20.0 | 60 | 23370 | 18300-19452 | - | 15 / 22 / 22 | 0.11 |
+| one-doc 40 editors, rate 2, 200 features | 40 | 4800 / 4800 / 0 / 0 / 0 / 0 | 1.977 / 3.719 / 49.759 | 8.455 / 18.495 / 52.255 | 80.0 | 60 | 23370 | 18301-23324 | - | 15 / 28 / 26 | 0.44 |
+| one-doc 100 editors, rate 2, 200 features | 100 | 12000 / 12000 / 0 / 0 / 0 / 0 | 2.303 / 4.495 / 49.919 | 6.867 / 18.239 / 52.127 | 200.0 | 60 | 23370 | 18300-31064 | - | 15 / 36 / 28 | 1.62 |
+| one-doc 200 editors, rate 2, 200 features | 200 | 24000 / 24000 / 0 / 0 / 0 / 0 | 3.015 / 6.547 / 46.623 | 5.407 / 19.455 / 52.127 | 399.9 | 60 | 23370 | 18300-44064 | - | 15 / 46 / 33 | 4.23 |
+| one-doc 40 editors, rate 2, 20 features | 40 | 4800 / 4776 / 24 / 0 / 0 / 0 | 2.042 / 3.745 / 41.183 | 8.679 / 18.527 / 42.303 | 79.6 | 60 | 2645 | 2235-7258 | - | 15 / 26 / 24 | 0.55 |
+| one-doc 10 editors, rate 20, 200 features | 10 | 12000 / 12000 / 0 / 0 / 0 / 0 | 2.018 / 3.513 / 40.799 | 7.791 / 17.231 / 46.175 | 200.0 | 60 | 23370 | 18300-19452 | - | 15 / 25 / 25 | 0.34 |
+| many-docs 200 docs x 3 editors, rate 1 | 600 | 36000 / 36000 / 0 / 0 / 0 / 0 | 2.865 / 5.759 / 29.695 | 6.251 / 17.695 / 38.111 | 599.6 | 60 | 2645 | 2234-2496 | - | 15 / 88 / 76 | 0.86 |
+| open 100 KB x20 | 1 | n/a | 1.965 / 5.835 / 5.835 | - | n/a | 0.2 | 100770 | 97998-97999 | 15.5 | 15 / 19 / 19 | 0.05 |
+| open 1 MB x20 | 1 | n/a | 4.707 / 14.703 / 14.703 | - | n/a | 0.3 | 1000770 | 997998-997999 | 43.6 | 15 / 20 / 20 | 0.06 |
+| open 5 MB x20 | 1 | n/a | 16.223 / 36.799 / 36.799 | - | n/a | 0.5 | 5000770 | 4997998-4997999 | 35.6 | 15 / 24 / 24 | 0.06 |
+| idle 500 connections | 500 | 0 / 0 / 0 / 0 / 0 / 0 | - | - | 0.0 | 60 | 492 | 595-65358 | - | 15 / 65 / 28 | 2.67 |
+| idle 1000 connections | 1000 | 0 / 0 / 0 / 0 / 0 / 0 | - | - | 0.0 | 60 | 492 | 595-130358 | - | 15 / 163 / 32 | 4.3 |
+| idle 2000 connections | 2000 | 0 / 0 / 0 / 0 / 0 / 0 | - | - | 0.0 | 60 | 492 | 595-261358 | - | 15 / 418 / 39 | 9.48 |
+
+#### Two nodes (PostgreSQL)
+
+| Run | connections | changes (sent / accepted / rejected / timeouts / errors / dropped) | service p50 / p99 / max | schedule p50 / p99 / max | accepted per s | run s | doc bytes | welcome bytes | first open | RSS MB | server CPU s |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| one-doc 10 editors, rate 2, 200 features | 10 | 1200 / 1200 / 0 / 0 / 0 / 0 | 2.02 / 3.519 / 41.151 | 10.079 / 18.559 / 49.759 | 20.0 | 60 | 23370 | 18300-19452 | - | 31 / 39 / 39 | 0.19 |
+| one-doc 40 editors, rate 2, 200 features | 40 | 4800 / 4800 / 0 / 0 / 0 / 0 | 2.067 / 3.999 / 43.391 | 8.479 / 18.607 / 52.351 | 80.0 | 60 | 23370 | 18301-23324 | - | 31 / 47 / 44 | 0.57 |
+| one-doc 100 editors, rate 2, 200 features | 100 | 12000 / 12000 / 0 / 0 / 0 / 0 | 2.341 / 4.795 / 42.431 | 6.955 / 17.903 / 43.359 | 200.0 | 60 | 23370 | 18301-31064 | - | 31 / 58 / 49 | 2.36 |
+| one-doc 200 editors, rate 2, 200 features | 200 | 24000 / 24000 / 0 / 0 / 0 / 0 | 3.423 / 7.479 / 49.375 | 5.579 / 19.951 / 55.647 | 399.9 | 60 | 23370 | 18301-44064 | - | 31 / 76 / 54 | 9.65 |
+| one-doc 40 editors, rate 2, 20 features | 40 | 4800 / 4773 / 27 / 0 / 0 / 0 | 1.958 / 3.785 / 41.055 | 8.543 / 18.511 / 56.063 | 79.5 | 60 | 2645 | 2234-7258 | - | 31 / 44 / 43 | 1.6 |
+| one-doc 10 editors, rate 20, 200 features | 10 | 12000 / 12000 / 0 / 0 / 0 / 0 | 1.991 / 3.467 / 42.591 | 8.063 / 17.071 / 44.255 | 200.0 | 60 | 23370 | 18300-19452 | - | 31 / 43 / 43 | 1.0 |
+| many-docs 200 docs x 3 editors, rate 1 | 600 | 36000 / 36000 / 0 / 0 / 0 / 0 | 2.939 / 5.879 / 31.839 | 6.287 / 17.855 / 34.527 | 599.7 | 60 | 2645 | 2234-2496 | - | 31 / 116 / 95 | 1.5 |
+| open 100 KB x20 | 1 | n/a | 3.249 / 29.599 / 29.599 | - | n/a | 0.2 | 100770 | 97998-97999 | 17.0 | 31 / 36 / 36 | 0.03 |
+| open 1 MB x20 | 1 | n/a | 7.347 / 31.759 / 31.759 | - | n/a | 0.3 | 1000770 | 997998-997999 | 22.0 | 31 / 37 / 37 | 0.05 |
+| open 5 MB x20 | 1 | n/a | 25.519 / 56.799 / 56.799 | - | n/a | 0.6 | 5000770 | 4997998-4997999 | 36.3 | 31 / 41 / 41 | 0.12 |
+| idle 500 connections | 500 | 0 / 0 / 0 / 0 / 0 / 0 | - | - | 0.0 | 60 | 492 | 595-65358 | - | 31 / 109 / 49 | 3.69 |
+| idle 1000 connections | 1000 | 0 / 0 / 0 / 0 / 0 / 0 | - | - | 0.0 | 60 | 492 | 595-130358 | - | 31 / 260 / 55 | 8.25 |
+| idle 2000 connections | 2000 | 0 / 0 / 0 / 0 / 0 / 0 | - | - | 0.0 | 61 | 492 | 594-261358 | - | 31 / 720 / 68 | 26.03 |
+
+## One node and two side by side (median runs)
+
+The first four columns are the Python baseline's (as in the earlier sections), then one node, then two.
+
+| Scenario | Python accepted / rejected | Python service p50 / p99 / max | Python accepted per s (run s) | Python peak RSS MB | Rust 1node accepted / rejected | Rust 1node service p50 / p99 / max | Rust 1node accepted per s (run s) | Rust 1node peak RSS MB | Rust 2nodes accepted / rejected | Rust 2nodes service p50 / p99 / max | Rust 2nodes accepted per s (run s) | Rust 2nodes peak RSS MB |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| onedoc-10 | 1200 / 0 | 5.099 / 9.727 / 12.063 | 20.0 (60) | 103 | 1200 / 0 | 1.962 / 3.329 / 47.039 | 20.0 (60) | 22 | 1200 / 0 | 2.02 / 3.519 / 41.151 | 20.0 (60) | 39 |
+| onedoc-40 | 4800 / 0 | 5.839 / 17.039 / 54.943 | 80.0 (60) | 108 | 4800 / 0 | 1.977 / 3.719 / 49.759 | 80.0 (60) | 28 | 4800 / 0 | 2.067 / 3.999 / 43.391 | 80.0 (60) | 47 |
+| onedoc-100 | 12000 / 0 | 531.967 / 590.335 / 612.863 | 186.6 (64) | 117 | 12000 / 0 | 2.303 / 4.495 / 49.919 | 200.0 (60) | 36 | 12000 / 0 | 2.341 / 4.795 / 42.431 | 200.0 (60) | 58 |
+| onedoc-200 | 24000 / 0 | 1851 / 3152 / 3903 | 104.1 (231) | 133 | 24000 / 0 | 3.015 / 6.547 / 46.623 | 399.9 (60) | 46 | 24000 / 0 | 3.423 / 7.479 / 49.375 | 399.9 (60) | 76 |
+| onedoc-40-conflict | 4770 / 30 | 5.527 / 16.655 / 52.415 | 79.5 (60) | 108 | 4776 / 24 | 2.042 / 3.745 / 41.183 | 79.6 (60) | 26 | 4773 / 27 | 1.958 / 3.785 / 41.055 | 79.5 (60) | 44 |
+| onedoc-10-rate20 | 12000 / 0 | 7.743 / 19.279 / 49.535 | 200.0 (60) | 105 | 12000 / 0 | 2.018 / 3.513 / 40.799 | 200.0 (60) | 25 | 12000 / 0 | 1.991 / 3.467 / 42.591 | 200.0 (60) | 43 |
+| manydocs-200x3 | 36000 / 0 | 1637 / 4497 / 19071 | 336.7 (107) | 198 | 36000 / 0 | 2.865 / 5.759 / 29.695 | 599.6 (60) | 88 | 36000 / 0 | 2.939 / 5.879 / 31.839 | 599.7 (60) | 116 |
+| open-100kb | n/a | 3.053 / 4.403 / 4.403 | n/a (0.2) | 97 | n/a | 1.965 / 5.835 / 5.835 | n/a (0.2) | 19 | n/a | 3.249 / 29.599 / 29.599 | n/a (0.2) | 36 |
+| open-1mb | n/a | 6.459 / 7.651 / 7.651 | n/a (0.2) | 98 | n/a | 4.707 / 14.703 / 14.703 | n/a (0.3) | 20 | n/a | 7.347 / 31.759 / 31.759 | n/a (0.3) | 37 |
+| open-5mb | n/a | 22.911 / 41.087 / 41.087 | n/a (0.7) | 108 | n/a | 16.223 / 36.799 / 36.799 | n/a (0.5) | 24 | n/a | 25.519 / 56.799 / 56.799 | n/a (0.6) | 41 |
+| idle-500 | 0 / 0 | - | 0.0 (60) | 170 | 0 / 0 | - | 0.0 (60) | 65 | 0 / 0 | - | 0.0 (60) | 109 |
+| idle-1000 | 0 / 0 | - | 0.0 (60) | 252 | 0 / 0 | - | 0.0 (60) | 163 | 0 / 0 | - | 0.0 (60) | 260 |
+| idle-2000 | 0 / 0 (FAILED: 2000 dropped) | - | 0.0 (60) | 606 | 0 / 0 | - | 0.0 (60) | 418 | 0 / 0 | - | 0.0 (61) | 720 |
+
+## What the second node costs
+
+- **Every edit was accepted in the same numbers, on both.** All 78 runs finished, with no dropped or refused
+  connection, no timeout and no error; rejected edits appear only in the conflict scenario (24 and 27 of
+  4,800 in the median runs, 1 node and 2 nodes). The accepted rate is the same on both (for example 399.9 a
+  second at 200 editors on one document).
+- **Light and middle load: about the same.** `one-doc` at 10 to 200 editors: p50 2.0 to 3.0 ms on one node
+  and 2.0 to 3.4 ms on two; p99 3.3 to 6.5 ms and 3.5 to 7.5 ms. The difference is a few tenths of a
+  millisecond at p50 and 0.2 to 1.0 ms at p99, growing with the editors. In `one-doc` half of the editors are
+  relayed, so this is roughly what one more hop (an extra WebSocket and a re-encode on the other node) costs
+  on loopback. `many-docs` 200 x 3: p50 2.9 / 2.9 ms, p99 5.8 / 5.9 ms, 599.6 / 599.7 accepted a second.
+- **Memory** (sum of the nodes) is higher with two nodes: 39 against 22 MB at 10 editors, 76 against 46 MB at
+  200, 116 against 88 MB for `many-docs`; the idle runs 109 / 260 / 720 against 65 / 163 / 418 MB at 500 /
+  1000 / 2000 connections. Each node has its own base (15 MB before a run), and a relayed connection costs a
+  socket and its buffers on two nodes.
+- **CPU** (sum of the nodes): `one-doc` 200 editors 9.65 against 4.23 CPU-seconds for the 60 s, 100 editors
+  2.36 against 1.62, `many-docs` 1.5 against 0.86, 2,000 idle connections 26.0 against 9.5. So relaying costs
+  about twice the server CPU at the largest one-document load and about 2.7 times in the 2,000-connection
+  idle run (cause not looked into); at 10 to 40 editors the numbers are small and close.
+- **Opening a document is slower with two nodes**: warm p50 3.2 / 7.3 / 25.5 ms for 100 KB / 1 MB / 5 MB
+  against 2.0 / 4.7 / 16.2 ms, and p99 30 / 32 / 57 ms against 5.8 / 14.7 / 36.8 ms. In `open` the document
+  is opened one at a time by one process; loadgen spreads those connections over the two nodes too, so some
+  of the 20 opens will have been relayed (not counted), with the welcome (up to 5 MB) going over the second
+  hop; this was not checked against the loadgen code or the logs. First open: 17 / 22 / 36 ms against 15.5 / 43.6 / 35.6 ms (one sample each, in the same range).
+- **One slow edit per run, on both**: service max is 40 to 50 ms in the `one-doc` runs on both folders, with
+  p99 3 to 7 ms. It is a single slow sample, the same in both, so not the second node; not looked into.
+
+## Caveats
+
+- **One machine.** Both nodes, PostgreSQL, loadgen and the desktop session share the laptop's 8 cores and
+  its loopback interface; a second node here takes CPU from the first, instead of adding a machine's worth.
+  **This does not measure scaling out**; it measures what the cluster machinery (a relay hop, the bus,
+  the online board) costs when it has nothing to gain.
+- **No network between the nodes**: the relay hop and the bus run over loopback, so no latency, loss or
+  bandwidth limit is in them. A real second machine would add a network round trip to every relayed edit.
+- One PostgreSQL instance, defaults, on the same disk; both nodes' journals wrote to it. On one machine
+  the database is not shared with anything but the nodes and loadgen.
+- Three 60 s runs per scenario, no warm-up; the median run is one run and its p99 differs from the other two
+  (the full list is in each folder's `runs.json` and in the tables under "Every run" below). Differences of
+  a few tenths of a millisecond are inside the spread.
+- Which connection was relayed was decided by loadgen's `(n / docs) % nodes` rule, not by where a document
+  was held, which loadgen cannot see: the fraction relayed in `many-docs` was not counted, and
+  `one-doc` is roughly half by construction.
+- Windows only, no Linux (no WSL distribution here).
+- Server logs: no error line in any node's log of any run, and no warning either (every run's log is
+  scanned by the script; `runs.json` has the counts).
+
+## A first attempt, discarded
+
+The two folders were first run on 2026-12-18 between 00:40 and 01:58. Their `runs.json` showed the machine
+at up to 99 % CPU in the two seconds before about half of the runs (other programs on the laptop; in the
+one-node folder the whole first half), and the server CPU of the one-node runs was about 10 times what the
+two-node runs had on a quiet machine (for example `many-docs` 21 against 1.4 CPU-seconds, idle-500 23
+against 3), with one-document p99 of 16 to 28 ms against 3 to 4 ms in the rerun. The one-node numbers were
+therefore not comparable to the two-node numbers, and both folders were run again from the start on a quiet
+machine, with the same command and the same binaries; only the second pair is committed. In the first
+attempt too, no run failed and no node log had an error (it had 3 and 6 warnings: a slow first PostgreSQL
+connection at start-up of a run).
+
+## Every run
+
+The tables of all 39 runs of each folder, with the server log counts and the machine's CPU, are in the same
+shape as the earlier sections: `run_rust.py table bench/results/rust-3c-postgres-1node
+bench/results/rust-3c-postgres-2nodes` prints them from the committed `runs.json` and reports.

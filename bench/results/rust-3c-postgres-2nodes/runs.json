@@ -1,0 +1,3126 @@
+{
+  "server": "openswx-collab-server 0.2.0",
+  "server_env": {
+    "OSWX_COLLAB_MAX_CONNECTIONS_PER_USER": "20000",
+    "OSWX_COLLAB_MAX_CONNECTIONS": "20000"
+  },
+  "port": 8791,
+  "duration": "60s",
+  "nodes": 2,
+  "postgres": {
+    "server_version": "16.15",
+    "max_connections": "100",
+    "shared_buffers": "128MB",
+    "fsync": "on",
+    "synchronous_commit": "on",
+    "wal_sync_method": "open_datasync",
+    "listen_addresses": "127.0.0.1"
+  },
+  "runs": [
+    {
+      "scenario": "onedoc-10",
+      "run": 1,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "10",
+        "--rate",
+        "2",
+        "--features",
+        "200"
+      ],
+      "report": "onedoc-10.run1.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 1.6,
+      "loadgen_wall_s": 61.6,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30728192,
+        "peak": 39399424,
+        "end": 39104512
+      },
+      "server_cpu_s": 0.17,
+      "server_cpu_peak_percent": 3,
+      "server_threads_peak": 44,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15364096,
+            "peak": 21901312,
+            "end": 21729280
+          },
+          "cpu_s": 0.09,
+          "cpu_peak_percent": 3,
+          "threads_peak": 24
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15364096,
+            "peak": 17498112,
+            "end": 17375232
+          },
+          "cpu_s": 0.08,
+          "cpu_peak_percent": 3,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.3,
+        "max": 6.7
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-10",
+      "run": 2,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "10",
+        "--rate",
+        "2",
+        "--features",
+        "200"
+      ],
+      "report": "onedoc-10.run2.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.4,
+      "loadgen_wall_s": 61.6,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30752768,
+        "peak": 39358464,
+        "end": 38563840
+      },
+      "server_cpu_s": 0.23,
+      "server_cpu_peak_percent": 6,
+      "server_threads_peak": 44,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15380480,
+            "peak": 21950464,
+            "end": 21291008
+          },
+          "cpu_s": 0.17,
+          "cpu_peak_percent": 6,
+          "threads_peak": 24
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15372288,
+            "peak": 17408000,
+            "end": 17272832
+          },
+          "cpu_s": 0.06,
+          "cpu_peak_percent": 2,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.3,
+        "max": 6.6
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-10",
+      "run": 3,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "10",
+        "--rate",
+        "2",
+        "--features",
+        "200"
+      ],
+      "report": "onedoc-10.run3.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.9,
+      "loadgen_wall_s": 60.6,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30789632,
+        "peak": 39243776,
+        "end": 38735872
+      },
+      "server_cpu_s": 0.19,
+      "server_cpu_peak_percent": 5,
+      "server_threads_peak": 43,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15347712,
+            "peak": 21749760,
+            "end": 21364736
+          },
+          "cpu_s": 0.14,
+          "cpu_peak_percent": 5,
+          "threads_peak": 23
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15441920,
+            "peak": 17494016,
+            "end": 17371136
+          },
+          "cpu_s": 0.05,
+          "cpu_peak_percent": 2,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.5,
+        "max": 7.5
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-40",
+      "run": 1,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "40",
+        "--rate",
+        "2",
+        "--features",
+        "200"
+      ],
+      "report": "onedoc-40.run1.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.8,
+      "loadgen_wall_s": 61.6,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30830592,
+        "peak": 46755840,
+        "end": 43950080
+      },
+      "server_cpu_s": 1.22,
+      "server_cpu_peak_percent": 11,
+      "server_threads_peak": 53,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15482880,
+            "peak": 26861568,
+            "end": 25059328
+          },
+          "cpu_s": 0.77,
+          "cpu_peak_percent": 9,
+          "threads_peak": 33
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15347712,
+            "peak": 19894272,
+            "end": 18890752
+          },
+          "cpu_s": 0.45,
+          "cpu_peak_percent": 3,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.2,
+        "max": 4.4
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-40",
+      "run": 2,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "40",
+        "--rate",
+        "2",
+        "--features",
+        "200"
+      ],
+      "report": "onedoc-40.run2.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 2.0,
+      "loadgen_wall_s": 61.6,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30859264,
+        "peak": 46661632,
+        "end": 43782144
+      },
+      "server_cpu_s": 0.57,
+      "server_cpu_peak_percent": 8,
+      "server_threads_peak": 55,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15446016,
+            "peak": 26771456,
+            "end": 25124864
+          },
+          "cpu_s": 0.23,
+          "cpu_peak_percent": 5,
+          "threads_peak": 35
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15413248,
+            "peak": 19890176,
+            "end": 18657280
+          },
+          "cpu_s": 0.34,
+          "cpu_peak_percent": 8,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.1,
+        "max": 8.4
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-40",
+      "run": 3,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "40",
+        "--rate",
+        "2",
+        "--features",
+        "200"
+      ],
+      "report": "onedoc-40.run3.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.9,
+      "loadgen_wall_s": 61.6,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30855168,
+        "peak": 47153152,
+        "end": 44347392
+      },
+      "server_cpu_s": 0.82,
+      "server_cpu_peak_percent": 6,
+      "server_threads_peak": 53,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15417344,
+            "peak": 27000832,
+            "end": 25137152
+          },
+          "cpu_s": 0.59,
+          "cpu_peak_percent": 6,
+          "threads_peak": 33
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15437824,
+            "peak": 20152320,
+            "end": 19210240
+          },
+          "cpu_s": 0.23,
+          "cpu_peak_percent": 5,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.2,
+        "max": 5.0
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-100",
+      "run": 1,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "100",
+        "--rate",
+        "2",
+        "--features",
+        "200"
+      ],
+      "report": "onedoc-100.run1.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.6,
+      "loadgen_wall_s": 61.7,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30773248,
+        "peak": 58429440,
+        "end": 48701440
+      },
+      "server_cpu_s": 3.09,
+      "server_cpu_peak_percent": 17,
+      "server_threads_peak": 52,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15380480,
+            "peak": 35282944,
+            "end": 28733440
+          },
+          "cpu_s": 1.78,
+          "cpu_peak_percent": 11,
+          "threads_peak": 32
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15392768,
+            "peak": 23146496,
+            "end": 19968000
+          },
+          "cpu_s": 1.31,
+          "cpu_peak_percent": 11,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.2,
+        "max": 4.2
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-100",
+      "run": 2,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "100",
+        "--rate",
+        "2",
+        "--features",
+        "200"
+      ],
+      "report": "onedoc-100.run2.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.9,
+      "loadgen_wall_s": 61.7,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30732288,
+        "peak": 58286080,
+        "end": 49078272
+      },
+      "server_cpu_s": 2.36,
+      "server_cpu_peak_percent": 18,
+      "server_threads_peak": 53,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15380480,
+            "peak": 34848768,
+            "end": 29274112
+          },
+          "cpu_s": 1.39,
+          "cpu_peak_percent": 11,
+          "threads_peak": 33
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15351808,
+            "peak": 23437312,
+            "end": 19804160
+          },
+          "cpu_s": 0.97,
+          "cpu_peak_percent": 11,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.2,
+        "max": 3.5
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-100",
+      "run": 3,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "100",
+        "--rate",
+        "2",
+        "--features",
+        "200"
+      ],
+      "report": "onedoc-100.run3.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.9,
+      "loadgen_wall_s": 61.7,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30859264,
+        "peak": 57307136,
+        "end": 47706112
+      },
+      "server_cpu_s": 2.4,
+      "server_cpu_peak_percent": 25,
+      "server_threads_peak": 56,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15454208,
+            "peak": 34078720,
+            "end": 27955200
+          },
+          "cpu_s": 1.28,
+          "cpu_peak_percent": 14,
+          "threads_peak": 36
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15405056,
+            "peak": 23228416,
+            "end": 19750912
+          },
+          "cpu_s": 1.12,
+          "cpu_peak_percent": 11,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.1,
+        "max": 4.4
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-200",
+      "run": 1,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "200",
+        "--rate",
+        "2",
+        "--features",
+        "200"
+      ],
+      "report": "onedoc-200.run1.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 5.2,
+      "loadgen_wall_s": 61.9,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30830592,
+        "peak": 74649600,
+        "end": 53161984
+      },
+      "server_cpu_s": 10.3,
+      "server_cpu_peak_percent": 36,
+      "server_threads_peak": 53,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15454208,
+            "peak": 45244416,
+            "end": 32813056
+          },
+          "cpu_s": 6.16,
+          "cpu_peak_percent": 28,
+          "threads_peak": 33
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15376384,
+            "peak": 29405184,
+            "end": 20348928
+          },
+          "cpu_s": 4.14,
+          "cpu_peak_percent": 17,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 2.5,
+        "max": 4.6
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-200",
+      "run": 2,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "200",
+        "--rate",
+        "2",
+        "--features",
+        "200"
+      ],
+      "report": "onedoc-200.run2.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 1.0,
+      "loadgen_wall_s": 62.0,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30707712,
+        "peak": 75763712,
+        "end": 53837824
+      },
+      "server_cpu_s": 9.65,
+      "server_cpu_peak_percent": 40,
+      "server_threads_peak": 53,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15310848,
+            "peak": 46104576,
+            "end": 32608256
+          },
+          "cpu_s": 6.06,
+          "cpu_peak_percent": 31,
+          "threads_peak": 33
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15396864,
+            "peak": 29659136,
+            "end": 21229568
+          },
+          "cpu_s": 3.59,
+          "cpu_peak_percent": 20,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 2.4,
+        "max": 5.6
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-200",
+      "run": 3,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "200",
+        "--rate",
+        "2",
+        "--features",
+        "200"
+      ],
+      "report": "onedoc-200.run3.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.6,
+      "loadgen_wall_s": 61.0,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30806016,
+        "peak": 76181504,
+        "end": 55644160
+      },
+      "server_cpu_s": 9.4,
+      "server_cpu_peak_percent": 40,
+      "server_threads_peak": 54,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15388672,
+            "peak": 46858240,
+            "end": 34873344
+          },
+          "cpu_s": 5.73,
+          "cpu_peak_percent": 26,
+          "threads_peak": 34
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15417344,
+            "peak": 29323264,
+            "end": 20770816
+          },
+          "cpu_s": 3.67,
+          "cpu_peak_percent": 14,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 2.5,
+        "max": 4.5
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-40-conflict",
+      "run": 1,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "40",
+        "--rate",
+        "2",
+        "--features",
+        "20"
+      ],
+      "report": "onedoc-40-conflict.run1.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.6,
+      "loadgen_wall_s": 61.6,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30810112,
+        "peak": 43610112,
+        "end": 42532864
+      },
+      "server_cpu_s": 1.6,
+      "server_cpu_peak_percent": 12,
+      "server_threads_peak": 41,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15421440,
+            "peak": 24436736,
+            "end": 23613440
+          },
+          "cpu_s": 0.98,
+          "cpu_peak_percent": 6,
+          "threads_peak": 21
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15388672,
+            "peak": 19173376,
+            "end": 18919424
+          },
+          "cpu_s": 0.62,
+          "cpu_peak_percent": 6,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.3,
+        "max": 7.1
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-40-conflict",
+      "run": 2,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "40",
+        "--rate",
+        "2",
+        "--features",
+        "20"
+      ],
+      "report": "onedoc-40-conflict.run2.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.8,
+      "loadgen_wall_s": 60.6,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30748672,
+        "peak": 43851776,
+        "end": 42921984
+      },
+      "server_cpu_s": 1.23,
+      "server_cpu_peak_percent": 12,
+      "server_threads_peak": 42,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15368192,
+            "peak": 24629248,
+            "end": 23928832
+          },
+          "cpu_s": 0.75,
+          "cpu_peak_percent": 11,
+          "threads_peak": 22
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15380480,
+            "peak": 19222528,
+            "end": 18993152
+          },
+          "cpu_s": 0.48,
+          "cpu_peak_percent": 8,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.2,
+        "max": 4.9
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-40-conflict",
+      "run": 3,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "40",
+        "--rate",
+        "2",
+        "--features",
+        "20"
+      ],
+      "report": "onedoc-40-conflict.run3.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 1.1,
+      "loadgen_wall_s": 61.6,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30814208,
+        "peak": 43962368,
+        "end": 42450944
+      },
+      "server_cpu_s": 0.92,
+      "server_cpu_peak_percent": 17,
+      "server_threads_peak": 42,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15421440,
+            "peak": 24797184,
+            "end": 23875584
+          },
+          "cpu_s": 0.53,
+          "cpu_peak_percent": 11,
+          "threads_peak": 22
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15392768,
+            "peak": 19165184,
+            "end": 18575360
+          },
+          "cpu_s": 0.39,
+          "cpu_peak_percent": 6,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.3,
+        "max": 6.6
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-10-rate20",
+      "run": 1,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "10",
+        "--rate",
+        "20",
+        "--features",
+        "200"
+      ],
+      "report": "onedoc-10-rate20.run1.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 1.0,
+      "loadgen_wall_s": 60.6,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30838784,
+        "peak": 43175936,
+        "end": 42749952
+      },
+      "server_cpu_s": 0.7,
+      "server_cpu_peak_percent": 8,
+      "server_threads_peak": 44,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15437824,
+            "peak": 25657344,
+            "end": 25407488
+          },
+          "cpu_s": 0.23,
+          "cpu_peak_percent": 3,
+          "threads_peak": 24
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15400960,
+            "peak": 17518592,
+            "end": 17342464
+          },
+          "cpu_s": 0.47,
+          "cpu_peak_percent": 5,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.3,
+        "max": 6.8
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-10-rate20",
+      "run": 2,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "10",
+        "--rate",
+        "20",
+        "--features",
+        "200"
+      ],
+      "report": "onedoc-10-rate20.run2.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 1.1,
+      "loadgen_wall_s": 60.6,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30711808,
+        "peak": 43134976,
+        "end": 42790912
+      },
+      "server_cpu_s": 1.0,
+      "server_cpu_peak_percent": 12,
+      "server_threads_peak": 45,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15302656,
+            "peak": 25661440,
+            "end": 25354240
+          },
+          "cpu_s": 0.72,
+          "cpu_peak_percent": 9,
+          "threads_peak": 25
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15409152,
+            "peak": 17473536,
+            "end": 17436672
+          },
+          "cpu_s": 0.28,
+          "cpu_peak_percent": 3,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.3,
+        "max": 5.4
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "onedoc-10-rate20",
+      "run": 3,
+      "database": "postgres",
+      "args": [
+        "one-doc",
+        "--editors",
+        "10",
+        "--rate",
+        "20",
+        "--features",
+        "200"
+      ],
+      "report": "onedoc-10-rate20.run3.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 1.3,
+      "loadgen_wall_s": 60.6,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30875648,
+        "peak": 43155456,
+        "end": 42729472
+      },
+      "server_cpu_s": 0.81,
+      "server_cpu_peak_percent": 9,
+      "server_threads_peak": 44,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15458304,
+            "peak": 25534464,
+            "end": 25313280
+          },
+          "cpu_s": 0.62,
+          "cpu_peak_percent": 9,
+          "threads_peak": 24
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15417344,
+            "peak": 17620992,
+            "end": 17416192
+          },
+          "cpu_s": 0.19,
+          "cpu_peak_percent": 5,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.3,
+        "max": 7.0
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "manydocs-200x3",
+      "run": 1,
+      "database": "postgres",
+      "args": [
+        "many-docs",
+        "--docs",
+        "200",
+        "--editors-per-doc",
+        "3",
+        "--rate",
+        "1"
+      ],
+      "report": "manydocs-200x3.run1.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.8,
+      "loadgen_wall_s": 61.6,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30756864,
+        "peak": 118059008,
+        "end": 96985088
+      },
+      "server_cpu_s": 1.15,
+      "server_cpu_peak_percent": 8,
+      "server_threads_peak": 44,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15388672,
+            "peak": 90349568,
+            "end": 74747904
+          },
+          "cpu_s": 0.7,
+          "cpu_peak_percent": 8,
+          "threads_peak": 24
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15368192,
+            "peak": 27709440,
+            "end": 22237184
+          },
+          "cpu_s": 0.45,
+          "cpu_peak_percent": 6,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.3,
+        "max": 4.7
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "manydocs-200x3",
+      "run": 2,
+      "database": "postgres",
+      "args": [
+        "many-docs",
+        "--docs",
+        "200",
+        "--editors-per-doc",
+        "3",
+        "--rate",
+        "1"
+      ],
+      "report": "manydocs-200x3.run2.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 1.2,
+      "loadgen_wall_s": 61.6,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30777344,
+        "peak": 116449280,
+        "end": 94961664
+      },
+      "server_cpu_s": 1.5,
+      "server_cpu_peak_percent": 25,
+      "server_threads_peak": 43,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15360000,
+            "peak": 89001984,
+            "end": 73629696
+          },
+          "cpu_s": 1.28,
+          "cpu_peak_percent": 25,
+          "threads_peak": 23
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15417344,
+            "peak": 27447296,
+            "end": 21331968
+          },
+          "cpu_s": 0.22,
+          "cpu_peak_percent": 3,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.4,
+        "max": 6.8
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "manydocs-200x3",
+      "run": 3,
+      "database": "postgres",
+      "args": [
+        "many-docs",
+        "--docs",
+        "200",
+        "--editors-per-doc",
+        "3",
+        "--rate",
+        "1"
+      ],
+      "report": "manydocs-200x3.run3.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 1.2,
+      "loadgen_wall_s": 61.6,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30806016,
+        "peak": 116473856,
+        "end": 94416896
+      },
+      "server_cpu_s": 1.2,
+      "server_cpu_peak_percent": 17,
+      "server_threads_peak": 45,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15458304,
+            "peak": 88104960,
+            "end": 72994816
+          },
+          "cpu_s": 1.08,
+          "cpu_peak_percent": 17,
+          "threads_peak": 25
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15347712,
+            "peak": 28368896,
+            "end": 21422080
+          },
+          "cpu_s": 0.12,
+          "cpu_peak_percent": 5,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.4,
+        "max": 5.5
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "open-100kb",
+      "run": 1,
+      "database": "postgres",
+      "args": [
+        "open",
+        "--doc-bytes",
+        "100000",
+        "--times",
+        "20"
+      ],
+      "report": "open-100kb.run1.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 1.3,
+      "loadgen_wall_s": 1.0,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30818304,
+        "peak": 35999744,
+        "end": 35999744
+      },
+      "server_cpu_s": 0.03,
+      "server_cpu_peak_percent": 3,
+      "server_threads_peak": 40,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15368192,
+            "peak": 19103744,
+            "end": 19103744
+          },
+          "cpu_s": 0.03,
+          "cpu_peak_percent": 3,
+          "threads_peak": 20
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15450112,
+            "peak": 16896000,
+            "end": 16896000
+          },
+          "cpu_s": 0.0,
+          "cpu_peak_percent": 0,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 3.7,
+        "max": 3.7
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "open-100kb",
+      "run": 2,
+      "database": "postgres",
+      "args": [
+        "open",
+        "--doc-bytes",
+        "100000",
+        "--times",
+        "20"
+      ],
+      "report": "open-100kb.run2.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.9,
+      "loadgen_wall_s": 1.0,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30773248,
+        "peak": 36122624,
+        "end": 36122624
+      },
+      "server_cpu_s": 0.03,
+      "server_cpu_peak_percent": 3,
+      "server_threads_peak": 40,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15429632,
+            "peak": 19169280,
+            "end": 19169280
+          },
+          "cpu_s": 0.03,
+          "cpu_peak_percent": 3,
+          "threads_peak": 20
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15343616,
+            "peak": 16953344,
+            "end": 16953344
+          },
+          "cpu_s": 0.0,
+          "cpu_peak_percent": 0,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 4.3,
+        "max": 4.3
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "open-100kb",
+      "run": 3,
+      "database": "postgres",
+      "args": [
+        "open",
+        "--doc-bytes",
+        "100000",
+        "--times",
+        "20"
+      ],
+      "report": "open-100kb.run3.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.8,
+      "loadgen_wall_s": 1.0,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30760960,
+        "peak": 35729408,
+        "end": 35729408
+      },
+      "server_cpu_s": 0.03,
+      "server_cpu_peak_percent": 3,
+      "server_threads_peak": 40,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15368192,
+            "peak": 19062784,
+            "end": 19062784
+          },
+          "cpu_s": 0.03,
+          "cpu_peak_percent": 3,
+          "threads_peak": 20
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15392768,
+            "peak": 16666624,
+            "end": 16666624
+          },
+          "cpu_s": 0.0,
+          "cpu_peak_percent": 0,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 3.4,
+        "max": 3.4
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "open-1mb",
+      "run": 1,
+      "database": "postgres",
+      "args": [
+        "open",
+        "--doc-bytes",
+        "1000000",
+        "--times",
+        "20"
+      ],
+      "report": "open-1mb.run1.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.7,
+      "loadgen_wall_s": 1.0,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30814208,
+        "peak": 37027840,
+        "end": 37027840
+      },
+      "server_cpu_s": 0.05,
+      "server_cpu_peak_percent": 5,
+      "server_threads_peak": 40,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15454208,
+            "peak": 20365312,
+            "end": 20365312
+          },
+          "cpu_s": 0.05,
+          "cpu_peak_percent": 5,
+          "threads_peak": 20
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15360000,
+            "peak": 16662528,
+            "end": 16662528
+          },
+          "cpu_s": 0.0,
+          "cpu_peak_percent": 0,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 3.9,
+        "max": 3.9
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "open-1mb",
+      "run": 2,
+      "database": "postgres",
+      "args": [
+        "open",
+        "--doc-bytes",
+        "1000000",
+        "--times",
+        "20"
+      ],
+      "report": "open-1mb.run2.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.8,
+      "loadgen_wall_s": 1.0,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30810112,
+        "peak": 37285888,
+        "end": 37285888
+      },
+      "server_cpu_s": 0.05,
+      "server_cpu_peak_percent": 5,
+      "server_threads_peak": 40,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15368192,
+            "peak": 20594688,
+            "end": 20594688
+          },
+          "cpu_s": 0.05,
+          "cpu_peak_percent": 5,
+          "threads_peak": 20
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15441920,
+            "peak": 16691200,
+            "end": 16691200
+          },
+          "cpu_s": 0.0,
+          "cpu_peak_percent": 0,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 3.8,
+        "max": 3.8
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "open-1mb",
+      "run": 3,
+      "database": "postgres",
+      "args": [
+        "open",
+        "--doc-bytes",
+        "1000000",
+        "--times",
+        "20"
+      ],
+      "report": "open-1mb.run3.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 1.2,
+      "loadgen_wall_s": 1.0,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30806016,
+        "peak": 37183488,
+        "end": 37183488
+      },
+      "server_cpu_s": 0.03,
+      "server_cpu_peak_percent": 3,
+      "server_threads_peak": 40,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15372288,
+            "peak": 20496384,
+            "end": 20496384
+          },
+          "cpu_s": 0.03,
+          "cpu_peak_percent": 3,
+          "threads_peak": 20
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15433728,
+            "peak": 16687104,
+            "end": 16687104
+          },
+          "cpu_s": 0.0,
+          "cpu_peak_percent": 0,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 2.9,
+        "max": 2.9
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "open-5mb",
+      "run": 1,
+      "database": "postgres",
+      "args": [
+        "open",
+        "--doc-bytes",
+        "5000000",
+        "--times",
+        "20"
+      ],
+      "report": "open-5mb.run1.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 2.0,
+      "loadgen_wall_s": 2.0,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30883840,
+        "peak": 41152512,
+        "end": 41152512
+      },
+      "server_cpu_s": 0.07,
+      "server_cpu_peak_percent": 6,
+      "server_threads_peak": 40,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15388672,
+            "peak": 24350720,
+            "end": 24350720
+          },
+          "cpu_s": 0.05,
+          "cpu_peak_percent": 5,
+          "threads_peak": 20
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15495168,
+            "peak": 16801792,
+            "end": 16801792
+          },
+          "cpu_s": 0.02,
+          "cpu_peak_percent": 2,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 2.5,
+        "max": 3.0
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "open-5mb",
+      "run": 2,
+      "database": "postgres",
+      "args": [
+        "open",
+        "--doc-bytes",
+        "5000000",
+        "--times",
+        "20"
+      ],
+      "report": "open-5mb.run2.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.6,
+      "loadgen_wall_s": 2.0,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30822400,
+        "peak": 41136128,
+        "end": 41136128
+      },
+      "server_cpu_s": 0.12,
+      "server_cpu_peak_percent": 12,
+      "server_threads_peak": 40,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15405056,
+            "peak": 24481792,
+            "end": 24481792
+          },
+          "cpu_s": 0.09,
+          "cpu_peak_percent": 9,
+          "threads_peak": 20
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15417344,
+            "peak": 16654336,
+            "end": 16654336
+          },
+          "cpu_s": 0.03,
+          "cpu_peak_percent": 3,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 2.6,
+        "max": 3.1
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "open-5mb",
+      "run": 3,
+      "database": "postgres",
+      "args": [
+        "open",
+        "--doc-bytes",
+        "5000000",
+        "--times",
+        "20"
+      ],
+      "report": "open-5mb.run3.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.5,
+      "loadgen_wall_s": 2.0,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30793728,
+        "peak": 41005056,
+        "end": 41005056
+      },
+      "server_cpu_s": 0.1,
+      "server_cpu_peak_percent": 9,
+      "server_threads_peak": 40,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15446016,
+            "peak": 24428544,
+            "end": 24428544
+          },
+          "cpu_s": 0.05,
+          "cpu_peak_percent": 5,
+          "threads_peak": 20
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15347712,
+            "peak": 16576512,
+            "end": 16576512
+          },
+          "cpu_s": 0.05,
+          "cpu_peak_percent": 5,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 2.9,
+        "max": 4.0
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "idle-500",
+      "run": 1,
+      "database": "postgres",
+      "args": [
+        "idle",
+        "--connections",
+        "500"
+      ],
+      "report": "idle-500.run1.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 5.1,
+      "loadgen_wall_s": 62.7,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30879744,
+        "peak": 109309952,
+        "end": 48029696
+      },
+      "server_cpu_s": 3.79,
+      "server_cpu_peak_percent": 49,
+      "server_threads_peak": 43,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15462400,
+            "peak": 60424192,
+            "end": 26054656
+          },
+          "cpu_s": 1.84,
+          "cpu_peak_percent": 32,
+          "threads_peak": 23
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15417344,
+            "peak": 48885760,
+            "end": 21975040
+          },
+          "cpu_s": 1.95,
+          "cpu_peak_percent": 25,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.8,
+        "max": 9.5
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "idle-500",
+      "run": 2,
+      "database": "postgres",
+      "args": [
+        "idle",
+        "--connections",
+        "500"
+      ],
+      "report": "idle-500.run2.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.6,
+      "loadgen_wall_s": 62.7,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30826496,
+        "peak": 107974656,
+        "end": 48570368
+      },
+      "server_cpu_s": 2.85,
+      "server_cpu_peak_percent": 36,
+      "server_threads_peak": 43,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15454208,
+            "peak": 59248640,
+            "end": 25403392
+          },
+          "cpu_s": 1.3,
+          "cpu_peak_percent": 17,
+          "threads_peak": 23
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15372288,
+            "peak": 48726016,
+            "end": 23166976
+          },
+          "cpu_s": 1.55,
+          "cpu_peak_percent": 31,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.6,
+        "max": 7.2
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "idle-500",
+      "run": 3,
+      "database": "postgres",
+      "args": [
+        "idle",
+        "--connections",
+        "500"
+      ],
+      "report": "idle-500.run3.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 1.3,
+      "loadgen_wall_s": 62.7,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30797824,
+        "peak": 108683264,
+        "end": 48926720
+      },
+      "server_cpu_s": 3.69,
+      "server_cpu_peak_percent": 65,
+      "server_threads_peak": 43,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15372288,
+            "peak": 60014592,
+            "end": 26099712
+          },
+          "cpu_s": 1.91,
+          "cpu_peak_percent": 23,
+          "threads_peak": 23
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15425536,
+            "peak": 48668672,
+            "end": 22827008
+          },
+          "cpu_s": 1.78,
+          "cpu_peak_percent": 53,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 1.8,
+        "max": 8.6
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "idle-1000",
+      "run": 1,
+      "database": "postgres",
+      "args": [
+        "idle",
+        "--connections",
+        "1000"
+      ],
+      "report": "idle-1000.run1.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 1.4,
+      "loadgen_wall_s": 64.9,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30838784,
+        "peak": 260431872,
+        "end": 54792192
+      },
+      "server_cpu_s": 8.25,
+      "server_cpu_peak_percent": 130,
+      "server_threads_peak": 44,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15458304,
+            "peak": 141111296,
+            "end": 31092736
+          },
+          "cpu_s": 3.39,
+          "cpu_peak_percent": 39,
+          "threads_peak": 24
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15380480,
+            "peak": 119320576,
+            "end": 23699456
+          },
+          "cpu_s": 4.86,
+          "cpu_peak_percent": 115,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 2.6,
+        "max": 20.4
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "idle-1000",
+      "run": 2,
+      "database": "postgres",
+      "args": [
+        "idle",
+        "--connections",
+        "1000"
+      ],
+      "report": "idle-1000.run2.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 4.0,
+      "loadgen_wall_s": 65.0,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30793728,
+        "peak": 261505024,
+        "end": 53784576
+      },
+      "server_cpu_s": 8.73,
+      "server_cpu_peak_percent": 88,
+      "server_threads_peak": 44,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15360000,
+            "peak": 141197312,
+            "end": 30445568
+          },
+          "cpu_s": 4.12,
+          "cpu_peak_percent": 37,
+          "threads_peak": 24
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15433728,
+            "peak": 120307712,
+            "end": 23339008
+          },
+          "cpu_s": 4.61,
+          "cpu_peak_percent": 87,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 2.6,
+        "max": 14.4
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "idle-1000",
+      "run": 3,
+      "database": "postgres",
+      "args": [
+        "idle",
+        "--connections",
+        "1000"
+      ],
+      "report": "idle-1000.run3.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.4,
+      "loadgen_wall_s": 65.0,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30777344,
+        "peak": 258093056,
+        "end": 53088256
+      },
+      "server_cpu_s": 9.61,
+      "server_cpu_peak_percent": 135,
+      "server_threads_peak": 44,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15388672,
+            "peak": 138899456,
+            "end": 29442048
+          },
+          "cpu_s": 4.7,
+          "cpu_peak_percent": 30,
+          "threads_peak": 24
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15388672,
+            "peak": 119193600,
+            "end": 23646208
+          },
+          "cpu_s": 4.91,
+          "cpu_peak_percent": 112,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 3.2,
+        "max": 17.4
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "idle-2000",
+      "run": 1,
+      "database": "postgres",
+      "args": [
+        "idle",
+        "--connections",
+        "2000"
+      ],
+      "report": "idle-2000.run1.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 0.8,
+      "loadgen_wall_s": 74.7,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30851072,
+        "peak": 719802368,
+        "end": 66285568
+      },
+      "server_cpu_s": 24.05,
+      "server_cpu_peak_percent": 509,
+      "server_threads_peak": 46,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15454208,
+            "peak": 385495040,
+            "end": 39043072
+          },
+          "cpu_s": 10.52,
+          "cpu_peak_percent": 142,
+          "threads_peak": 26
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15396864,
+            "peak": 334307328,
+            "end": 27242496
+          },
+          "cpu_s": 13.53,
+          "cpu_peak_percent": 367,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 5.1,
+        "max": 62.4
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "idle-2000",
+      "run": 2,
+      "database": "postgres",
+      "args": [
+        "idle",
+        "--connections",
+        "2000"
+      ],
+      "report": "idle-2000.run2.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 3.7,
+      "loadgen_wall_s": 74.7,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30859264,
+        "peak": 724004864,
+        "end": 63381504
+      },
+      "server_cpu_s": 22.86,
+      "server_cpu_peak_percent": 407,
+      "server_threads_peak": 46,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15527936,
+            "peak": 388096000,
+            "end": 37171200
+          },
+          "cpu_s": 9.2,
+          "cpu_peak_percent": 43,
+          "threads_peak": 26
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15331328,
+            "peak": 335908864,
+            "end": 26210304
+          },
+          "cpu_s": 13.66,
+          "cpu_peak_percent": 377,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 5.1,
+        "max": 54.7
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    },
+    {
+      "scenario": "idle-2000",
+      "run": 3,
+      "database": "postgres",
+      "args": [
+        "idle",
+        "--connections",
+        "2000"
+      ],
+      "report": "idle-2000.run3.json",
+      "nodes": 2,
+      "machine_cpu_percent_before": 1.2,
+      "loadgen_wall_s": 74.7,
+      "loadgen_exit": 0,
+      "server_rss_bytes": {
+        "before": 30859264,
+        "peak": 720068608,
+        "end": 67821568
+      },
+      "server_cpu_s": 26.03,
+      "server_cpu_peak_percent": 677,
+      "server_threads_peak": 46,
+      "per_node": [
+        {
+          "url": "http://127.0.0.1:8791",
+          "rss_bytes": {
+            "before": 15454208,
+            "peak": 384208896,
+            "end": 37720064
+          },
+          "cpu_s": 12.28,
+          "cpu_peak_percent": 274,
+          "threads_peak": 26
+        },
+        {
+          "url": "http://127.0.0.1:8792",
+          "rss_bytes": {
+            "before": 15405056,
+            "peak": 335859712,
+            "end": 30101504
+          },
+          "cpu_s": 13.75,
+          "cpu_peak_percent": 403,
+          "threads_peak": 20
+        }
+      ],
+      "machine_cpu_percent": {
+        "mean": 5.3,
+        "max": 71.4
+      },
+      "server_alive_after": true,
+      "server_log": {
+        "lines": 3,
+        "warnings": 0,
+        "errors": 0,
+        "samples": [],
+        "per_node": [
+          {
+            "lines": 2,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          },
+          {
+            "lines": 1,
+            "warnings": 0,
+            "errors": 0,
+            "samples": []
+          }
+        ]
+      },
+      "loadgen_stderr": {
+        "lines": 0,
+        "samples": []
+      },
+      "has_report": true
+    }
+  ]
+}
