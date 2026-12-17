@@ -22,8 +22,8 @@
 //!   `write_timeout`.
 //!
 //! A holder that never sends the welcome is given up on after [`RELAY_WELCOME_WAIT`]. Once it has,
-//! the relay pings it when nothing was read from it for [`RELAY_PING_EVERY`] and gives up after [`RELAY_SILENT_AFTER`] without
-//! a single frame or pong (the client's own node answers the client's pings, so nothing else
+//! the relay pings it when nothing was read from it for [`RELAY_PING_EVERY`] and gives up after
+//! [`RELAY_SILENT_AFTER`] without a single frame or pong (the client's own node answers the client's pings, so nothing else
 //! would notice), except while it waits for the client's queue (then `write_timeout` governs).
 //! A holder whose room queue for this document is full stops reading its sockets, and so stops
 //! answering pings: a relayed client is then closed 4410 after [`RELAY_SILENT_AFTER`] (8 s) where a
