@@ -412,11 +412,11 @@ mod tests {
         for n in 0..LEFT_MAX + 10 {
             board.set_live(live(&[&format!("n{n}")]), n as f64);
         }
-        // (The last node is still alive; the ones before it left, the first ten are forgotten.)
+        // (The last node is still alive; the ones before it left, the first nine are forgotten.)
         assert_eq!(board.lock().left.len(), LEFT_MAX);
         assert!(!board.has_left("n0"));
-        assert!(!board.has_left("n9"));
-        assert!(board.has_left("n10"));
+        assert!(!board.has_left("n8"));
+        assert!(board.has_left("n9"));
         assert!(board.has_left(&format!("n{}", LEFT_MAX + 8)));
         assert!(!board.has_left(&format!("n{}", LEFT_MAX + 9)));
     }
