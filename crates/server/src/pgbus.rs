@@ -231,10 +231,12 @@ pub fn decode(payload: &str) -> Result<Option<Envelope>, DecodeError> {
         },
         "notify" => {
             let frame = match o.get("frame") {
+                // (A frame that is no server message never reaches a client.)
                 Some(Value::String(s)) if s.len() <= MAX_PAYLOAD * 2 => STANDARD
                     .decode(s)
                     .ok()
-                    .filter(|f| (1..=MAX_PAYLOAD).contains(&f.len())),
+                    .filter(|f| (1..=MAX_PAYLOAD).contains(&f.len()))
+                    .filter(|f| oswx_core::wire::decode_server(f).is_ok()),
                 _ => None,
             };
             BusMsg::Notify {
@@ -287,6 +289,7 @@ pub struct PgBus {
     pending: Arc<Pending>,
     listening: watch::Receiver<bool>,
     application_name: String,
+    send_name: String,
     tasks: [AbortHandle; 2],
 }
 
@@ -311,7 +314,13 @@ impl PgBus {
             gaps.clone(),
             ready,
         ));
-        let send = tokio::spawn(send_loop(url, channel.to_owned(), queue, pending.clone()));
+        let send_name = format!("oswx_bus_send:{}", &application_name["oswx_bus:".len()..]);
+        let send = tokio::spawn(send_loop(
+            with_application_name(database_url, &send_name),
+            channel.to_owned(),
+            queue,
+            pending.clone(),
+        ));
         Arc::new(PgBus {
             must,
             soft,
@@ -320,6 +329,7 @@ impl PgBus {
             pending,
             listening,
             application_name,
+            send_name,
             tasks: [listen.abort_handle(), send.abort_handle()],
         })
     }
@@ -340,6 +350,12 @@ impl PgBus {
     #[doc(hidden)]
     pub fn application_name(&self) -> &str {
         &self.application_name
+    }
+
+    /// The `application_name` of the sending connection (`oswx_bus_send:` and the same id).
+    #[doc(hidden)]
+    pub fn sender_application_name(&self) -> &str {
+        &self.send_name
     }
 
     /// Ends both tasks at once, without a word to the database (a test that kills a node).
@@ -529,7 +545,11 @@ async fn send_loop(
                             _ => tracing::warn!("the bus cannot send: the database is too slow"),
                         }
                     }
+                    // (The queue is emptied, not tried payload by payload: at most once.)
                     pending.done();
+                    while queue.try_recv().is_ok() {
+                        pending.done();
+                    }
                     tokio::time::sleep(RECONNECT_PAUSE).await;
                     continue;
                 }
@@ -594,7 +614,12 @@ mod tests {
             },
             BusMsg::Notify {
                 doc: "d1".into(),
-                frame: Bytes::from_static(&[0, 1, 2, 255]),
+                frame: oswx_core::wire::encode_server(
+                    &oswx_core::wire::ServerMsg::ReferenceUpdate {
+                        document: "part".into(),
+                        components: vec!["c1".into()],
+                    },
+                ),
             },
             BusMsg::ForgetToken { token_hash: hash() },
             BusMsg::ForgetUser { user: "u1".into() },
@@ -774,6 +799,13 @@ mod tests {
             spoiled("notify", "frame", 5.into()),
             spoiled("notify", "frame", STANDARD.encode(vec![1u8; 7_001]).into()),
             spoiled("notify", "doc", "d\u{0}".into()),
+            // (Base64 of bytes that are no server message.)
+            spoiled("notify", "frame", STANDARD.encode(b"not a frame").into()),
+            spoiled(
+                "notify",
+                "frame",
+                STANDARD.encode([0xc1u8, 0xff, 0x00]).into(),
+            ),
             // (NaN is not JSON, and is not a number to this reader either.)
             r#"{"v":1,"from":"n","k":"drop_account","user":"u","code":NaN,"reason":""}"#.into(),
             r#"{"v":1,"from":"n","k":"online","doc":"d","people":[],"count":NaN}"#.into(),

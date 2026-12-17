@@ -841,10 +841,14 @@ impl TestServer {
     /// its documents after `dead_after`. The value is then dropped, whose second close of the
     /// pools does no harm.
     ///
-    /// What stays alive, because nothing here can reach it: the WebSocket tasks the upgrade spawned
-    /// outside serve's own set, the purger, and the online publisher. None can write to the
-    /// database any more (its pools are closed, and every journal write is fenced by the lease
-    /// epoch), and the bus's own connections are gone.
+    /// Local clients are told 4410 when the rooms are fenced, unless the test's `TcpCut` was cut
+    /// first (then they see a reset and no close frame); a silent fence is for Task 10.
+    ///
+    /// What stays running, because nothing here can reach it: the journal writer and the rooms
+    /// (fenced, but their tasks live on), the WebSocket tasks the upgrade spawned outside serve's
+    /// own set, the purger, and the online publisher. None can write to the database any more (its
+    /// pools are closed, and every journal write is fenced by the lease epoch), and the bus's own
+    /// connections are gone.
     pub async fn crash(mut self) {
         // (Serve first, and awaited: a dropped `stop` sender is an orderly stop to it.)
         if let Some(task) = self.task.take() {

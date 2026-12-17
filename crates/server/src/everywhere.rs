@@ -178,35 +178,42 @@ pub(crate) fn listener(state: &AppState) -> impl Future<Output = ()> + Send + 's
         online: state.online_board.clone(),
         clock: state.cluster.timing().clock.clone(),
     };
-    listen(sub, l)
+    let state = state.clone();
+    listen(sub, l, state)
 }
 
-async fn listen(mut sub: crate::bus::Subscription, l: Listener) {
+async fn listen(mut sub: crate::bus::Subscription, l: Listener, state: AppState) {
     loop {
-        let received = tokio::select! {
-            r = sub.must.recv() => r,
-            r = sub.soft.recv() => r,
+        let (received, soft) = tokio::select! {
+            r = sub.must.recv() => (r, false),
+            r = sub.soft.recv() => (r, true),
             changed = sub.gaps.changed() => {
                 if changed.is_err() {
                     return;
                 }
                 tracing::warn!("the bus may have lost messages");
-                recover(&l).await;
+                recover(&state).await;
                 continue;
             }
         };
         match received {
             Ok(envelope) if envelope.from == l.node_id => {}
             Ok(envelope) => apply(&l, &envelope.from, envelope.msg).await,
+            Err(RecvError::Lagged(missed)) if soft => {
+                // (Only lists that the next refresh replaces: not a reason to recover.)
+                tracing::warn!("this node missed {missed} online lists of the other nodes");
+            }
             Err(RecvError::Lagged(missed)) => {
                 tracing::warn!("this node missed {missed} messages of the other nodes");
-                recover(&l).await;
+                recover(&state).await;
             }
             Err(RecvError::Closed) => return,
         }
     }
 }
 
-/// What a node does after the bus may have lost messages. (For now it only says so; forgetting
-/// the cached sessions and checking every connection's access again follow.)
-async fn recover(_l: &Listener) {}
+/// What a node does after the bus may have lost messages or a listener restarted. (For now it only
+/// says so; forgetting the cached sessions and checking every connection's access again follow.)
+pub(crate) async fn recover(_state: &AppState) {
+    tracing::debug!("recovering from a gap in the bus");
+}

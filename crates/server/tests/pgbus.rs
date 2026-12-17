@@ -322,8 +322,17 @@ async fn a_server_on_postgres_with_a_secret_starts_on_pgbus() {
         &format!(r#"{{"v":1,"from":"elsewhere","k":"forget_user","user":"{user}"}}"#),
     )
     .await;
-    let got = next_must(&mut sub).await;
-    assert!(matches!(got.msg, BusMsg::ForgetUser { user: ref u } if *u == user));
+    // (The channel is the production one: the other test's raw `forget_user` may come first.)
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let got = next_must(&mut sub).await;
+            if matches!(got.msg, BusMsg::ForgetUser { user: ref u } if *u == user) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("this test's message is heard");
     // And what this node publishes is NOTIFYed to the others.
     let mut listener = sqlx::postgres::PgListener::connect(&schema.url)
         .await
@@ -383,4 +392,95 @@ async fn a_server_without_a_secret_does_not_use_postgres_for_its_bus() {
     .await;
     assert!(seen.is_err(), "it was NOTIFYed");
     state.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_raw_forget_user_is_applied_not_only_received() {
+    if !common::on_postgres() {
+        return;
+    }
+    let (a, b) = TestServer::start_cluster(|_| {}).await;
+    let world = World::new(&a).await.unwrap();
+    // (A request on b caches the session there.)
+    let (status, _) = b.get("/api/me", Some(&world.admin)).await;
+    assert_eq!(status, 200);
+    assert!(!b.state.sessions.is_empty(), "the session is cached on b");
+    let url = b.state.settings.database_url.clone();
+    let mut conn = raw(&url).await;
+    notify(
+        &mut conn,
+        &test_channel(&url),
+        &format!(
+            r#"{{"v":1,"from":"elsewhere","k":"forget_user","user":"{}"}}"#,
+            world.admin_id
+        ),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !b.state.sessions.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("b forgot the session");
+}
+
+#[tokio::test]
+async fn a_notify_whose_frame_is_no_server_message_is_dropped() {
+    if !common::on_postgres() {
+        return;
+    }
+    use base64::Engine as _;
+    let schema = PgSchema::create().await;
+    let channel = test_channel(&schema.url);
+    let bus = started(&schema.url, &channel).await;
+    let mut sub = bus.subscribe();
+    let mut conn = raw(&schema.url).await;
+    let frame = base64::engine::general_purpose::STANDARD.encode(b"hostile bytes");
+    notify(
+        &mut conn,
+        &channel,
+        &format!(r#"{{"v":1,"from":"x","k":"notify","doc":"d","frame":"{frame}"}}"#),
+    )
+    .await;
+    bus.publish(forget("good", "u1")).await.unwrap();
+    assert_eq!(next_must(&mut sub).await.from, "good");
+    silent_must(&mut sub, Duration::from_millis(300)).await;
+}
+
+#[tokio::test]
+async fn a_sender_that_lost_its_connection_sends_again() {
+    if !common::on_postgres() {
+        return;
+    }
+    let schema = PgSchema::create().await;
+    let channel = test_channel(&schema.url);
+    let bus = started(&schema.url, &channel).await;
+    let mut sub = bus.subscribe();
+    bus.publish(forget("first", "u0")).await.unwrap();
+    assert_eq!(next_must(&mut sub).await.from, "first");
+    let mut conn = raw(&schema.url).await;
+    let killed: bool = sqlx::query_scalar(
+        "SELECT bool_or(pg_terminate_backend(pid)) FROM pg_stat_activity \
+         WHERE application_name = $1",
+    )
+    .bind(bus.sender_application_name())
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert!(killed, "the sender's backend was found");
+    // (What is sent on the dead connection may be lost; a later publish arrives.)
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            bus.publish(forget("later", "u1")).await.unwrap();
+            if let Ok(Ok(got)) =
+                tokio::time::timeout(Duration::from_millis(300), sub.must.recv()).await
+                && got.from == "later"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the sender made its connection again");
 }

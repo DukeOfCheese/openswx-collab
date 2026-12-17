@@ -144,7 +144,8 @@ pub trait Bus: Send + Sync + 'static {
     /// messages over at once has nothing to wait for.
     async fn flush(&self, _wait: Duration) {}
 
-    /// Ends the bus's own tasks at once (a test that kills a node).
+    /// Ends the bus's own tasks at once (a test that kills a node). A [`LocalBus`] has none, so
+    /// for it this does nothing.
     #[doc(hidden)]
     fn stop(&self) {}
 }
