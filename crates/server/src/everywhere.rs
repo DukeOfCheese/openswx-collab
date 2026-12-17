@@ -392,6 +392,6 @@ async fn listen_soft(
 /// What a node does after the bus may have lost messages or a listener restarted: forgets every
 /// cached session, reads every connection's access again, and closes the rooms of documents that
 /// were deleted (a close that never arrived).
-pub async fn recover(state: &AppState) {
+pub(crate) async fn recover(state: &AppState) {
     Recovery::of(state).run().await;
 }
