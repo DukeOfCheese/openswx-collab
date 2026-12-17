@@ -6,7 +6,7 @@
 //! process default, so a client configuration made the short way
 //! (`ClientConfig::builder()`) panics. [`client_config`] names the `ring` provider.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The roots of the machine's trust store that can be used, in DER. One that cannot be read is
 /// left out (a store often holds a few), and a store that cannot be read at all gives none:
@@ -32,8 +32,17 @@ pub(crate) fn machine_roots() -> Vec<Vec<u8>> {
 }
 
 /// The TLS client settings of the relay: the `ring` provider, the safe default protocol versions,
-/// Mozilla's roots and the machine's, no client certificate.
+/// Mozilla's roots and the machine's, no client certificate. Made once (it reads the machine's
+/// trust store, with blocking I/O) and kept; a failure is kept too.
 pub(crate) fn client_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
+    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| build_client_config().map_err(|e| format!("{e:#}")))
+        .clone()
+        .map_err(|e| anyhow::anyhow!(e))
+}
+
+fn build_client_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     for root in machine_roots() {
@@ -53,9 +62,13 @@ pub(crate) fn client_config() -> anyhow::Result<Arc<rustls::ClientConfig>> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     #[test]
     fn the_client_settings_are_made_without_a_process_default() {
         // (No provider is installed in the test process: the short way would panic.)
-        assert!(super::client_config().is_ok());
+        let first = super::client_config().unwrap();
+        // Built once: the same settings every time.
+        assert!(Arc::ptr_eq(&first, &super::client_config().unwrap()));
     }
 }

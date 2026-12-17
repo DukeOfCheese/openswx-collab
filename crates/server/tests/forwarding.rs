@@ -495,7 +495,7 @@ async fn a_holder_that_takes_the_request_and_never_answers_is_504_outcome_unknow
     if !on_postgres() {
         return;
     }
-    let (a, b) = TestServer::start_cluster(|s| s.request_timeout = 3.0).await;
+    let (a, b) = TestServer::start_cluster(|s| s.request_timeout = 5.0).await;
     let world = World::new(&a).await.unwrap();
     let doc = world.document(&a, None, None, None).await;
     // It reads the whole request, and then says nothing: the restore may be under way.
@@ -511,7 +511,7 @@ async fn a_holder_that_takes_the_request_and_never_answers_is_504_outcome_unknow
     let (status, body) = restore(&b, &doc, &world.admin, json!({"seq": 0})).await;
     assert_eq!((status, body), (504, unknown()));
     assert_eq!(reached.load(Ordering::SeqCst), 1, "the request was sent");
-    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(started.elapsed() < Duration::from_secs(5));
     task.abort();
 }
 

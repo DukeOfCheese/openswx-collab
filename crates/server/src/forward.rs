@@ -29,6 +29,9 @@ pub(crate) const FORWARD_BODY_MAX: usize = 1_048_576;
 /// before the route's own limit does (503 `request_timeout`).
 pub(crate) const FORWARD_SHARE: f64 = 0.8;
 
+/// How long a forward may take to connect to the holder.
+const CONNECT_WAIT: Duration = Duration::from_secs(5);
+
 /// The one client for forwarded requests: no redirects, no proxy from the environment, and the
 /// roots of [`crate::tls`] (Mozilla's, which reqwest brings, and the machine's).
 fn http_client() -> Option<&'static reqwest::Client> {
@@ -37,7 +40,9 @@ fn http_client() -> Option<&'static reqwest::Client> {
         .get_or_init(|| {
             let mut client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .no_proxy();
+                .no_proxy()
+                // (A connect that hangs is a connect error: 503, nothing reached the holder.)
+                .connect_timeout(CONNECT_WAIT);
             for root in crate::tls::machine_roots() {
                 // (A root that does not parse is left out.)
                 if let Ok(root) = reqwest::Certificate::from_der(&root) {
@@ -56,8 +61,8 @@ fn forward_limit(request_timeout: f64) -> Duration {
 
 /// Sends `body` as JSON in a `POST` to `url` on the holder `node_id`, with the client's
 /// `Authorization` (and nothing else of its headers), the cluster secret and `client`'s address, and
-/// answers what the holder answered: its status, `content-type`, `retry-after` and body. A
-/// An address that is no address, a client that cannot be built and a connection that cannot be made
+/// answers what the holder answered: its status, `content-type`, `retry-after` and body. An
+/// address that is no address, a client that cannot be built and a connection that cannot be made
 /// are 503 `busy` (nothing reached the holder); a time limit, a connection that fails after the
 /// request went out, an answer that is not an HTTP response, a redirect or an answer over
 /// [`FORWARD_BODY_MAX`] is 504 `outcome_unknown` (the holder may have done it). Each is logged at

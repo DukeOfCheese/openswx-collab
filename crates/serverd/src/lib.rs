@@ -479,12 +479,17 @@ fn open_files_warning(
 ) -> Option<String> {
     let wanted = files_wanted(max_connections, relayed);
     let limit = limit?;
+    let included = if relayed > 0 {
+        " (relayed document connections included)"
+    } else {
+        ""
+    };
     (limit < wanted).then(|| {
         format!(
             "this process may open {limit} files, and OSWX_COLLAB_MAX_CONNECTIONS={max_connections} \
-            needs about {wanted} (relayed document connections included): past that, new connections (health checks included) wait until \
-            others close. Raise the limit (`ulimit -n`, or `ulimit: nofile` for Docker) or lower \
-            OSWX_COLLAB_MAX_CONNECTIONS"
+            needs about {wanted}{included}: past that, new connections (health checks included) \
+            wait until others close. Raise the limit (`ulimit -n`, or `ulimit: nofile` for \
+            Docker) or lower OSWX_COLLAB_MAX_CONNECTIONS"
         )
     })
 }
@@ -668,6 +673,7 @@ mod tests {
             warning.contains("1024") && warning.contains("4360"),
             "{warning}"
         );
+        assert!(!warning.contains("relayed"), "{warning}");
         assert_eq!(open_files_warning(Some(65536), 4096, 0), None);
         assert_eq!(open_files_warning(Some(4360), 4096, 0), None);
         assert!(open_files_warning(Some(4359), 4096, 0).is_some());
@@ -684,7 +690,10 @@ mod tests {
         assert_eq!(relayed_connections(&settings), 3584);
         assert_eq!(files_wanted(4096, 3584), 4360 + 3584);
         let warning = open_files_warning(Some(4360), 4096, 3584).unwrap();
-        assert!(warning.contains("7944"), "{warning}");
+        assert!(
+            warning.contains("7944") && warning.contains("relayed"),
+            "{warning}"
+        );
         assert_eq!(open_files_warning(Some(7944), 4096, 3584), None);
     }
 

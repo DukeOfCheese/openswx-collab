@@ -22,7 +22,7 @@
 //!   `write_timeout`.
 //!
 //! A holder that never sends the welcome is given up on after [`RELAY_WELCOME_WAIT`]. Once it has,
-//! the relay pings it every [`RELAY_PING_EVERY`] and gives up after [`RELAY_SILENT_AFTER`] without
+//! the relay pings it when nothing was read from it for [`RELAY_PING_EVERY`] and gives up after [`RELAY_SILENT_AFTER`] without
 //! a single frame or pong (the client's own node answers the client's pings, so nothing else
 //! would notice), except while it waits for the client's queue (then `write_timeout` governs).
 //! A holder whose room queue for this document is full stops reading its sockets, and so stops
@@ -31,8 +31,8 @@
 //! node holds the document by then). A holder that stays alive but stops serving a document for
 //! longer is for the cluster's crash takeover.
 //!
-//! Only frames that were not read for [`RELAY_PING_EVERY`] are pinged: a holder that is sending is
-//! known to be alive. The relay's TLS settings (for an `https://` node address) are
+//! A holder nothing was read from for [`RELAY_PING_EVERY`] is pinged; one that is sending is known to
+//! be alive. The relay's TLS settings (for an `https://` node address) are
 //! [`crate::tls::client_config`]'s; if they cannot be made, or the connection fails, the client is
 //! closed 4410 like any other failure to connect.
 
@@ -333,14 +333,15 @@ async fn connect(
     config.max_frame_size = None;
     // (Named: the short way builds its TLS settings with the process's default crypto provider,
     // which this program does not install.)
-    let connector = Connector::Rustls(crate::tls::client_config()?);
-    let (mut upstream, _) = tokio_tungstenite::connect_async_tls_with_config(
-        request,
-        Some(config),
-        true,
-        Some(connector),
-    )
-    .await?;
+    // (Only for `wss`, and built once: it reads the machine's trust store.)
+    let connector = if url.scheme() == "wss" {
+        Some(Connector::Rustls(crate::tls::client_config()?))
+    } else {
+        None
+    };
+    let (mut upstream, _) =
+        tokio_tungstenite::connect_async_tls_with_config(request, Some(config), true, connector)
+            .await?;
     if !send(&mut upstream, Message::Binary(hello), write_wait).await {
         anyhow::bail!("the hello could not be sent");
     }
