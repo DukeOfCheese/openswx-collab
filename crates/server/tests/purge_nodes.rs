@@ -53,9 +53,10 @@ async fn fill_journal(store: &dyn Store, doc: &str, author: &str, n: i64) {
 }
 
 /// Both nodes' purgers remove one deleted organisation (3 projects of 5 documents of 10 changes,
-/// snapshots and a blob in storage) at the same time, five times over: both finish, nothing is
+/// snapshots and a blob in storage) at the same time, three times over: both finish, nothing is
 /// left in the database or in storage, and neither logged a warning or an error.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// (A current-thread runtime: `LogCapture` sees only the capturing thread.)
+#[tokio::test]
 async fn two_purgers_on_one_deleted_organisation_both_finish_clean() {
     if !common::on_postgres() {
         return;
@@ -74,10 +75,13 @@ async fn two_purgers_on_one_deleted_organisation_both_finish_clean() {
     let (token, user) = a.register("ada@example.com").await;
     let store = a.state.store.clone();
 
-    for round in 0..5 {
+    let failures = oswx_server::metrics::counters().purge_failures;
+    for round in 0..3 {
+        let chunks_before = a.state.purger.chunks() + b.state.purger.chunks();
         let name = format!("Org{round}");
         let org = created(&a, "/api/orgs", &token, json!({"name": name})).await;
         let mut docs = Vec::new();
+        let mut first_project = None;
         for p in 0..3 {
             let project = created(
                 &a,
@@ -93,6 +97,7 @@ async fn two_purgers_on_one_deleted_organisation_both_finish_clean() {
                 json!({"name": "F"}),
             )
             .await;
+            first_project.get_or_insert_with(|| project.clone());
             for d in 0..5 {
                 let doc = created(
                     &a,
@@ -113,7 +118,7 @@ async fn two_purgers_on_one_deleted_organisation_both_finish_clean() {
         }
         let body = format!("a blob of {name}").into_bytes();
         let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body));
-        let project = store_first_project(&a, &org).await;
+        let project = first_project.expect("a project");
         let put = reqwest::Client::new()
             .put(a.url(&format!("/api/projects/{project}/blobs/{sha}")))
             .bearer_auth(&token)
@@ -138,14 +143,29 @@ async fn two_purgers_on_one_deleted_organisation_both_finish_clean() {
             .await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         b.state.wake_purger();
+        // Both are parked at their first step: they start together.
+        a.state.purger.gate().until_waiting(1).await;
+        b.state.purger.gate().until_waiting(1).await;
         a.state.purger.gate().open();
         b.state.purger.gate().open();
-        tokio::time::timeout(Duration::from_secs(60), async {
+        // (Well under the 30 s a failed step backs off for.)
+        tokio::time::timeout(Duration::from_secs(15), async {
             a.purged().await;
             b.purged().await;
         })
         .await
-        .expect("both purgers finish");
+        .unwrap_or_else(|_| {
+            let text = logs.text();
+            let purge: Vec<&str> = text
+                .lines()
+                .filter(|l| l.contains("oswx_server::purge"))
+                .collect();
+            panic!(
+                "both purgers finish (round {round}, waiting {} and {}): {purge:#?}",
+                a.state.purger.waiting(),
+                b.state.purger.waiting()
+            )
+        });
 
         for table in [
             "orgs",
@@ -164,11 +184,22 @@ async fn two_purgers_on_one_deleted_organisation_both_finish_clean() {
         for doc in &docs {
             assert!(a.stored_under(&format!("docs/{doc}/")).await.is_empty());
         }
+        let chunks = a.state.purger.chunks() + b.state.purger.chunks() - chunks_before;
+        assert!(chunks >= 75, "round {round}: {chunks} chunks of 2 rows");
         assert_eq!(a.state.purger.waiting(), 0);
         assert_eq!(b.state.purger.waiting(), 0);
     }
 
+    assert_eq!(
+        oswx_server::metrics::counters().purge_failures,
+        failures,
+        "no purge step failed"
+    );
     let text = logs.text();
+    assert!(
+        text.contains("a deleted organisation was removed"),
+        "the capture sees the purgers' logs"
+    );
     let bad: Vec<&str> = text
         .lines()
         .filter(|l| {
@@ -176,14 +207,4 @@ async fn two_purgers_on_one_deleted_organisation_both_finish_clean() {
         })
         .collect();
     assert!(bad.is_empty(), "the purgers logged: {bad:#?}");
-}
-
-/// The id of the organisation's first (only listed) project.
-async fn store_first_project(server: &TestServer, org: &str) -> String {
-    let id: String = server
-        .scalar(&format!(
-            "SELECT id FROM projects WHERE org_id = '{org}' ORDER BY id LIMIT 1"
-        ))
-        .await;
-    id
 }

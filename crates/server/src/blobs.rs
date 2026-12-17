@@ -789,10 +789,24 @@ impl Blobs for LocalBlobs {
             bail!("a prefix to delete must end with /: {prefix:?}");
         };
         let path = self.path(folder)?;
-        match tokio::fs::remove_dir_all(&path).await {
-            Ok(()) => Ok(()),
-            Err(err) if is_absent(&err) => Ok(()),
-            Err(err) => Err(anyhow::Error::new(err).context(format!("removing {prefix}"))),
+        let mut tries = 0;
+        loop {
+            match tokio::fs::remove_dir_all(&path).await {
+                Ok(()) => return Ok(()),
+                Err(err) if is_absent(&err) => return Ok(()),
+                // Another remover (a second node's purger) may be taking the same folder apart
+                // (on Windows that answers "access denied" to the second): look again.
+                Err(_) if tries < 20 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    if !path.exists() {
+                        return Ok(());
+                    }
+                }
+                Err(err) => {
+                    return Err(anyhow::Error::new(err).context(format!("removing {prefix}")));
+                }
+            }
         }
     }
 
