@@ -192,6 +192,7 @@ pub async fn relay(
             let next = stream.next().await;
             // (A test's bug: the flag is taken, so that it panics once.)
             if matches!(next, Some(Ok(_)))
+                && state.room_hooks.panic_in_relay.load(Ordering::Relaxed)
                 && state
                     .room_hooks
                     .panic_in_relay

@@ -23,7 +23,7 @@
 //! |---|---|---|
 //! | [`Hub::drop_account`] | every connection of the account | 4401 `sign in again` |
 //! | [`Hub::drop_session`] | every connection made with that session | 4401 `sign in again` |
-//! | [`Hub::drop_user`] | the account's connections to the organisation's documents whose role, read again now, went or differs | 4403 `your access changed` |
+//! | [`Hub::drop_user`] | its connections to the organisation's documents whose role went or differs | 4403 `your access changed` |
 //! | [`Hub::close_document`] | every connection to the document (its room unloads) | 4404 with the reason |
 //!
 //! A connection whose handshake is still working out its role when a drop concerns it is told to
@@ -1229,8 +1229,8 @@ impl Hub {
     /// changes in flight, closes its connections with `GOING_AWAY` and writes a final snapshot if
     /// it has new changes. When the hub drains ([`Hub::begin_drain`]) each room is handed over
     /// instead: it settles the answers, writes its snapshot, releases its lease and only then
-    /// closes its connections with `MOVED` ([`DRAIN_REASON`]). No room opens and no connection registers afterwards. Calling it again
-    /// does nothing more.
+    /// closes its connections with `MOVED` ([`DRAIN_REASON`]). No room opens and no connection
+    /// registers afterwards. Calling it again does nothing more.
     pub async fn shutdown(&self) {
         self.inner.closing.store(true, Ordering::SeqCst);
         if let Some(task) = lock(&self.inner.sweeper).take() {

@@ -212,6 +212,7 @@ async fn a_document_still_held_by_a_draining_node_is_relayed_to_it() {
     let (bob, _) = world.editor(&a, "bob@example.com").await;
     let _ada = Live::connect(&a, &doc, &world.admin).await;
     let a_base = a.base.clone();
+    let a_state = a.state.clone();
     let stop = tokio::spawn(async move {
         a.stop().await;
         a
@@ -225,6 +226,10 @@ async fn a_document_still_held_by_a_draining_node_is_relayed_to_it() {
     let mut bob = Live::connect(&b, &doc, &bob).await;
     let (op, _) = bob.add_feature("by bob");
     bob.change(vec![op], vec![], vec![]).await.seq();
+    // (a still holds the document, and b opened no room of its own for it.)
+    let lease = a_state.store.room_lease(&doc).await.unwrap();
+    assert_eq!(lease.map(|l| l.node_id), Some(a_state.node_id.clone()));
+    assert!(b.state.hub.loaded(&doc).is_none());
     drop(bob);
     stop.await.unwrap();
 }

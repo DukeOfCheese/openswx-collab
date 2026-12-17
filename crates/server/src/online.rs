@@ -7,7 +7,7 @@
 //! burst: the publisher sends at most [`ONLINE_PER_TICK`] a tick, changes first, and a refresh
 //! sends only the lists last published [`ONLINE_REFRESH`] ago, spread by when they were first sent.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -121,14 +121,18 @@ pub struct OnlineBoard {
     retracted: AtomicBool,
 }
 
+/// How many nodes [`OnlineBoard::has_left`] remembers.
+const LEFT_MAX: usize = 1_024;
+
 #[derive(Debug, Default)]
 struct Inner {
     entries: HashMap<Id, Entry>,
     live: HashSet<String>,
     /// The nodes that were in the live set at one refresh and are not at a later one (a node that
     /// is back in it is taken out again). A node never seen alive is not here: a holder that only
-    /// just started may not be in the set yet.
-    left: HashSet<String>,
+    /// just started may not be in the set yet. At most [`LEFT_MAX`], the oldest dropped first (a
+    /// cluster that keeps replacing its nodes would otherwise grow this for ever).
+    left: VecDeque<String>,
     /// Since when each node that has lists is not in the live set.
     missing: HashMap<String, f64>,
 }
@@ -213,8 +217,15 @@ impl OnlineBoard {
         });
         inner.missing = missing;
         let gone: Vec<String> = inner.live.difference(&nodes).cloned().collect();
-        inner.left.extend(gone);
         inner.left.retain(|n| !nodes.contains(n));
+        for n in gone {
+            if !inner.left.contains(&n) {
+                inner.left.push_back(n);
+            }
+        }
+        while inner.left.len() > LEFT_MAX {
+            inner.left.pop_front();
+        }
         inner.live = nodes;
     }
 
@@ -222,7 +233,7 @@ impl OnlineBoard {
     /// not at the latest: its row lapsed (or it stopped). A node never seen alive is not said to
     /// have left, and neither is any before the first refresh.
     pub fn has_left(&self, node: &str) -> bool {
-        self.lock().left.contains(node)
+        self.lock().left.iter().any(|n| n == node)
     }
 
     /// Waits (at most `wait`) until the publisher has taken back every list it published, which
@@ -393,6 +404,21 @@ mod tests {
         assert!(!board.has_left("n2"));
         board.set_live(live(&["n1", "n2"]), 103.0);
         assert!(!board.has_left("n1"), "back");
+    }
+
+    #[test]
+    fn the_nodes_remembered_as_left_are_capped_and_the_oldest_go_first() {
+        let board = OnlineBoard::default();
+        for n in 0..LEFT_MAX + 10 {
+            board.set_live(live(&[&format!("n{n}")]), n as f64);
+        }
+        // (The last node is still alive; the ones before it left, the first ten are forgotten.)
+        assert_eq!(board.lock().left.len(), LEFT_MAX);
+        assert!(!board.has_left("n0"));
+        assert!(!board.has_left("n9"));
+        assert!(board.has_left("n10"));
+        assert!(board.has_left(&format!("n{}", LEFT_MAX + 8)));
+        assert!(!board.has_left(&format!("n{}", LEFT_MAX + 9)));
     }
 
     #[test]

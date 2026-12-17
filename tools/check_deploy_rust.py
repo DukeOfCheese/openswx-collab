@@ -234,7 +234,9 @@ def cluster_static_checks() -> None:
           and re.search(r"^\s*health_uri\s+/api/ready\s*$", body, re.M)
           and re.search(r"^\s*health_interval\s+1s\s*$", body, re.M)
           and re.search(r"^\s*health_timeout\s+2s\s*$", body, re.M)
-          and re.search(r"^\s*fail_duration\s+10s\s*$", body, re.M),
+          and re.search(r"^\s*fail_duration\s+10s\s*$", body, re.M)
+          and re.search(r"^\s*lb_try_duration\s+3s\s*$", body, re.M)
+          and re.search(r"^\s*lb_try_interval\s+250ms\s*$", body, re.M),
           "the proxy balances round robin over both servers and health-checks /api/ready")
     db = e1.get(PREFIX + "DATABASE_URL", "")
     check(db.startswith("postgres://") and str(e1.get(PREFIX + "STORAGE_URL", "")).startswith("s3://")

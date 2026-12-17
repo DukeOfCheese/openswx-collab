@@ -108,7 +108,8 @@ client speaks protocol 2, and is changed only for fixes to that line.
    `AppState::everywhere()`, never straight to the hub or the session cache (a test fails on a route that
    does). A node takes a lease only from a node that is not alive or that released it, and fences itself
    when its heartbeat lapses. A request that proves the cluster secret is never relayed or forwarded again:
-   one hop, then 4410 or 503 `busy`. Do not add anything that assumes otherwise.
+   one hop, then 4410 or 503 `busy`. Do not add anything that assumes another process can see or change that
+   memory.
 
 ## Before you finish
 
@@ -121,14 +122,14 @@ python tools/test_postgres_rust.py              # the server's suite on PostgreS
 maturin develop -m crates/core-py/Cargo.toml && python -m pytest crates/core-py/tests
 ```
 
-The tests of two nodes (`two_nodes`, `takeover`, `pgbus` and the like) need PostgreSQL (they
-return early on SQLite): `tools/test_postgres_rust.py` runs them.
-
 (`-j 2` on a machine with 16 GB: a full parallel test build can run the compiler out of memory.) A change
 to the sync core (`crates/core`, `room/`, `journal.rs`) also needs `crates/core/tests/convergence.rs` and
 `crates/server/tests/convergence.rs` to pass, and `crates/server/tests/performance.rs` (ignored by default)
 or a loadgen run when it could change speed. A change to `deploy/` needs `python tools/check_deploy_rust.py`
 (and `--docker` where Docker is available).
+
+The tests of two nodes (`two_nodes`, `takeover`, `pgbus` and the like) need PostgreSQL (they
+return early on SQLite): `tools/test_postgres_rust.py` runs them.
 
 For everything a client can send, write the hostile test as well as the friendly one. Update
 `docs/protocol.md` and `CHANGELOG.md` with the change; `docs/self-hosting.md` with a setting.

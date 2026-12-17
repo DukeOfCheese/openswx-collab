@@ -432,15 +432,19 @@ impl Beats {
         };
         // (A restart goes on from the last good beat: only the very first run starts at now, where
         // `may_start` has just written the row.)
+        let remember = |seen_at: f64| last_good.store(seen_at.to_bits(), Ordering::SeqCst);
         let remembered = f64::from_bits(last_good.load(Ordering::SeqCst));
         let mut last_ok = if remembered > 0.0 {
             remembered
         } else {
-            timing.clock.now()
+            // (Remembered at once: a restart before the first beat goes on from here, and does
+            // not push the fence deadline back.)
+            let now = timing.clock.now();
+            remember(now);
+            now
         };
         let mut started_at = timing.clock.now();
         let mut fenced = hub.is_out_of_place();
-        let remember = |seen_at: f64| last_good.store(seen_at.to_bits(), Ordering::SeqCst);
         // The node's row: kept if `may_start` made it, made here if not. (An error is not "no
         // row": it is tried again.)
         let own = loop {
