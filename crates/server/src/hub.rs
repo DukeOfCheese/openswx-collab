@@ -768,14 +768,6 @@ impl Hub {
         }
     }
 
-    /// The first people connected to a document (one entry per person, in the order they joined,
-    /// at most [`room::MAX_ONLINE`]), and how many people are connected in all. Nobody when the
-    /// document's room is not open; never opens one, never waits for one.
-    pub async fn online(&self, doc: &Id) -> (Vec<Online>, usize) {
-        self.loaded(doc)
-            .map_or_else(|| (Vec::new(), 0), |room| room.online())
-    }
-
     // ------------------------------------------------------------------ sweeper
 
     /// Starts the sweeper unless it runs already. It holds the hub weakly: it stops when the hub

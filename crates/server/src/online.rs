@@ -1,6 +1,11 @@
 //! Who is online in a document held by another node: each node publishes its rooms' lists on the bus
 //! and keeps the others' (bounded, dropped when their node is not alive), so that a document list
 //! shows everyone.
+//!
+//! The bus carries soft traffic (these lists) beside traffic that must arrive (revocations,
+//! closes): a subscriber that falls behind skips messages, whatever they are. So online lists never
+//! burst: the publisher sends at most [`ONLINE_PER_TICK`] a tick, changes first, and a refresh
+//! sends only the lists last published [`ONLINE_REFRESH`] ago, spread by when they were first sent.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +30,84 @@ pub const ONLINE_NAME_MAX: usize = 64;
 /// How many documents of other nodes the board keeps; past it a new document is ignored.
 pub const MAX_REMOTE_ONLINE: usize = 100_000;
 
+/// The most online messages the publisher sends in one tick; the rest wait for the next.
+pub const ONLINE_PER_TICK: usize = 256;
+
+/// How long the board keeps the lists of a node that is not in the live set before it drops them
+/// (a node that misses one read of the heartbeats keeps its lists).
+pub const ONLINE_GRACE: f64 = 10.0;
+
+/// The longest document id or colour the board takes from the bus (bytes).
+const FIELD_MAX: usize = 64;
+
+/// What the publisher last told the others of one document.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Sent {
+    pub people: Vec<Online>,
+    pub count: usize,
+    pub at: f64,
+}
+
+/// One message for the publisher to send.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Step {
+    Put {
+        doc: Id,
+        people: Vec<Online>,
+        count: usize,
+    },
+    Retract {
+        doc: Id,
+    },
+}
+
+/// What to publish this tick: first the changes (a new or different list, an empty list for a
+/// document no longer in `rooms`), then the lists last published [`ONLINE_REFRESH`] ago or more, the
+/// oldest first; at most `cap` in all. What is left over is decided again next tick. `rooms` holds
+/// the rooms with someone in them.
+pub(crate) fn plan(
+    published: &HashMap<Id, Sent>,
+    rooms: &HashMap<Id, (Vec<Online>, usize)>,
+    now: f64,
+    cap: usize,
+) -> Vec<Step> {
+    let refresh = ONLINE_REFRESH.as_secs_f64();
+    let mut steps = Vec::new();
+    let mut due = Vec::new();
+    for (doc, (people, count)) in rooms {
+        match published.get(doc) {
+            Some(sent) if sent.people == *people && sent.count == *count => {
+                if now - sent.at >= refresh {
+                    due.push((sent.at, doc));
+                }
+            }
+            _ => steps.push(Step::Put {
+                doc: doc.clone(),
+                people: people.clone(),
+                count: *count,
+            }),
+        }
+    }
+    for doc in published.keys().filter(|doc| !rooms.contains_key(*doc)) {
+        steps.push(Step::Retract { doc: doc.clone() });
+    }
+    // (The oldest first; ties by id, so that a tick is the same whatever the map's order.)
+    due.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    steps.truncate(cap);
+    for (_, doc) in due {
+        if steps.len() >= cap {
+            break;
+        }
+        let (people, count) = rooms[doc].clone();
+        steps.push(Step::Put {
+            doc: doc.clone(),
+            people,
+            count,
+        });
+    }
+    steps
+}
+
 /// Who is online in the documents the other nodes hold.
 #[derive(Debug, Default)]
 pub struct OnlineBoard {
@@ -37,6 +120,8 @@ pub struct OnlineBoard {
 struct Inner {
     entries: HashMap<Id, Entry>,
     live: HashSet<String>,
+    /// Since when each node that has lists is not in the live set.
+    missing: HashMap<String, f64>,
 }
 
 #[derive(Debug)]
@@ -53,6 +138,10 @@ impl OnlineBoard {
     /// [`MAX_REMOTE_ONLINE`] documents a new one is ignored. At most [`MAX_ONLINE`] people are kept,
     /// their names cut to [`ONLINE_NAME_MAX`] characters.
     pub fn put(&self, from: &str, doc: &str, people: Vec<Online>, count: usize, now: f64) {
+        // (A message from the bus is bounded as any input: no long ids, no long colours.)
+        if doc.len() > FIELD_MAX || people.iter().any(|p| p.colour.len() > FIELD_MAX) {
+            return;
+        }
         let mut inner = self.lock();
         if people.is_empty() && count == 0 {
             if inner.entries.get(doc).is_some_and(|e| e.from == from) {
@@ -92,15 +181,28 @@ impl OnlineBoard {
             .then(|| (entry.people.clone(), entry.count))
     }
 
-    /// Says which nodes are alive, at time `now`: the lists of the others are dropped, and so are
-    /// those not published again for twice [`ONLINE_REFRESH`] (their node lost the room's close, or
-    /// the message that said it).
+    /// Says which nodes are alive, at time `now`. A node's lists are shown only while it is alive
+    /// ([`OnlineBoard::get`]) but kept for [`ONLINE_GRACE`] seconds after it is last missed (one
+    /// read of the heartbeats that fails to see it costs nothing). Lists not published again for
+    /// twice [`ONLINE_REFRESH`] are dropped (their node lost the room's close, or the message that
+    /// said it).
     pub fn set_live(&self, nodes: HashSet<String>, now: f64) {
         let stale = 2.0 * ONLINE_REFRESH.as_secs_f64();
         let mut inner = self.lock();
-        inner
-            .entries
-            .retain(|_, e| nodes.contains(&e.from) && now - e.at <= stale);
+        inner.entries.retain(|_, e| now - e.at <= stale);
+        let mut missing = HashMap::new();
+        for e in inner.entries.values() {
+            if !nodes.contains(&e.from) && !missing.contains_key(&e.from) {
+                let since = inner.missing.get(&e.from).copied().unwrap_or(now);
+                missing.insert(e.from.clone(), since);
+            }
+        }
+        inner.entries.retain(|_, e| {
+            missing
+                .get(&e.from)
+                .is_none_or(|since| now - since < ONLINE_GRACE)
+        });
+        inner.missing = missing;
         inner.live = nodes;
     }
 
@@ -127,10 +229,10 @@ pub async fn online(state: &AppState, doc: &Id) -> (Vec<Online>, usize) {
 /// idea of which nodes are alive. At most once per state; nothing without a cluster secret (one
 /// server has no one to tell). It stops when the hub closes.
 ///
-/// Every [`ONLINE_EVERY`] it publishes each open room whose list differs from what it published
-/// last, and an empty list for each document it published and no longer has open (or empty). Every
-/// [`ONLINE_REFRESH`] it publishes every non-empty list again, so that a node that started later, or
-/// that missed a message, learns them.
+/// Every [`ONLINE_EVERY`] it publishes, as [`plan`] says, each open room whose list differs from what
+/// it published last, and an empty list for each document it published and no longer has open (or
+/// empty); then lists last published [`ONLINE_REFRESH`] ago, so that a node that started later, or
+/// that missed a message, learns them. When the hub closes it takes every list back.
 pub fn start_publisher(state: &AppState) {
     if state.settings.cluster_secret.is_empty() {
         return;
@@ -141,11 +243,22 @@ pub fn start_publisher(state: &AppState) {
     let state = state.clone();
     tokio::spawn(async move {
         let timing = state.cluster.timing().clone();
-        let mut published: HashMap<Id, (Vec<Online>, usize)> = HashMap::new();
-        let mut refreshed = tokio::time::Instant::now();
+        let mut published: HashMap<Id, Sent> = HashMap::new();
         loop {
-            tokio::time::sleep(ONLINE_EVERY).await;
+            // (In short steps, so that a stop is seen at once.)
+            let until = tokio::time::Instant::now() + ONLINE_EVERY;
+            while tokio::time::Instant::now() < until && !state.hub.is_closing() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
             if state.hub.is_closing() {
+                // (Stopping: what this node told is taken back, in the same measure as ever.)
+                let docs: Vec<Id> = published.keys().cloned().collect();
+                for batch in docs.chunks(ONLINE_PER_TICK) {
+                    for doc in batch {
+                        state.everywhere().online(doc, Vec::new(), 0).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 return;
             }
             let now = timing.clock.now();
@@ -155,41 +268,43 @@ pub fn start_publisher(state: &AppState) {
                     .set_live(rows.into_iter().map(|n| n.node_id).collect(), now),
                 Err(e) => tracing::warn!("the live nodes could not be read: {e:#}"),
             }
-            let refresh = refreshed.elapsed() >= ONLINE_REFRESH;
-            if refresh {
-                refreshed = tokio::time::Instant::now();
-            }
-            let mut open = HashSet::new();
-            for (doc, room) in state.hub.open_rooms() {
-                let (people, count) = room.online();
-                open.insert(doc.clone());
-                let people: Vec<Online> = people
-                    .into_iter()
-                    .map(|p| Online {
-                        name: cut(&p.name),
-                        colour: p.colour,
+            let rooms: HashMap<Id, (Vec<Online>, usize)> = state
+                .hub
+                .open_rooms()
+                .into_iter()
+                .filter_map(|(doc, room)| {
+                    let (people, count) = room.online();
+                    (count > 0).then(|| {
+                        let people = people
+                            .into_iter()
+                            .map(|p| Online {
+                                name: cut(&p.name),
+                                colour: p.colour,
+                            })
+                            .collect();
+                        (doc, (people, count))
                     })
-                    .collect();
-                if count == 0 {
-                    // (Nobody: what was published is taken back below.)
-                    open.remove(&doc);
-                    continue;
-                }
-                let current = (people, count);
-                if refresh || published.get(&doc) != Some(&current) {
-                    let n = u32::try_from(count).unwrap_or(u32::MAX);
-                    state.everywhere().online(&doc, current.0.clone(), n).await;
-                    published.insert(doc, current);
-                }
-            }
-            let gone: Vec<Id> = published
-                .keys()
-                .filter(|doc| !open.contains(*doc))
-                .cloned()
+                })
                 .collect();
-            for doc in gone {
-                state.everywhere().online(&doc, Vec::new(), 0).await;
-                published.remove(&doc);
+            for step in plan(&published, &rooms, now, ONLINE_PER_TICK) {
+                match step {
+                    Step::Put { doc, people, count } => {
+                        let n = u32::try_from(count).unwrap_or(u32::MAX);
+                        state.everywhere().online(&doc, people.clone(), n).await;
+                        published.insert(
+                            doc,
+                            Sent {
+                                people,
+                                count,
+                                at: now,
+                            },
+                        );
+                    }
+                    Step::Retract { doc } => {
+                        state.everywhere().online(&doc, Vec::new(), 0).await;
+                        published.remove(&doc);
+                    }
+                }
             }
         }
     });
@@ -229,9 +344,145 @@ mod tests {
         board.put("n1", "d", vec![ada()], 1, 102.0);
         board.put("n1", "e", vec![ada()], 1, 102.0);
         assert!(board.get("e").is_some());
+        // Not alive: not shown, but kept for a moment (a missed read of the heartbeats).
         board.set_live(live(&[]), 102.0);
-        board.set_live(live(&["n1"]), 102.0);
+        assert_eq!(board.get("d"), None);
+        board.set_live(live(&["n1"]), 103.0);
+        assert!(board.get("d").is_some(), "back after one missed read");
+        // Gone for good.
+        board.set_live(live(&[]), 104.0);
+        board.set_live(live(&[]), 104.0 + ONLINE_GRACE + 1.0);
+        board.set_live(live(&["n1"]), 104.0 + ONLINE_GRACE + 2.0);
         assert_eq!((board.get("d"), board.get("e")), (None, None));
+    }
+
+    #[test]
+    fn a_message_with_a_long_id_or_colour_is_ignored() {
+        let board = OnlineBoard::default();
+        board.set_live(live(&["n1"]), 0.0);
+        board.put("n1", &"d".repeat(65), vec![ada()], 1, 0.0);
+        assert_eq!(board.get(&"d".repeat(65)), None);
+        let long_colour = Online {
+            name: "Ada".into(),
+            colour: "c".repeat(65),
+        };
+        board.put("n1", "d", vec![long_colour], 1, 0.0);
+        assert_eq!(board.get("d"), None);
+        board.put("n1", &"d".repeat(64), vec![ada()], 1, 0.0);
+        assert!(board.get(&"d".repeat(64)).is_some());
+    }
+
+    fn rooms(n: usize, count: usize) -> HashMap<Id, (Vec<Online>, usize)> {
+        (0..n)
+            .map(|i| (format!("d{i}"), (vec![ada()], count)))
+            .collect()
+    }
+
+    /// Applies what `plan` says to `published`, as the publisher does.
+    fn apply(published: &mut HashMap<Id, Sent>, steps: &[Step], now: f64) {
+        for step in steps {
+            match step {
+                Step::Put { doc, people, count } => {
+                    published.insert(
+                        doc.clone(),
+                        Sent {
+                            people: people.clone(),
+                            count: *count,
+                            at: now,
+                        },
+                    );
+                }
+                Step::Retract { doc } => {
+                    published.remove(doc);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_plan_sends_new_rooms_once_and_at_most_the_cap_a_tick() {
+        let mut published = HashMap::new();
+        let rooms = rooms(1_000, 1);
+        let mut total = 0;
+        for tick in 0..4 {
+            let steps = plan(&published, &rooms, f64::from(tick), 256);
+            assert!(steps.len() <= 256);
+            total += steps.len();
+            apply(&mut published, &steps, f64::from(tick));
+        }
+        assert_eq!(total, 1_000, "each room once, nothing twice");
+        assert_eq!(published.len(), 1_000);
+        // Nothing changed: nothing to say.
+        assert!(plan(&published, &rooms, 5.0, 256).is_empty());
+    }
+
+    #[test]
+    fn a_plan_sends_changes_before_refreshes() {
+        let mut published = HashMap::new();
+        let mut rooms = rooms(10, 1);
+        let first = plan(&published, &rooms, 0.0, 256);
+        apply(&mut published, &first, 0.0);
+        let every = ONLINE_REFRESH.as_secs_f64();
+        // All ten are due for a refresh; one changed, one closed.
+        rooms.get_mut("d3").unwrap().1 = 2;
+        rooms.remove("d4");
+        let steps = plan(&published, &rooms, every + 1.0, 2);
+        assert_eq!(steps.len(), 2);
+        assert!(steps.contains(&Step::Put {
+            doc: "d3".into(),
+            people: vec![ada()],
+            count: 2
+        }));
+        assert!(steps.contains(&Step::Retract { doc: "d4".into() }));
+    }
+
+    #[test]
+    fn a_plan_refreshes_only_what_is_old_and_spreads_it() {
+        let every = ONLINE_REFRESH.as_secs_f64();
+        let mut published = HashMap::new();
+        let rooms = rooms(600, 1);
+        // Published in three batches, ten seconds apart.
+        for (doc, (people, count)) in &rooms {
+            let batch = doc[1..].parse::<usize>().unwrap() / 200;
+            published.insert(
+                doc.clone(),
+                Sent {
+                    people: people.clone(),
+                    count: *count,
+                    at: batch as f64 * 10.0,
+                },
+            );
+        }
+        assert_eq!(published.len(), 600);
+        // Before 30 s: nobody is due.
+        assert!(plan(&published, &rooms, every - 1.0, 256).is_empty());
+        // At 30 s only the first batch is due.
+        let steps = plan(&published, &rooms, every, 256);
+        assert_eq!(steps.len(), 200);
+        apply(&mut published, &steps, every);
+        // At 40 s the second batch, not the first again.
+        let steps = plan(&published, &rooms, every + 10.0, 256);
+        assert_eq!(steps.len(), 200);
+        // Capped, the oldest go first and the rest wait.
+        let steps = plan(&published, &rooms, every + 25.0, 100);
+        assert_eq!(steps.len(), 100);
+        assert!(steps.iter().all(|s| matches!(s, Step::Put { doc, .. }
+            if published[doc].at <= 10.0)));
+    }
+
+    #[test]
+    fn a_plan_takes_back_closed_and_emptied_rooms() {
+        let mut published = HashMap::new();
+        let mut open = rooms(3, 1);
+        let first = plan(&published, &open, 0.0, 256);
+        apply(&mut published, &first, 0.0);
+        open.remove("d0");
+        open.remove("d1");
+        let steps = plan(&published, &open, 1.0, 256);
+        assert_eq!(steps.len(), 2);
+        assert!(steps.iter().all(|s| matches!(s, Step::Retract { .. })));
+        apply(&mut published, &steps, 1.0);
+        assert_eq!(published.len(), 1);
     }
 
     #[test]
