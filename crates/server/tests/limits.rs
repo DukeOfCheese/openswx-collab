@@ -5,7 +5,7 @@ mod common;
 
 use common::{LogCapture, TestServer};
 use oswx_server::Clock;
-use oswx_server::limits::{Check, Limits, Rule, Verdict, bucket, first_bucket, key};
+use oswx_server::limits::{Check, Limits, Rule, Verdict, bucket, first_bucket};
 use oswx_server::metrics::LimitName;
 use oswx_server::store::Store;
 use reqwest::StatusCode;
@@ -16,6 +16,13 @@ const T: f64 = 1000.0;
 const RULE_A: Rule = Rule::new(LimitName::L1, "L1", 3, 600.0);
 const RULE_B: Rule = Rule::new(LimitName::L2, "L2", 1, 600.0);
 const RULE_N: Rule = Rule::new(LimitName::N1, "N1", 100, 600.0);
+
+const SECRET: &str = "a cluster secret of the right length!";
+
+/// A key as any node with the cluster secret [`SECRET`] makes it.
+fn key(parts: &[&str]) -> String {
+    Limits::with_secret(0, SECRET).key(parts)
+}
 
 async fn server() -> TestServer {
     TestServer::start_custom(|_| {}, |s| s.clock = Clock::manual(T)).await
@@ -428,4 +435,54 @@ async fn second_node_shares_the_database() {
     // And it serves on a port of its own.
     assert_ne!(first.base, second.base);
     assert_eq!(second.get("/api/server", None).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_server_with_the_cluster_secret_keys_as_the_secret_says() {
+    let server = TestServer::start_custom(
+        |s| s.cluster_secret = SECRET.into(),
+        |s| s.clock = Clock::manual(T),
+    )
+    .await;
+    assert_eq!(
+        server.state.limits.key(&["ada@example.com"]),
+        key(&["ada@example.com"])
+    );
+    // Without a secret every start has a key of its own.
+    let plain = self::server().await;
+    assert_ne!(
+        plain.state.limits.key(&["ada@example.com"]),
+        key(&["ada@example.com"])
+    );
+    assert_ne!(
+        plain.state.limits.key(&["ada@example.com"]),
+        Limits::new(1).key(&["ada@example.com"])
+    );
+}
+
+#[tokio::test]
+async fn two_nodes_with_one_secret_count_the_same_keys() {
+    if !common::on_postgres() {
+        return;
+    }
+    let first = TestServer::start_custom(
+        |s| s.cluster_secret = SECRET.into(),
+        |s| s.clock = Clock::manual(T),
+    )
+    .await;
+    let second = first.second_node(|_| {}).await;
+    // (The second node derived its key from the same secret, as a node of a real cluster does.)
+    let (a, b) = (&first.state.limits, &second.state.limits);
+    assert_eq!(
+        a.key(&["ada@example.com", "203.0.113.9"]),
+        b.key(&["ada@example.com", "203.0.113.9"])
+    );
+    let rule = Rule::new(LimitName::L1, "L1", 2, 600.0);
+    let checks = |limits: &Limits| [Check::new(rule, limits.key(&["ada@example.com"]))];
+    let (v, _) = a.check(store(&first), T, &checks(a), None).await.unwrap();
+    assert_eq!(v, Verdict::Allowed);
+    let (v, _) = b.check(store(&second), T, &checks(b), None).await.unwrap();
+    assert_eq!(v, Verdict::Allowed);
+    let (v, _) = a.check(store(&first), T, &checks(a), None).await.unwrap();
+    assert!(matches!(v, Verdict::Limited { .. }));
 }

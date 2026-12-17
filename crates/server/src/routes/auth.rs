@@ -246,7 +246,7 @@ async fn login(
     };
     // What the limits keep is hashed: an address, a client or a network is never stored.
     let network = network_of(&ip);
-    let network_key = limits::key(&[&network]);
+    let network_key = state.limits.key(&[&network]);
     let active = user.as_ref().filter(|u| u.active());
     // A network the account has signed in from lately is the owner's (an address-less request
     // is nobody's): it is not held back by what others guessed from elsewhere. Asked for every
@@ -262,8 +262,8 @@ async fn login(
             .await?
             && active.is_some()
     };
-    let login_key = limits::key(&[&email, &ip]);
-    let email_key = limits::key(&[&email]);
+    let login_key = state.limits.key(&[&email, &ip]);
+    let email_key = state.limits.key(&[&email]);
     let mut checks = vec![Check::new(limits::L1, login_key.clone()).capped(true)];
     if !email.is_empty() {
         checks.push(
@@ -524,9 +524,9 @@ async fn request_reset(
     // Counted in one transaction, so that parallel requests cannot all pass; refused requests
     // are answered as the others (a database error refuses the request).
     let checks = [
-        Check::new(limits::R1, limits::key(&[&email, &ip])).capped(true),
-        Check::new(limits::R1, limits::key(&[&email])).capped(true),
-        Check::new(limits::N2, limits::key(&[&network_of(&ip)])),
+        Check::new(limits::R1, state.limits.key(&[&email, &ip])).capped(true),
+        Check::new(limits::R1, state.limits.key(&[&email])).capped(true),
+        Check::new(limits::N2, state.limits.key(&[&network_of(&ip)])),
     ];
     let (verdict, _) = state
         .limits
@@ -597,11 +597,11 @@ async fn forget_sign_in_failures(state: &AppState, email: &str, ip: &str) {
     let cleared = async {
         state
             .limits
-            .clear(store, "L2", &limits::key(&[email]))
+            .clear(store, "L2", &state.limits.key(&[email]))
             .await?;
         state
             .limits
-            .clear(store, "L1", &limits::key(&[email, ip]))
+            .clear(store, "L1", &state.limits.key(&[email, ip]))
             .await
     }
     .await;

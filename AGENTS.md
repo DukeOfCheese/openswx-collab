@@ -87,11 +87,12 @@ client speaks protocol 2, and is changed only for fixes to that line.
    message that other people receive.
 7. **Tokens are stored hashed** (SHA-256). Never log a token, a password, an invite, a login code or
    document content; a panic is logged with its location only. `Debug` of anything holding a secret
-   redacts it. The same for email and IP addresses: `rate_counts.key` is the SHA-256 of the key text, and
-   `sign_in_networks` holds a hash too. Those hashes keep the text out of tables and logs but are **not
-   anonymous** (unkeyed: a /24 or an address can be recovered from its hash), so `sign_in_networks` is
-   personal data: kept 90 days (`limits::KNOWN_NETWORK_FOR`) and erased with the account (`ON DELETE
-   CASCADE`). Do not describe them as anonymous.
+   redacts it. The same for email and IP addresses: `rate_counts.key` and `sign_in_networks` hold
+   HMAC-SHA256 hashes, keyed from the cluster secret (or a random key kept in memory), never stored in the
+   database. They keep the text out of tables and logs but are **not anonymous** (whoever has the key can
+   recover a /24 or an address by guessing), so `sign_in_networks` is personal data: kept 90 days
+   (`limits::KNOWN_NETWORK_FOR`) and erased with the account (`ON DELETE CASCADE`). Do not describe them as
+   anonymous.
 8. **Every table change comes with a migration**, written for SQLite and for PostgreSQL in
    `crates/server/migrations/`, in SQL both read alike (`$n` placeholders, no dialect functions) unless the
    two files must differ. The tests compare the two schemas. Never edit a migration that has been

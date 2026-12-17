@@ -62,7 +62,13 @@
 //! The address is worked out as for password sign-in and only its hash goes into the key. The limit
 //! keeps these routes from being used to make this server hammer the providers; a database error in
 //! the check refuses the request. Each `start` allows at most one callback, so the callback needs no
-//! limit of its own. `exchange` and `link/finish` are not limited: codes are 32
+//! limit of its own.
+//!
+//! A sign-in that ends in a session at `exchange` counts as a successful password sign-in for the
+//! sign-in limits: the account's failed sign-ins (C1) are cleared, the client's network becomes
+//! known to the account, and the email's L2 count and the L1 count of that email with the exchanging
+//! client's address are forgotten ([`exchange_for_session`]).
+//! `exchange` and `link/finish` are not limited: codes are 32
 //! random bytes and used once, so guessing is hopeless, and behind a proxy that hides client
 //! addresses a limit would be one budget for everybody.
 
@@ -81,7 +87,7 @@ use subtle::ConstantTimeEq;
 use url::Url;
 
 use crate::access::CurrentUser;
-use crate::client_addr::ClientAddr;
+use crate::client_addr::{ClientAddr, network_of};
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
 use crate::ext::{Event, emit};
 use crate::limits::{self, Check};
@@ -254,7 +260,7 @@ fn check_verifier(verifier: &str) -> Result<(), ApiError> {
 /// 429 (with `Retry-After`) when the client address is over O1; the request counts. A database
 /// error refuses the request too: a limit is never skipped.
 async fn limited(state: &AppState, ip: &str) -> Result<(), ApiError> {
-    let checks = [Check::new(limits::O1, limits::key(&[ip]))];
+    let checks = [Check::new(limits::O1, state.limits.key(&[ip]))];
     let (verdict, _) = state
         .limits
         .check(state.store.as_ref(), state.clock.now(), &checks, None)
@@ -930,6 +936,7 @@ struct ExchangeIn {
 /// [`LINK_CODE`] for a code from a link (used up); 403 for a disabled account (used up).
 async fn exchange(
     State(state): State<AppState>,
+    ClientAddr(ip): ClientAddr,
     ApiJson(body): ApiJson<ExchangeIn>,
 ) -> Result<Json<Value>, ApiError> {
     let now = state.clock.now();
@@ -950,14 +957,21 @@ async fn exchange(
         // A code from adding a provider never signs anyone in.
         return used_up(&state, tx, ApiError::BadRequest(LINK_CODE.into())).await;
     }
-    exchange_for_session(state, tx, code, &body.label, now).await
+    exchange_for_session(state, tx, code, &body.label, &ip, now).await
 }
 
+/// The session of a sign-in through a provider. Like a password sign-in it lifts the account's
+/// failed sign-ins (C1) in the same transaction, makes the client's network known to the account
+/// and, after the commit, forgets the email's L2 count and its L1 count with this client's address: the provider has vouched for
+/// the person, which is as strong as the reset by email that lifts C1, and whoever controls it
+/// has the account anyway. Nothing before this point (a refused or failed callback, a code that
+/// is not exchanged) lifts anything.
 async fn exchange_for_session(
     state: AppState,
     mut tx: Box<dyn Tx>,
     code: LoginCode,
     label: &str,
+    ip: &str,
     now: f64,
 ) -> Result<Json<Value>, ApiError> {
     let user = match tx.user_by_id(&code.user_id).await? {
@@ -966,6 +980,18 @@ async fn exchange_for_session(
     };
     tx.delete_expired_user_sessions(&user.id, now).await?;
     let token = start_session(&mut *tx, &state.settings, &user.id, label, now).await?;
+    tx.clear_failed_sign_ins(&user.id).await?;
+    let network = network_of(ip);
+    if !network.is_empty() {
+        tx.remember_sign_in_network(
+            &user.id,
+            &state.limits.key(&[&network]),
+            now,
+            limits::KNOWN_NETWORKS_MAX,
+            now - limits::KNOWN_NETWORK_FOR,
+        )
+        .await?;
+    }
     let (ext, signed_in) = (
         state.ext.clone(),
         Event::SignedInWithProvider {
@@ -975,6 +1001,19 @@ async fn exchange_for_session(
     state
         .commit_then(tx, |_| async {}, async move { emit(&ext, signed_in).await })
         .await?;
+    // The session exists: what follows is housekeeping and never changes the answer.
+    let cleared = state
+        .limits
+        .forget_after_sign_in(
+            &*state.store,
+            &state.limits.key(&[&user.email, ip]),
+            &state.limits.key(&[&user.email]),
+            &limits::Counted::default(),
+        )
+        .await;
+    if let Err(e) = cleared {
+        tracing::warn!("the sign-in counts could not be cleared after a sign-in: {e:#}");
+    }
     Ok(Json(json!({"token": token, "user": me_out(&user)})))
 }
 

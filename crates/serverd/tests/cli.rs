@@ -266,7 +266,9 @@ async fn create_admin_and_reset_password_set_what_they_say() {
     );
     assert_eq!(
         ok(dir.path(), &["reset-password", "ada@example.com"], &with),
-        "the password of ada@example.com is set; its sessions are ended"
+        "the password of ada@example.com is set; its sessions are ended\n\
+         the hourly sign-in limit on the address expires on its own within the hour \
+         (set OSWX_COLLAB_CLUSTER_SECRET, the same as the server's, to lift it from here)"
     );
     let db = Db::connect(&settings(dir.path())).await.unwrap();
     let store = db.store();

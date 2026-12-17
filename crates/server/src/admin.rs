@@ -328,15 +328,23 @@ pub async fn reset_password(
             .context("the change could not be stored")?;
         // The password is set: what follows cannot undo it. A server that is running counts
         // sign-ins per address; the count of the address is lifted (the other counts expire).
-        if let Err(e) = store
-            .delete_rate_key("L2", &crate::limits::key(&[&email]))
-            .await
-        {
-            tracing::warn!("the sign-in count of the address could not be cleared: {e:#}");
+        // The hashes are keyed: with no cluster secret the running server's key lives in its
+        // memory alone, so there is nothing to lift from here and the count expires on its own.
+        if !settings.cluster_secret.is_empty() {
+            let key =
+                crate::limits::Limits::with_secret(0, &settings.cluster_secret).key(&[&email]);
+            if let Err(e) = store.delete_rate_key("L2", &key).await {
+                tracing::warn!("the sign-in count of the address could not be cleared: {e:#}");
+            }
         }
-        Ok(format!(
-            "the password of {email} is set; its sessions are ended"
-        ))
+        let mut said = format!("the password of {email} is set; its sessions are ended");
+        if settings.cluster_secret.is_empty() {
+            said.push_str(
+                "\nthe hourly sign-in limit on the address expires on its own within the hour \
+                 (set OSWX_COLLAB_CLUSTER_SECRET, the same as the server's, to lift it from here)",
+            );
+        }
+        Ok(said)
     }
     .await;
     db.close().await;

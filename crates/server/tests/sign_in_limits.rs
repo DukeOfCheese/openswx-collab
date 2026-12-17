@@ -10,7 +10,6 @@ use common::*;
 use oswx_server::Clock;
 use oswx_server::admin;
 use oswx_server::ext::NoExtensions;
-use oswx_server::limits;
 use oswx_server::mail::MemoryMailer;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -263,6 +262,19 @@ async fn what_the_limits_store_is_hashed() {
             ))
             .await;
         assert_eq!(raw, 0, "{table}");
+    }
+    // Keyed: not the plain SHA-256 of the address or the network.
+    use sha2::{Digest, Sha256};
+    for plain in ["ada@example.com", "192.0.2.0/24"] {
+        let unkeyed = hex::encode(Sha256::digest(plain.as_bytes()));
+        for (table, column) in [("rate_counts", "key"), ("sign_in_networks", "network")] {
+            let found: i64 = server
+                .scalar(&format!(
+                    "SELECT COUNT(*) FROM {table} WHERE {column} = '{unkeyed}'"
+                ))
+                .await;
+            assert_eq!(found, 0, "{plain} in {table}");
+        }
     }
     let known: i64 = server
         .scalar(&format!(
@@ -625,8 +637,13 @@ async fn a_failed_sign_in_from_a_known_network_does_not_count_in_c1_but_l1_and_n
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_operators_reset_deletes_the_l2_count_of_the_address() {
-    // (A manual clock: on the real one the attempts could straddle a bucket boundary.)
-    let (server, _clock) = timed_server().await;
+    // (A manual clock: on the real one the attempts could straddle a bucket boundary. A cluster
+    // secret: the operator's command can only make the keys of a server whose key it can derive.)
+    let server = TestServer::start_custom(
+        |s| s.cluster_secret = "a cluster secret of the right length!".into(),
+        |s| s.clock = Clock::manual(1000.0),
+    )
+    .await;
     server.register("ada@example.com").await;
     for k in 0..3 {
         wrong(
@@ -636,7 +653,7 @@ async fn the_operators_reset_deletes_the_l2_count_of_the_address() {
         )
         .await;
     }
-    let l2 = limits::key(&["ada@example.com"]);
+    let l2 = server.state.limits.key(&["ada@example.com"]);
     let count = || async {
         server
             .scalar::<i64>(&format!(

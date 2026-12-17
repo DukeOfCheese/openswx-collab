@@ -196,7 +196,10 @@ impl AppState {
             settings.max_blob_uploads_per_user,
         );
         let exports = Arc::new(Exports::from_settings(&settings));
-        let limits = Arc::new(crate::limits::Limits::new(settings.sign_in_alarm));
+        let limits = Arc::new(crate::limits::Limits::with_secret(
+            settings.sign_in_alarm,
+            &settings.cluster_secret,
+        ));
         let cluster = crate::cluster::Cluster::new(
             crate::bus::LocalBus::new(),
             crate::cluster::ClusterTiming::for_dead_after(settings.node_dead_after),
