@@ -130,9 +130,10 @@ add no capacity; the file is the shape to copy for two machines, and what the te
 `tools/check_deploy_rust.py --docker` run.
 
 The image's health check asks `GET /api/health`. `GET /api/ready` also checks the database and the storage
-(on S3 that costs a request each time): use it for a load balancer, not every few seconds. It gives its
-answer again for a second and runs one check at a time, so many callers cost one check; it logs why the
-server is not ready when that starts, then at most once a minute.
+(on S3 that costs a request): use it for a load balancer. It gives its answer again for a second and runs
+one check at a time, so many callers cost one check, and a balancer that polls every second (as the
+cluster's Caddy does) costs one storage request a second per server: poll less often if requests on your
+storage are billed. It logs why the server is not ready when that starts, then at most once a minute.
 
 ## TLS and the proxy in front
 
@@ -544,13 +545,16 @@ database"). A server that crashed only delays the next start, by at most `OSWX_C
 
 Several servers on one PostgreSQL database need `OSWX_COLLAB_CLUSTER_SECRET` and `OSWX_COLLAB_NODE_ADDRESS`
 on each, the same `OSWX_COLLAB_NODE_DEAD_AFTER`, and clocks within 1 s of each other. There is one
-cluster per database, and never one on SQLite. A cluster you can start from is
+cluster per database, and never one on SQLite. The database URL of every server must be a direct
+connection, or a session-pooled one: `LISTEN` does not work through a transaction pooler such as
+PgBouncer's, and the bus would then silently do nothing, leaving only the 30 s recheck. A cluster you
+can start from is
 `deploy/docker-compose.rust-cluster.yml` (see [Docker Compose](#docker-compose)).
 
 The servers talk to each other over **PgBus**: PostgreSQL's `LISTEN` and `NOTIFY`, on the channel
 `oswx_bus` of the database they share (each server holds two more connections for it, one to listen and
-one to send, besides the heartbeat's). It carries what one server tells the others: a session or role that ended (so the
-connections close at once), who is online in a document, and what a room tells its clients. It delivers a
+one to send, besides the heartbeat's). It carries what one server tells the others: a session or role that
+ended (so the connections close at once), who is online in a document, and what a room tells its clients. It delivers a
 message **at most once**: a message is not sent if it is over 7,000 bytes, and one that is lost (a dropped
 connection, a listener that fell behind) is not repeated. Nothing depends on one message arriving: a
 server that notices a gap checks all its sessions and open connections against the database at once, and
@@ -561,8 +565,9 @@ cluster.
 - **A server that dies** is taken over: after `OSWX_COLLAB_NODE_DEAD_AFTER` seconds without a heartbeat the
   next server a client reaches takes the document from its last snapshot and the journal, and the client
   resends what was not acknowledged. Clients are back within `dead_after` + 2 s (7 s by default; about 5 s
-  was measured with the cluster file on a Raspberry Pi), with nothing acknowledged lost. A client relayed through a server to the dead holder is closed 4410 as soon as
-  the holder is no longer in the live set, and reconnects.
+  was measured with the cluster file on a Raspberry Pi), with nothing acknowledged lost. A client relayed
+  through a server to the dead holder is closed 4410 as soon as the holder is no longer in the live set,
+  and reconnects.
 - **A server that lost its place** (its heartbeat failed for `dead_after` less 2 s on a cluster, so another
   server may hold its documents) closes its documents 4410, opens nothing and answers `/api/ready` 503
   `this server lost its place` until a heartbeat succeeds. On a database that takes one server (SQLite, or
@@ -626,10 +631,10 @@ no limit. When an extension refuses something the answer is 402; when it does no
   still held by one of them, and the others carry its clients to it. Do not put one cluster's servers on
   SQLite, and do not run two clusters on one database (they would share the bus channel).
 - **A bus message is at most 7,000 bytes.** A message over it is not sent and the other servers never
-  hear it (PostgreSQL's own limit is 8,000). Only a `notify`, a frame for the clients of a document, can
-  get there: its frame is sent encoded, so a frame over about 5,000 bytes is not carried. Clients of that
-  document connected to other servers do not get it. The messages that keep access right (revocations)
-  are small, and the recheck backstops them.
+  hear it (PostgreSQL's own limit is 8,000). Only a `notify`, a frame for the clients of a document, could
+  get there (its frame is sent encoded, so a frame over about 5,000 bytes is not carried), and the one
+  frame that can be long, `reference.update`, is split into messages that fit. The messages that keep
+  access right (revocations) are small, and the recheck backstops them.
 - **A relay can be closed once for nothing.** A relay to a server that has only just registered again
   (its row lapsed, or it restarted, and it came back) can be closed 4410 once; the client's reconnect
   heals it.

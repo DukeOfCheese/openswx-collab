@@ -13,6 +13,8 @@ protocol or the database; the change is listed here).
   cluster per database. It is at most once: a message over 7,000 bytes is not sent, one that is lost (a
   connection that dropped, a listener that fell behind) is made good by every server checking its sessions
   and roles again, and a server whose listener lost its connection does that as soon as it is back.
+  The one message that can be long, `reference.update` for an assembly with many components pinned to the
+  part, is sent as several messages (each lists some of the components; together they list all).
 - `deploy/docker-compose.rust-cluster.yml` and `deploy/Caddyfile.cluster`: two servers, PostgreSQL, Garage
   and Caddy, which health-checks `/api/ready` and so stops sending clients to a server that is stopping;
   `stop_grace_period` 20 s, the port is `HOST_PORT` (8787). `tools/check_deploy_rust.py` checks it.
@@ -31,10 +33,8 @@ protocol or the database; the change is listed here).
   over: each room settles the changes in flight, writes its snapshot and releases its lease, and only then
   closes its clients 4410 with the same reason, so they find the document free on the next server at
   once; what the node told of who is online is taken back before it ends. `OSWX_COLLAB_SHUTDOWN_TIMEOUT`
-  counts from the end of the grace; keep Docker's `stop_grace_period` at least the grace plus
-  `SHUTDOWN_TIMEOUT` plus 2 s (15 s by default, so not Docker's 10 s). A server with no cluster
-  secret does not drain and stops as before (1001). `/api/ready` also answers 503 `this server lost its
-  place` while a node is out of place.
+  counts from the end of the grace; Docker's `stop_grace_period` must cover both (see "Stopping" in
+  `docs/self-hosting.md`). A server with no cluster secret does not drain and stops as before (1001).
 - Several servers relay a client to the server that holds its document: a client may connect to any
   server, which carries the WebSocket to the holder (the `hello` as it came, closes with their code and
   reason, back-pressure from a slow client to the holder). A holder that cannot be reached or goes quiet
@@ -79,7 +79,6 @@ protocol or the database; the change is listed here).
 - With a cluster secret the start-up check of open files counts the second socket of each relayed client.
 
 ### Changed
-- Several servers on one PostgreSQL database are no longer marked "not ready yet" (see Added).
 - A server that lost its place in the cluster (its heartbeat failed) now closes its clients and refuses new
   documents with 4410 `this server lost its place; reconnect` instead of 1011 `server_error`: reconnect at
   once, as for any 4410. `/api/ready` answers 503 `this server lost its place` meanwhile.
