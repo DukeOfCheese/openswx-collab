@@ -849,7 +849,7 @@ impl TestServer {
     ///
     /// What stays running, because nothing here can reach it: the WebSocket tasks the upgrade
     /// spawned outside serve's own set (their sockets stay open), the rooms and the journal writer
-    /// (their handles leaked, so no room closes its connections), the purger and the online
+    /// (their handles leaked: see [`Hub::fence_silently`], so no room closes its connections; one still loading at the crash is closed 4410 when ready), the purger and the online
     /// publisher (which can still try to `NOTIFY`, though the bus's connections are gone). None can
     /// write to the database any more: its pools are closed, and every journal write is fenced by
     /// the lease epoch. A pool close waits for connections that are checked out, so a journal

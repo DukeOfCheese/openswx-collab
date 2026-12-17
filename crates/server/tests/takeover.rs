@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use common::*;
 use oswx_core::Op;
-use oswx_core::wire::ClientMsg;
+use oswx_server::online::ONLINE_EVERY;
 use serde_json::Value;
 use tokio::time::Instant;
 
@@ -54,7 +54,9 @@ async fn pair() -> Pair {
 }
 
 /// Connects to `server` as `client`, trying again every 250 ms for as long as it is refused (the
-/// document is not yet this node's to open), until `within` has passed since `since`.
+/// document is not yet this node's to open), until `within` has passed since `since`. (A real
+/// client's attempt can be held for `RELAY_CONNECT_WAIT` by a holder that does not answer; here an
+/// attempt is given up after 2 s.)
 async fn welcomed(
     server: &TestServer,
     doc: &str,
@@ -154,9 +156,10 @@ async fn a_crashed_holders_documents_are_taken_over_without_losing_an_acknowledg
     )
     .await;
     assert!(t1 <= TAKEOVER_WITHIN, "welcomed after {t1:?}");
+    // (a's last beat was at most a second before t0, and it counts as dead 5 s after it.)
     assert!(
-        t1 >= Duration::from_secs(2),
-        "no node took a live holder's document: {t1:?}"
+        t1 >= Duration::from_secs_f64(DEAD_AFTER - 1.0 - 0.5),
+        "no node takes a live holder's document: {t1:?}"
     );
     for change in &unanswered {
         let outcome = ada.resend(change).await;
@@ -267,7 +270,7 @@ async fn a_crashed_nodes_lists_and_connections_are_gone_from_the_survivor() {
     let t0 = Instant::now();
     cut.cut().await;
     p.a.crash().await;
-    let within = Duration::from_secs_f64(DEAD_AFTER + 1.0);
+    let within = Duration::from_secs_f64(DEAD_AFTER + ONLINE_EVERY.as_secs_f64() + 1.0);
     while listed().await != 0 || p.b.state.hub.gauges().connections != 1 {
         assert!(
             t0.elapsed() < within,
@@ -294,11 +297,11 @@ async fn a_crashed_node_says_nothing_to_its_clients() {
     let heard = ada.try_recv(Duration::from_millis(1500)).await;
     assert!(heard.is_none(), "{heard:?}");
     assert_eq!(ada.closed, None, "no close frame");
-    let _ = ada.send(&ClientMsg::Ping).await;
 }
 
 #[tokio::test]
-async fn a_relayed_client_of_a_holder_that_goes_silent_is_moved_when_the_relay_gives_up() {
+async fn a_relayed_client_of_a_holder_that_goes_silent_is_moved_when_the_holder_leaves_the_live_set()
+ {
     if !on_postgres() {
         return;
     }
@@ -314,7 +317,7 @@ async fn a_relayed_client_of_a_holder_that_goes_silent_is_moved_when_the_relay_g
     let t0 = Instant::now();
     cut.blackhole();
     p.a.crash().await;
-    let closed = tokio::time::timeout(Duration::from_secs(12), bob.closed())
+    let closed = tokio::time::timeout(Duration::from_secs(8), bob.closed())
         .await
         .expect("bob is closed");
     let closed_after = t0.elapsed();
@@ -326,23 +329,25 @@ async fn a_relayed_client_of_a_holder_that_goes_silent_is_moved_when_the_relay_g
         &p.bob,
         "bob-takeover-2",
         t0,
-        Duration::from_secs(15),
+        Duration::from_secs(8),
     )
     .await;
     eprintln!(
         "black hole: bob closed after {closed_after:?}, welcomed on b after {t1:?} \
-         (D8's target: dead_after + 2 = {:?}; RELAY_SILENT_AFTER = {:?})",
+         (D8's target {:?}; RELAY_SILENT_AFTER = {:?})",
         TAKEOVER_WITHIN,
         oswx_server::relay::RELAY_SILENT_AFTER
     );
-    // D8's target (`dead_after` + 2 = 7 s) is MISSED here, and known to be: the relay notices a
-    // holder that sends nothing only after RELAY_SILENT_AFTER (8 s), so the client is moved at
-    // about 8 s. This test holds the limit as it is; a fix (bound the relay's patience by
-    // `dead_after`) or a documented limit is for the reviewer (P10).
-    let limit = oswx_server::relay::RELAY_SILENT_AFTER + Duration::from_secs(2);
+    // The relay ends when the holder leaves the live set (its row lapses after `dead_after`, and
+    // the board's set is refreshed every ONLINE_EVERY), not 8 s after its last frame.
+    let limit = Duration::from_secs_f64(DEAD_AFTER + ONLINE_EVERY.as_secs_f64() + 1.0);
     assert!(
-        closed_after <= limit && t1 <= limit,
-        "closed after {closed_after:?}, welcomed after {t1:?}: over RELAY_SILENT_AFTER + 2 s"
+        closed_after <= limit,
+        "bob was closed after {closed_after:?}, over {limit:?}"
+    );
+    assert!(
+        t1 <= TAKEOVER_WITHIN,
+        "welcomed on b after {t1:?}, over D8's 7 s"
     );
     drop(ada);
 }

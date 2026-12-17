@@ -1179,10 +1179,13 @@ impl Hub {
     }
 
     /// For tests of a crash: [`Hub::fence`] with no word to anybody. The rooms leave the hub, as
-    /// after a fence, but are neither closed nor told anything, and their handles are leaked: the
-    /// last handle dropped would have each room close its connections 1001, and a dead process
-    /// sends no close frame. What a leaked room can still write is refused by the lease epoch (or
-    /// by a closed pool). Answers how many rooms it took out.
+    /// after a fence, but are neither closed nor told anything. Their handles are leaked
+    /// (`mem::forget`) on purpose: the clients' registrations hold handles too, and were the hub's
+    /// the last to go, dropping it would close the room in an orderly way (a snapshot, the lease
+    /// released), which could run before the test closes the pools and which a dead process does
+    /// not do. What a leaked room can still write is refused by the lease epoch (or a closed
+    /// pool). A room still loading at the crash is closed 4410 when it is ready (the fence
+    /// generation moved). Answers how many rooms it took out.
     #[doc(hidden)]
     pub fn fence_silently(&self) -> usize {
         let rooms: Vec<RoomHandle> = {

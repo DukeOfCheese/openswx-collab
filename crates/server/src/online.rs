@@ -123,6 +123,10 @@ pub struct OnlineBoard {
 struct Inner {
     entries: HashMap<Id, Entry>,
     live: HashSet<String>,
+    /// The nodes that were in the live set at one refresh and are not at a later one (a node that
+    /// is back in it is taken out again). A node never seen alive is not here: a holder that only
+    /// just started may not be in the set yet.
+    left: HashSet<String>,
     /// Since when each node that has lists is not in the live set.
     missing: HashMap<String, f64>,
 }
@@ -206,7 +210,17 @@ impl OnlineBoard {
                 .is_none_or(|since| now - since < ONLINE_GRACE)
         });
         inner.missing = missing;
+        let gone: Vec<String> = inner.live.difference(&nodes).cloned().collect();
+        inner.left.extend(gone);
+        inner.left.retain(|n| !nodes.contains(n));
         inner.live = nodes;
+    }
+
+    /// Whether `node` was alive at one refresh of the live set ([`OnlineBoard::set_live`]) and is
+    /// not at the latest: its row lapsed (or it stopped). A node never seen alive is not said to
+    /// have left, and neither is any before the first refresh.
+    pub fn has_left(&self, node: &str) -> bool {
+        self.lock().left.contains(node)
     }
 
     /// Forgets every list (the bus may have lost some: the nodes publish theirs again within
@@ -334,6 +348,22 @@ mod tests {
 
     fn live(nodes: &[&str]) -> HashSet<String> {
         nodes.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_node_has_left_only_after_it_was_seen_alive_and_is_not() {
+        let board = OnlineBoard::default();
+        assert!(!board.has_left("n1"), "nothing is known before a refresh");
+        board.set_live(live(&["n2"]), 100.0);
+        assert!(!board.has_left("n1"), "never seen alive: not left");
+        board.set_live(live(&["n1", "n2"]), 101.0);
+        assert!(!board.has_left("n1"));
+        board.set_live(live(&["n2"]), 102.0);
+        assert!(board.has_left("n1"));
+        assert!(board.has_left("n1"), "and it stays so");
+        assert!(!board.has_left("n2"));
+        board.set_live(live(&["n1", "n2"]), 103.0);
+        assert!(!board.has_left("n1"), "back");
     }
 
     #[test]
