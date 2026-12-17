@@ -344,12 +344,20 @@ where
 
 /// Two nodes, a document held by a fake holder at `address`; the restore on `b` and its answer.
 async fn restore_via(address: &str) -> (u16, Json) {
+    let (status, body, _) = timed_restore_via(address).await;
+    (status, body)
+}
+
+/// [`restore_via`], with how long the restore itself took (the set-up not counted).
+async fn timed_restore_via(address: &str) -> (u16, Json, Duration) {
     let (a, b) = TestServer::start_cluster(|s| s.request_timeout = 10.0).await;
     let world = World::new(&a).await.unwrap();
     let doc = world.document(&a, None, None, None).await;
     let holder = FakeNode::start(&b, "hostile", address).await;
     holder.hold(&doc).await;
-    restore(&b, &doc, &world.admin, json!({"seq": 0})).await
+    let started = Instant::now();
+    let (status, body) = restore(&b, &doc, &world.admin, json!({"seq": 0})).await;
+    (status, body, started.elapsed())
 }
 
 #[tokio::test]
@@ -390,10 +398,9 @@ async fn a_chunked_holder_answer_over_the_limit_is_outcome_unknown() {
         }
     })
     .await;
-    let started = Instant::now();
-    let (status, body) = restore_via(&address).await;
+    let (status, body, took) = timed_restore_via(&address).await;
     assert_eq!((status, body), (504, unknown()));
-    assert!(started.elapsed() < Duration::from_secs(8));
+    assert!(took < Duration::from_secs(8), "{took:?}");
     task.abort();
 }
 
