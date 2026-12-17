@@ -1533,6 +1533,53 @@ async fn reference_update_reaches_only_open_assemblies_pinned_to_an_older_state(
     );
 }
 
+/// An assembly with 300 components pinned to one part, open on the other node: the announcement
+/// is too big for one bus message, so it goes in several, and the client gets every component.
+#[tokio::test]
+async fn a_big_reference_update_reaches_the_other_node_in_pieces() {
+    if !on_postgres() {
+        return;
+    }
+    let (a, b) = TestServer::start_cluster(|_| {}).await;
+    let world = World::new(&a).await.unwrap();
+    let part = world.document(&a, None, None, None).await;
+    let mut p = Live::connect(&a, &part, &world.admin).await;
+    assert_eq!(p.change(vec![set_depth(12)], vec![], vec![]).await.seq(), 1);
+    let ids: Vec<String> = (0..300).map(|n| format!("component-{n:0>40}")).collect();
+    let asm = make_ok(
+        &a,
+        &world,
+        assembly(
+            ids.iter().map(|id| component(id, &part, 0, None)).collect(),
+            vec![],
+        ),
+        "Big",
+    )
+    .await;
+    // (The assembly is open on B only: the announcement is made on A.)
+    let mut live = Live::connect(&b, &asm, &world.admin).await;
+    version(&a, &part, &world.admin, "Rev 1").await;
+    let mut got: Vec<String> = Vec::new();
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while got.len() < ids.len() && tokio::time::Instant::now() < end {
+        let left = end - tokio::time::Instant::now();
+        let Ok(m) = tokio::time::timeout(left, live.recv()).await else {
+            break;
+        };
+        if let ServerMsg::ReferenceUpdate {
+            document,
+            components,
+        } = m
+        {
+            assert_eq!(document, part);
+            got.extend(components);
+        }
+    }
+    got.sort();
+    assert_eq!(got.len(), ids.len(), "components announced to B's client");
+    assert_eq!(got, ids, "every component was announced to B's client");
+}
+
 // ------------------------------------------------------------------ v2: bounded reads
 
 #[tokio::test]
