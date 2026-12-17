@@ -64,6 +64,9 @@ const STALE_LOADS: usize = 3;
 /// How long shutdown waits for the rooms to close.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(60);
 
+/// How many reads an access recheck ([`Hub::recheck_access`]) has in flight at once.
+pub const RECHECK_AT_ONCE: usize = 8;
+
 /// Someone connected to a document, as the document list shows them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Online {
@@ -187,6 +190,47 @@ impl Entry {
 /// A revoked connection's room, the connection and its account.
 type Revoked = (RoomHandle, ConnId, Id);
 
+/// Whether a session still works: it exists, has not expired and belongs to an account that may
+/// sign in (read from the database, never from the cache). `None`: it could not be read.
+async fn session_works(store: &dyn Store, token_hash: &str, now: f64) -> Option<bool> {
+    let session = match store.session_by_hash(token_hash).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!("a session could not be read again: {e:#}");
+            return None;
+        }
+    };
+    let Some(session) = session.filter(|s| s.expires_at >= now) else {
+        return Some(false);
+    };
+    match store.user_by_id(&session.user_id).await {
+        Ok(user) => Some(user.is_some_and(|u| u.active())),
+        Err(e) => {
+            tracing::debug!("an account could not be read again: {e:#}");
+            None
+        }
+    }
+}
+
+/// The role of `user` in `project` now: `Some(None)` when there is none (or the project is gone);
+/// `None` when it could not be read.
+async fn role_now(store: &dyn Store, user: &Id, project: &Id) -> Option<Option<ProjectRole>> {
+    match store.project_by_id(project).await {
+        Ok(Some(p)) => match role_in_project(store, user, &p).await {
+            Ok(role) => Some(role),
+            Err(e) => {
+                tracing::debug!("a role could not be read again: {e:?}");
+                None
+            }
+        },
+        Ok(None) => Some(None),
+        Err(e) => {
+            tracing::debug!("a project could not be read again: {e:#}");
+            None
+        }
+    }
+}
+
 /// Tells the rooms of revoked connections (never under the registry lock).
 fn tell_rooms(revoked: Vec<Revoked>, code: u16, reason: &str, user_wide: bool) {
     for (room, conn, user) in revoked {
@@ -208,6 +252,13 @@ impl Registry {
     }
 }
 
+/// What the access rechecks have done so far.
+#[derive(Debug, Default)]
+struct RecheckRounds {
+    /// Every call numbered up to this one had its round begun.
+    covered: u64,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     rooms: Mutex<HashMap<Id, RoomHandle>>,
@@ -218,6 +269,13 @@ struct Inner {
     /// fence and is ready after it is stale.
     fences: AtomicU64,
     registry: Mutex<Registry>,
+    /// This node lost its place in the cluster (its row lapsed): it opens no room until it is
+    /// back ([`Hub::set_out_of_place`]).
+    out_of_place: AtomicBool,
+    /// The access rechecks: the round running holds it ([`Hub::recheck_access`]).
+    recheck: tokio::sync::Mutex<RecheckRounds>,
+    /// How many access rechecks were asked for.
+    rechecks_asked: AtomicU64,
     /// The document sockets open ([`Hub::take_socket`]).
     sockets: AtomicUsize,
     sweeper: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -384,6 +442,10 @@ impl Hub {
     /// The room of `doc`, loading it if it is not open: the document (which must exist and not be
     /// deleted) is leased to this process, then its head is loaded from the store.
     pub async fn open(&self, state: &AppState, doc: &str) -> Result<RoomHandle, OpenError> {
+        // (Before any read: a node out of place leases nothing.)
+        if self.is_out_of_place() && self.loaded(doc).is_none() {
+            return Err(OpenError::LostPlace);
+        }
         if self.inner.closing.load(Ordering::SeqCst) {
             return Err(OpenError::ShuttingDown);
         }
@@ -398,6 +460,7 @@ impl Hub {
             let _held = gate.lock().await;
             match self.current(doc).await {
                 Some(room) => Ok(room),
+                None if self.is_out_of_place() => Err(OpenError::LostPlace),
                 None if self.inner.closing.load(Ordering::SeqCst) => Err(OpenError::ShuttingDown),
                 None => self.load_and_insert(state, doc).await,
             }
@@ -705,6 +768,161 @@ impl Hub {
                 room.revoke(None, user, close::ACCESS_CHANGED, reason, true);
             }
         }
+    }
+
+    /// Marks the node as out of place (`true`: it lost its place in the cluster) or back in it.
+    /// While out of place, a document whose room is not loaded is not opened: [`Hub::open`]
+    /// answers [`OpenError::LostPlace`] before any read.
+    pub fn set_out_of_place(&self, out: bool) {
+        self.inner.out_of_place.store(out, Ordering::SeqCst);
+    }
+
+    /// Whether the node is out of place ([`Hub::set_out_of_place`]).
+    pub fn is_out_of_place(&self) -> bool {
+        self.inner.out_of_place.load(Ordering::SeqCst)
+    }
+
+    /// Reads again, from the database, the session and the role of every settled connection, and
+    /// closes those whose session ended or expired or whose account may not sign in (4401 `sign in
+    /// again`), and those whose role went or differs from the one they joined with (4403 `your
+    /// access changed`). It is the backstop for a revocation that never arrived (a lost bus
+    /// message, a node that was away). Unsettled connections are skipped: their handshake reads
+    /// afresh. A read that fails leaves its connections open (this round; the next one reads
+    /// again). At most [`RECHECK_AT_ONCE`] reads run at once, and none holds the registry.
+    ///
+    /// One round runs at a time. A call made while one runs waits for it and then runs a round of
+    /// its own (the one running may have read before the change the caller knows of); calls that
+    /// meanwhile arrive too are covered by that one round, and answer 0. Answers how many
+    /// connections this call's round closed.
+    pub async fn recheck_access(&self, store: &dyn Store, now: f64) -> usize {
+        let ticket = self.inner.rechecks_asked.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut rounds = self.inner.recheck.lock().await;
+        if rounds.covered >= ticket {
+            return 0;
+        }
+        // Every call asked for so far is covered by the round that begins now.
+        rounds.covered = self.inner.rechecks_asked.load(Ordering::SeqCst);
+        self.recheck_round(store, now).await
+    }
+
+    async fn recheck_round(&self, store: &dyn Store, now: f64) -> usize {
+        use futures_util::StreamExt;
+
+        /// A settled connection: its account, session, project and role.
+        struct Seen {
+            conn: ConnId,
+            user: Id,
+            token_hash: String,
+            project: Id,
+            role: ProjectRole,
+        }
+        let seen: Vec<Seen> = {
+            let registry = lock(&self.inner.registry);
+            registry
+                .entries
+                .iter()
+                .filter(|(_, e)| e.revoked.is_none())
+                .filter_map(|(conn, e)| {
+                    e.settled.as_ref().map(|(project, role)| Seen {
+                        conn: *conn,
+                        user: e.user.clone(),
+                        token_hash: e.token_hash.clone(),
+                        project: project.clone(),
+                        role: *role,
+                    })
+                })
+                .collect()
+        };
+        if seen.is_empty() {
+            return 0;
+        }
+        let mut failed = false;
+
+        // The sessions, one read each. `Some(true)`: it works; `Some(false)`: it does not.
+        let mut tokens: Vec<&str> = seen.iter().map(|s| s.token_hash.as_str()).collect();
+        tokens.sort_unstable();
+        tokens.dedup();
+        let sessions: HashMap<&str, Option<bool>> = futures_util::stream::iter(tokens)
+            .map(|token| async move { (token, session_works(store, token, now).await) })
+            .buffer_unordered(RECHECK_AT_ONCE)
+            .collect()
+            .await;
+        let mut ended: Vec<ConnId> = Vec::new();
+        let mut alive: Vec<&Seen> = Vec::new();
+        for s in &seen {
+            match sessions.get(s.token_hash.as_str()).copied().flatten() {
+                Some(false) => ended.push(s.conn),
+                Some(true) => alive.push(s),
+                None => failed = true,
+            }
+        }
+
+        // The roles, one read per account and project.
+        let mut pairs: Vec<(&Id, &Id)> = alive.iter().map(|s| (&s.user, &s.project)).collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        let roles: HashMap<(&Id, &Id), Option<Option<ProjectRole>>> =
+            futures_util::stream::iter(pairs)
+                .map(|(user, project)| async move {
+                    ((user, project), role_now(store, user, project).await)
+                })
+                .buffer_unordered(RECHECK_AT_ONCE)
+                .collect()
+                .await;
+        let mut changed: Vec<(ConnId, &Id, ProjectRole)> = Vec::new();
+        for s in &alive {
+            match roles.get(&(&s.user, &s.project)).copied().flatten() {
+                Some(now) if now != Some(s.role) => changed.push((s.conn, &s.project, s.role)),
+                Some(_) => {}
+                None => failed = true,
+            }
+        }
+        if failed {
+            tracing::warn!("an access recheck could not read everything; those connections stay");
+        }
+
+        // Closes what is still as it was seen (a connection that settled again was judged by its
+        // own handshake).
+        let close = |conns: Vec<(ConnId, Option<(&Id, ProjectRole)>)>, code: u16, reason: &str| {
+            let revoked = {
+                let mut registry = lock(&self.inner.registry);
+                let mut revoked = Vec::new();
+                let mut n = 0;
+                for (conn, was) in conns {
+                    let Some(entry) = registry.entries.get_mut(&conn) else {
+                        continue;
+                    };
+                    let same = match (&entry.settled, was) {
+                        (Some((p, r)), Some((wp, wr))) => p == wp && *r == wr,
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    };
+                    if entry.revoked.is_none() && same {
+                        revoked.extend(entry.revoke(conn, code, reason, false));
+                        n += 1;
+                    }
+                }
+                (n, revoked)
+            };
+            tell_rooms(revoked.1, code, reason, false);
+            revoked.0
+        };
+        let n_sessions = close(
+            ended.into_iter().map(|c| (c, None)).collect(),
+            close::SIGN_IN,
+            "sign in again",
+        );
+        let n_roles = close(
+            changed
+                .into_iter()
+                .map(|(c, p, r)| (c, Some((p, r))))
+                .collect(),
+            close::ACCESS_CHANGED,
+            "your access changed",
+        );
+        metrics::dropped(DropCause::Session, n_sessions);
+        metrics::dropped(DropCause::Access, n_roles);
+        n_sessions + n_roles
     }
 
     /// Closes every connection to a document (4404, telling the clients why) and unloads its room

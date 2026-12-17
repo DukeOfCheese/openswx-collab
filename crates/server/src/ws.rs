@@ -370,7 +370,17 @@ async fn serve(
                 drop(registration);
                 return;
             }
-            Err(e @ (OpenError::Failed(_) | OpenError::LostPlace)) => {
+            Err(OpenError::LostPlace) => {
+                send_refusal(
+                    &outbox,
+                    "moved",
+                    "this server lost its place; reconnect",
+                    close::MOVED,
+                );
+                drop(registration);
+                return drain(stream).await;
+            }
+            Err(e @ OpenError::Failed(_)) => {
                 server_error(e.into());
                 send_refusal(&outbox, "server_error", "try again", close::SERVER_ERROR);
                 drop(registration);
