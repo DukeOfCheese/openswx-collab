@@ -892,7 +892,11 @@ impl Hub {
                 .await;
         let mut changed: Vec<(ConnId, &Id, ProjectRole)> = Vec::new();
         for s in &alive {
-            match roles.get(&(s.user.clone(), s.project.clone())).copied().flatten() {
+            match roles
+                .get(&(s.user.clone(), s.project.clone()))
+                .copied()
+                .flatten()
+            {
                 Some(now) if now != Some(s.role) => changed.push((s.conn, &s.project, s.role)),
                 Some(_) => {}
                 None => failed = true,

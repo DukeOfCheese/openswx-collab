@@ -160,6 +160,11 @@ async fn a_call_made_while_a_round_runs_gets_a_round_that_sees_what_changed_sinc
     server.sql(&end_session(&world)).await;
     let second = spawn_recheck(&server);
     settle().await;
+    assert_eq!(
+        gate.waiting(),
+        1,
+        "round 2 has not begun: it waits for round 1"
+    );
     gate.open();
     assert_eq!(first.await.unwrap(), 0, "round 1 read before the change");
     assert_eq!(second.await.unwrap(), 1, "round 2 read after it");
