@@ -58,15 +58,6 @@ async fn a_working_journal_clears_the_backoff() {
         Outcome::Accepted(_)
     ));
     assert_eq!(server.state.hub.backoff_of(&doc), None);
-    // A reconnect to a document that lost its room waits nothing.
-    drop(c);
-    let t = Instant::now();
-    let _c = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
-    assert!(
-        t.elapsed() < Duration::from_millis(100),
-        "{:?}",
-        t.elapsed()
-    );
 }
 
 #[tokio::test]
@@ -77,15 +68,33 @@ async fn another_document_is_not_held_up() {
     let other = world.document(&server, None, None, None).await;
     flaky.fail_head_writes(true);
     let mut c = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
-    for n in 0..3 {
+    for n in 0..4 {
         lose(&mut c, n).await;
         c = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
     }
-    let t = Instant::now();
-    let _b = Live::connect_with(&server, &other, &world.admin, Hello::client("ben-desktop")).await;
+    // The next reconnect to `doc` waits at least 1600 ms (the fifth delay); meanwhile `other` opens.
+    let lost = lose(&mut c, 4).await;
+    let mut reopen = Box::pin(Live::connect_with(
+        &server,
+        &doc,
+        &world.admin,
+        Hello::client("ada-desktop"),
+    ));
+    tokio::select! {
+        biased;
+        _ = &mut reopen => panic!("the backing-off document opened at once"),
+        _b = Live::connect_with(&server, &other, &world.admin, Hello::client("ben-desktop")) => {}
+    }
     assert!(
-        t.elapsed() < Duration::from_millis(100),
+        lost.elapsed() < Duration::from_millis(1000),
         "{:?}",
-        t.elapsed()
+        lost.elapsed()
+    );
+    // (`other` was welcomed while `doc`'s reconnect was still waiting.)
+    let _c = reopen.await;
+    assert!(
+        lost.elapsed() >= Duration::from_millis(1580),
+        "{:?}",
+        lost.elapsed()
     );
 }

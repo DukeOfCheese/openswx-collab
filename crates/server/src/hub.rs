@@ -549,6 +549,7 @@ impl Hub {
     }
 
     /// The document's current back-off delay, if it has one (for tests).
+    #[doc(hidden)]
     pub fn backoff_of(&self, doc: &str) -> Option<Duration> {
         let now = tokio::time::Instant::now();
         lock(&self.inner.backoffs)
