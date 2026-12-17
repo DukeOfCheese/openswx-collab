@@ -214,6 +214,8 @@ def one_run(name: str, args: list[str], n: int, database: str, pg, out_dir: str,
                              + (f" - {nodes} nodes" if cluster else ""),
                    *args]
         if args[0] == "idle":
+            # loadgen's own RSS samples (in its report) cover this one process, node 0; the sums over
+            # every node are the ones this script measures (`runs.json`).
             command += ["--pid", str(servers[0].pid)]
         started = time.monotonic()
         with open(loadgen_err, "wb") as err:

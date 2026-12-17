@@ -75,6 +75,7 @@ impl Target {
     /// The node connection `n` uses. Connection `n` opens document `n % docs`, so the node is chosen by
     /// `(n / docs) % nodes`: with an even number of documents `n % nodes` would put every connection of a
     /// document on one node and nothing would ever be relayed.
+    /// (A `many-docs` run with fewer editors per document than nodes leaves some nodes without connections.)
     pub fn node_for(&self, n: usize) -> &str {
         let docs = self.documents.len().max(1);
         let nodes = if self.nodes.is_empty() {
