@@ -2,6 +2,10 @@
 //! `Authorization`, the cluster secret and the client's address go out; the holder's answer comes
 //! back unchanged.
 //!
+//! A forward that fails before anything reached the holder is 503 `busy` (nothing was done); one
+//! that fails after the request was sent (a time limit, a reset, an answer that is not one) is 504
+//! `outcome_unknown`: the holder may have done it.
+//!
 //! [`holder_url`] builds the address of the holder for both the relay and the forwarded REST calls;
 //! [`forward_json`] sends one JSON request and passes the answer back.
 
@@ -18,23 +22,29 @@ use crate::client_addr::{CLIENT_ADDRESS_HEADER, CLUSTER_HEADER};
 use crate::error::{ApiError, BUSY};
 use crate::state::AppState;
 
-/// The most of the holder's answer that is read; more is 503 `busy`.
+/// The most of the holder's answer that is read; more is 504 `outcome_unknown`.
 pub(crate) const FORWARD_BODY_MAX: usize = 1_048_576;
 
-/// The share of `request_timeout` the forward may take, so that it gives up (503 `busy`) before the
-/// route's own limit does (503 `request_timeout`).
+/// The share of `request_timeout` the forward may take, so that it gives up (504 `outcome_unknown`)
+/// before the route's own limit does (503 `request_timeout`).
 pub(crate) const FORWARD_SHARE: f64 = 0.8;
 
-/// The one client for forwarded requests: no redirects, no proxy from the environment.
+/// The one client for forwarded requests: no redirects, no proxy from the environment, and the
+/// roots of [`crate::tls`] (Mozilla's, which reqwest brings, and the machine's).
 fn http_client() -> Option<&'static reqwest::Client> {
     static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
+            let mut client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
-                .no_proxy()
-                .build()
-                .ok()
+                .no_proxy();
+            for root in crate::tls::machine_roots() {
+                // (A root that does not parse is left out.)
+                if let Ok(root) = reqwest::Certificate::from_der(&root) {
+                    client = client.add_root_certificate(root);
+                }
+            }
+            client.build().ok()
         })
         .as_ref()
 }
@@ -47,8 +57,11 @@ fn forward_limit(request_timeout: f64) -> Duration {
 /// Sends `body` as JSON in a `POST` to `url` on the holder `node_id`, with the client's
 /// `Authorization` (and nothing else of its headers), the cluster secret and `client`'s address, and
 /// answers what the holder answered: its status, `content-type`, `retry-after` and body. A
-/// connection that fails, a time limit, an answer over [`FORWARD_BODY_MAX`] or an address that is no
-/// address is 503 `busy`, logged at warn with the holder's id (never a header or the error text).
+/// An address that is no address, a client that cannot be built and a connection that cannot be made
+/// are 503 `busy` (nothing reached the holder); a time limit, a connection that fails after the
+/// request went out, an answer that is not an HTTP response, a redirect or an answer over
+/// [`FORWARD_BODY_MAX`] is 504 `outcome_unknown` (the holder may have done it). Each is logged at
+/// warn with the holder's id (never a header or the error text).
 pub(crate) async fn forward_json(
     state: &AppState,
     node_id: &str,
@@ -57,19 +70,27 @@ pub(crate) async fn forward_json(
     client: &str,
     body: &impl Serialize,
 ) -> Result<Response, ApiError> {
-    let failed = |kind: &str| {
+    // Nothing reached the holder.
+    let busy = |kind: &str| {
         warn!(node = node_id, "a forwarded request failed: {kind}");
         ApiError::Unavailable(BUSY)
     };
-    let Some(url) = url else {
-        return Err(failed("bad_address"));
+    // The request may have reached it.
+    let failed = |kind: &str| {
+        warn!(node = node_id, "a forwarded request failed: {kind}");
+        ApiError::OutcomeUnknown
     };
-    let (Some(http), Ok(mut secret), Ok(address)) = (
-        http_client(),
+    let Some(url) = url else {
+        return Err(busy("bad_address"));
+    };
+    let Some(http) = http_client() else {
+        return Err(busy("client_build"));
+    };
+    let (Ok(mut secret), Ok(address)) = (
         HeaderValue::from_str(&state.settings.cluster_secret),
         HeaderValue::from_str(client),
     ) else {
-        return Err(failed("bad_header"));
+        return Err(busy("bad_header"));
     };
     secret.set_sensitive(true);
     let mut request = http
@@ -86,8 +107,9 @@ pub(crate) async fn forward_json(
     }
     let mut response = match request.send().await {
         Ok(response) => response,
+        Err(e) if e.is_connect() || e.is_builder() => return Err(busy("connect")),
         Err(e) if e.is_timeout() => return Err(failed("timeout")),
-        Err(_) => return Err(failed("connect")),
+        Err(_) => return Err(failed("request")),
     };
     let status = response.status();
     // (The holder's API never redirects: a redirect is never followed or passed on.)
@@ -113,7 +135,7 @@ pub(crate) async fn forward_json(
             }
             Ok(None) => break,
             Err(e) if e.is_timeout() => return Err(failed("timeout")),
-            Err(_) => return Err(failed("connect")),
+            Err(_) => return Err(failed("body")),
         }
     }
     let mut answer = Response::new(Body::from(bytes));
@@ -128,8 +150,8 @@ pub(crate) async fn forward_json(
 }
 
 /// The URL of `segments` on the node whose row says `address`, or `None` when the address is empty,
-/// is not `http://` or `https://`, has an empty authority (`http:///x`) or userinfo, or does not parse; and for a segment
-/// that is `.` or `..`. Every segment is percent-encoded as one path
+/// is not `http://` or `https://`, has an empty authority (`http:///x`) or userinfo, or does not
+/// parse; and for a segment that is `.` or `..`. Every segment is percent-encoded as one path
 /// segment. With `websocket` the scheme becomes `ws` (for `http`) or `wss` (for `https`).
 pub(crate) fn holder_url(address: &str, segments: &[&str], websocket: bool) -> Option<url::Url> {
     if !(address.starts_with("http://") || address.starts_with("https://")) {

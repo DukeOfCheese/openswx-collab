@@ -56,7 +56,8 @@ rand = "0.10"
 # Makes a certificate authority and a certificate for the mail tests (dev-dependencies only).
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 # The machine's trust store, for the mail server's certificate (already used by object_store).
-rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+webpki-roots = "1"
 rustls-native-certs = "0.8"
 scrypt = "0.12"
 sha2 = "0.11"

@@ -389,7 +389,7 @@ async fn run_server(settings: Settings, ext: Arc<dyn Extensions>, address: Socke
     let metrics = !settings.metrics_token.is_empty();
     let trusted_proxies = settings.trusted_proxies.len();
     let public_url = settings.public_url.clone();
-    raise_open_files(settings.max_connections);
+    raise_open_files(&settings);
     // The signals are listened for before anything is opened: a stop during a slow start ends
     // the program rather than being lost.
     let mut signals = match Signals::listen() {
@@ -451,21 +451,38 @@ async fn run_server(settings: Settings, ext: Arc<dyn Extensions>, address: Socke
 /// storage, uploads being written, the log.
 const FILES_BESIDES_CONNECTIONS: u64 = 256;
 
-/// How many files the server would like to have open at once for `max_connections`.
-fn files_wanted(max_connections: usize) -> u64 {
-    u64::try_from(max_connections + oswx_server::serve::HEALTH_RESERVE)
+/// How many files the server would like to have open at once for `max_connections`, and
+/// `relayed` document connections that it may carry on to another server (a relayed client holds a
+/// second socket here, to the holder).
+fn files_wanted(max_connections: usize, relayed: usize) -> u64 {
+    u64::try_from(max_connections + oswx_server::serve::HEALTH_RESERVE + relayed)
         .unwrap_or(u64::MAX)
         .saturating_add(FILES_BESIDES_CONNECTIONS)
 }
 
-/// What to warn about a limit of `limit` open files (`None`: no limit) for `max_connections`.
-fn open_files_warning(limit: Option<u64>, max_connections: usize) -> Option<String> {
-    let wanted = files_wanted(max_connections);
+/// How many document connections `settings` lets this server relay: all it takes, with a cluster
+/// secret (without one nothing is relayed).
+fn relayed_connections(settings: &oswx_server::config::Settings) -> usize {
+    if settings.cluster_secret.is_empty() {
+        0
+    } else {
+        settings.max_document_connections()
+    }
+}
+
+/// What to warn about a limit of `limit` open files (`None`: no limit) for `max_connections` and
+/// `relayed` relayed connections.
+fn open_files_warning(
+    limit: Option<u64>,
+    max_connections: usize,
+    relayed: usize,
+) -> Option<String> {
+    let wanted = files_wanted(max_connections, relayed);
     let limit = limit?;
     (limit < wanted).then(|| {
         format!(
             "this process may open {limit} files, and OSWX_COLLAB_MAX_CONNECTIONS={max_connections} \
-            needs about {wanted}: past that, new connections (health checks included) wait until \
+            needs about {wanted} (relayed document connections included): past that, new connections (health checks included) wait until \
             others close. Raise the limit (`ulimit -n`, or `ulimit: nofile` for Docker) or lower \
             OSWX_COLLAB_MAX_CONNECTIONS"
         )
@@ -475,8 +492,10 @@ fn open_files_warning(limit: Option<u64>, max_connections: usize) -> Option<Stri
 /// Raises this process's soft limit on open files to its hard limit (Docker has given containers
 /// a soft limit of 1,024 since version 25, below what `max_connections` needs), and warns when it
 /// is still too low.
-fn raise_open_files(max_connections: usize) {
-    if let Some(warning) = open_files_warning(open_files_limit(), max_connections) {
+fn raise_open_files(settings: &oswx_server::config::Settings) {
+    let relayed = relayed_connections(settings);
+    if let Some(warning) = open_files_warning(open_files_limit(), settings.max_connections, relayed)
+    {
         tracing::warn!("{warning}");
     }
 }
@@ -644,15 +663,29 @@ mod tests {
     #[test]
     fn a_limit_on_open_files_below_max_connections_is_warned_about() {
         // Docker's soft default against the default 4,096 connections.
-        let warning = open_files_warning(Some(1024), 4096).unwrap();
+        let warning = open_files_warning(Some(1024), 4096, 0).unwrap();
         assert!(
             warning.contains("1024") && warning.contains("4360"),
             "{warning}"
         );
-        assert_eq!(open_files_warning(Some(65536), 4096), None);
-        assert_eq!(open_files_warning(Some(4360), 4096), None);
-        assert!(open_files_warning(Some(4359), 4096).is_some());
-        assert_eq!(open_files_warning(None, 4096), None);
+        assert_eq!(open_files_warning(Some(65536), 4096, 0), None);
+        assert_eq!(open_files_warning(Some(4360), 4096, 0), None);
+        assert!(open_files_warning(Some(4359), 4096, 0).is_some());
+        assert_eq!(open_files_warning(None, 4096, 0), None);
+    }
+
+    #[test]
+    fn a_cluster_secret_adds_the_relayed_connections_to_the_files_wanted() {
+        let mut settings = oswx_server::config::Settings::default();
+        assert_eq!(settings.max_connections, 4096);
+        assert_eq!(relayed_connections(&settings), 0);
+        settings.cluster_secret = "s".repeat(32);
+        // The most document connections (3,584 of 4,096), each with a second socket.
+        assert_eq!(relayed_connections(&settings), 3584);
+        assert_eq!(files_wanted(4096, 3584), 4360 + 3584);
+        let warning = open_files_warning(Some(4360), 4096, 3584).unwrap();
+        assert!(warning.contains("7944"), "{warning}");
+        assert_eq!(open_files_warning(Some(7944), 4096, 3584), None);
     }
 
     #[test]

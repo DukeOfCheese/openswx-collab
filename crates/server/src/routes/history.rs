@@ -559,6 +559,7 @@ async fn restore(
                     return Err(ApiError::Unavailable(crate::error::BUSY));
                 }
                 let url = holder_url(&address, &["api", "documents", &doc.id, "restore"], false);
+                // (503 busy if nothing reached the holder, 504 outcome_unknown if it may have.)
                 return forward_json(&state, &node_id, url, &headers, &client, &body).await;
             }
             // (Nothing was done: this one is shutting down, or it lost its place while the

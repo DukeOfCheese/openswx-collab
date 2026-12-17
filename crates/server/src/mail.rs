@@ -302,35 +302,12 @@ pub fn reset_text(url: &str, minutes: u32) -> (String, String) {
 fn tls_parameters(host: &str) -> anyhow::Result<TlsParameters> {
     let mut parameters =
         TlsParameters::builder(host.to_owned()).certificate_store(CertificateStore::WebpkiRoots);
-    for root in machine_roots() {
+    for root in crate::tls::machine_roots() {
         parameters = parameters.add_root_certificate(Certificate::from_der(root)?);
     }
     parameters
         .build_rustls()
         .context("the TLS settings for the mail server could not be made")
-}
-
-/// The roots of the machine's trust store that can be used, in DER. One that cannot be read is
-/// left out (a store often holds a few), and a store that cannot be read at all gives none:
-/// Mozilla's roots are still there, so neither stops the server.
-fn machine_roots() -> Vec<Vec<u8>> {
-    let found = rustls_native_certs::load_native_certs();
-    let mut usable = rustls::RootCertStore::empty();
-    let roots: Vec<Vec<u8>> = found
-        .certs
-        .into_iter()
-        .filter(|root| usable.add(root.clone()).is_ok())
-        .map(|root| root.to_vec())
-        .collect();
-    if !found.errors.is_empty() {
-        tracing::warn!(
-            "part of the machine's trust store could not be read ({} errors); {} of its roots \
-             are trusted for the mail server",
-            found.errors.len(),
-            roots.len()
-        );
-    }
-    roots
 }
 
 /// How long a connection to the mail server may take, per step (the Python server's 20 s).

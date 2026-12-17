@@ -14,7 +14,9 @@ protocol or the database; the change is listed here).
   the document could not be relayed. Needs the cluster secret; list the servers' private network in
   `OSWX_COLLAB_TRUSTED_PROXIES`. Several servers are still not ready (PgBus, drain and crash takeover next).
 - `POST /api/documents/{id}/restore` on a server that does not hold the document is forwarded to the one
-  that does (its answer, refusals included, comes back unchanged; 503 `busy` when it cannot be reached).
+  that does (its answer, refusals included, comes back unchanged; 503 `busy` when it cannot be reached;
+  504 `outcome_unknown` when it timed out or failed after the request was sent: the restore may have been
+  done, so reload the document).
 - Who is online in a document is shown whichever server holds it: servers publish their rooms' lists to the
   others (with a cluster secret only), refreshed every 30 s and dropped for a server that is not alive.
 - Limits on sign-in, password reset and OAuth start that every server of a cluster counts alike: per network
@@ -39,6 +41,14 @@ protocol or the database; the change is listed here).
   heartbeat has a connection of its own (one more per server). On a database that takes one server (SQLite,
   or PostgreSQL without a cluster secret) a slow write or a database stall shorter than
   `OSWX_COLLAB_NODE_DEAD_AFTER` never closes documents (only a heartbeat found lapsed does).
+
+### Fixed
+- A relay to a node at an `https://` address no longer panics (and leaves its socket open): its TLS settings
+  name the `ring` provider and trust Mozilla's roots and the machine's, and a forwarded restore trusts the
+  same roots. Every exit of a document connection (a panic included) now closes it.
+- A relayed connection clears its take-over at the connection limit once the holder has welcomed it, and the
+  relay pings a holder only when it has sent nothing for 2 s.
+- With a cluster secret the start-up check of open files counts the second socket of each relayed client.
 
 ### Changed
 - `moved` / close 4410 now also means a document open on another server could not be relayed (it is no longer sent just because another server holds it).

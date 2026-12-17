@@ -315,6 +315,9 @@ async fn serve(
         conn::write(sink, writer_outbox).await;
         drop(writer_place);
     });
+    // The writer ends only when the outbox is closed: whichever way this function ends from here
+    // on (a panic included), the outbox is closed, so that the socket and its place go.
+    let _closes = CloseOutbox(outbox.clone());
     let heard = conn::Heard::new(state.clock.clone());
     let mut request = JoinRequest {
         conn,
@@ -358,10 +361,10 @@ async fn serve(
                     &state,
                     (&node_id, &address),
                     &document_id,
-                    hello_bytes.take().unwrap_or_default(),
-                    &client_addr,
+                    (hello_bytes.take().unwrap_or_default(), &client_addr),
                     outbox,
                     stream,
+                    &registration,
                 )
                 .await;
                 drop(registration);
@@ -438,6 +441,20 @@ async fn serve(
     drop(registration);
 }
 
+/// Closes a connection's queue when dropped, if nothing closed it before (a close that is already
+/// there is kept): 1011 after a panic, a normal close otherwise.
+pub(crate) struct CloseOutbox(pub(crate) Arc<Outbox>);
+
+impl Drop for CloseOutbox {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.close(close::SERVER_ERROR, "try again");
+        } else {
+            self.0.close(close::NORMAL, "");
+        }
+    }
+}
+
 /// An `error` and a close, through a connection's queue (whose writer is already running).
 pub(crate) fn send_refusal(outbox: &Outbox, code: &str, message: &str, close_code: u16) {
     outbox.release(error_frame(code, message));
@@ -455,4 +472,33 @@ pub(crate) async fn drain(mut stream: futures_util::stream::SplitStream<WebSocke
         }
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_closes_the_outbox_server_error() {
+        let outbox = Outbox::new(1 << 20);
+        let guarded = outbox.clone();
+        let result = std::panic::catch_unwind(move || {
+            let _closes = CloseOutbox(guarded);
+            panic!("the relay failed");
+        });
+        assert!(result.is_err());
+        assert!(outbox.is_closed());
+        assert_eq!(outbox.close_code(), Some(close::SERVER_ERROR));
+    }
+
+    #[test]
+    fn an_ordinary_exit_closes_the_outbox_but_keeps_an_earlier_close() {
+        let outbox = Outbox::new(1 << 20);
+        drop(CloseOutbox(outbox.clone()));
+        assert_eq!(outbox.close_code(), Some(close::NORMAL));
+        let moved = Outbox::new(1 << 20);
+        moved.close(close::MOVED, "elsewhere");
+        drop(CloseOutbox(moved.clone()));
+        assert_eq!(moved.close_code(), Some(close::MOVED));
+    }
 }

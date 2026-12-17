@@ -25,7 +25,16 @@
 //! the relay pings it every [`RELAY_PING_EVERY`] and gives up after [`RELAY_SILENT_AFTER`] without
 //! a single frame or pong (the client's own node answers the client's pings, so nothing else
 //! would notice), except while it waits for the client's queue (then `write_timeout` governs).
-//! A holder that stays alive but stops serving a document is for the cluster's crash takeover.
+//! A holder whose room queue for this document is full stops reading its sockets, and so stops
+//! answering pings: a relayed client is then closed 4410 after [`RELAY_SILENT_AFTER`] (8 s) where a
+//! client connected to the holder itself would wait. It reconnects (to the holder, or to whichever
+//! node holds the document by then). A holder that stays alive but stops serving a document for
+//! longer is for the cluster's crash takeover.
+//!
+//! Only frames that were not read for [`RELAY_PING_EVERY`] are pinged: a holder that is sending is
+//! known to be alive. The relay's TLS settings (for an `https://` node address) are
+//! [`crate::tls::client_config`]'s; if they cannot be made, or the connection fails, the client is
+//! closed 4410 like any other failure to connect.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,12 +44,14 @@ use axum::extract::ws::{Message as ClientMessage, WebSocket};
 use bytes::Bytes;
 use futures_util::stream::SplitStream;
 use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
 use crate::client_addr::{CLIENT_ADDRESS_HEADER, CLUSTER_HEADER};
+use crate::hub::Registration;
 use crate::room::close;
 use crate::room::conn::{Outbox, Pushed};
 use crate::state::AppState;
@@ -52,7 +63,7 @@ pub const RELAY_CONNECT_WAIT: Duration = Duration::from_secs(5);
 pub const RELAY_CLOSED_CHECK: Duration = Duration::from_secs(1);
 /// How long a holder has to send the welcome after the hello (a document may be loading).
 pub const RELAY_WELCOME_WAIT: Duration = crate::ws::HELLO_TIMEOUT;
-/// How often the relay pings an idle holder.
+/// How long a holder may send nothing before the relay pings it (and how often it pings after).
 pub const RELAY_PING_EVERY: Duration = Duration::from_secs(2);
 /// How long a holder that has welcomed the client may send nothing at all (pongs included) before the
 /// relay gives up on it. Not counted while the relay waits for the client's queue.
@@ -83,16 +94,18 @@ enum End {
     Here,
 }
 
-/// Relays a client's WebSocket to the node that holds `doc` at `address`, until either side ends.
-/// `holder` is the holder's node id and address. `hello` is the client's first frame, as it came; `client` is the client's address.
+/// Relays a client's WebSocket to the node that holds `doc`, until either side ends. `(node_id,
+/// address)` is the holder's node id and address. `hello` is the client's first frame, as it came;
+/// `client` is the client's address. `registration` is the client's own on this node: it is told
+/// ([`Registration::relayed`]) when the holder's welcome goes to the client.
 pub async fn relay(
     state: &AppState,
     (node_id, address): (&str, &str),
     doc: &str,
-    hello: Bytes,
-    client: &str,
+    (hello, client): (Bytes, &str),
     outbox: Arc<Outbox>,
     mut stream: SplitStream<WebSocket>,
+    registration: &Registration,
 ) {
     let moved = |outbox: &Outbox| send_refusal(outbox, "moved", HELD_ELSEWHERE, close::MOVED);
     let Some(url) = crate::forward::holder_url(address, &["api", "documents", doc, "ws"], true)
@@ -139,6 +152,9 @@ pub async fn relay(
             match next {
                 Some(Ok(Message::Binary(frame))) => {
                     if !welcomed.swap(true, Ordering::Relaxed) {
+                        // (Before the release: once the client has its welcome, a take-over of
+                        // it by the same client may follow at once.)
+                        registration.relayed();
                         outbox.release(frame);
                         continue;
                     }
@@ -211,7 +227,7 @@ pub async fn relay(
             if silent > limit {
                 return End::HolderLost;
             }
-            if welcomed && pinged.elapsed() >= RELAY_PING_EVERY {
+            if welcomed && silent >= RELAY_PING_EVERY && pinged.elapsed() >= RELAY_PING_EVERY {
                 pinged = Instant::now();
                 send_locked(
                     &sink,
@@ -315,8 +331,16 @@ async fn connect(
     config.max_write_buffer_size = (2 * frame_limit(&state.settings)).max(2 * READ_BUFFER);
     config.max_message_size = None;
     config.max_frame_size = None;
-    let (mut upstream, _) =
-        tokio_tungstenite::connect_async_with_config(request, Some(config), true).await?;
+    // (Named: the short way builds its TLS settings with the process's default crypto provider,
+    // which this program does not install.)
+    let connector = Connector::Rustls(crate::tls::client_config()?);
+    let (mut upstream, _) = tokio_tungstenite::connect_async_tls_with_config(
+        request,
+        Some(config),
+        true,
+        Some(connector),
+    )
+    .await?;
     if !send(&mut upstream, Message::Binary(hello), write_wait).await {
         anyhow::bail!("the hello could not be sent");
     }

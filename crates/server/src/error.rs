@@ -52,6 +52,9 @@ pub enum ApiError {
     NotImplemented(String),
     /// 503 with the message: the server could not get to the request in time; nothing was done.
     Unavailable(&'static str),
+    /// 504 `outcome_unknown` ([`OUTCOME_UNKNOWN`]): the request reached another server that may
+    /// have done it, and its answer did not come back (a forwarded restore that timed out).
+    OutcomeUnknown,
     /// 500 `server error`; the error itself goes to the log only.
     Internal(anyhow::Error),
 }
@@ -74,6 +77,7 @@ impl ApiError {
             | Self::Busy(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::OutcomeUnknown => StatusCode::GATEWAY_TIMEOUT,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -95,6 +99,7 @@ impl ApiError {
             Self::Busy(_) => "busy",
             Self::NotImplemented(_) => "not_implemented",
             Self::Unavailable(_) => "unavailable",
+            Self::OutcomeUnknown => "outcome_unknown",
             Self::Internal(_) => "internal",
         }
     }
@@ -122,6 +127,7 @@ impl ApiError {
             Self::TooManyFailedSignIns => {
                 "too many failed sign-ins: reset your password, or sign in from a network you have used before"
             }
+            Self::OutcomeUnknown => OUTCOME_UNKNOWN,
             Self::Internal(_) => "server error",
         }
     }
@@ -133,6 +139,9 @@ pub const ZERO_CHARACTER: &str = "text must not contain the zero character";
 
 /// What a request is told when the database ended its transaction in favour of another one.
 pub const TRY_AGAIN: &str = "another request changed the same thing at the same moment; try again";
+
+/// The message of 504 `outcome_unknown`.
+pub const OUTCOME_UNKNOWN: &str = "the restore may have been done; reload the document";
 
 /// What a request is told when the database could not get to it in time.
 pub const BUSY: &str = "the server is busy; try again";
@@ -168,6 +177,15 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match &self {
             Self::Internal(err) => tracing::error!("request failed: {err:#}"),
+            Self::OutcomeUnknown => {
+                return (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    Json(serde_json::json!({
+                        "detail": {"code": "outcome_unknown", "message": OUTCOME_UNKNOWN}
+                    })),
+                )
+                    .into_response();
+            }
             Self::ConflictWith(detail) => {
                 return (
                     StatusCode::CONFLICT,

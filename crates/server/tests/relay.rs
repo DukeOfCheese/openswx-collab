@@ -669,3 +669,103 @@ async fn an_idle_relayed_client_on_a_healthy_holder_is_not_closed() {
     bob.drain().await;
     drop(ada);
 }
+
+// ------------------------------------------------------------------ the final fix wave
+
+#[tokio::test]
+async fn a_holder_at_an_https_address_that_does_not_speak_tls_closes_the_client_4410() {
+    let Some(p) = pair(|_| {}).await else { return };
+    // Accepts, answers what is no TLS at all and hangs up: the handshake fails, at once.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("https://{}", listener.local_addr().unwrap());
+    let accepting = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let _ = socket.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    let fake = FakeNode::start(&p.a, "no-tls-here", &address).await;
+    fake.hold(&p.doc).await;
+    let mut ws = raw(&p.b, &p.doc, &p.bob, None).await;
+    let (first, code) = first_and_close(&mut ws, Duration::from_secs(8)).await;
+    assert_eq!(error_code(&first), Some("moved"), "{first:?}");
+    assert_eq!(code, Some(4410));
+    // Nothing is left behind on b: no socket place, no registration.
+    within(Duration::from_secs(6), "b holds nothing", async || {
+        p.b.state.hub.sockets() == 0 && p.b.state.hub.gauges().connections == 0
+    })
+    .await;
+    accepting.abort();
+}
+
+#[tokio::test]
+async fn a_takeover_at_the_connection_limit_on_the_relay_node_clears() {
+    let Some(p) = pair(|s| s.max_connections_per_user = 2).await else {
+        return;
+    };
+    let _ada = Live::connect(&p.a, &p.doc, &p.world.admin).await;
+    let desk = Hello::client("desk-computer");
+    let mut first = Live::connect_with(&p.b, &p.doc, &p.bob, desk.clone()).await;
+    let _other = Live::connect(&p.b, &p.doc, &p.bob).await;
+    // The same client again, at the limit: it takes the first one over (4409 comes from the holder).
+    let mut second = Live::connect_with(&p.b, &p.doc, &p.bob, desk.clone()).await;
+    assert_eq!(first.closed().await.0, 4409);
+    // And once more: that needs the second's take-over to be done, as it is once it was welcomed.
+    let _third = Live::connect_with(&p.b, &p.doc, &p.bob, desk).await;
+    assert_eq!(second.closed().await.0, 4409);
+}
+
+#[tokio::test]
+async fn a_holder_that_is_heard_from_is_not_pinged() {
+    let Some(p) = pair(|_| {}).await else { return };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let pings = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = pings.clone();
+    let holder = tokio::spawn(async move {
+        let Ok((socket, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await else {
+            return;
+        };
+        // The welcome stand-in, and then a frame every half second, which the client ignores.
+        let frame = wire::encode_server(&ServerMsg::Error {
+            code: "welcome".into(),
+            message: "stand-in".into(),
+            request_id: None,
+        });
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if ws.send(Message::Binary(frame.clone())).await.is_err() {
+                        return;
+                    }
+                }
+                message = ws.next() => match message {
+                    Some(Ok(Message::Ping(_))) => {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Some(Ok(_)) => {}
+                    _ => return,
+                },
+            }
+        }
+    });
+    let fake = FakeNode::start(&p.a, "chatty", &address).await;
+    fake.hold(&p.doc).await;
+    let mut ws = raw(&p.b, &p.doc, &p.bob, None).await;
+    // Long enough for several ping intervals.
+    let end = Instant::now() + oswx_server::relay::RELAY_PING_EVERY * 3;
+    while Instant::now() < end {
+        let _ = first_message(&mut ws, Duration::from_millis(400)).await;
+    }
+    assert_eq!(
+        pings.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a holder that sends frames is not pinged"
+    );
+    holder.abort();
+}

@@ -40,6 +40,7 @@ pub mod sessions;
 pub mod snapshot;
 pub mod state;
 pub mod store;
+pub mod tls;
 pub mod uploads;
 pub mod ws;
 

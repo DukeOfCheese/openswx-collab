@@ -45,7 +45,7 @@ Times are float seconds since the epoch; ids are 32 lower-case hex characters.
 | `GET /api/documents/{id}/content?seq=\|version=` | `{document, seq, content}`: the document at any point (backups, pinned versions) |
 | `GET /api/documents/{id}/history?before=&after=&limit=` | newest first, at most `limit` and 16 MiB of operations a page; page on with `before=<the last seq>` until a page is empty |
 | `GET/POST /api/documents/{id}/versions` · `DELETE …/versions/{id}` | named versions |
-| `POST /api/documents/{id}/restore` `{seq \| version}` | one new change that makes the document what it was; 409 `{code: "locked", message, conflicts}` while someone else holds a lock; 409 `{code: "invalid", ...}` for a state from before the document's format was upgraded; 503 while the document is open on another server, or this server is shutting down or lost its place while the document loaded (try again) |
+| `POST /api/documents/{id}/restore` `{seq \| version}` | one new change that makes the document what it was; 409 `{code: "locked", message, conflicts}` while someone else holds a lock; 409 `{code: "invalid", ...}` for a state from before the document's format was upgraded; 503 while the document is open on another server and could not be forwarded to it, or this server is shutting down or lost its place while the document loaded (try again; nothing was done); 504 `{code: "outcome_unknown", message}` when it was forwarded and the holder did not answer in time or the connection failed after the request was sent (the restore may have been done: reload the document before trying again) |
 | `GET /api/documents/{id}/references` | assembly: what each component is pinned to (a part or a subassembly, with its `kind`) and whether it has moved on |
 | `GET /api/documents/{id}/used-in` | part or assembly: the assemblies that use it directly |
 | `WS /api/documents/{id}/ws` | live editing (below) |
@@ -76,6 +76,7 @@ admins own every project. **A project you are not in answers 404**, exactly like
 | 429 | too many attempts: the answer is `too many attempts; try again in a few minutes` with a `Retry-After: <seconds>` header (the wait after which the attempt is let in). Sign-in: 10 in 10 minutes for one email address from one client address, 100 in an hour for one email address from anywhere, and 100 failures in 10 minutes from one network (20 while the server's sign-in alarm is on). OAuth start and link: 600 in 10 minutes for one client address. An IPv6 client counts as its /64, a network is an IPv4 /24 or an IPv6 /64. A successful sign-in clears the counts of the address and its client; a completed password reset lifts what is described at `password-reset/confirm`. A password sign-in can also be refused with `too many failed sign-ins: reset your password, or sign in from a network you have used before` (an account with 100 failed sign-ins from networks it has not signed in from; **no `Retry-After`**, waiting does not help; a sign-in from a network the account used in the last 90 days, or a completed reset, ends it). The limits are shared by every server on the database. A database error while counting refuses the request (500, or the error's own status), never lets it through. Or as many of this as the server does at once for you: blob uploads of your account (4) or organisation (8), exports (one per account; two organisation exports and two account exports per server, `max_exports`) |
 | 500 | the server failed; logged on the server. Rare; something unexpected, such as a database refusing a duplicate the route did not foresee |
 | 503 | the server could not get to the request; **nothing was done**, send it again later. `the server is busy; try again` (no database connection came free, the organisation already has 64 requests queued or one waited 10 s for its turn, a statement ran out of time), `the request took too long; try again` (no answer within the request time limit, 60 s), a blob upload that found no room in the server's upload memory, or too many large bodies being read at once |
+| 504 | `{"detail": {"code": "outcome_unknown", "message": "the restore may have been done; reload the document"}}`: the request was passed on to another server (a restore of a document it holds) that may have done it, and no answer came back in time. **It may have been done**: reload before trying again |
 
 Requests that change an organisation's data run one at a time for that organisation, in the order they
 arrive.
@@ -505,7 +506,8 @@ the session and role again. Nothing in a client changes. What a client can notic
   most a close frame holds); a close from the client reaches the holder the same way. A client frame that
   cannot be read (too large, malformed) closes with 1002; through the relay that includes a frame just over the limit, which a direct connection closes with 1009.
 - A holder that cannot be reached within 5 s, sends no `welcome` within the `hello` timeout, goes silent
-  for 8 s after it (the server pings it every 2 s), or drops the connection without a close frame, ends
+  for 8 s after it (the server pings it when nothing has come from it for 2 s; a holder whose queue for the
+  document is full stops answering pings, so a relayed client may be closed after 8 s where a direct one would wait), or drops the connection without a close frame, ends
   the connection with **4410** and the reason `the document is open on another server; reconnect`. Reconnect
   at once: the next connection lands on whichever server holds the document by then.
 - One hop: a request that proves the cluster secret (another server's) is never relayed again, and a
@@ -516,9 +518,13 @@ the session and role again. Nothing in a client changes. What a client can notic
 client's `Authorization` (and nothing else of its headers) to the holder, with its own `Content-Type` (the body is encoded again), the cluster secret and the client's address, and passes the
 answer back with its status and body unchanged, including its refusals (409 `locked` with its conflicts, 404,
 422) and its `Content-Type` and `Retry-After`. The forward follows no redirect and takes at most 0.8 times
-`request_timeout`; a holder that cannot be reached, does not answer in time, redirects, answers with
-something that is not an HTTP response, or answers with more than 1 MiB is 503 `busy` (as is a request from
-another server, or any request on a server without a cluster secret, for a document held elsewhere).
+`request_timeout`. A holder that cannot be reached, an address that cannot be used, or a request from
+another server (or any request on a server without a cluster secret) for a document held elsewhere is 503
+`busy`: nothing was done. A holder that does not answer in time, drops the connection after the request was
+sent, redirects, answers with something that is not an HTTP response, or answers with more than 1 MiB is
+**504** `outcome_unknown` (`{"detail": {"code": "outcome_unknown", "message": "the restore may have been
+done; reload the document"}}`): the holder may have done the restore, so reload the document (and look at
+its history) before trying again.
 
 Who is online (`online` in `GET /api/projects/{id}/documents` and the document list) covers documents held by
 other servers too: each server publishes its rooms' lists to the others (names cut to 64 characters, at most

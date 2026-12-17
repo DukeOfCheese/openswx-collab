@@ -208,3 +208,23 @@ fn a_code_missing_from_the_document_is_found() {
         ["4499"]
     );
 }
+
+#[test]
+fn the_rest_outcome_unknown_answer_is_in_the_document() {
+    use crate::error::{ApiError, OUTCOME_UNKNOWN};
+    let doc = doc();
+    let status = section(&doc, "### What the status codes mean");
+    let error = ApiError::OutcomeUnknown;
+    assert_eq!(error.status().as_u16(), 504);
+    assert!(
+        status
+            .lines()
+            .any(|l| l.starts_with("| 504 |") && l.contains(error.kind())),
+        "docs/protocol.md, \"What the status codes mean\": no row for 504 {}",
+        error.kind()
+    );
+    assert!(
+        doc.contains(OUTCOME_UNKNOWN),
+        "docs/protocol.md does not give the message of 504 {OUTCOME_UNKNOWN:?}"
+    );
+}
