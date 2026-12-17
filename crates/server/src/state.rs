@@ -400,6 +400,16 @@ impl AppState {
         let mailer = Arc::new(SmtpMailer::new(&settings)?);
         let oauth = Arc::new(HttpProviders::new(&settings)?);
         let mut state = Self::new(settings, store, blobs);
+        // (A server that shares its database with others talks to them through it.)
+        if !crate::cluster::one_server_only(&state.settings)
+            && let Ok(crate::config::Database::Postgres(url)) = state.settings.database()
+        {
+            let bus = crate::pgbus::PgBus::start(&url, crate::pgbus::PG_CHANNEL);
+            bus.listening(crate::pgbus::LISTEN_WAIT)
+                .await
+                .map_err(|e| anyhow::anyhow!("the bus could not listen: {e:#}"))?;
+            state.cluster = crate::cluster::Cluster::new(bus, state.cluster.timing().clone());
+        }
         state.mailer = mailer;
         state.oauth = oauth;
         state.ext = ext;

@@ -169,7 +169,7 @@ async fn a_long_name_is_cut_on_the_bus() {
     let (eve, _) = world
         .invite(&a, "eve@example.com", Some(&long), Some("editor"), "member")
         .await;
-    let mut inbox = a.state.cluster.bus().subscribe();
+    let mut inbox = a.state.cluster.bus().subscribe().soft;
     let _live = Live::connect(&a, &doc, &eve).await;
     // What is on the bus is cut already (and this is the positive control of
     // `one_server_publishes_nothing`: a clustered node does publish).
@@ -198,7 +198,7 @@ async fn one_server_publishes_nothing() {
     // (No cluster secret: nobody to tell.)
     let (server, world) = world().await;
     let doc = world.document(&server, None, None, None).await;
-    let mut inbox = server.state.cluster.bus().subscribe();
+    let mut inbox = server.state.cluster.bus().subscribe().soft;
     let _live = Live::connect(&server, &doc, &world.admin).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while let Ok(received) = tokio::time::timeout_at(deadline, inbox.recv()).await {
@@ -215,7 +215,7 @@ async fn a_stopping_node_takes_its_lists_back() {
     let server = TestServer::start_with(clustered).await;
     let world = World::new(&server).await.unwrap();
     let doc = world.document(&server, None, None, None).await;
-    let mut inbox = server.state.cluster.bus().subscribe();
+    let mut inbox = server.state.cluster.bus().subscribe().soft;
     let _live = Live::connect(&server, &doc, &world.admin).await;
     next_online(&mut inbox, Duration::from_secs(3), |d, p, _| {
         d == &doc && !p.is_empty()

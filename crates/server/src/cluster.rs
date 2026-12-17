@@ -8,17 +8,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use bytes::Bytes;
-use tokio::sync::broadcast::error::RecvError;
-
-use crate::bus::{Bus, BusMsg, Envelope};
+use crate::bus::Bus;
 use crate::clock::Clock;
 use crate::config::{Database, Settings};
 use crate::hub::Hub;
-use crate::online::OnlineBoard;
-use crate::sessions::Sessions;
 use crate::state::AppState;
-use crate::store::{Id, NodeRow, Store};
+use crate::store::{NodeRow, Store};
 
 /// How often a node says it is alive.
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(1);
@@ -123,170 +118,6 @@ impl std::fmt::Debug for Cluster {
     }
 }
 
-/// Effects on this node and on the others: each does what it does here, then publishes it on the
-/// bus ([`AppState::everywhere`]). A publish that fails is logged and goes unheeded: what this node
-/// did stands.
-pub struct Everywhere<'a> {
-    state: &'a AppState,
-}
-
-impl AppState {
-    /// What must happen on every node (closing connections, forgetting sessions, telling a room's
-    /// clients) goes through this, never straight to the hub or the session cache.
-    pub fn everywhere(&self) -> Everywhere<'_> {
-        Everywhere { state: self }
-    }
-}
-
-impl Everywhere<'_> {
-    async fn publish(&self, msg: BusMsg) {
-        let envelope = Envelope {
-            from: self.state.node_id.clone(),
-            msg,
-        };
-        if let Err(e) = self.state.cluster.bus().publish(envelope).await {
-            tracing::warn!("the other nodes could not be told: {e:#}");
-        }
-    }
-
-    /// [`Hub::drop_account_with`] here and on the other nodes.
-    pub async fn drop_account_with(&self, user: &Id, code: u16, reason: &str) {
-        self.state.hub.drop_account_with(user, code, reason).await;
-        self.publish(BusMsg::DropAccount {
-            user: user.clone(),
-            code,
-            reason: reason.to_owned(),
-        })
-        .await;
-    }
-
-    /// [`Hub::drop_session_with`] here and on the other nodes.
-    pub async fn drop_session_with(&self, token_hash: &str, code: u16, reason: &str) {
-        self.state
-            .hub
-            .drop_session_with(token_hash, code, reason)
-            .await;
-        self.publish(BusMsg::DropSession {
-            token_hash: token_hash.to_owned(),
-            code,
-            reason: reason.to_owned(),
-        })
-        .await;
-    }
-
-    /// [`Hub::drop_user`] here and on the other nodes.
-    pub async fn drop_user(&self, user: &Id, org: &Id) {
-        self.state
-            .hub
-            .drop_user(self.state.store.as_ref(), user, org)
-            .await;
-        self.publish(BusMsg::DropUser {
-            user: user.clone(),
-            org: org.clone(),
-        })
-        .await;
-    }
-
-    /// [`Hub::close_document`] here and on the other nodes.
-    pub async fn close_document(&self, doc: &Id, reason: &str) {
-        self.state.hub.close_document(doc, reason).await;
-        self.publish(BusMsg::CloseDocument {
-            doc: doc.clone(),
-            reason: reason.to_owned(),
-        })
-        .await;
-    }
-
-    /// [`Hub::notify`] here and on the other nodes (which are handed the encoded message).
-    pub async fn notify(&self, doc: &str, msg: oswx_core::wire::ServerMsg) {
-        let frame = oswx_core::wire::encode_server(&msg);
-        self.state.hub.notify(doc, msg).await;
-        self.publish(BusMsg::Notify {
-            doc: doc.to_owned(),
-            frame,
-        })
-        .await;
-    }
-
-    /// [`Sessions::forget_token`] here and on the other nodes.
-    pub async fn forget_token(&self, token_hash: &str) {
-        self.state.sessions.forget_token(token_hash);
-        self.publish(BusMsg::ForgetToken {
-            token_hash: token_hash.to_owned(),
-        })
-        .await;
-    }
-
-    /// [`Sessions::forget_user`] here and on the other nodes.
-    pub async fn forget_user(&self, user: &str) {
-        self.state.sessions.forget_user(user);
-        self.publish(BusMsg::ForgetUser {
-            user: user.to_owned(),
-        })
-        .await;
-    }
-
-    /// Tells the other nodes who is online in a document this node holds (an empty list: nobody
-    /// any more). There is no effect here: this node reads its own rooms.
-    pub async fn online(&self, doc: &Id, people: Vec<crate::hub::Online>, count: u32) {
-        self.publish(BusMsg::Online {
-            doc: doc.clone(),
-            people,
-            count,
-        })
-        .await;
-    }
-}
-
-/// What a node knows to apply what another sent: the effects' targets, and the clock that dates
-/// the lists.
-struct Listener {
-    node_id: String,
-    hub: Hub,
-    sessions: Sessions,
-    store: Arc<dyn Store>,
-    online: Arc<OnlineBoard>,
-    clock: Clock,
-}
-
-/// What this node does for a message `from` another node sent: the local effect, nothing more.
-async fn apply(l: &Listener, from: &str, msg: BusMsg) {
-    let (hub, sessions, store) = (&l.hub, &l.sessions, l.store.as_ref());
-    match msg {
-        BusMsg::DropAccount { user, code, reason } => {
-            hub.drop_account_with(&user, code, &reason).await;
-        }
-        BusMsg::DropSession {
-            token_hash,
-            code,
-            reason,
-        } => hub.drop_session_with(&token_hash, code, &reason).await,
-        BusMsg::DropUser { user, org } => hub.drop_user(store, &user, &org).await,
-        BusMsg::CloseDocument { doc, reason } => hub.close_document(&doc, &reason).await,
-        BusMsg::Notify { doc, frame } => hub.notify_frame(&doc, Bytes::clone(&frame)).await,
-        BusMsg::ForgetToken { token_hash } => sessions.forget_token(&token_hash),
-        BusMsg::ForgetUser { user } => sessions.forget_user(&user),
-        BusMsg::Online { doc, people, count } => {
-            l.online
-                .put(from, &doc, people, count as usize, l.clock.now());
-        }
-    }
-}
-
-/// Applies what the other nodes publish, until the bus ends.
-async fn listen(mut inbox: tokio::sync::broadcast::Receiver<Envelope>, l: Listener) {
-    loop {
-        match inbox.recv().await {
-            Ok(envelope) if envelope.from == l.node_id => {}
-            Ok(envelope) => apply(&l, &envelope.from, envelope.msg).await,
-            Err(RecvError::Lagged(missed)) => {
-                tracing::warn!("this node missed {missed} messages of the other nodes");
-            }
-            Err(RecvError::Closed) => return,
-        }
-    }
-}
-
 /// A server that may not start: the text says why and what to do.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -345,7 +176,7 @@ fn refusal(other: &NodeRow, sqlite: bool, now: f64) -> StartRefused {
 /// (where [`may_start`] refuses a second live server). A node on such a database cannot lose its
 /// leases to another while its row lives, so only a lapsed row (after `dead_after`) fences it. (A
 /// database URL that does not read counts as one server: [`may_start`] refuses it first.)
-fn one_server_only(settings: &Settings) -> bool {
+pub(crate) fn one_server_only(settings: &Settings) -> bool {
     !matches!(settings.database(), Ok(Database::Postgres(_))) || settings.cluster_secret.is_empty()
 }
 
@@ -467,7 +298,7 @@ fn fence_for_outage(hub: &Hub, fenced: &mut bool, why: &str) {
 /// (SQLite, or PostgreSQL without a cluster secret) a slow or failing heartbeat fences nothing:
 /// only a row that has lapsed, unseen for `dead_after` seconds (when a second server that passed
 /// [`may_start`] could have taken the leases), closes the rooms. The task also applies what the
-/// other nodes publish on the bus ([`Everywhere`]). It keeps beating until [`AppState::shutdown`]
+/// other nodes publish on the bus ([`crate::everywhere::Everywhere`]). It keeps beating until [`AppState::shutdown`]
 /// aborts it, after the rooms have closed. Must be
 /// called inside a tokio runtime.
 pub fn start_node(state: &AppState) {
@@ -475,18 +306,7 @@ pub fn start_node(state: &AppState) {
         return;
     }
     // (Subscribed now, so that nothing published after this call is missed.)
-    let inbox = state.cluster.bus().subscribe();
-    let listener = listen(
-        inbox,
-        Listener {
-            node_id: state.node_id.clone(),
-            hub: state.hub.clone(),
-            sessions: state.sessions.clone(),
-            store: state.store.clone(),
-            online: state.online_board.clone(),
-            clock: state.cluster.timing().clock.clone(),
-        },
-    );
+    let listener = crate::everywhere::listener(state);
     let store = state.store.clone();
     let hub = state.hub.clone();
     let timing = state.cluster.timing().clone();
@@ -700,7 +520,8 @@ mod tests {
                     sources(&path, out);
                 }
             } else if name.ends_with(".rs")
-                && !["hub.rs", "sessions.rs", "cluster.rs"].contains(&name.as_str())
+                && !["hub.rs", "sessions.rs", "cluster.rs", "everywhere.rs"]
+                    .contains(&name.as_str())
             {
                 out.push((
                     path.display().to_string(),

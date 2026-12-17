@@ -15,6 +15,7 @@ pub mod cluster;
 pub mod config;
 pub mod content;
 pub mod error;
+pub mod everywhere;
 pub mod export;
 pub mod ext;
 pub mod forward;
@@ -27,6 +28,7 @@ pub mod metrics;
 pub mod oauth;
 pub mod online;
 pub mod org_queue;
+pub mod pgbus;
 #[cfg(test)]
 mod protocol_doc;
 pub mod purge;
