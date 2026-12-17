@@ -64,13 +64,14 @@ pub(crate) async fn forward_json(
     let Some(url) = url else {
         return Err(failed("bad_address"));
     };
-    let (Some(http), Ok(secret), Ok(address)) = (
+    let (Some(http), Ok(mut secret), Ok(address)) = (
         http_client(),
         HeaderValue::from_str(&state.settings.cluster_secret),
         HeaderValue::from_str(client),
     ) else {
         return Err(failed("bad_header"));
     };
+    secret.set_sensitive(true);
     let mut request = http
         .post(url)
         .timeout(forward_limit(state.settings.request_timeout))
@@ -78,7 +79,9 @@ pub(crate) async fn forward_json(
         .header(HeaderName::from_static(CLIENT_ADDRESS_HEADER), address)
         .json(body);
     // (Only this of the client's headers: the body is encoded here, so its type is ours.)
-    for value in headers.get_all(header::AUTHORIZATION) {
+    if let Some(value) = headers.get(header::AUTHORIZATION) {
+        let mut value = value.clone();
+        value.set_sensitive(true);
         request = request.header(header::AUTHORIZATION, value);
     }
     let mut response = match request.send().await {
@@ -87,6 +90,10 @@ pub(crate) async fn forward_json(
         Err(_) => return Err(failed("connect")),
     };
     let status = response.status();
+    // (The holder's API never redirects: a redirect is never followed or passed on.)
+    if status.is_redirection() {
+        return Err(failed("redirect"));
+    }
     let content_type = response.headers().get(header::CONTENT_TYPE).cloned();
     let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
     if response

@@ -6,7 +6,12 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 use common::*;
 use oswx_core::wire::ChangeEvent;
@@ -258,4 +263,183 @@ async fn content_is_read_from_the_store_on_the_other_node() {
             json!(30 + n)
         );
     }
+}
+
+// ------------------------------------------------------------------ hostile holders
+
+/// A fake holder: for every connection it reads the request head, then runs `answer` on the
+/// stream. Answers its address and how many connections it got.
+async fn fake_holder<F, Fut>(answer: F) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)
+where
+    F: Fn(tokio::net::TcpStream) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            let handled = answer(stream);
+            tokio::spawn(handled);
+        }
+    });
+    (address, count, task)
+}
+
+/// Two nodes, a document held by a fake holder at `address`; the restore on `b` and its answer.
+async fn restore_via(address: &str) -> (u16, Json) {
+    let (a, b) = TestServer::start_cluster(|s| s.request_timeout = 10.0).await;
+    let world = World::new(&a).await.unwrap();
+    let doc = world.document(&a, None, None, None).await;
+    let holder = FakeNode::start(&b, "hostile", address).await;
+    holder.hold(&doc).await;
+    restore(&b, &doc, &world.admin, json!({"seq": 0})).await
+}
+
+#[tokio::test]
+async fn a_holder_answer_over_the_limit_by_length_is_busy() {
+    if !on_postgres() {
+        return;
+    }
+    let (address, _, task) = fake_holder(|mut s| async move {
+        let head =
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2000000\r\n\r\n";
+        let _ = s.write_all(head.as_bytes()).await;
+        let _ = s.write_all(&vec![b' '; 70_000]).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let (status, body) = restore_via(&address).await;
+    assert_eq!((status, body), (503, json!({"detail": BUSY})));
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_chunked_holder_answer_over_the_limit_is_busy() {
+    if !on_postgres() {
+        return;
+    }
+    let (address, _, task) = fake_holder(|mut s| async move {
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n";
+        let _ = s.write_all(head.as_bytes()).await;
+        // No length: only the bounded read can stop it. Ends when the client hangs up.
+        let chunk = vec![b' '; 65_536];
+        for _ in 0..64 {
+            if s.write_all(b"10000\r\n").await.is_err()
+                || s.write_all(&chunk).await.is_err()
+                || s.write_all(b"\r\n").await.is_err()
+            {
+                return;
+            }
+        }
+    })
+    .await;
+    let started = Instant::now();
+    let (status, body) = restore_via(&address).await;
+    assert_eq!((status, body), (503, json!({"detail": BUSY})));
+    assert!(started.elapsed() < Duration::from_secs(8));
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_holder_that_does_not_speak_http_is_busy() {
+    if !on_postgres() {
+        return;
+    }
+    let (address, _, task) = fake_holder(|mut s| async move {
+        let _ = s
+            .write_all(b"\x00\x01 this is not HTTP at all\r\n\r\n")
+            .await;
+        let _ = s.shutdown().await;
+    })
+    .await;
+    let (status, body) = restore_via(&address).await;
+    assert_eq!((status, body), (503, json!({"detail": BUSY})));
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_redirect_from_the_holder_is_busy_and_never_followed() {
+    if !on_postgres() {
+        return;
+    }
+    // The second listener is where the redirect points: nobody may connect to it.
+    let (elsewhere, reached, other) = fake_holder(|mut s| async move {
+        let _ = s
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+            .await;
+    })
+    .await;
+    let location = elsewhere.clone();
+    let (address, _, task) = fake_holder(move |mut s| {
+        let location = location.clone();
+        async move {
+            let head = format!(
+                "HTTP/1.1 302 Found\r\nlocation: {location}/api/x\r\ncontent-length: 0\r\n\r\n"
+            );
+            let _ = s.write_all(head.as_bytes()).await;
+        }
+    })
+    .await;
+    // A redirect is not an answer a holder gives: it is turned into 503 busy, not passed on.
+    let (status, body) = restore_via(&address).await;
+    assert_eq!((status, body), (503, json!({"detail": BUSY})));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        reached.load(Ordering::SeqCst),
+        0,
+        "the redirect was followed"
+    );
+    task.abort();
+    other.abort();
+}
+
+#[tokio::test]
+async fn the_holders_status_retry_after_and_content_type_pass_back() {
+    if !on_postgres() {
+        return;
+    }
+    let (address, _, task) = fake_holder(|mut s| async move {
+        let body = r#"{"detail":"slow down"}"#;
+        let head = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nretry-after: 17\r\ncontent-type: application/problem+json\r\nx-private: no\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = s.write_all(head.as_bytes()).await;
+    })
+    .await;
+    let (a, b) = TestServer::start_cluster(|_| {}).await;
+    let world = World::new(&a).await.unwrap();
+    let doc = world.document(&a, None, None, None).await;
+    let holder = FakeNode::start(&b, "limiter", &address).await;
+    holder.hold(&doc).await;
+    let response = reqwest::Client::new()
+        .post(b.url(&format!("/api/documents/{doc}/restore")))
+        .bearer_auth(&world.admin)
+        .json(&json!({"seq": 0}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 429);
+    assert_eq!(response.headers()["retry-after"], "17");
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/problem+json"
+    );
+    assert!(response.headers().get("x-private").is_none());
+    assert_eq!(
+        response.json::<Json>().await.unwrap(),
+        json!({"detail": "slow down"})
+    );
+    task.abort();
 }
