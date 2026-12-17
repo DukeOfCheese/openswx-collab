@@ -237,20 +237,26 @@ impl Recoverer {
         }
         let me = self.clone();
         tokio::spawn(async move {
-            // (However the task ends, a panic included, a later trigger may start one again.)
-            struct Reset(Arc<Mutex<(bool, bool)>>);
+            // If the recovery panics, a later trigger may start one again. A normal end clears
+            // `running` under the same lock that found no `again`, so a trigger in between is
+            // never lost; the guard is disarmed then, so it cannot clear a newer task's flags.
+            struct Reset(Option<Arc<Mutex<(bool, bool)>>>);
             impl Drop for Reset {
                 fn drop(&mut self) {
-                    *self.0.lock().unwrap_or_else(PoisonError::into_inner) = (false, false);
+                    if let Some(flags) = self.0.take() {
+                        *flags.lock().unwrap_or_else(PoisonError::into_inner) = (false, false);
+                    }
                 }
             }
-            let _reset = Reset(me.flags.clone());
+            let mut reset = Reset(Some(me.flags.clone()));
             loop {
                 me.recovery.run().await;
                 let mut f = me.flags.lock().unwrap_or_else(PoisonError::into_inner);
                 if f.1 {
                     f.1 = false;
                 } else {
+                    f.0 = false;
+                    reset.0 = None;
                     return;
                 }
             }
