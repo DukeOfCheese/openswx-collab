@@ -892,7 +892,7 @@ untouched. **Both nodes ran on this one machine. This is not a measure of scalin
 | Server settings | `OSWX_COLLAB_MAX_CONNECTIONS_PER_USER=20000`, `OSWX_COLLAB_MAX_CONNECTIONS=20000` (as in the 19b runs). With 2 nodes also `OSWX_COLLAB_CLUSTER_SECRET` (random, per run), `OSWX_COLLAB_TRUSTED_PROXIES=127.0.0.1/32` and each node's `OSWX_COLLAB_NODE_ADDRESS`; ports 8791 and 8792; one storage folder (files in a folder), both nodes on the one database |
 | Command | `bench/run_rust.py run --database postgres --nodes 1 --out bench/results/rust-3c-postgres-1node`, and the same with `--nodes 2 --out bench/results/rust-3c-postgres-2nodes`; 13 comparison scenarios x 3 runs, 60 s, 5 s between runs |
 | How loadgen spreads connections | loadgen gets both URLs; connection *n* opens document `n % docs` on node `(n / docs) % nodes`. In `one-doc` (1 document) that is `n % 2`: half of the editors are on the node that does not hold the document, and their traffic is relayed. In `many-docs` (200 documents, 3 editors each) connection *n* is on node 0, 1, 0 for a document's three editors, so every document has editors on both nodes and about a third to two thirds of the connections are relayed, depending on which node's connection opened the document first (not measured per document). The plan's first spreading rule, `n % nodes`, would have put every connection of a document on the same node whenever the number of documents is even, and `many-docs` would never have relayed; Task 5 implemented `(n / docs) % nodes` instead, which avoids that. |
-| Also running | the desktop session (browser, Discord, Spotify, Defender) and the Claude Code session that waited; no build or test ran during the runs. Machine CPU in the two seconds before each run: at most 20 % in all 78 runs (see "A first attempt") |
+| Also running | the desktop session (browser, Discord, Spotify, Defender) and the Claude Code session that waited; no build or test ran during the runs. Machine CPU in the two seconds before each run: at most 5.4 % (one node) and 5.2 % (two nodes) over the 39 runs of each folder, as `runs.json` records (see "A first attempt, discarded") |
 
 ## Results (median runs)
 
@@ -964,16 +964,16 @@ The first four columns are the Python baseline's (as in the earlier sections), t
 - **Light and middle load: about the same.** `one-doc` at 10 to 200 editors: p50 2.0 to 3.0 ms on one node
   and 2.0 to 3.4 ms on two; p99 3.3 to 6.5 ms and 3.5 to 7.5 ms. The difference is a few tenths of a
   millisecond at p50 and 0.2 to 1.0 ms at p99, growing with the editors. In `one-doc` half of the editors are
-  relayed, so this is roughly what one more hop (an extra WebSocket and a re-encode on the other node) costs
-  on loopback. `many-docs` 200 x 3: p50 2.9 / 2.9 ms, p99 5.8 / 5.9 ms, 599.6 / 599.7 accepted a second.
+  relayed, so this is roughly what the relay costs on loopback; the likely cause is the extra hop (a second
+  WebSocket and a re-encode on the other node), which was not measured separately. `many-docs` 200 x 3: p50 2.9 / 2.9 ms, p99 5.8 / 5.9 ms, 599.6 / 599.7 accepted a second.
 - **Memory** (sum of the nodes) is higher with two nodes: 39 against 22 MB at 10 editors, 76 against 46 MB at
   200, 116 against 88 MB for `many-docs`; the idle runs 109 / 260 / 720 against 65 / 163 / 418 MB at 500 /
-  1000 / 2000 connections. Each node has its own base (15 MB before a run), and a relayed connection costs a
-  socket and its buffers on two nodes.
+  1000 / 2000 connections. Each node has its own base (15 MB before a run); a relayed connection probably costs a
+  socket and its buffers on two nodes as well (not measured).
 - **CPU** (sum of the nodes): `one-doc` 200 editors 9.65 against 4.23 CPU-seconds for the 60 s, 100 editors
   2.36 against 1.62, `many-docs` 1.5 against 0.86, 2,000 idle connections 26.0 against 9.5. So relaying costs
   about twice the server CPU at the largest one-document load and about 2.7 times in the 2,000-connection
-  idle run (cause not looked into); at 10 to 40 editors the numbers are small and close.
+  idle run (cause not looked into; the extra relay work is the likely one for the former); at 10 to 40 editors the numbers are small and close.
 - **Opening a document is slower with two nodes**: warm p50 3.2 / 7.3 / 25.5 ms for 100 KB / 1 MB / 5 MB
   against 2.0 / 4.7 / 16.2 ms, and p99 30 / 32 / 57 ms against 5.8 / 14.7 / 36.8 ms. In `open` the document
   is opened one at a time by one process; loadgen spreads those connections over the two nodes too, so some
@@ -993,8 +993,12 @@ The first four columns are the Python baseline's (as in the earlier sections), t
 - One PostgreSQL instance, defaults, on the same disk; both nodes' journals wrote to it. On one machine
   the database is not shared with anything but the nodes and loadgen.
 - Three 60 s runs per scenario, no warm-up; the median run is one run and its p99 differs from the other two
-  (the full list is in each folder's `runs.json` and in the tables under "Every run" below). Differences of
-  a few tenths of a millisecond are inside the spread.
+  (the reports are in each folder, and `run_rust.py table` prints them: see "Every run" below). Service p99
+  of the three runs, one node against two nodes: at 10 editors 3.23 to 3.76 ms against 3.41 to 3.90 ms, at
+  40 editors 3.63 to 3.80 against 3.82 to 4.22, `many-docs` 5.57 to 5.87 against 5.52 to 5.88: the ranges
+  overlap, so a difference of a few tenths of a millisecond there is inside the spread. At 100 editors
+  (4.36 to 4.59 against 4.72 to 4.92) and at 200 editors (6.48 to 6.56 against 7.23 to 7.65) the ranges do
+  not overlap: the second node's extra p99 is larger than the run-to-run spread there.
 - Which connection was relayed was decided by loadgen's `(n / docs) % nodes` rule, not by where a document
   was held, which loadgen cannot see: the fraction relayed in `many-docs` was not counted, and
   `one-doc` is roughly half by construction.
@@ -1004,7 +1008,8 @@ The first four columns are the Python baseline's (as in the earlier sections), t
 
 ## A first attempt, discarded
 
-The two folders were first run on 2026-12-18 between 00:40 and 01:58. Their `runs.json` showed the machine
+The two folders were first run on 2026-12-18 between 00:40 and 01:58. The figures quoted for that attempt
+below are from the implementer's notes of the time; its reports are not kept in the repository. Their `runs.json` showed the machine
 at up to 99 % CPU in the two seconds before about half of the runs (other programs on the laptop; in the
 one-node folder the whole first half), and the server CPU of the one-node runs was about 10 times what the
 two-node runs had on a quiet machine (for example `many-docs` 21 against 1.4 CPU-seconds, idle-500 23
@@ -1016,6 +1021,7 @@ connection at start-up of a run).
 
 ## Every run
 
-The tables of all 39 runs of each folder, with the server log counts and the machine's CPU, are in the same
-shape as the earlier sections: `run_rust.py table bench/results/rust-3c-postgres-1node
-bench/results/rust-3c-postgres-2nodes` prints them from the committed `runs.json` and reports.
+The tables of all 39 runs of each folder (with the server log counts and the machine's CPU) are not pasted
+here. They come from `run_rust.py table bench/results/rust-3c-postgres-1node
+bench/results/rust-3c-postgres-2nodes`, which prints them in the same shape as the earlier sections from the
+committed `runs.json` and reports.
