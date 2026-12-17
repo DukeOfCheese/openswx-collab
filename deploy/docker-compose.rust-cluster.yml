@@ -10,6 +10,13 @@ name: openswx-collab-cluster
 
 x-node: &node
   image: openswx-collab-server-rust:local
+  # Both servers name the same build, so `up --build` never tries to pull the image (the second build
+  # is a cache hit).
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile.rust
+    args:
+      CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
   restart: unless-stopped
   # An orderly stop drains first (OSWX_COLLAB_DRAIN_GRACE, 5 s), then takes at most
   # OSWX_COLLAB_SHUTDOWN_TIMEOUT (8 s); keep this above their sum.
@@ -57,11 +64,6 @@ x-node-env: &node-env
 services:
   node1:
     <<: *node
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile.rust
-      args:
-        CARGO_BUILD_JOBS: ${CARGO_BUILD_JOBS:-2}
     environment:
       <<: *node-env
       OSWX_COLLAB_NODE_ADDRESS: http://node1:8787
@@ -119,12 +121,15 @@ services:
       - cluster
     # no ports: only the servers talk to it, over the Compose network
 
-# A fixed subnet, so that the servers can be told which addresses are their proxy's (above).
+# A fixed subnet, so that the servers can be told which addresses are their proxy's (above), and a fixed
+# gateway: the address the host's side of the bridge has, from which connections to the published port
+# reach the proxy. Deploy/Caddyfile.cluster trusts exactly that address.
 networks:
   cluster:
     ipam:
       config:
         - subnet: 172.30.87.0/24
+          gateway: 172.30.87.1
 
 volumes:
   cluster-db:

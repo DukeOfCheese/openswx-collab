@@ -30,8 +30,11 @@ at least DRAIN_GRACE + SHUTDOWN_TIMEOUT + 2 (the defaults, read from config.rs);
 /api/ready. With --docker it also: starts the cluster, waits until it is healthy through the proxy, edits a
 document over a WebSocket through the proxy, `docker compose stop`s the server that holds the document
 (the client is closed 4410 and welcomed again through the proxy at the same seq), starts it again, and
-`docker compose kill`s the server that holds it now (welcomed again within 15 s). --cluster-only runs
-only that, under the Compose project `oswxcluster`.
+`docker compose kill`s the server that holds it now, with its restart policy removed first (welcomed again
+by the other server after NODE_DEAD_AFTER, and within 15 s). The proxy is published on 127.0.0.1 only, so
+it trusts the network's gateway: an X-Forwarded-For sent from the host reaches the servers as the client
+address, and a forged one cannot win. --cluster-only (with --docker) runs only the cluster, under the
+Compose project `oswxcluster`.
 """
 from __future__ import annotations
 
@@ -62,6 +65,7 @@ S3 = "deploy/docker-compose.s3.yml"
 CLUSTER = "deploy/docker-compose.rust-cluster.yml"
 CADDYFILE = "deploy/Caddyfile.cluster"
 CLUSTER_PROJECT = "oswxcluster"
+GATEWAY = "172.30.87.1"
 IMAGE = "openswx-collab-server-rust:local"
 failures: list[str] = []
 
@@ -195,14 +199,14 @@ def cluster_static_checks() -> None:
           and e2[PREFIX + "NODE_ADDRESS"] == "http://node2:8787",
           f"the two servers are alike but for OSWX_COLLAB_NODE_ADDRESS, which is each one's own "
           f"(differ: {sorted(differ)})")
-    keys = {k: v for k, v in n1.items() if k not in ("environment", "build")}
-    others = {k: v for k, v in n2.items() if k not in ("environment", "build")}
-    check(keys == others and n1["image"] == IMAGE and "build" in n1,
-          "the two servers have the same image and settings, built once")
+    keys = {k: v for k, v in n1.items() if k != "environment"}
+    others = {k: v for k, v in n2.items() if k != "environment"}
+    check(keys == others and n1["image"] == IMAGE and n1.get("build", {}).get("dockerfile") == "deploy/Dockerfile.rust",
+          "the two servers have the same image, build and settings (neither is pulled)")
     check(re.fullmatch(r"\$\{OSWX_COLLAB_CLUSTER_SECRET:\?[^}]*\}", str(e1.get(PREFIX + "CLUSTER_SECRET")))
           is not None, "the cluster secret is required, not defaulted")
     dead = float(str(e1.get(PREFIX + "NODE_DEAD_AFTER", "nan")))
-    check(4 <= dead <= 10, f"OSWX_COLLAB_NODE_DEAD_AFTER is set, and short enough for a 15 s takeover ({dead})")
+    check(4 <= dead <= 8, f"OSWX_COLLAB_NODE_DEAD_AFTER is set, and short enough for a 15 s takeover ({dead})")
     drain, shutdown = default_seconds("drain_grace"), default_seconds("shutdown_timeout")
     need = drain + shutdown + 2
     have = seconds(n1.get("stop_grace_period", "10s"))
@@ -211,6 +215,10 @@ def cluster_static_checks() -> None:
           f"+ 2 = {need:g} s")
     subnets = [c.get("subnet") for c in compose_file["networks"]["cluster"]["ipam"]["config"]]
     trusted = e1.get(PREFIX + "TRUSTED_PROXIES")
+    gateways = [c.get("gateway") for c in compose_file["networks"]["cluster"]["ipam"]["config"]]
+    check(gateways == [GATEWAY], f"the network's gateway is fixed ({gateways})")
+    check(re.search(rf"servers\s*\{{\s*trusted_proxies\s+static\s+{re.escape(GATEWAY)}/32\s*\}}", caddyfile)
+          is not None, f"the proxy trusts the gateway {GATEWAY}, and only it, as the host's TLS proxy")
     check(subnets == ["172.30.87.0/24"] and trusted == subnets[0]
           and all(s.get("networks") == ["cluster"] for s in services.values()),
           f"one network with a fixed subnet, which the servers trust as their proxy ({subnets}, {trusted!r})")
@@ -235,9 +243,9 @@ def cluster_static_checks() -> None:
           and all(n["depends_on"]["db"]["condition"] == "service_healthy" for n in (n1, n2)),
           "the servers use PostgreSQL (waited for) and an S3 bucket, and the volumes are declared")
     example = (DEPLOY / ".env.example").read_text(encoding="utf-8")
-    wanted = set(re.findall(r"\$\{([A-Z0-9_]+)", json.dumps(compose_file))) - {"OSWX_COLLAB_CLUSTER_SECRET"}
-    offered = set(re.findall(r"^([A-Z0-9_]+)=", example, re.M))
-    check(wanted <= offered, f".env.example offers every other variable the cluster file reads "
+    wanted = set(re.findall(r"\$\{([A-Z0-9_]+)", json.dumps(compose_file)))
+    offered = set(re.findall(r"^#? ?([A-Z0-9_]+)=", example, re.M))
+    check(wanted <= offered, f".env.example offers every variable the cluster file reads "
                              f"(missing: {sorted(wanted - offered) or 'none'})")
     check(compose_file.get("name") == "openswx-collab-cluster",
           f"the cluster has its own project name ({compose_file.get('name')})")
@@ -478,15 +486,37 @@ def use_the_server(base: str, port: int, project: str, files: list[str], env_fil
     check("correct horse" not in logs and token not in logs, "the log holds no password or token")
 
 
+def close_code(e: Exception):
+    """The code of the close frame a ConnectionClosed carries (else the exception's name)."""
+    rcvd = getattr(e, "rcvd", None)
+    return rcvd.code if rcvd else getattr(e, "code", type(e).__name__)
+
+
+def live_nodes(project: str, files: list[str], env_file: Path) -> list[str]:
+    r = compose(project, files, env_file, "exec", "-T", "db", "psql", "-U", "collab", "-tAc",
+                "select address from nodes where state = 'live' and seen_at > extract(epoch from now()) - 3 "
+                "order by address", capture=True)
+    return r.stdout.split()
+
+
 class Edit:
     """A client's WebSocket on a document, through the proxy, speaking protocol 2."""
 
     def __init__(self, url: str, token: str):
         self.url, self.token, self.ws = url, token, None
 
+    def close(self) -> None:
+        if self.ws is not None:
+            try:
+                self.ws.close()
+            except Exception:
+                pass
+            self.ws = None
+
     def open(self, last_seq: int | None = None, timeout: float = 20) -> dict:
         from websockets.sync.client import connect
 
+        self.close()
         self.ws = connect(self.url, open_timeout=timeout)
         hello = {"t": "hello", "protocol": 2, "token": self.token, "client_id": "deploy-check",
                  "format_version": 3}
@@ -525,6 +555,25 @@ def holder_of(project: str, files: list[str], env_file: Path, document: str) -> 
     return m.group(1) if m else ""
 
 
+def forwarded_checks(base: str) -> None:
+    """The proxy is reached from the host through the network's gateway, which it trusts: an
+    X-Forwarded-For sent from the host is the client address the servers see (their sign-in limit is per
+    address), and a forged entry to the left of the real one cannot win."""
+    def attempts(email: str, forwarded: str) -> list[int]:
+        return [http(base, "POST", "/api/auth/login", {"email": email, "password": "wrong password!"},
+                     headers={"X-Forwarded-For": forwarded})[0] for _ in range(11)]
+    def one(email: str, forwarded: str) -> int:
+        return http(base, "POST", "/api/auth/login", {"email": email, "password": "wrong password!"},
+                    headers={"X-Forwarded-For": forwarded})[0]
+    first = attempts("carol@example.com", "198.51.100.4")
+    other = one("carol@example.com", "198.51.100.5")
+    spoofed = one("carol@example.com", "198.51.100.4, 198.51.100.5")
+    check(first[:10] == [401] * 10 and first[10] == 429 and other == 401 and spoofed == 401,
+          "cluster: the X-Forwarded-For sent from the host is the client address the servers see (the "
+          "sign-in limit is that address's; another address has its own), and a client's own entry to the "
+          f"left of the real one is ignored: {first[10]}, {other}, {spoofed}")
+
+
 def cluster_checks(port: int, jobs: int, built: bool) -> bool:
     """The cluster file, started, used and stopped. Returns whether the image has been built."""
     work = Path(tempfile.mkdtemp(prefix="oswx-collab-cluster-deploy-"))
@@ -536,6 +585,7 @@ def cluster_checks(port: int, jobs: int, built: bool) -> bool:
         f"S3_ACCESS_KEY=GK{secrets.token_hex(16)}", f"S3_SECRET_KEY={secrets.token_hex(32)}",
         f"GARAGE_RPC_SECRET={secrets.token_hex(32)}", f"OSWX_COLLAB_CLUSTER_SECRET={secrets.token_hex(32)}",
         f"CARGO_BUILD_JOBS={jobs}", ""]), encoding="utf-8")
+    client = None
     print(f"\n--- cluster ({Path(CLUSTER).name}) on 127.0.0.1:{port}, project {project}", flush=True)
     try:
         r = compose(project, files, env_file, "up", "-d", *([] if built else ["--build"]))
@@ -598,8 +648,7 @@ def cluster_checks(port: int, jobs: int, built: bool) -> bool:
         try:
             client.until(lambda m: False, 60)
         except Exception as e:  # ConnectionClosed: the close frame's code
-            rcvd = getattr(e, "rcvd", None)
-            code = rcvd.code if rcvd else getattr(e, "code", type(e).__name__)
+            code = close_code(e)
         closed_after = time.time() - started
         check(code == 4410, f"cluster: `docker compose stop {first}` closes its client with 4410 "
                             f"({code}, after {closed_after:.1f} s)")
@@ -620,7 +669,20 @@ def cluster_checks(port: int, jobs: int, built: bool) -> bool:
         r = compose(project, files, env_file, "start", first, capture=True)
         check(r.returncode == 0 and wait_healthy(base, project, files, env_file, first),
               f"cluster: {first} starts again and is healthy")
-        time.sleep(3)  # it announces itself to the cluster
+        both = []
+        for _ in range(30):  # it announces itself to the cluster
+            both = live_nodes(project, files, env_file)
+            if both == ["http://node1:8787", "http://node2:8787"]:
+                break
+            time.sleep(1)
+        check(len(both) == 2, f"cluster: both servers are live in the node table again ({both})")
+        # The restart policy would bring a killed server back within a second, before the others take
+        # its documents: remove it for the container about to be killed, so that the other server must.
+        container = compose(project, files, env_file, "ps", "-q", second, capture=True).stdout.strip()
+        r = subprocess.run(["docker", "update", "--restart=no", container], text=True, capture_output=True)
+        check(r.returncode == 0 and bool(container), f"cluster: {second}'s restart policy is removed for the kill")
+        dead_after = float(re.search(r'NODE_DEAD_AFTER: "([0-9.]+)"',
+                                     (ROOT / CLUSTER).read_text(encoding="utf-8")).group(1))
         killed = time.time()
         r = compose(project, files, env_file, "kill", second, capture=True)
         check(r.returncode == 0, f"cluster: `docker compose kill {second}`")
@@ -628,16 +690,19 @@ def cluster_checks(port: int, jobs: int, built: bool) -> bool:
         try:
             client.until(lambda m: False, 30)
         except Exception as e:
-            rcvd = getattr(e, "rcvd", None)
-            code = rcvd.code if rcvd else getattr(e, "code", type(e).__name__)
+            code = close_code(e)
         welcome, _ = client.reopen(1, 15 - (time.time() - killed))
         took = time.time() - killed
-        check(welcome is not None and welcome["seq"] == 1 and took <= 15,
-              f"cluster: after `kill {second}` the client (closed {code}) is welcomed again within 15 s "
+        check(welcome is not None and welcome["seq"] == 1 and dead_after - 1 <= took <= 15,
+              f"cluster: after `kill {second}` the client (closed {code}) is welcomed again, by the other "
+              f"server's takeover, not before NODE_DEAD_AFTER {dead_after:g} s less 1 and within 15 s "
               f"({welcome and welcome['seq']}, {took:.1f} s)")
+        third = holder_of(project, files, env_file, doc["id"])
+        check(third == first, f"cluster: the surviving server {first} holds the document ({third!r})")
         _, got = http(base, "GET", f"/api/documents/{doc['id']}/content", token=token)
         check(got["seq"] == 1 and got["content"]["features"][0]["params"]["depth"] == 20.5,
               "cluster: the edit is still there")
+        forwarded_checks(base)
         logs = compose(project, files, env_file, "logs", "--no-color", capture=True).stdout
         check("correct horse" not in logs and token not in logs
               and env_file.read_text().split("OSWX_COLLAB_CLUSTER_SECRET=")[1].split()[0] not in logs,
@@ -645,6 +710,8 @@ def cluster_checks(port: int, jobs: int, built: bool) -> bool:
     except Exception as e:
         check(False, f"cluster: the checks ran to the end ({type(e).__name__}: {e})")
     finally:
+        if client is not None:
+            client.close()
         compose(project, files, env_file, "down", "-v", "--remove-orphans", capture=True)
         shutil.rmtree(work, ignore_errors=True)
     return built
@@ -702,6 +769,8 @@ def main() -> int:
     parser.add_argument("--remove-image", action="store_true", help="remove the built image afterwards")
     parser.add_argument("--jobs", type=int, default=2, help="parallel compiler jobs for the image build")
     args = parser.parse_args()
+    if args.cluster_only and not args.docker:
+        parser.error("--cluster-only goes with --docker")
     static_checks()
     cluster_static_checks()
     if args.docker and not failures:

@@ -6,6 +6,14 @@
 {
 	admin off
 	auto_https off
+	# The proxy is published on 127.0.0.1 only, so the one way to it is from this host, through the
+	# network's gateway (172.30.87.1, fixed in the Compose file): a TLS proxy on the host, which appends
+	# the real client's address to X-Forwarded-For. Trusting that one address makes Caddy keep and extend
+	# the header instead of replacing it with the gateway's address (which would give every client one
+	# shared sign-in limit). Nothing else can connect, so nobody else can be believed.
+	servers {
+		trusted_proxies static 172.30.87.1/32
+	}
 }
 
 :8787 {
