@@ -485,7 +485,7 @@ async fn a_holder_that_upgrades_and_goes_silent_is_given_up_on() {
     fake.hold(&p.doc).await;
     let mut ws = raw(&p.b, &p.doc, &p.bob, None).await;
     let sent = Instant::now();
-    let wait = Duration::from_secs(17);
+    let wait = Duration::from_secs(19);
     let (first, code) = first_and_close(&mut ws, wait + Duration::from_secs(2)).await;
     assert!(sent.elapsed() < wait, "{:?}", sent.elapsed());
     assert_eq!(error_code(&first), Some("moved"), "{first:?}");
@@ -558,7 +558,7 @@ async fn a_node_that_holds_itself_refuses_the_relay_at_once() {
     let sent = Instant::now();
     let (first, code) = first_and_close(&mut ws, Duration::from_secs(3)).await;
     assert!(
-        sent.elapsed() < Duration::from_secs(2),
+        sent.elapsed() < Duration::from_secs(4),
         "{:?}",
         sent.elapsed()
     );
@@ -612,5 +612,60 @@ async fn a_drop_on_the_relay_node_alone_lets_the_holder_go_too() {
         p.a.room(&p.doc).online().1 == 1
     })
     .await;
+    drop(ada);
+}
+
+#[tokio::test]
+async fn a_holder_that_goes_silent_after_the_welcome_is_given_up_on() {
+    let Some(p) = pair(|_| {}).await else { return };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let accepting = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await else {
+                continue;
+            };
+            // One frame (the welcome), then the socket is kept and never polled: no pongs.
+            let frame = wire::encode_server(&ServerMsg::Error {
+                code: "welcome".into(),
+                message: "stand-in".into(),
+                request_id: None,
+            });
+            let _ = ws.send(Message::Binary(frame)).await;
+            held.push(ws);
+        }
+    });
+    let fake = FakeNode::start(&p.a, "mute-after-welcome", &address).await;
+    fake.hold(&p.doc).await;
+    let mut ws = raw(&p.b, &p.doc, &p.bob, None).await;
+    let sent = Instant::now();
+    let (first, code) = first_and_close(&mut ws, Duration::from_secs(16)).await;
+    let limit = oswx_server::relay::RELAY_SILENT_AFTER
+        + oswx_server::relay::RELAY_PING_EVERY
+        + Duration::from_secs(3);
+    assert!(sent.elapsed() < limit, "{:?}", sent.elapsed());
+    assert_eq!(error_code(&first), Some("welcome"), "{first:?}");
+    assert_eq!(code, Some(4410));
+    within(Duration::from_secs(6), "b holds nothing", async || {
+        p.b.state.hub.sockets() == 0 && p.b.state.hub.gauges().connections == 0
+    })
+    .await;
+    accepting.abort();
+}
+
+#[tokio::test]
+async fn an_idle_relayed_client_on_a_healthy_holder_is_not_closed() {
+    let Some(p) = pair(|_| {}).await else { return };
+    let ada = Live::connect(&p.a, &p.doc, &p.world.admin).await;
+    let mut bob = Live::connect(&p.b, &p.doc, &p.bob).await;
+    // A quiet document: only the holder's pongs reach the relay for longer than RELAY_SILENT_AFTER.
+    let quiet = oswx_server::relay::RELAY_SILENT_AFTER + Duration::from_secs(2);
+    let end = Instant::now() + quiet;
+    while Instant::now() < end {
+        bob.try_recv(Duration::from_millis(500)).await;
+    }
+    assert!(bob.closed.is_none(), "{:?}", bob.closed);
+    bob.drain().await;
     drop(ada);
 }

@@ -21,8 +21,11 @@
 //!   whichever node holds the document by then. Every write to the holder is bounded by
 //!   `write_timeout`.
 //!
-//! A holder that vanishes while both sides are silent is noticed when a write fails or the TCP
-//! connection is reset, not before (crash takeover is a later part of the cluster work).
+//! A holder that never sends the welcome is given up on after [`RELAY_WELCOME_WAIT`]. Once it has,
+//! the relay pings it every [`RELAY_PING_EVERY`] and gives up after [`RELAY_SILENT_AFTER`] without
+//! a single frame or pong (the client's own node answers the client's pings, so nothing else
+//! would notice), except while it waits for the client's queue (then `write_timeout` governs).
+//! A holder that stays alive but stops serving a document is for the cluster's crash takeover.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -171,6 +174,8 @@ pub async fn relay(
                 Some(Ok(ClientMessage::Close(frame))) => {
                     return End::Client(Some(frame.map(|f| (f.code, f.reason.to_string()))));
                 }
+                // (An I/O error and a bad or oversize frame both arrive as axum's opaque error, of
+                // another tungstenite version than ours: not told apart, so both are 1002.)
                 Some(Err(_)) => return End::ClientBad,
                 None => return End::Client(None),
             };
