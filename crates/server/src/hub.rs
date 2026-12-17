@@ -1178,6 +1178,23 @@ impl Hub {
         n
     }
 
+    /// For tests of a crash: [`Hub::fence`] with no word to anybody. The rooms leave the hub, as
+    /// after a fence, but are neither closed nor told anything, and their handles are leaked: the
+    /// last handle dropped would have each room close its connections 1001, and a dead process
+    /// sends no close frame. What a leaked room can still write is refused by the lease epoch (or
+    /// by a closed pool). Answers how many rooms it took out.
+    #[doc(hidden)]
+    pub fn fence_silently(&self) -> usize {
+        let rooms: Vec<RoomHandle> = {
+            let mut rooms = lock(&self.inner.rooms);
+            self.inner.fences.fetch_add(1, Ordering::SeqCst);
+            rooms.drain().map(|(_, r)| r).collect()
+        };
+        let n = rooms.len();
+        std::mem::forget(rooms);
+        n
+    }
+
     /// Closes every room: each stops taking frames, waits briefly for the journal's answers to
     /// changes in flight, closes its connections with `GOING_AWAY` and writes a final snapshot if
     /// it has new changes. No room opens and no connection registers afterwards. Calling it again

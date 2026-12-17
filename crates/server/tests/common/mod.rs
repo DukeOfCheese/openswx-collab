@@ -834,21 +834,26 @@ impl TestServer {
         }
     }
 
-    /// Kills the node as far as one process can: its serve task and its node task are aborted, its
-    /// bus ends, its rooms are fenced, and its database is closed (the store's pools, the
-    /// journal's included), with no orderly step: no drain, no snapshot, no lease released, no
-    /// row marked stopped. What it had in flight is committed or it is not; the other nodes take
-    /// its documents after `dead_after`. The value is then dropped, whose second close of the
-    /// pools does no harm.
+    /// Kills the node as far as one process can, in this order: its serve task is aborted and
+    /// awaited (before the stop sender drops, which would be an orderly stop), its node task is
+    /// aborted, its bus is stopped ([`PgBus::stop`]), its rooms leave the hub with no word to
+    /// anybody ([`Hub::fence_silently`]: no 4410, no close frame), and its database is closed (the
+    /// store's pools, the journal's included). No drain, no snapshot, no lease released, no row
+    /// marked stopped. What it had in flight is committed or it is not; the other nodes take its
+    /// documents after `dead_after`. The value is then dropped, whose second close of the pools
+    /// does no harm.
     ///
-    /// Local clients are told 4410 when the rooms are fenced, unless the test's `TcpCut` was cut
-    /// first (then they see a reset and no close frame); a silent fence is for Task 10.
+    /// A client connected straight to the node sees nothing end: its socket stays open and
+    /// silent (see the zombies below). A test that wants a client to see the death cuts its
+    /// [`TcpCut`] first (a reset, no close frame; or [`TcpCut::blackhole`] for none at all).
     ///
-    /// What stays running, because nothing here can reach it: the journal writer and the rooms
-    /// (fenced, but their tasks live on), the WebSocket tasks the upgrade spawned outside serve's
-    /// own set, the purger, and the online publisher. None can write to the database any more (its
-    /// pools are closed, and every journal write is fenced by the lease epoch), and the bus's own
-    /// connections are gone.
+    /// What stays running, because nothing here can reach it: the WebSocket tasks the upgrade
+    /// spawned outside serve's own set (their sockets stay open), the rooms and the journal writer
+    /// (their handles leaked, so no room closes its connections), the purger and the online
+    /// publisher (which can still try to `NOTIFY`, though the bus's connections are gone). None can
+    /// write to the database any more: its pools are closed, and every journal write is fenced by
+    /// the lease epoch. A pool close waits for connections that are checked out, so a journal
+    /// transaction in flight finishes rather than dying.
     pub async fn crash(mut self) {
         // (Serve first, and awaited: a dropped `stop` sender is an orderly stop to it.)
         if let Some(task) = self.task.take() {
@@ -866,7 +871,7 @@ impl TestServer {
             let _ = node.await;
         }
         self.state.cluster.bus().stop();
-        self.state.hub.fence("crash");
+        self.state.hub.fence_silently();
         self.db.close().await;
         self.stop.take();
     }
@@ -1113,6 +1118,7 @@ impl Drop for FakeNode {
 pub struct TcpCut {
     addr: std::net::SocketAddr,
     cut: tokio::sync::watch::Sender<bool>,
+    hole: tokio::sync::watch::Sender<bool>,
     accepting: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -1129,6 +1135,7 @@ impl TcpCut {
         let addr = std_listener.local_addr().expect("an address");
         let listener = tokio::net::TcpListener::from_std(std_listener).expect("a listener");
         let (cut, cuts) = tokio::sync::watch::channel(false);
+        let (hole, holes) = tokio::sync::watch::channel(false);
         // (The task owns the listener: when it ends, the listener is closed.)
         let accepting = tokio::spawn(async move {
             let mut stopped = cuts.clone();
@@ -1138,12 +1145,13 @@ impl TcpCut {
                     _ = stopped.changed() => return,
                 };
                 let Ok((client, _)) = accepted else { continue };
-                tokio::spawn(carry(client, target.clone(), cuts.clone()));
+                tokio::spawn(carry(client, target.clone(), cuts.clone(), holes.clone()));
             }
         });
         TcpCut {
             addr,
             cut,
+            hole,
             accepting: Mutex::new(Some(accepting)),
         }
     }
@@ -1151,6 +1159,13 @@ impl TcpCut {
     /// `http://127.0.0.1:<port>`.
     pub fn base(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// A silent death (power loss, a partition): every connection it carries stops being copied,
+    /// in both directions, and none is ended or reset; new ones are accepted and never answered.
+    /// [`TcpCut::cut`] (or dropping this) ends them afterwards.
+    pub fn blackhole(&self) {
+        let _ = self.hole.send(true);
     }
 
     /// Drops every connection at once, with a reset, and refuses new ones: when this returns the
@@ -1182,13 +1197,21 @@ impl Drop for TcpCut {
     }
 }
 
-/// One connection of a [`TcpCut`]: bytes both ways until either side ends or the cut comes.
+/// One connection of a [`TcpCut`]: bytes both ways until either side ends or the cut comes (or the
+/// black hole, which keeps both ends open and copies nothing).
 async fn carry(
     mut client: tokio::net::TcpStream,
     target: String,
     mut cuts: tokio::sync::watch::Receiver<bool>,
+    mut holes: tokio::sync::watch::Receiver<bool>,
 ) {
     if *cuts.borrow() {
+        let _ = client.set_zero_linger();
+        return;
+    }
+    if *holes.borrow() {
+        // (Accepted and never answered, until the cut.)
+        let _ = cuts.wait_for(|cut| *cut).await;
         let _ = client.set_zero_linger();
         return;
     }
@@ -1204,8 +1227,14 @@ async fn carry(
     };
     tokio::select! {
         _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
-        _ = cuts.wait_for(|cut| *cut) => {
+        () = async { let _ = cuts.wait_for(|cut| *cut).await; } => {
             // (A zero linger makes dropping a socket reset it instead of closing it in order.)
+            let _ = client.set_zero_linger();
+            let _ = upstream.set_zero_linger();
+        }
+        () = async { let _ = holes.wait_for(|hole| *hole).await; } => {
+            // (Nothing is copied from here on, and neither socket is ended: they are held until the cut.)
+            let _ = cuts.wait_for(|cut| *cut).await;
             let _ = client.set_zero_linger();
             let _ = upstream.set_zero_linger();
         }
