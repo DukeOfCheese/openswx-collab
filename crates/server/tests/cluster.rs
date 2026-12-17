@@ -4,7 +4,9 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{Hello, Live, TestServer, World, new_journal, set_depth, world};
+use common::{
+    FakeNode, Hello, Live, LogCapture, TestServer, World, clustered, new_journal, set_depth, world,
+};
 use oswx_server::bus::LocalBus;
 use oswx_server::cluster::{Cluster, ClusterTiming, may_start};
 use oswx_server::config::Settings;
@@ -541,6 +543,42 @@ async fn closed_within(live: &mut Live, secs: u64) -> (u16, String) {
         .expect("the socket was closed in time")
 }
 
+/// The epoch of the lease row of `doc`, 0 where there is none.
+async fn lease_epoch(server: &TestServer, doc: &str) -> i64 {
+    server
+        .state
+        .store
+        .room_lease(doc)
+        .await
+        .unwrap()
+        .map_or(0, |l| l.epoch)
+}
+
+/// A connection to `doc` is refused: the node is out of place (4410, `moved`).
+async fn refused_as_moved(server: &TestServer, doc: &str, token: &str) {
+    let refused = Live::try_connect(server, doc, token, Hello::client("ada-desktop"))
+        .await
+        .err()
+        .expect("a node out of place opens nothing");
+    assert_eq!(refused.code(), "moved");
+    assert_eq!(refused.close, Some(4410));
+}
+
+/// Connects to `doc`, trying again until it is welcomed (at most `secs`).
+async fn welcomed_within(server: &TestServer, doc: &str, token: &str, secs: u64) -> Live {
+    let until = Instant::now() + Duration::from_secs(secs);
+    loop {
+        match Live::try_connect(server, doc, token, Hello::client("ada-desktop")).await {
+            Ok(live) => return live,
+            Err(refused) => assert!(
+                Instant::now() < until,
+                "the node never took the connection: {refused:?}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn a_node_beats_while_it_runs_and_stops_when_it_ends() {
     let server = TestServer::start().await;
@@ -599,6 +637,7 @@ async fn a_node_whose_heartbeats_fail_fences_and_recovers() {
     let mut live =
         Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
     let before = row_where(&server, 2, |_| true).await.seen_at;
+    let epoch = lease_epoch(&server, &doc).await;
     flaky.fail_heartbeats(true);
     clock.advance(2.0);
     assert!(
@@ -609,16 +648,17 @@ async fn a_node_whose_heartbeats_fail_fences_and_recovers() {
     );
     clock.advance(1.5);
     assert_eq!(closed_within(&mut live, 2).await.0, 4410);
-    // A room opened during the outage may hold a lease another node already took: when the row
-    // is found lapsed again, it goes too.
-    let mut during =
-        Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    // A node out of place opens nothing: during the outage a connection is refused, and no lease
+    // is written (another node may hold the document by now).
+    refused_as_moved(&server, &doc, &world.admin).await;
+    assert_eq!(lease_epoch(&server, &doc).await, epoch);
     flaky.fail_heartbeats(false);
-    assert_eq!(closed_within(&mut during, 2).await.0, 4410);
     let row = row_where(&server, 2, |r| r.seen_at >= before + 3.5).await;
     assert_eq!(row.state, "live");
-    let again = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
-    again.close().await;
+    welcomed_within(&server, &doc, &world.admin, 5)
+        .await
+        .close()
+        .await;
 }
 
 #[tokio::test]
@@ -639,6 +679,7 @@ async fn a_node_whose_heartbeats_hang_fences_and_recovers() {
     let mut live =
         Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
     let before = row_where(&server, 2, |_| true).await.seen_at;
+    let epoch = lease_epoch(&server, &doc).await;
     flaky.hang_heartbeats(true);
     clock.advance(2.0);
     assert!(
@@ -650,11 +691,15 @@ async fn a_node_whose_heartbeats_hang_fences_and_recovers() {
     clock.advance(1.5);
     // (The call never answers: the fence does not wait for it.)
     assert_eq!(closed_within(&mut live, 2).await.0, 4410);
+    refused_as_moved(&server, &doc, &world.admin).await;
+    assert_eq!(lease_epoch(&server, &doc).await, epoch);
     flaky.hang_heartbeats(false);
     let row = row_where(&server, 4, |r| r.seen_at >= before + 3.5).await;
     assert_eq!(row.state, "live");
-    let again = Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
-    again.close().await;
+    welcomed_within(&server, &doc, &world.admin, 5)
+        .await
+        .close()
+        .await;
 }
 
 /// A node on a database that takes one server (SQLite, or PostgreSQL without a cluster secret)
@@ -1000,4 +1045,234 @@ async fn effects_reach_the_other_node_over_the_bus() {
         assert!(Instant::now() < deadline, "B read the session again");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+// The node task: supervised, on time, out of place.
+
+/// Serialises the timing tests of this binary that run with the production `dead_after` of 5 s
+/// (P12): on one PostgreSQL the tests of a binary run in parallel threads.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The settings of a clustered node that fences itself after 3 s (`dead_after` 5).
+fn five_seconds(s: &mut Settings) {
+    clustered(s);
+    s.node_dead_after = 5.0;
+}
+
+#[tokio::test]
+async fn a_heartbeat_that_panics_is_started_again() {
+    if common::on_postgres() {
+        return;
+    }
+    let logs = LogCapture::start();
+    let server = TestServer::start().await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut live =
+        Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    row_where(&server, 2, |_| true).await;
+    server.state.cluster.panic_next_beat();
+    let until = Instant::now() + Duration::from_secs(3);
+    while !logs.text().contains("heartbeat task panicked") {
+        assert!(
+            Instant::now() < until,
+            "the panic was never logged as an error"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let text = logs.text();
+    let line = text
+        .lines()
+        .find(|l| l.contains("heartbeat task panicked"))
+        .unwrap();
+    assert!(line.contains("ERROR"), "{line}");
+    // Beating again: the row moves on past what it was when the part panicked.
+    let seen = row_where(&server, 1, |_| true).await.seen_at;
+    row_where(&server, 3, |r| r.seen_at > seen).await;
+    assert!(
+        server.state.hub.loaded(&doc).is_some(),
+        "the rooms stayed open"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), live.closed())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn the_fence_lands_on_time() {
+    if !common::on_postgres() {
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let (server, flaky) = TestServer::start_flaky_full(five_seconds, new_journal, |_| {}).await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut live =
+        Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    row_where(&server, 2, |_| true).await;
+    flaky.fail_heartbeats(true);
+    let closed = closed_within(&mut live, 8).await;
+    let at = server.state.cluster.timing().clock.now();
+    assert_eq!(closed.0, 4410);
+    // (No beat has been written since the failing began: the row is the last good one.)
+    let last = own_row(&server).await.expect("the node's row").seen_at;
+    let after = at - last;
+    assert!(
+        (3.0..3.6).contains(&after),
+        "the fence came {after:.3} s after the last good beat"
+    );
+}
+
+#[tokio::test]
+async fn the_fence_lands_before_another_node_may_take() {
+    if !common::on_postgres() {
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let (a, flaky) = TestServer::start_flaky_full(five_seconds, new_journal, |_| {}).await;
+    let clock = a.state.cluster.timing().clock.clone();
+    let world = World::new(&a).await.unwrap();
+    let doc = world.document(&a, None, None, None).await;
+    // Node b's clock runs 0.9 s ahead of a's: it takes a's documents that much sooner.
+    let b = a
+        .second_node_custom(
+            |_| {},
+            |state| {
+                let mut timing = state.cluster.timing().clone();
+                timing.clock = oswx_server::clock::Clock::offset(&clock, 0.9);
+                state.cluster = Cluster::new(state.cluster.bus().clone(), timing);
+            },
+        )
+        .await;
+    let mut live = Live::connect_with(&a, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    row_where(&a, 2, |_| true).await;
+    flaky.hang_heartbeats(true);
+    let closing = {
+        let clock = clock.clone();
+        tokio::spawn(async move {
+            let closed = tokio::time::timeout(Duration::from_secs(10), live.closed())
+                .await
+                .expect("a closed its room");
+            (closed.0, clock.now())
+        })
+    };
+    // A client keeps asking b for the document; the lease row says when b took it.
+    let until = Instant::now() + Duration::from_secs(12);
+    let taken = loop {
+        if let Ok(other) =
+            Live::try_connect(&b, &doc, &world.admin, Hello::client("ada-laptop")).await
+        {
+            other.close().await;
+        }
+        let lease = a.state.store.room_lease(&doc).await.unwrap();
+        if lease.is_some_and(|l| l.node_id == b.state.node_id) {
+            break clock.now();
+        }
+        assert!(Instant::now() < until, "b never took the document");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let (code, closed_at) = closing.await.unwrap();
+    assert_eq!(code, 4410);
+    assert!(
+        closed_at < taken,
+        "a closed its room at {closed_at}, b took the lease at {taken}"
+    );
+    flaky.hang_heartbeats(false);
+}
+
+#[tokio::test]
+async fn a_fenced_node_opens_nothing_until_it_beats_again() {
+    if !common::on_postgres() {
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let (server, flaky) = TestServer::start_flaky_full(five_seconds, new_journal, |_| {}).await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let other = world.document(&server, None, None, None).await;
+    let mut live =
+        Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    row_where(&server, 2, |_| true).await;
+    flaky.fail_heartbeats(true);
+    assert_eq!(closed_within(&mut live, 8).await.0, 4410);
+    refused_as_moved(&server, &other, &world.admin).await;
+    assert!(
+        server
+            .state
+            .store
+            .room_lease(&other)
+            .await
+            .unwrap()
+            .is_none(),
+        "no lease was written while out of place"
+    );
+    flaky.fail_heartbeats(false);
+    welcomed_within(&server, &other, &world.admin, 4)
+        .await
+        .close()
+        .await;
+}
+
+#[tokio::test]
+async fn a_lapsed_sqlite_node_does_not_come_back_while_another_holds_the_database() {
+    if common::on_postgres() {
+        return;
+    }
+    let logs = LogCapture::start();
+    let server = TestServer::start().await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let me = server.state.node_id.clone();
+    row_where(&server, 2, |_| true).await;
+    let fake = FakeNode::start(&server, "intruder", "http://intruder.example:8787").await;
+    server
+        .sql(&format!(
+            "UPDATE nodes SET seen_at = seen_at - 100 WHERE node_id = '{me}'"
+        ))
+        .await;
+    let lapsed = own_row(&server).await.unwrap().seen_at;
+    // Out of place within a beat or two, and not back for as long as the other server beats.
+    let until = Instant::now() + Duration::from_secs(4);
+    let mut refusals = 0;
+    while Instant::now() < until {
+        match Live::try_connect(&server, &doc, &world.admin, Hello::client("ada-desktop")).await {
+            Ok(live) => {
+                assert_eq!(refusals, 0, "welcomed again while the other server beats");
+                live.close().await;
+            }
+            Err(refused) => {
+                assert_eq!(refused.close, Some(4410));
+                refusals += 1;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(refusals > 10, "{refusals}");
+    assert_eq!(
+        own_row(&server).await.unwrap().seen_at,
+        lapsed,
+        "its row was refreshed"
+    );
+    let text = logs.text();
+    let lines: Vec<_> = text.lines().filter(|l| l.contains("intruder")).collect();
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(
+        lines[0].contains("uses this database; this server serves nothing until it stops"),
+        "{}",
+        lines[0]
+    );
+    fake.stop_beating();
+    server
+        .state
+        .store
+        .set_node_state("intruder", "stopped")
+        .await
+        .unwrap();
+    row_where(&server, 3, |r| r.seen_at > lapsed + 50.0).await;
+    welcomed_within(&server, &doc, &world.admin, 3)
+        .await
+        .close()
+        .await;
 }

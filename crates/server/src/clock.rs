@@ -12,6 +12,8 @@ pub struct Clock(Arc<Source>);
 enum Source {
     System,
     Manual(Mutex<f64>),
+    /// Another clock, `secs` ahead (negative: behind).
+    Offset(Clock, f64),
 }
 
 impl Clock {
@@ -25,6 +27,12 @@ impl Clock {
         Self(Arc::new(Source::Manual(Mutex::new(start))))
     }
 
+    /// A clock that runs `secs` ahead of `base` (behind, if negative) and follows it: another node's
+    /// clock that is not set right, for tests.
+    pub fn offset(base: &Clock, secs: f64) -> Self {
+        Self(Arc::new(Source::Offset(base.clone(), secs)))
+    }
+
     /// The current time in epoch seconds.
     pub fn now(&self) -> f64 {
         match &*self.0 {
@@ -32,6 +40,7 @@ impl Clock {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64()),
             Source::Manual(t) => *t.lock().unwrap_or_else(PoisonError::into_inner),
+            Source::Offset(base, secs) => base.now() + secs,
         }
     }
 
@@ -42,7 +51,7 @@ impl Clock {
     /// On the system clock, which cannot be moved.
     pub fn advance(&self, secs: f64) {
         match &*self.0 {
-            Source::System => panic!("only a manual clock can be advanced"),
+            Source::System | Source::Offset(..) => panic!("only a manual clock can be advanced"),
             Source::Manual(t) => *t.lock().unwrap_or_else(PoisonError::into_inner) += secs,
         }
     }
@@ -65,6 +74,17 @@ mod tests {
         assert_eq!(clock.now(), 1000.0);
         other.advance(45.5);
         assert_eq!(clock.now(), 1045.5);
+    }
+
+    #[test]
+    fn an_offset_clock_follows_its_base_by_a_fixed_distance() {
+        let base = Clock::manual(1000.0);
+        let ahead = Clock::offset(&base, 0.9);
+        assert!((ahead.now() - 1000.9).abs() < 1e-9);
+        base.advance(10.0);
+        assert!((ahead.now() - 1010.9).abs() < 1e-9);
+        let system = Clock::offset(&Clock::system(), -5.0);
+        assert!((system.now() - (Clock::system().now() - 5.0)).abs() < 1.0);
     }
 
     #[test]

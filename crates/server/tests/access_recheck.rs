@@ -238,3 +238,22 @@ async fn a_document_open_while_out_of_place_is_moved() {
     server.state.hub.set_out_of_place(false);
     Live::connect(&server, &doc, &world.admin).await;
 }
+
+#[tokio::test]
+async fn access_is_rechecked_every_access_recheck_seconds() {
+    // (No bus message and no call of the test: the node's own periodic recheck.)
+    let server = TestServer::start_with(|s| s.access_recheck = 1.0).await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut ada = Live::connect(&server, &doc, &world.admin).await;
+    server
+        .sql(&format!(
+            "DELETE FROM sessions WHERE token_hash = '{}'",
+            token_hash(&world.admin)
+        ))
+        .await;
+    let closed = tokio::time::timeout(std::time::Duration::from_millis(2500), ada.closed())
+        .await
+        .expect("closed by the periodic recheck");
+    assert_eq!(closed, (4401, "sign in again".to_owned()));
+}
