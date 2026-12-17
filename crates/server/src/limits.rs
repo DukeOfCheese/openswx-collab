@@ -2,13 +2,18 @@
 //! cluster counts the same.
 //!
 //! A limit is a [`Rule`] (how many attempts in how long) applied to a key (an email address, a
-//! client address, a network: see [`key`]). Attempts are counted in `rate_counts`, one counter per
+//! client address, a network: see [`Limits::key`]). Attempts are counted in `rate_counts`, one counter per
 //! (rule kind, hashed key, time bucket); a window is ten buckets. [`Limits::check`] counts one
 //! attempt against several rules and one account's ceiling ([`C1_MAX`]) in a single transaction,
 //! and records nothing when it refuses.
 //!
-//! Every number is in this file. Keys are hashed before they reach the store (an email address or
-//! an IP address is never stored or logged); the store keeps what it is given.
+//! Every number is in this file. Keys are keyed hashes (HMAC-SHA256) before they reach the store
+//! (an email address or an IP address is never stored or logged). The HMAC key never goes in the
+//! database: with `OSWX_COLLAB_CLUSTER_SECRET` set it is derived from the secret (HMAC-SHA256 of
+//! the secret over [`KEY_CONTEXT`]), so every node of a cluster agrees; without one it is 32
+//! random bytes made at start and kept in memory only, so that counts and known networks start
+//! afresh when the server restarts. A copy of the database therefore cannot be used to find out
+//! whose address or network is in it by trying the likely values. The store keeps what it is given.
 //!
 //! Known residual: on PostgreSQL the row lock of the upsert serialises attempts on one key only
 //! within one bucket. Two attempts either side of a bucket boundary (every 60 s for the 600 s
@@ -19,7 +24,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
 
 use crate::error::ApiError;
 use crate::metrics::{self, LimitName};
@@ -51,7 +57,7 @@ impl Rule {
     }
 }
 
-// kind, max per window, window seconds          key text (fields joined by "\n", then SHA-256 hex)
+// kind, max per window, window seconds          key text (fields joined by "\n", then HMAC-SHA256 hex)
 /// Sign-ins per email address and client address.
 pub const L1: Rule = Rule::new(LimitName::L1, "L1", 10, 600.0); // email, client address
 /// Sign-ins per email address.
@@ -73,7 +79,7 @@ pub const C1_MAX: i64 = 100;
 /// account, so that how long a refusal takes does not say whether there is one. As the C1
 /// subject it is counted against and never full.
 pub const NOBODY: &str = "-";
-/// The kind under which the alarm counts failed sign-ins (key: SHA-256 of the node id).
+/// The kind under which the alarm counts failed sign-ins (key: the keyed hash of the node id).
 pub const ALARM_KIND: &str = "A";
 /// The alarm's window, in seconds.
 pub const ALARM_WINDOW: f64 = 600.0;
@@ -101,9 +107,38 @@ const KINDS: [(&str, f64); 7] = [
     (ALARM_KIND, ALARM_WINDOW),
 ];
 
-/// The key of a limit: the hex SHA-256 of the parts joined by newlines (64 characters).
-pub fn key(parts: &[&str]) -> String {
-    hex::encode(Sha256::digest(parts.join("\n").as_bytes()))
+/// What the cluster secret is keyed over to make the HMAC key of the limits.
+pub const KEY_CONTEXT: &str = "openswx-collab limits key v1";
+
+/// The secret that keys the limits' hashes. It is never stored, logged or printed.
+#[derive(Clone)]
+struct HashKey([u8; 32]);
+
+impl HashKey {
+    /// 32 random bytes (one server: they last until it stops).
+    fn random() -> HashKey {
+        HashKey(rand::random())
+    }
+
+    /// HMAC-SHA256 of the cluster secret over [`KEY_CONTEXT`]: the same on every node.
+    fn derived(secret: &str) -> HashKey {
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("any key length");
+        mac.update(KEY_CONTEXT.as_bytes());
+        HashKey(mac.finalize().into_bytes().into())
+    }
+
+    /// The hex HMAC-SHA256 of the parts joined by newlines.
+    fn hash(&self, parts: &[&str]) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.0).expect("any key length");
+        mac.update(parts.join("\n").as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+}
+
+impl std::fmt::Debug for HashKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HashKey(<redacted>)")
+    }
 }
 
 fn width(window: f64) -> f64 {
@@ -147,7 +182,7 @@ fn wait_for(buckets: &[(i64, i64)], max: i64, now: f64, window: f64) -> u64 {
 pub struct Check {
     /// The rule.
     pub rule: Rule,
-    /// Its key, from [`key`].
+    /// Its key, from [`Limits::key`].
     pub key: String,
     /// The maximum (the rule's, unless changed: N1 under the alarm).
     pub max: i64,
@@ -230,6 +265,7 @@ pub fn refused(verdict: &Verdict) -> Result<(), ApiError> {
 
 /// One node's view of the limits: the alarm and the table cap, both read from the database.
 pub struct Limits {
+    hash_key: HashKey,
     alarm_threshold: u64,
     alarm: AtomicBool,
     capped: AtomicBool,
@@ -243,14 +279,38 @@ impl std::fmt::Debug for Limits {
         f.debug_struct("Limits")
             .field("alarm", &self.alarm_on())
             .field("capped", &self.capped())
+            .field("hash_key", &self.hash_key)
             .finish_non_exhaustive()
     }
 }
 
 impl Limits {
-    /// Limits whose alarm is on at `alarm_threshold` failed sign-ins in ten minutes.
+    /// Limits whose alarm is on at `alarm_threshold` failed sign-ins in ten minutes, and whose
+    /// hashes are keyed with random bytes that live in memory only (one server).
     pub fn new(alarm_threshold: u64) -> Limits {
+        Limits::keyed(alarm_threshold, HashKey::random())
+    }
+
+    /// Like [`Limits::new`], with the hash key derived from the cluster secret (every node with
+    /// the same secret makes the same keys). An empty secret is [`Limits::new`].
+    pub fn with_secret(alarm_threshold: u64, cluster_secret: &str) -> Limits {
+        if cluster_secret.is_empty() {
+            Limits::new(alarm_threshold)
+        } else {
+            Limits::keyed(alarm_threshold, HashKey::derived(cluster_secret))
+        }
+    }
+
+    /// Limits with this one's hash key (for tests: a second node of a cluster that has no secret
+    /// to derive it from).
+    #[doc(hidden)]
+    pub fn sharing_key(&self, alarm_threshold: u64) -> Limits {
+        Limits::keyed(alarm_threshold, self.hash_key.clone())
+    }
+
+    fn keyed(alarm_threshold: u64, hash_key: HashKey) -> Limits {
         Limits {
+            hash_key,
             alarm_threshold,
             alarm: AtomicBool::new(false),
             capped: AtomicBool::new(false),
@@ -258,6 +318,11 @@ impl Limits {
             started: AtomicBool::new(false),
             task: Mutex::new(None),
         }
+    }
+
+    /// The key of a limit: the hex HMAC-SHA256 of the parts joined by newlines (64 characters).
+    pub fn key(&self, parts: &[&str]) -> String {
+        self.hash_key.hash(parts)
     }
 
     /// Whether the sign-in alarm is on.
@@ -477,7 +542,7 @@ impl Limits {
         now: f64,
     ) -> anyhow::Result<()> {
         store
-            .add_rate_count(ALARM_KIND, &key(&[node_id]), bucket(now, ALARM_WINDOW))
+            .add_rate_count(ALARM_KIND, &self.key(&[node_id]), bucket(now, ALARM_WINDOW))
             .await?;
         metrics::sign_in_failed();
         Ok(())
@@ -616,17 +681,56 @@ mod tests {
     }
 
     #[test]
-    fn keys_are_hashes() {
-        let k = key(&["ada@example.com", "203.0.113.9"]);
+    fn keys_are_keyed_hashes() {
+        let limits = Limits::new(5);
+        let k = limits.key(&["ada@example.com", "203.0.113.9"]);
         assert_eq!(k.len(), 64);
         assert!(
             k.bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         );
         assert!(!k.contains("ada") && !k.contains("203"));
-        assert_eq!(key(&["a", "b"]), key(&["a", "b"]));
-        assert_ne!(key(&["a", "b"]), key(&["b", "a"]));
-        assert_ne!(key(&["a", "b"]), key(&["ab"]));
+        assert_eq!(limits.key(&["a", "b"]), limits.key(&["a", "b"]));
+        assert_ne!(limits.key(&["a", "b"]), limits.key(&["b", "a"]));
+        assert_ne!(limits.key(&["a", "b"]), limits.key(&["ab"]));
+        // Not the plain SHA-256 of the same text, which a copy of the database could be tried
+        // against.
+        use sha2::Digest;
+        let plain = hex::encode(Sha256::digest(b"ada@example.com\n203.0.113.9"));
+        assert_ne!(k, plain);
+    }
+
+    #[test]
+    fn different_keys_make_different_hashes() {
+        let a = Limits::new(5);
+        let b = Limits::new(5);
+        assert_ne!(a.key(&["ada@example.com"]), b.key(&["ada@example.com"]));
+        let one = Limits::with_secret(5, &"a".repeat(32));
+        let two = Limits::with_secret(5, &"b".repeat(32));
+        assert_ne!(one.key(&["x"]), two.key(&["x"]));
+    }
+
+    #[test]
+    fn one_cluster_secret_makes_one_key() {
+        let secret = "s".repeat(40);
+        let one = Limits::with_secret(5, &secret);
+        let two = Limits::with_secret(300, &secret);
+        assert_eq!(one.key(&["ada@example.com"]), two.key(&["ada@example.com"]));
+        // The derivation is the documented one.
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(b"openswx-collab limits key v1");
+        let derived = mac.finalize().into_bytes();
+        let mut mac = Hmac::<Sha256>::new_from_slice(&derived).unwrap();
+        mac.update(b"ada@example.com");
+        assert_eq!(
+            one.key(&["ada@example.com"]),
+            hex::encode(mac.finalize().into_bytes())
+        );
+        // No secret: a key of its own, not a fixed one.
+        assert_ne!(
+            Limits::with_secret(5, "").key(&["x"]),
+            Limits::with_secret(5, "").key(&["x"])
+        );
     }
 
     #[test]
@@ -665,7 +769,13 @@ mod tests {
         let limits = Limits::new(5);
         assert_eq!(
             format!("{limits:?}"),
-            "Limits { alarm: false, capped: false, .. }"
+            "Limits { alarm: false, capped: false, hash_key: HashKey(<redacted>), .. }"
         );
+        let secret = "s".repeat(40);
+        let limits = Limits::with_secret(5, &secret);
+        let shown = format!("{limits:?} {:?}", limits.hash_key);
+        assert!(!shown.contains(&secret));
+        assert!(!shown.contains(&hex::encode(limits.hash_key.0)));
+        assert!(!shown.contains(&format!("{:?}", limits.hash_key.0)));
     }
 }
