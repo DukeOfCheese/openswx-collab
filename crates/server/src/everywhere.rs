@@ -188,7 +188,21 @@ impl Recovery {
             .await;
         for (doc, _) in self.hub.open_rooms() {
             match self.store.document_by_id(&doc).await {
-                Ok(Some(d)) if d.deleted_at.is_none() => {}
+                Ok(Some(d)) if d.deleted_at.is_none() => {
+                    // (A project that is gone, or deleted with its organisation: the queries
+                    // leave deleted projects out.)
+                    match self.store.project_by_id(&d.project_id).await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            self.hub
+                                .close_document(&doc, "the project was deleted")
+                                .await;
+                        }
+                        Err(e) => {
+                            tracing::warn!("a project could not be read while recovering: {e:#}");
+                        }
+                    }
+                }
                 Ok(_) => {
                     self.hub
                         .close_document(&doc, "the document was deleted")
@@ -223,13 +237,20 @@ impl Recoverer {
         }
         let me = self.clone();
         tokio::spawn(async move {
+            // (However the task ends, a panic included, a later trigger may start one again.)
+            struct Reset(Arc<Mutex<(bool, bool)>>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    *self.0.lock().unwrap_or_else(PoisonError::into_inner) = (false, false);
+                }
+            }
+            let _reset = Reset(me.flags.clone());
             loop {
                 me.recovery.run().await;
                 let mut f = me.flags.lock().unwrap_or_else(PoisonError::into_inner);
                 if f.1 {
                     f.1 = false;
                 } else {
-                    f.0 = false;
                     return;
                 }
             }

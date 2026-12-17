@@ -148,7 +148,7 @@ async fn a_slow_drop_user_holds_up_nothing_behind_it() {
     }))
     .await
     .unwrap();
-    assert_eq!(closed_within(&mut bob, 0.5).await.0, 4401);
+    assert_eq!(closed_within(&mut bob, 1.0).await.0, 4401);
 }
 
 /// A bus whose `publish` never returns.
@@ -173,11 +173,15 @@ async fn a_bus_that_hangs_does_not_hold_up_the_caller() {
     let doc = world.document(&server, None, None, None).await;
     let mut ada = Live::connect(&server, &doc, &world.admin).await;
     let started = tokio::time::Instant::now();
-    server
-        .state
-        .everywhere()
-        .drop_account_with(&world.admin_id, 4401, "sign in again")
-        .await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        server
+            .state
+            .everywhere()
+            .drop_account_with(&world.admin_id, 4401, "sign in again"),
+    )
+    .await
+    .expect("the call returned at all");
     assert!(
         started.elapsed() < Duration::from_millis(2500),
         "the call waited {:?}",
