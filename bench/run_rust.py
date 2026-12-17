@@ -3,11 +3,16 @@
     cargo build --release -j 2 -p oswx-loadgen -p oswx-serverd
     .venv/Scripts/python bench/run_rust.py run --database sqlite   --out bench/results/rust-<version>-sqlite
     .venv/Scripts/python bench/run_rust.py run --database postgres --out bench/results/rust-<version>-postgres
+    .venv/Scripts/python bench/run_rust.py run --database postgres --nodes 2 --out bench/results/<folder>
     .venv/Scripts/python bench/run_rust.py table bench/results/rust-<version>-sqlite
     .venv/Scripts/python bench/run_rust.py compare bench/results/python-0.1.2-sqlite         bench/results/rust-<version>-sqlite bench/results/rust-<version>-postgres
 
 Needs psutil, and for `--database postgres` pixeltable-pgserver (a throwaway PostgreSQL 16, as
 tools/test_postgres_rust.py uses; it is stopped and removed at the end).
+
+With `--nodes N` (above 1 needs `--database postgres`) a run starts N servers on one database and one
+storage folder, on ports PORT, PORT+1, ..., sharing a cluster secret, and loadgen spreads its connections
+over them; `runs.json` then has each node's memory and CPU and their sum, and every node's log is scanned.
 
 Every run gets a server of its own: a fresh database (a new SQLite file, or a new database in the
 PostgreSQL instance) and a fresh storage folder; the server is killed afterwards. Each scenario is run
@@ -27,6 +32,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import statistics
 import subprocess
@@ -39,8 +45,10 @@ import psutil
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = ".exe" if os.name == "nt" else ""
-SERVER = os.path.join(REPO, "target", "release", "openswx-collab-server" + EXE)
-LOADGEN = os.path.join(REPO, "target", "release", "loadgen" + EXE)
+# The binaries are under $CARGO_TARGET_DIR/release when that is set (a shared target), else target/release.
+RELEASE = os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(REPO, "target"), "release")
+SERVER = os.path.join(RELEASE, "openswx-collab-server" + EXE)
+LOADGEN = os.path.join(RELEASE, "loadgen" + EXE)
 PORT = 8791
 
 # One account opens every connection (as in the baseline), so the per-account limit (64 by default) is
@@ -149,7 +157,7 @@ def remove_tree(path: str) -> None:
 
 
 def one_run(name: str, args: list[str], n: int, database: str, pg, out_dir: str, duration: str,
-            version_note: str) -> dict:
+            version_note: str, nodes: int = 1) -> dict:
     work = tempfile.mkdtemp(prefix="oswx-bench-")
     folder = work.replace("\\", "/")
     env = clean_env()
@@ -162,49 +170,71 @@ def one_run(name: str, args: list[str], n: int, database: str, pg, out_dir: str,
         pg_db = f"bench_{int(time.time() * 1000)}"
         pg.psql(f"CREATE DATABASE {pg_db};")
         env["OSWX_COLLAB_DATABASE_URL"] = pg.get_uri(database=pg_db)
-    base = f"http://127.0.0.1:{PORT}"
+    cluster = nodes > 1
+    if cluster:
+        # 32 random hex characters; the nodes find one another by their addresses.
+        env["OSWX_COLLAB_CLUSTER_SECRET"] = secrets.token_hex(16)
+        env["OSWX_COLLAB_TRUSTED_PROXIES"] = "127.0.0.1/32"
+    ports = [PORT + k for k in range(nodes)]
+    bases = [f"http://127.0.0.1:{p}" for p in ports]
     report = os.path.join(out_dir, f"{name}.run{n}.json")
     if os.path.exists(report):
         os.remove(report)
     record: dict = {"scenario": name, "run": n, "database": database, "args": args,
                     "report": os.path.basename(report)}
-    server_log = os.path.join(work, "server.log")
+    server_logs = [os.path.join(work, "server.log" if k == 0 else f"server{k}.log")
+                   for k in range(nodes)]
     loadgen_err = os.path.join(work, "loadgen.err")
-    server = None
+    servers: list[subprocess.Popen] = []
+    record["nodes"] = nodes
     try:
         # How busy the machine is before anything of this run starts.
         record["machine_cpu_percent_before"] = psutil.cpu_percent(interval=2.0)
-        with open(server_log, "wb") as log:
-            server = subprocess.Popen([SERVER, "serve", "--host", "127.0.0.1", "--port", str(PORT)],
-                                      env=env, cwd=work, stdin=subprocess.DEVNULL, stdout=log,
-                                      stderr=subprocess.STDOUT)
-        wait_healthy(base, server)
-        proc = psutil.Process(server.pid)
-        rss_before = proc.memory_info().rss
-        cpu_before = sum(proc.cpu_times()[:2])
-        proc.cpu_percent(None)
+        for k, (port, path) in enumerate(zip(ports, server_logs)):
+            node_env = dict(env)
+            if cluster:
+                node_env["OSWX_COLLAB_NODE_ADDRESS"] = bases[k]
+            with open(path, "wb") as log:
+                servers.append(subprocess.Popen(
+                    [SERVER, "serve", "--host", "127.0.0.1", "--port", str(port)],
+                    env=node_env, cwd=work, stdin=subprocess.DEVNULL, stdout=log,
+                    stderr=subprocess.STDOUT))
+        for base, server in zip(bases, servers):
+            wait_healthy(base, server)
+        procs = [psutil.Process(sv.pid) for sv in servers]
+        rss_before = [p.memory_info().rss for p in procs]
+        cpu_before = [sum(p.cpu_times()[:2]) for p in procs]
+        for p in procs:
+            p.cpu_percent(None)
         psutil.cpu_percent(None)
-        command = [LOADGEN, "--dialect", "v2", "--url", base, "--duration", duration,
+        command = [LOADGEN, "--dialect", "v2", "--url", ",".join(bases), "--duration", duration,
                    "--database", database, "--out", report,
                    "--note", f"scenario {name} run {n} - {version_note} on {database} - "
-                             "server and loadgen on same machine",
+                             "server and loadgen on same machine"
+                             + (f" - {nodes} nodes" if cluster else ""),
                    *args]
         if args[0] == "idle":
-            command += ["--pid", str(server.pid)]
+            command += ["--pid", str(servers[0].pid)]
         started = time.monotonic()
         with open(loadgen_err, "wb") as err:
             loadgen = subprocess.Popen(command, cwd=REPO, env=clean_env(), stdin=subprocess.DEVNULL,
                                        stdout=subprocess.DEVNULL, stderr=err)
-            peak = rss_before
-            cpu_peak = 0.0
+            peaks = list(rss_before)
+            cpu_peaks = [0.0] * nodes
+            cpu_sum_peak = 0.0
             machine: list[float] = []
-            threads_peak = 0
+            threads_peaks = [0] * nodes
             while loadgen.poll() is None:
                 time.sleep(1.0)
                 try:
-                    peak = max(peak, proc.memory_info().rss)
-                    cpu_peak = max(cpu_peak, proc.cpu_percent(None))
-                    threads_peak = max(threads_peak, proc.num_threads())
+                    now_cpu = []
+                    for k, p in enumerate(procs):
+                        peaks[k] = max(peaks[k], p.memory_info().rss)
+                        c = p.cpu_percent(None)
+                        now_cpu.append(c)
+                        cpu_peaks[k] = max(cpu_peaks[k], c)
+                        threads_peaks[k] = max(threads_peaks[k], p.num_threads())
+                    cpu_sum_peak = max(cpu_sum_peak, sum(now_cpu))
                 except psutil.Error:
                     record["server_died"] = True
                     break
@@ -213,26 +243,42 @@ def one_run(name: str, args: list[str], n: int, database: str, pg, out_dir: str,
         record["loadgen_wall_s"] = round(time.monotonic() - started, 1)
         record["loadgen_exit"] = loadgen.returncode
         try:
-            record["server_rss_bytes"] = {"before": rss_before, "peak": peak,
-                                          "end": proc.memory_info().rss}
+            ends = [p.memory_info().rss for p in procs]
+            cpus = [round(sum(p.cpu_times()[:2]) - c0, 2) for p, c0 in zip(procs, cpu_before)]
+            # The totals keep the names of a one-node run, so the tables read either; with several
+            # nodes they are sums, and `per_node` has each node's own.
+            record["server_rss_bytes"] = {"before": sum(rss_before), "peak": sum(peaks),
+                                          "end": sum(ends)}
             # CPU seconds over setup, connecting and the run; and the busiest one-second sample, in
             # percent of one core.
-            record["server_cpu_s"] = round(sum(proc.cpu_times()[:2]) - cpu_before, 2)
-            record["server_cpu_peak_percent"] = round(cpu_peak)
-            record["server_threads_peak"] = threads_peak
+            record["server_cpu_s"] = round(sum(cpus), 2)
+            record["server_cpu_peak_percent"] = round(cpu_sum_peak if cluster else cpu_peaks[0])
+            record["server_threads_peak"] = sum(threads_peaks)
+            record["per_node"] = [
+                {"url": bases[k], "rss_bytes": {"before": rss_before[k], "peak": peaks[k],
+                                                "end": ends[k]},
+                 "cpu_s": cpus[k], "cpu_peak_percent": round(cpu_peaks[k]),
+                 "threads_peak": threads_peaks[k]} for k in range(nodes)]
         except psutil.Error:
             record["server_died"] = True
         if machine:
             record["machine_cpu_percent"] = {"mean": round(statistics.fmean(machine), 1),
                                              "max": round(max(machine), 1)}
-        record["server_alive_after"] = server.poll() is None
+        record["server_alive_after"] = all(sv.poll() is None for sv in servers)
     except Exception as e:  # noqa: BLE001 - whatever went wrong is the result of this run
         record["failed"] = f"{type(e).__name__}: {e}"
     finally:
-        if server is not None and server.poll() is None:
-            server.kill()
-            server.wait()
-        record["server_log"] = log_findings(server_log)
+        for sv in servers:
+            if sv.poll() is None:
+                sv.kill()
+                sv.wait()
+        findings = [log_findings(path) for path in server_logs]
+        record["server_log"] = findings[0] if nodes == 1 else {
+            "lines": sum(f["lines"] for f in findings),
+            "warnings": sum(f["warnings"] for f in findings),
+            "errors": sum(f["errors"] for f in findings),
+            "samples": [x for f in findings for x in f["samples"]][:8],
+            "per_node": findings}
         record["loadgen_stderr"] = stderr_findings(loadgen_err)
         if pg_db is not None:
             try:
@@ -253,6 +299,13 @@ def cmd_run(a: argparse.Namespace) -> int:
         if not os.path.exists(path):
             print(f"{path} is missing: build it first (see the top of this file)", file=sys.stderr)
             return 2
+    if a.nodes < 1:
+        print("--nodes must be at least 1", file=sys.stderr)
+        return 2
+    if a.nodes > 1 and a.database != "postgres":
+        print("--nodes above 1 needs --database postgres (one database for every node)",
+              file=sys.stderr)
+        return 2
     scenarios = SETS[a.set]
     if a.only:
         wanted = a.only.split(",")
@@ -264,7 +317,8 @@ def cmd_run(a: argparse.Namespace) -> int:
         with open(runs_path, encoding="utf-8") as f:
             runs = json.load(f)["runs"]
     version = subprocess.run([SERVER, "--version"], capture_output=True, text=True).stdout.strip()
-    meta: dict = {"server": version, "server_env": SERVER_ENV, "port": PORT, "duration": a.duration}
+    meta: dict = {"server": version, "server_env": SERVER_ENV, "port": PORT, "duration": a.duration,
+            "nodes": a.nodes}
     pg = None
     pg_data = None
     try:
@@ -280,7 +334,7 @@ def cmd_run(a: argparse.Namespace) -> int:
             for n in range(a.first_run, a.first_run + a.runs):
                 print(f"{time.strftime('%H:%M:%S')} {name} run {n} ...", flush=True)
                 record = one_run(name, args, n, a.database, pg, a.out, a.duration,
-                                 f"rust server {version.split()[-1]}")
+                                 f"rust server {version.split()[-1]}", a.nodes)
                 runs = [r for r in runs if (r["scenario"], r["run"]) != (name, n)]
                 runs.append(record)
                 with open(runs_path, "w", encoding="utf-8", newline="\n") as f:
@@ -534,6 +588,8 @@ def main() -> int:
     run.add_argument("--out", required=True, help="the folder for the reports")
     run.add_argument("--set", choices=sorted(SETS), default="comparison")
     run.add_argument("--only", help="scenario names, separated by commas")
+    run.add_argument("--nodes", type=int, default=1,
+                     help="servers on one database and one storage folder (above 1: --database postgres)")
     run.add_argument("--runs", type=int, default=3)
     run.add_argument("--first-run", type=int, default=1,
                      help="the number of the first run (to add runs to a folder without replacing any)")

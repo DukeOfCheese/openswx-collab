@@ -58,7 +58,10 @@ pub enum Outcome {
 
 #[derive(Clone)]
 pub struct Target {
+    /// The first node: setup (REST) goes to it.
     pub base_url: String,
+    /// Every node of the run, `base_url` first. Connection `n` of a run uses `node_for(n)`.
+    pub nodes: Vec<String>,
     pub token: String,
     pub documents: Vec<String>,
     pub features: usize,
@@ -68,11 +71,27 @@ pub struct Target {
     pub server: String,
 }
 
+impl Target {
+    /// The node connection `n` uses. Connection `n` opens document `n % docs`, so the node is chosen by
+    /// `(n / docs) % nodes`: with an even number of documents `n % nodes` would put every connection of a
+    /// document on one node and nothing would ever be relayed.
+    pub fn node_for(&self, n: usize) -> &str {
+        let docs = self.documents.len().max(1);
+        let nodes = if self.nodes.is_empty() {
+            std::slice::from_ref(&self.base_url)
+        } else {
+            &self.nodes
+        };
+        &nodes[(n / docs) % nodes.len()]
+    }
+}
+
 /// Written by hand so that printing a target never prints its token.
 impl std::fmt::Debug for Target {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Target")
             .field("base_url", &self.base_url)
+            .field("nodes", &self.nodes)
             .field("token", &"<redacted>")
             .field("documents", &self.documents)
             .field("features", &self.features)
@@ -90,6 +109,7 @@ mod tests {
     fn printing_a_target_does_not_print_its_token() {
         let t = Target {
             base_url: "http://host:1".into(),
+            nodes: vec!["http://host:1".into()],
             token: "s3cret-token".into(),
             documents: vec!["d1".into()],
             features: 3,

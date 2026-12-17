@@ -141,6 +141,7 @@ pub(crate) async fn rest_setup(
     }
     Ok(Target {
         base_url: base.to_owned(),
+        nodes: vec![base.to_owned()],
         token,
         documents,
         features,
@@ -266,9 +267,10 @@ pub(crate) async fn open_socket(target: &Target, n: usize) -> Result<Socket> {
         bail!("the target has no documents");
     }
     let doc = &target.documents[n % target.documents.len()];
-    let ws_base = if let Some(rest) = target.base_url.strip_prefix("https://") {
+    let node = target.node_for(n);
+    let ws_base = if let Some(rest) = node.strip_prefix("https://") {
         format!("wss://{rest}")
-    } else if let Some(rest) = target.base_url.strip_prefix("http://") {
+    } else if let Some(rest) = node.strip_prefix("http://") {
         format!("ws://{rest}")
     } else {
         bail!("the url must start with http:// or https://");
