@@ -238,7 +238,8 @@ to start while it is set**, naming `UPLOAD_MEMORY`. With the defaults, sixteen S
 | `OSWX_COLLAB_MAX_LARGE_BODIES` | `16` | request bodies over 1 MiB (document creation, up to 8 MB) read at once; one more: 503 |
 | `OSWX_COLLAB_MAX_EXPORTS` | `2` | organisation exports running at once, and account exports at once apart from them; one more: 429. An account runs one export at a time. A client that reads an export more slowly than `MIN_UPLOAD_RATE` on average loses it, and so does one that pauses for longer than the time it has in hand against that rate: at most `UPLOAD_RATE_GRACE` (30 s by default) and never more than 60 s; 60 s when `MIN_UPLOAD_RATE=0`. An export takes at most 30 minutes |
 | `OSWX_COLLAB_SIGN_IN_ALARM` | `300` | failed sign-ins in ten minutes, over all accounts and all servers, 1 to 1000000, at which the alarm turns on and the limit per network (N1) drops from 100 to 20 failures in ten minutes; it turns off when the count falls below. `oswx_collab_sign_in_alarm` shows it |
-| `OSWX_COLLAB_SHUTDOWN_TIMEOUT` | `8` | seconds an orderly stop may take before the process ends anyway |
+| `OSWX_COLLAB_SHUTDOWN_TIMEOUT` | `8` | seconds an orderly stop may take before the process ends anyway (counted from the end of the drain grace) |
+| `OSWX_COLLAB_DRAIN_GRACE` | `5` | seconds a server of a cluster (with a cluster secret) goes on serving after it is told to stop, as `draining`, with `/api/ready` at 503 and no new document opened, before its documents are handed to the other servers; 0 to 300 |
 | `OSWX_COLLAB_METRICS_TOKEN` | | the bearer token `GET /metrics` asks for: 16 to 256 printable ASCII characters, no spaces; empty: no `/metrics` (404) |
 | `OSWX_COLLAB_CLUSTER_SECRET` | | the secret every server of a cluster shares: 32 to 256 characters, set on each of them; PostgreSQL only (an error with SQLite); never logged; it also keys the hashes of the sign-in limits, so changing it resets their counts and known networks. Empty: one server. See [Several servers](#several-servers) |
 | `OSWX_COLLAB_NODE_ADDRESS` | | how the other servers reach this one: `http://host[:port]` or `https://host[:port]`, at most 512 characters, nothing after the port; required when the secret is set |
@@ -495,6 +496,9 @@ start the Rust server with a new database.
 anything; run it under systemd, Docker or `nohup`, not in a terminal you close). It stops accepting
 connections, lets requests in their handlers finish for up to half of `SHUTDOWN_TIMEOUT`, closes every open
 document with its snapshot written, writes out the journal and ends; told a second time, it ends at once.
+A server of a cluster first drains for `OSWX_COLLAB_DRAIN_GRACE` seconds (5 unless set; `SHUTDOWN_TIMEOUT` counts
+from the end of it), and then hands each document over (snapshot, lease released) before it sends its
+clients elsewhere; `docker stop`'s 10 s are not enough for both then, so raise `stop_grace_period`.
 Nothing acknowledged is lost by a hard stop either: every acknowledged change is in the database first.
 
 On **Windows** the same happens on Ctrl-C and Ctrl-Break, but when the console window is closed, the user

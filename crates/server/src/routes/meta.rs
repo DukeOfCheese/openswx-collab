@@ -80,7 +80,9 @@ async fn health() -> Json<Value> {
     Json(json!({"ok": true}))
 }
 
-/// 200 when the database and the storage answer and the journal writer runs, else 503. Why is
+/// 503 at once (not cached) with `this server is stopping` when the server drains and `this server
+/// lost its place` when it is out of place. Otherwise 200 when the database and the storage answer
+/// and the journal writer runs, else 503. Why is
 /// logged, not told: when the server stops being ready, then at most every
 /// [`READY_WARN_EVERY`] while it stays so. An answer is given again for
 /// [`AppState::ready_cache`] ([`READY_CACHE`]), and one check runs at a time.
@@ -88,6 +90,19 @@ async fn ready(
     State(state): State<AppState>,
     Extension(readiness): Extension<Arc<tokio::sync::Mutex<Readiness>>>,
 ) -> (StatusCode, Json<Value>) {
+    // (Neither is cached or logged: they are the server's own state, and a balancer taking the
+    // node out of rotation must see them at once.)
+    for (is, why) in [
+        (state.hub.is_draining(), "this server is stopping"),
+        (state.hub.is_out_of_place(), "this server lost its place"),
+    ] {
+        if is {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"ok": false, "reason": why})),
+            );
+        }
+    }
     let mut readiness = readiness.lock().await;
     let ok = match readiness.last {
         Some((at, ok)) if at.elapsed() < state.ready_cache => ok,

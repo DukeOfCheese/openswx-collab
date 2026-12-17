@@ -7,6 +7,16 @@ protocol or the database; the change is listed here).
 ## Unreleased
 
 ### Added
+- A server of a cluster that is told to stop drains first: for `OSWX_COLLAB_DRAIN_GRACE` seconds (0 to 300,
+  default 5) it goes on serving, its row says `draining` (the others still count it alive and relay to it),
+  `/api/ready` answers 503 `this server is stopping` and it opens no room it does not hold (a client for
+  another document is closed 4410 `this server is stopping; reconnect`). Then it hands its documents
+  over: each room settles the changes in flight, writes its snapshot and releases its lease, and only then
+  closes its clients 4410 with the same reason, so they find the document free on the next server at
+  once; what the node told of who is online is taken back before it ends. `OSWX_COLLAB_SHUTDOWN_TIMEOUT`
+  counts from the end of the grace; keep Docker's `stop_grace_period` above both. A server with no cluster
+  secret does not drain and stops as before (1001). `/api/ready` also answers 503 `this server lost its
+  place` while a node is out of place.
 - Several servers relay a client to the server that holds its document: a client may connect to any
   server, which carries the WebSocket to the holder (the `hello` as it came, closes with their code and
   reason, back-pressure from a slow client to the holder). A holder that cannot be reached or goes quiet

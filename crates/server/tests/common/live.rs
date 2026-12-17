@@ -533,6 +533,21 @@ impl Live {
         Self::handshake(ws, token, hello).await
     }
 
+    /// [`Live::try_connect`] to the server at `base` (`http://host:port`), for a test that has
+    /// handed the `TestServer` itself to a task (a stop in progress).
+    pub async fn try_connect_at(
+        base: &str,
+        doc: &str,
+        token: &str,
+        hello: Hello,
+    ) -> Result<Live, Refused> {
+        let url = format!("{}/api/documents/{doc}/ws", base.replacen("http", "ws", 1));
+        let (ws, _) = tokio_tungstenite::connect_async(url)
+            .await
+            .expect("the WebSocket opens");
+        Self::handshake(ws, token, hello).await
+    }
+
     /// Connects over `tcp`, a socket already connected to the server (one with a small receive
     /// buffer, say), with the given hello (panics if refused).
     pub async fn connect_on(

@@ -1746,9 +1746,9 @@ impl Room {
         if self
             .closing
             .as_ref()
-            .is_some_and(|c| c.code == super::close::MOVED)
+            .is_some_and(|c| c.code == super::close::MOVED && !c.drain)
         {
-            return; // (unloading: nothing more is settled here)
+            return; // (unloading: nothing more is settled here; a drain settles on)
         }
         if generation != self.generation {
             // A record decided on a head that was given up: the journal refuses it.

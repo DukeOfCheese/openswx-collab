@@ -27,6 +27,7 @@ impl Room {
                     reason: reason.to_owned(),
                     snapshot,
                     idle: false,
+                    drain: false,
                     done: done.into_iter().collect(),
                     deadline: Instant::now() + CLOSE_WAIT,
                 });
@@ -70,6 +71,7 @@ impl Room {
             reason: "the document was unloaded".into(),
             snapshot: true,
             idle: true,
+            drain: false,
             done: Vec::new(),
             deadline: Instant::now(),
         });
@@ -94,6 +96,8 @@ impl Room {
                 c.snapshot = false;
                 c.code = close::MOVED;
                 c.reason = "reconnect".into();
+                // (Lost, not handed over: nothing more is settled and it closes at once.)
+                c.drain = false;
             }
             None => {
                 self.closing = Some(Closing {
@@ -101,6 +105,7 @@ impl Room {
                     reason: "reconnect".into(),
                     snapshot: false,
                     idle: false,
+                    drain: false,
                     done: Vec::new(),
                     deadline: Instant::now(),
                 });
@@ -118,8 +123,10 @@ impl Room {
             // a joiner meanwhile waits for it rather than loading the document beside it.)
             self.state.hub.forget(&self.doc, self.id);
         }
-        for (_, conn) in self.conns.drain() {
-            conn.outbox.close(c.code, &c.reason);
+        if !c.drain {
+            for (_, conn) in self.conns.drain() {
+                conn.outbox.close(c.code, &c.reason);
+            }
         }
         if c.snapshot {
             if let Some(task) = self.snapshot_task.take() {
@@ -190,6 +197,13 @@ impl Room {
         }
         if c.idle {
             self.state.hub.forget(&self.doc, self.id);
+        }
+        if c.drain {
+            // Only now: the document is written and free, so a client told to go elsewhere finds
+            // it so.
+            for (_, conn) in self.conns.drain() {
+                conn.outbox.close(c.code, &c.reason);
+            }
         }
         for done in c.done {
             let _ = done.send(());

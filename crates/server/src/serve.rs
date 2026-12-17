@@ -52,7 +52,14 @@
 //!
 //! # Stopping
 //!
-//! When `stop` resolves, [`serve`]:
+//! When `stop` resolves on a server of a cluster (with a cluster secret), [`serve`] first drains
+//! ([`crate::AppState::begin_drain`]): for `drain_grace` seconds it goes on serving, its row
+//! `draining`, `/api/ready` answering 503, and opening no room that is not open already; the
+//! grace over, the stop below begins (and `shutdown_timeout` counts from then), and its rooms are
+//! handed over: each writes its snapshot and releases its lease, and only then closes its
+//! connections with 4410. A server with no cluster secret stops at once.
+//!
+//! [`serve`] then:
 //!
 //! 1. stops accepting, and tells every connection to take no further request;
 //! 2. lets the requests that are in their handlers finish, for up to half of `shutdown_timeout`,
@@ -135,9 +142,20 @@ pub async fn serve(
     let open = Arc::new(Conns::default());
     let mut trouble = AcceptTrouble::default();
     let mut stop = pin!(stop);
+    // The end of the drain's grace, once a stop began one.
+    let mut grace_ends: Option<Pin<Box<tokio::time::Sleep>>> = None;
     loop {
         tokio::select! {
-            () = &mut stop => break,
+            () = &mut stop, if grace_ends.is_none() => {
+                // (A server of a cluster goes on serving, marked draining, for the grace: its
+                // documents are handed over when it ends. Any other stops at once.)
+                let grace = Duration::from_secs_f64(settings.drain_grace);
+                if !state.begin_drain().await || grace.is_zero() {
+                    break;
+                }
+                grace_ends = Some(Box::pin(tokio::time::sleep(grace)));
+            }
+            () = async { grace_ends.as_mut().expect("a grace").await }, if grace_ends.is_some() => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
                     // Counted from here, before anything else of it runs.

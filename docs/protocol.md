@@ -510,6 +510,10 @@ the session and role again. Nothing in a client changes. What a client can notic
   document is full stops answering pings, so a relayed client may be closed after 8 s where a direct one would wait), or drops the connection without a close frame, ends
   the connection with **4410** and the reason `the document is open on another server; reconnect`. Reconnect
   at once: the next connection lands on whichever server holds the document by then.
+- A server that is stopping hands its documents over: for the drain grace it serves what it holds and
+  answers a document it does not hold `error` `moved` and closes 4410 with the reason `this server is
+  stopping; reconnect`; then each room closes its clients with the same code and reason once its snapshot
+  is written and its lease released (a relayed client too). Reconnect at once: the document is free.
 - One hop: a request that proves the cluster secret (another server's) is never relayed again, and a
   server without a cluster secret relays nothing. In both cases a document held elsewhere is answered
   `error` `moved` and closed 4410 as before.

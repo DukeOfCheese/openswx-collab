@@ -117,6 +117,8 @@ pub struct OnlineBoard {
     inner: Mutex<Inner>,
     /// Set once the publisher runs (a state's clone shares it).
     started: AtomicBool,
+    /// Set once the publisher has sent its last retraction (the hub closed).
+    retracted: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -223,6 +225,21 @@ impl OnlineBoard {
         self.lock().left.contains(node)
     }
 
+    /// Waits (at most `wait`) until the publisher has taken back every list it published, which
+    /// it does once the hub is closing. True at once when the publisher never ran (a server on its
+    /// own tells nobody), and true when it has finished by the end of the wait.
+    pub async fn wait_retracted(&self, wait: Duration) -> bool {
+        if !self.started.load(Ordering::SeqCst) {
+            return true;
+        }
+        let done = async {
+            while !self.retracted.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(wait, done).await.is_ok()
+    }
+
     /// Forgets every list (the bus may have lost some: the nodes publish theirs again within
     /// [`ONLINE_REFRESH`]). Which nodes are alive stays as it is.
     pub fn clear(&self) {
@@ -284,6 +301,7 @@ pub fn start_publisher(state: &AppState) {
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
+                state.online_board.retracted.store(true, Ordering::SeqCst);
                 return;
             }
             let now = timing.clock.now();
@@ -344,6 +362,17 @@ mod tests {
             name: "Ada".into(),
             colour: "#aabbcc".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_retraction_is_waited_for_only_once_the_publisher_runs() {
+        let board = OnlineBoard::default();
+        // (Never ran: nothing to wait for.)
+        assert!(board.wait_retracted(Duration::from_secs(60)).await);
+        board.started.store(true, Ordering::SeqCst);
+        assert!(!board.wait_retracted(Duration::from_millis(30)).await);
+        board.retracted.store(true, Ordering::SeqCst);
+        assert!(board.wait_retracted(Duration::from_secs(60)).await);
     }
 
     fn live(nodes: &[&str]) -> HashSet<String> {

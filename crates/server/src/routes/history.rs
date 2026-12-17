@@ -564,7 +564,7 @@ async fn restore(
             }
             // (Nothing was done: this one is shutting down, or it lost its place while the
             // document loaded.)
-            Err(OpenError::ShuttingDown | OpenError::LostPlace) => {
+            Err(OpenError::ShuttingDown | OpenError::LostPlace | OpenError::Draining) => {
                 return Err(ApiError::Unavailable(crate::error::BUSY));
             }
             Err(e) => return Err(ApiError::Internal(e.into())),

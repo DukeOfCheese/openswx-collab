@@ -30,7 +30,7 @@ pub const FORGET_NODES_AFTER: f64 = 86_400.0;
 
 /// A node that serves.
 pub const LIVE: &str = "live";
-/// A node that serves what it has and takes nothing new (used from 3c).
+/// A node that serves what it has and takes nothing new (it is stopping).
 pub const DRAINING: &str = "draining";
 /// A node that has ended: its leases are free.
 pub const STOPPED: &str = "stopped";
@@ -74,6 +74,8 @@ pub struct Cluster {
     timing: ClusterTiming,
     started: Arc<AtomicBool>,
     panic_beat: Arc<AtomicBool>,
+    /// The node is stopping: its row says `draining` from now on.
+    draining: Arc<AtomicBool>,
 }
 
 impl Cluster {
@@ -84,7 +86,18 @@ impl Cluster {
             timing,
             started: Arc::default(),
             panic_beat: Arc::default(),
+            draining: Arc::default(),
         }
+    }
+
+    /// Whether the node drains: it is stopping, and its row says `draining`.
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Marks the node draining: every row it writes from now on (a re-registration) says so.
+    pub(crate) fn set_draining(&self) {
+        self.draining.store(true, Ordering::SeqCst);
     }
 
     /// The same bus and timing, with the node task not started (a server started again in the same
@@ -385,6 +398,7 @@ struct Beats {
     address: String,
     one_server_only: bool,
     panic_beat: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
     /// The `seen_at` (f64 bits; 0: none yet) of the last successful beat, kept across restarts of
     /// the part, so that a restart does not push the fence deadline back.
     last_good: Arc<AtomicU64>,
@@ -402,6 +416,7 @@ impl Beats {
             address,
             one_server_only,
             panic_beat,
+            draining,
             last_good,
         } = self;
         let stall_fences = !one_server_only;
@@ -451,7 +466,7 @@ impl Beats {
             last_ok = row.seen_at;
             remember(last_ok);
         } else {
-            let row = node_row(&node_id, &address, started_at, &timing);
+            let row = node_row(&node_id, &address, started_at, &timing, &draining);
             let made = watched(
                 store.refresh_node(&row, &timing.clock),
                 &hub,
@@ -566,7 +581,7 @@ impl Beats {
                             }
                         };
                     if free {
-                        let row = node_row(&node_id, &address, started_at, &timing);
+                        let row = node_row(&node_id, &address, started_at, &timing, &draining);
                         let again = watched(
                             store.refresh_node(&row, &timing.clock),
                             &hub,
@@ -649,6 +664,7 @@ pub fn start_node(state: &AppState) {
         // (As `may_start` judges it.)
         one_server_only: one_server_only(&state.settings),
         panic_beat: state.cluster.panic_beat.clone(),
+        draining: state.cluster.draining.clone(),
         last_good: Arc::default(),
     };
     // (Subscribed now, so that nothing published after this call is missed.)
@@ -699,11 +715,22 @@ pub fn start_node(state: &AppState) {
 }
 
 /// The node's row (its `seen_at` is read by the store when it writes it).
-fn node_row(node_id: &str, address: &str, started_at: f64, timing: &ClusterTiming) -> NodeRow {
+fn node_row(
+    node_id: &str,
+    address: &str,
+    started_at: f64,
+    timing: &ClusterTiming,
+    draining: &AtomicBool,
+) -> NodeRow {
     NodeRow {
         node_id: node_id.to_owned(),
         address: address.to_owned(),
-        state: LIVE.to_owned(),
+        state: if draining.load(Ordering::SeqCst) {
+            DRAINING
+        } else {
+            LIVE
+        }
+        .to_owned(),
         started_at,
         seen_at: started_at,
         dead_after: timing.dead_after,

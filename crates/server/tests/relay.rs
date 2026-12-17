@@ -453,8 +453,8 @@ async fn without_a_cluster_secret_nothing_is_relayed() {
 }
 
 #[tokio::test]
-async fn a_relayed_client_is_told_going_away_at_a_stop() {
-    let Some(mut p) = pair(|_| {}).await else {
+async fn a_relayed_client_is_told_to_reconnect_at_a_drained_stop() {
+    let Some(mut p) = pair(|s| s.drain_grace = 0.0).await else {
         return;
     };
     let ada = Live::connect(&p.a, &p.doc, &p.world.admin).await;
@@ -463,7 +463,8 @@ async fn a_relayed_client_is_told_going_away_at_a_stop() {
     let closed = tokio::time::timeout(Duration::from_secs(2), bob.closed())
         .await
         .expect("closed within 2 s");
-    assert_eq!(closed.0, 1001, "{closed:?}");
+    assert_eq!(closed.0, 4410, "{closed:?}");
+    assert_eq!(closed.1, "this server is stopping; reconnect", "{closed:?}");
     drop(ada);
 }
 

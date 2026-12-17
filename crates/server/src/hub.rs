@@ -97,6 +97,9 @@ pub struct Online {
     pub colour: String,
 }
 
+/// What clients are told when a draining server hands a document over (4410).
+pub const DRAIN_REASON: &str = "this server is stopping; reconnect";
+
 /// Why a room could not be opened.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
@@ -112,6 +115,9 @@ pub enum OpenError {
     /// The server lost its place (fenced) each time the document loaded: try again.
     #[error("the server lost its place while the document loaded; try again")]
     LostPlace,
+    /// The server is stopping and hands its documents over: it opens no room it does not hold.
+    #[error("the server is stopping")]
+    Draining,
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
 }
@@ -297,6 +303,9 @@ struct Inner {
     /// This node lost its place in the cluster (its row lapsed): it opens no room until it is
     /// back ([`Hub::set_out_of_place`]).
     out_of_place: AtomicBool,
+    /// The server is stopping and hands its documents over ([`Hub::begin_drain`]): it opens no
+    /// room that is not open already.
+    draining: AtomicBool,
     /// The access rechecks: the round running holds it ([`Hub::recheck_access`]).
     recheck: tokio::sync::Mutex<RecheckRounds>,
     /// How many access rechecks were asked for.
@@ -473,6 +482,9 @@ impl Hub {
         if self.is_out_of_place() && self.loaded(doc).is_none() {
             return Err(OpenError::LostPlace);
         }
+        if self.is_draining() && self.loaded(doc).is_none() {
+            return Err(OpenError::Draining);
+        }
         if self.inner.closing.load(Ordering::SeqCst) {
             return Err(OpenError::ShuttingDown);
         }
@@ -488,6 +500,7 @@ impl Hub {
             match self.current(doc).await {
                 Some(room) => Ok(room),
                 None if self.is_out_of_place() => Err(OpenError::LostPlace),
+                None if self.is_draining() => Err(OpenError::Draining),
                 None if self.inner.closing.load(Ordering::SeqCst) => Err(OpenError::ShuttingDown),
                 None => {
                     // (Under the gate, so the clients reconnecting at once wait together.)
@@ -496,6 +509,8 @@ impl Hub {
                     }
                     if self.is_out_of_place() {
                         Err(OpenError::LostPlace)
+                    } else if self.is_draining() {
+                        Err(OpenError::Draining)
                     } else if self.inner.closing.load(Ordering::SeqCst) {
                         Err(OpenError::ShuttingDown)
                     } else {
@@ -875,6 +890,18 @@ impl Hub {
         &self.inner.recheck_gate
     }
 
+    /// The server is stopping: from now on `open` answers [`OpenError::Draining`] for a document
+    /// whose room is not loaded (a loaded room is still answered), and [`Hub::shutdown`] hands
+    /// the rooms over (closing them with 4410) instead of saying goodbye.
+    pub fn begin_drain(&self) {
+        self.inner.draining.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the server drains ([`Hub::begin_drain`]).
+    pub fn is_draining(&self) -> bool {
+        self.inner.draining.load(Ordering::SeqCst)
+    }
+
     /// Whether the node is out of place ([`Hub::set_out_of_place`]).
     pub fn is_out_of_place(&self) -> bool {
         self.inner.out_of_place.load(Ordering::SeqCst)
@@ -1208,9 +1235,16 @@ impl Hub {
             task.abort();
         }
         let rooms: Vec<RoomHandle> = lock(&self.inner.rooms).drain().map(|(_, r)| r).collect();
-        let closing = rooms
-            .iter()
-            .map(|r| r.close(close::GOING_AWAY, "the server is shutting down", true));
+        let draining = self.is_draining();
+        let closing = rooms.iter().map(|r| async move {
+            if draining {
+                // (Snapshot written and lease released first, then the clients go elsewhere.)
+                r.drain(DRAIN_REASON).await;
+            } else {
+                r.close(close::GOING_AWAY, "the server is shutting down", true)
+                    .await;
+            }
+        });
         if tokio::time::timeout(SHUTDOWN_WAIT, futures_util::future::join_all(closing))
             .await
             .is_err()

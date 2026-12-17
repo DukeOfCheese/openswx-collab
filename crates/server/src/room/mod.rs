@@ -585,6 +585,14 @@ pub enum RoomCmd {
         snapshot: bool,
         done: oneshot::Sender<()>,
     },
+    /// A drain (the server is stopping and hands its documents over): like `Close` with
+    /// [`close::MOVED`] and a snapshot, but the journal's answers keep being settled, and the
+    /// connections are closed only after the snapshot is written and the lease released, so that a
+    /// client reconnecting elsewhere finds the document free.
+    Drain {
+        reason: String,
+        done: oneshot::Sender<()>,
+    },
     /// The durable head.
     Head(oneshot::Sender<Head>),
     /// For tests: forget every remembered change id but keep believing memory complete, as a room
@@ -901,6 +909,18 @@ impl RoomHandle {
         rx.await.ok()
     }
 
+    /// Drains the room (see [`RoomCmd::Drain`]) and waits until it has ended.
+    pub async fn drain(&self, reason: &str) {
+        let (done, wait) = oneshot::channel();
+        let cmd = RoomCmd::Drain {
+            reason: reason.to_owned(),
+            done,
+        };
+        if self.send(cmd).await.is_ok() {
+            let _ = wait.await;
+        }
+    }
+
     /// Closes the room (see [`RoomCmd::Close`]) and waits until it has.
     pub async fn close(&self, code: u16, reason: &str, snapshot: bool) {
         let (done, wait) = oneshot::channel();
@@ -1033,6 +1053,9 @@ struct Closing {
     /// (which keeps joiners waiting for it to end), and it leaves the hub only after.
     idle: bool,
     done: Vec<oneshot::Sender<()>>,
+    /// A drain: closing with [`close::MOVED`] but not lost, so the journal's answers are still
+    /// settled, and the connections close after the snapshot and the release of the lease.
+    drain: bool,
     /// Stop waiting for the journal then.
     deadline: Instant,
 }
@@ -1155,7 +1178,7 @@ fn wind_up(control: &mut mpsc::Receiver<RoomCmd>, frames: &mut mpsc::Receiver<Ro
             RoomCmd::Join(req, Some(answer)) => {
                 let _ = answer.send(JoinAnswer::Bounced(req));
             }
-            RoomCmd::Close { done, .. } => {
+            RoomCmd::Close { done, .. } | RoomCmd::Drain { done, .. } => {
                 let _ = done.send(());
             }
             _ => {}
@@ -1412,6 +1435,13 @@ impl Room {
                 snapshot,
                 done,
             } => self.begin_close(code, &reason, snapshot, Some(done)),
+            RoomCmd::Drain { reason, done } => {
+                let fresh = self.closing.is_none();
+                self.begin_close(close::MOVED, &reason, true, Some(done));
+                if fresh && let Some(c) = &mut self.closing {
+                    c.drain = true;
+                }
+            }
             RoomCmd::Head(reply) => {
                 let _ = reply.send(self.durable.clone());
             }

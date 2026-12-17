@@ -106,6 +106,9 @@ Settings (environment variables; the default is in brackets):
                                    apart from them; one more: 429 [2]
     OSWX_COLLAB_WRITE_TIMEOUT      seconds a client may take nothing of an answer [60]
     OSWX_COLLAB_SHUTDOWN_TIMEOUT   seconds an orderly stop may take [8]
+    OSWX_COLLAB_DRAIN_GRACE        seconds a server of a cluster goes on serving, marked draining,
+                                   after it is told to stop, before its own stop begins; the
+                                   stop's time (above) counts from then; 0 to 300 [5]
     OSWX_COLLAB_METRICS_TOKEN      the bearer token GET /metrics asks for; empty: no /metrics []
     OSWX_COLLAB_CLUSTER_SECRET     the secret every server of a cluster shares, 32 to 256
                                    characters (PostgreSQL only; not ready yet: see the docs) []

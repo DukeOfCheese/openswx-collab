@@ -223,7 +223,12 @@ pub async fn relay(
         loop {
             tokio::time::sleep(RELAY_CLOSED_CHECK).await;
             if state.hub.is_closing() {
-                outbox.close(close::GOING_AWAY, "the server is shutting down");
+                if state.hub.is_draining() {
+                    // (Handed over: the client reconnects, to wherever the document is held.)
+                    outbox.close(close::MOVED, crate::hub::DRAIN_REASON);
+                } else {
+                    outbox.close(close::GOING_AWAY, "the server is shutting down");
+                }
             }
             if outbox.is_closed() {
                 return End::Here;
