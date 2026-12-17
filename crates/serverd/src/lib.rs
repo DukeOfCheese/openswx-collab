@@ -30,8 +30,9 @@
 //! **Stopping.** `serve` stops on Ctrl-C (SIGINT), SIGTERM or SIGHUP (on Windows: Ctrl-C,
 //! Ctrl-Break, the console closing, the system shutting down): it stops accepting connections, closes every open
 //! document with its snapshot written, writes out the journal and ends, all within
-//! `OSWX_COLLAB_SHUTDOWN_TIMEOUT` (8 s unless set; `docker stop` kills after 10). Told a second
-//! time, it ends at once.
+//! `OSWX_COLLAB_SHUTDOWN_TIMEOUT` (8 s unless set; `docker stop` kills after 10). A server of a
+//! cluster first drains for `OSWX_COLLAB_DRAIN_GRACE` (5 s unless set), and the timeout counts from
+//! the end of that, so raise `stop_grace_period` above both. Told a second time, it ends at once.
 
 use std::io::IsTerminal as _;
 use std::net::{IpAddr, SocketAddr};

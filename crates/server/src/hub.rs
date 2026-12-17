@@ -1227,7 +1227,9 @@ impl Hub {
 
     /// Closes every room: each stops taking frames, waits briefly for the journal's answers to
     /// changes in flight, closes its connections with `GOING_AWAY` and writes a final snapshot if
-    /// it has new changes. No room opens and no connection registers afterwards. Calling it again
+    /// it has new changes. When the hub drains ([`Hub::begin_drain`]) each room is handed over
+    /// instead: it settles the answers, writes its snapshot, releases its lease and only then
+    /// closes its connections with `MOVED` ([`DRAIN_REASON`]). No room opens and no connection registers afterwards. Calling it again
     /// does nothing more.
     pub async fn shutdown(&self) {
         self.inner.closing.store(true, Ordering::SeqCst);

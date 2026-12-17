@@ -68,7 +68,7 @@ async fn a_draining_node_hands_its_documents_over() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some((mut a, b, world, doc)) = cluster(1.0).await else {
+    let Some((mut a, b, world, doc)) = cluster(2.0).await else {
         return;
     };
     let mut ada = Live::connect_with(&a, &doc, &world.admin, Hello::client("ada-desktop")).await;
@@ -108,15 +108,16 @@ async fn a_draining_node_hands_its_documents_over() {
     let (op, _) = ada.add_feature("during the grace");
     ada.change(vec![op], vec![], vec![]).await.seq();
     // Closed 4410 after the grace.
-    let closed = tokio::time::timeout(Duration::from_secs(3), ada.closed())
+    let closed = tokio::time::timeout(Duration::from_secs(4), ada.closed())
         .await
-        .expect("closed within 3 s of the stop");
+        .expect("closed within 4 s of the stop");
     let at = begun.elapsed();
     assert_eq!(closed, (4410, STOPPING.to_owned()));
     assert!(
-        at >= Duration::from_secs(1),
+        at >= Duration::from_secs(2),
         "closed after the grace: {at:?}"
     );
+    assert!(at <= Duration::from_secs(4), "closed in time: {at:?}");
     // The document is free by now: she is welcomed by b at once, with every change.
     let last = ada.seq;
     let closed_at = Instant::now();
@@ -127,12 +128,13 @@ async fn a_draining_node_hands_its_documents_over() {
     // (b holds it: a's lease is gone.)
     let lease = b.state.store.room_lease(&doc).await.unwrap();
     assert_eq!(lease.map(|l| l.node_id), Some(b.state.node_id.clone()));
-    let a = tokio::time::timeout(Duration::from_secs(8), stop)
+    let a = tokio::time::timeout(Duration::from_secs(12), stop)
         .await
         .expect("the stop ends inside drain_grace + shutdown_timeout")
         .unwrap();
-    assert!(begun.elapsed() < Duration::from_secs_f64(1.0 + a.state.settings.shutdown_timeout));
+    assert!(begun.elapsed() < Duration::from_secs_f64(2.0 + a.state.settings.shutdown_timeout));
     let stopped_at = Instant::now();
+    // (`live_nodes` lists every row that is not `stopped`, `draining` ones included.)
     assert!(
         row(&a).await.is_none(),
         "a's row is stopped (not in the live list)"
@@ -155,7 +157,7 @@ async fn a_draining_node_opens_no_new_room() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some((a, b, world, d)) = cluster(3.0).await else {
+    let Some((a, b, world, d)) = cluster(5.0).await else {
         return;
     };
     // D is held by a; E by nobody.
@@ -204,7 +206,7 @@ async fn a_document_still_held_by_a_draining_node_is_relayed_to_it() {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some((mut a, b, world, doc)) = cluster(3.0).await else {
+    let Some((mut a, b, world, doc)) = cluster(5.0).await else {
         return;
     };
     let (bob, _) = world.editor(&a, "bob@example.com").await;
@@ -248,18 +250,28 @@ async fn a_change_in_flight_at_the_drain_lands_once() {
     let (op, _) = ada.add_feature("in flight");
     let x = ada.make_change(ada.seq, vec![op]);
     ada.send_change(&x).await;
+    // X is decided and waits for the journal (the commit is delayed) when the stop begins.
+    let until = Instant::now() + Duration::from_secs(5);
+    while a.room_status(&doc).await.tentative < 1 {
+        assert!(Instant::now() < until, "X never waited for the journal");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let begun = Instant::now();
     let stop = tokio::spawn(async move {
         a.stop().await;
         a
     });
-    // Either acknowledged before her close, or not: both are right.
+    // The drain settles the journal's answer: X is acknowledged, then she is closed, well before
+    // the 5 s a room would wait for an answer it no longer settles.
     let closed = ada.closed().await;
+    let at = begun.elapsed();
     assert_eq!(closed.0, 4410, "{closed:?}");
+    assert!(at < Duration::from_secs(2), "closed after {at:?}");
     let acknowledged = ada.seen.iter().any(|m| {
         matches!(m, oswx_core::wire::ServerMsg::Accepted { change_id, .. }
             if **change_id == *x.change_id)
     });
-    eprintln!("X was acknowledged before the close: {acknowledged}");
+    assert!(acknowledged, "X was acknowledged before her close");
     let _a = stop.await.unwrap();
     // She resends X to b: answered accepted, and written once.
     let mut again = welcomed_within(&b, &doc, &world.admin, 5).await;
