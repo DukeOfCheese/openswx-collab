@@ -3,9 +3,11 @@
 //! publishes it on the bus ([`crate::bus`]); [`listener`] applies on this node what the other
 //! nodes publish.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use bytes::Bytes;
+use tokio::sync::Semaphore;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::bus::{BusMsg, Envelope};
@@ -15,6 +17,13 @@ use crate::online::OnlineBoard;
 use crate::sessions::Sessions;
 use crate::state::AppState;
 use crate::store::{Id, Store};
+
+/// The longest a publish holds up its caller; a bus that takes longer is warned of and given up on
+/// (what this node did stands, and the other nodes' own rechecks backstop the message).
+pub const PUBLISH_WAIT: Duration = Duration::from_secs(2);
+
+/// How many `DropUser` messages are applied at once (each reads the database).
+pub const DROP_USER_AT_ONCE: usize = 8;
 
 /// Effects on this node and on the others: each does what it does here, then publishes it on the
 /// bus ([`AppState::everywhere`]). A publish that fails is logged and goes unheeded: what this node
@@ -37,8 +46,14 @@ impl Everywhere<'_> {
             from: self.state.node_id.clone(),
             msg,
         };
-        if let Err(e) = self.state.cluster.bus().publish(envelope).await {
-            tracing::warn!("the other nodes could not be told: {e:#}");
+        let bus = self.state.cluster.bus();
+        match tokio::time::timeout(PUBLISH_WAIT, bus.publish(envelope)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("the other nodes could not be told: {e:#}"),
+            Err(_) => tracing::warn!(
+                "the bus did not take a message in {} s; the other nodes were not told",
+                PUBLISH_WAIT.as_secs()
+            ),
         }
     }
 
@@ -140,11 +155,93 @@ struct Listener {
     store: Arc<dyn Store>,
     online: Arc<OnlineBoard>,
     clock: Clock,
+    /// Bounds the `DropUser`s applied at once.
+    drop_users: Arc<Semaphore>,
+}
+
+/// What [`recover`] needs, and nothing else: the listener holds this rather than the whole state.
+#[derive(Clone)]
+struct Recovery {
+    hub: Hub,
+    sessions: Sessions,
+    store: Arc<dyn Store>,
+    clock: Clock,
+}
+
+impl Recovery {
+    fn of(state: &AppState) -> Self {
+        Recovery {
+            hub: state.hub.clone(),
+            sessions: state.sessions.clone(),
+            store: state.store.clone(),
+            clock: state.clock.clone(),
+        }
+    }
+
+    async fn run(&self) {
+        self.sessions.forget_all();
+        // (A recheck already running does not stand in for this one: the hub gives a call made
+        // meanwhile a round of its own.)
+        let closed = self
+            .hub
+            .recheck_access(self.store.as_ref(), self.clock.now())
+            .await;
+        for (doc, _) in self.hub.open_rooms() {
+            match self.store.document_by_id(&doc).await {
+                Ok(Some(d)) if d.deleted_at.is_none() => {}
+                Ok(_) => {
+                    self.hub
+                        .close_document(&doc, "the document was deleted")
+                        .await;
+                }
+                // (Not read: left open; the next recovery reads again.)
+                Err(e) => tracing::warn!("a document could not be read while recovering: {e:#}"),
+            }
+        }
+        tracing::info!("recovered from the bus: {closed} connections closed");
+    }
+}
+
+/// Runs [`Recovery`] in a task, at most one at a time; a trigger that comes while one runs makes it
+/// run once more (what the trigger concerns may have happened after the running one read).
+#[derive(Clone)]
+struct Recoverer {
+    recovery: Recovery,
+    /// `(running, again)`.
+    flags: Arc<Mutex<(bool, bool)>>,
+}
+
+impl Recoverer {
+    fn trigger(&self) {
+        {
+            let mut f = self.flags.lock().unwrap_or_else(PoisonError::into_inner);
+            if f.0 {
+                f.1 = true;
+                return;
+            }
+            f.0 = true;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                me.recovery.run().await;
+                let mut f = me.flags.lock().unwrap_or_else(PoisonError::into_inner);
+                if f.1 {
+                    f.1 = false;
+                } else {
+                    f.0 = false;
+                    return;
+                }
+            }
+        });
+    }
 }
 
 /// What this node does for a message `from` another node sent: the local effect, nothing more.
+/// A `DropUser` reads the database, so it is applied in a task of its own (the caller waits for a
+/// place among [`DROP_USER_AT_ONCE`], not for the work).
 async fn apply(l: &Listener, from: &str, msg: BusMsg) {
-    let (hub, sessions, store) = (&l.hub, &l.sessions, l.store.as_ref());
+    let (hub, sessions) = (&l.hub, &l.sessions);
     match msg {
         BusMsg::DropAccount { user, code, reason } => {
             hub.drop_account_with(&user, code, &reason).await;
@@ -154,7 +251,16 @@ async fn apply(l: &Listener, from: &str, msg: BusMsg) {
             code,
             reason,
         } => hub.drop_session_with(&token_hash, code, &reason).await,
-        BusMsg::DropUser { user, org } => hub.drop_user(store, &user, &org).await,
+        BusMsg::DropUser { user, org } => {
+            let Ok(permit) = Arc::clone(&l.drop_users).acquire_owned().await else {
+                return;
+            };
+            let (hub, store) = (l.hub.clone(), l.store.clone());
+            tokio::spawn(async move {
+                hub.drop_user(store.as_ref(), &user, &org).await;
+                drop(permit);
+            });
+        }
         BusMsg::CloseDocument { doc, reason } => hub.close_document(&doc, &reason).await,
         BusMsg::Notify { doc, frame } => hub.notify_frame(&doc, Bytes::clone(&frame)).await,
         BusMsg::ForgetToken { token_hash } => sessions.forget_token(&token_hash),
@@ -168,6 +274,12 @@ async fn apply(l: &Listener, from: &str, msg: BusMsg) {
 
 /// Applies what the other nodes publish, until the bus ends. It subscribes when called (so that
 /// nothing published after the call is missed) and returns the future that does the work.
+///
+/// Two loops run side by side, so that a flood of soft messages never waits behind a revocation
+/// nor the other way round. The must-arrive loop applies in order and recovers ([`recover`]) from a
+/// lag or a gap; the soft loop only puts lists on the board, and on a lag or a gap clears it (the
+/// next refresh fills it). The listener holds what it applies to, not the whole [`AppState`]; it
+/// ends when the bus does, and shutdown and a crash abort it with the node task.
 pub(crate) fn listener(state: &AppState) -> impl Future<Output = ()> + Send + 'static {
     let sub = state.cluster.bus().subscribe();
     let l = Listener {
@@ -177,43 +289,82 @@ pub(crate) fn listener(state: &AppState) -> impl Future<Output = ()> + Send + 's
         store: state.store.clone(),
         online: state.online_board.clone(),
         clock: state.cluster.timing().clock.clone(),
+        drop_users: Arc::new(Semaphore::new(DROP_USER_AT_ONCE)),
     };
-    let state = state.clone();
-    listen(sub, l, state)
+    let recoverer = Recoverer {
+        recovery: Recovery::of(state),
+        flags: Arc::default(),
+    };
+    listen(sub, l, recoverer)
 }
 
-async fn listen(mut sub: crate::bus::Subscription, l: Listener, state: AppState) {
+async fn listen(sub: crate::bus::Subscription, l: Listener, recoverer: Recoverer) {
+    let crate::bus::Subscription { must, soft, gaps } = sub;
+    tokio::join!(
+        listen_must(must, gaps.clone(), &l, &recoverer),
+        listen_soft(soft, gaps, &l),
+    );
+}
+
+async fn listen_must(
+    mut must: tokio::sync::broadcast::Receiver<Envelope>,
+    mut gaps: tokio::sync::watch::Receiver<u64>,
+    l: &Listener,
+    recoverer: &Recoverer,
+) {
     loop {
-        let (received, soft) = tokio::select! {
-            r = sub.must.recv() => (r, false),
-            r = sub.soft.recv() => (r, true),
-            changed = sub.gaps.changed() => {
+        tokio::select! {
+            changed = gaps.changed() => {
                 if changed.is_err() {
                     return;
                 }
                 tracing::warn!("the bus may have lost messages");
-                recover(&state).await;
-                continue;
+                recoverer.trigger();
             }
-        };
-        match received {
-            Ok(envelope) if envelope.from == l.node_id => {}
-            Ok(envelope) => apply(&l, &envelope.from, envelope.msg).await,
-            Err(RecvError::Lagged(missed)) if soft => {
-                // (Only lists that the next refresh replaces: not a reason to recover.)
-                tracing::warn!("this node missed {missed} online lists of the other nodes");
-            }
-            Err(RecvError::Lagged(missed)) => {
-                tracing::warn!("this node missed {missed} messages of the other nodes");
-                recover(&state).await;
-            }
-            Err(RecvError::Closed) => return,
+            received = must.recv() => match received {
+                Ok(envelope) if envelope.from == l.node_id => {}
+                Ok(envelope) => apply(l, &envelope.from, envelope.msg).await,
+                Err(RecvError::Lagged(missed)) => {
+                    tracing::warn!("this node missed {missed} messages of the other nodes");
+                    recoverer.trigger();
+                }
+                Err(RecvError::Closed) => return,
+            },
         }
     }
 }
 
-/// What a node does after the bus may have lost messages or a listener restarted. (For now it only
-/// says so; forgetting the cached sessions and checking every connection's access again follow.)
-pub(crate) async fn recover(_state: &AppState) {
-    tracing::debug!("recovering from a gap in the bus");
+async fn listen_soft(
+    mut soft: tokio::sync::broadcast::Receiver<Envelope>,
+    mut gaps: tokio::sync::watch::Receiver<u64>,
+    l: &Listener,
+) {
+    loop {
+        tokio::select! {
+            changed = gaps.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                l.online.clear();
+            }
+            received = soft.recv() => match received {
+                Ok(envelope) if envelope.from == l.node_id => {}
+                Ok(envelope) => apply(l, &envelope.from, envelope.msg).await,
+                Err(RecvError::Lagged(missed)) => {
+                    // (Lists that the next refresh replaces: the board is cleared rather than
+                    // left with what is now out of date.)
+                    tracing::warn!("this node missed {missed} online lists of the other nodes");
+                    l.online.clear();
+                }
+                Err(RecvError::Closed) => return,
+            },
+        }
+    }
+}
+
+/// What a node does after the bus may have lost messages or a listener restarted: forgets every
+/// cached session, reads every connection's access again, and closes the rooms of documents that
+/// were deleted (a close that never arrived).
+pub async fn recover(state: &AppState) {
+    Recovery::of(state).run().await;
 }

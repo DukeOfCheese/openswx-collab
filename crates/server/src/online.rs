@@ -209,6 +209,14 @@ impl OnlineBoard {
         inner.live = nodes;
     }
 
+    /// Forgets every list (the bus may have lost some: the nodes publish theirs again within
+    /// [`ONLINE_REFRESH`]). Which nodes are alive stays as it is.
+    pub fn clear(&self) {
+        let mut inner = self.lock();
+        inner.entries.clear();
+        inner.missing.clear();
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }

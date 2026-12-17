@@ -806,6 +806,15 @@ mod tests {
                 "frame",
                 STANDARD.encode([0xc1u8, 0xff, 0x00]).into(),
             ),
+            // (Valid MessagePack that is no server message: an empty map, a map with no `t`, an
+            // array.)
+            spoiled("notify", "frame", STANDARD.encode([0x80u8]).into()),
+            spoiled(
+                "notify",
+                "frame",
+                STANDARD.encode([0x81u8, 0xa1, b'x', 0x01]).into(),
+            ),
+            spoiled("notify", "frame", STANDARD.encode([0x90u8]).into()),
             // (NaN is not JSON, and is not a number to this reader either.)
             r#"{"v":1,"from":"n","k":"drop_account","user":"u","code":NaN,"reason":""}"#.into(),
             r#"{"v":1,"from":"n","k":"online","doc":"d","people":[],"count":NaN}"#.into(),
