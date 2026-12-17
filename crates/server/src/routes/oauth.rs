@@ -57,22 +57,23 @@
 //!
 //! # Limits
 //!
-//! `start` and `link` together are limited to [`START_LIMIT`] requests per [`START_WINDOW_SECS`]
-//! per client address (429, the address worked out as for password sign-in), so they cannot be
-//! used to make this server hammer the providers; each `start` allows at most one callback, so the
-//! callback needs no limit of its own. `exchange` and `link/finish` are not limited: codes are 32
+//! `start` and `link` together are limited by O1 ([`limits::O1`]: 600 requests per ten minutes per
+//! client address, counted in the database so that every node shares it; 429 with `Retry-After`).
+//! The address is worked out as for password sign-in and only its hash goes into the key. The limit
+//! keeps these routes from being used to make this server hammer the providers; a database error in
+//! the check refuses the request. Each `start` allows at most one callback, so the callback needs no
+//! limit of its own. `exchange` and `link/finish` are not limited: codes are 32
 //! random bytes and used once, so guessing is hopeless, and behind a proxy that hides client
 //! addresses a limit would be one budget for everybody.
 
 use std::ops::RangeInclusive;
-use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::header::{CACHE_CONTROL, LOCATION, REFERRER_POLICY};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -80,18 +81,19 @@ use subtle::ConstantTimeEq;
 use url::Url;
 
 use crate::access::CurrentUser;
+use crate::client_addr::ClientAddr;
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
 use crate::ext::{Event, emit};
+use crate::limits::{self, Check};
 use crate::oauth::{Identity, OAuthError, Provider};
 use crate::routes::auth::{
-    CHECKED_PASSWORD_MAX, ClientAddr, EMAIL_MAX, NAME_MAX, TOKEN_MAX, confirm, max_len, me_out,
-    start_session,
+    CHECKED_PASSWORD_MAX, EMAIL_MAX, NAME_MAX, TOKEN_MAX, confirm, max_len, me_out, start_session,
 };
 use crate::routes::meta::{Registration, registration_for};
 use crate::routes::orgs::{
     Accepted, Approval, accept_invite, approve_invite_by_hash, find_invite_by_hash,
 };
-use crate::security::{RateLimit, clean_email, new_token, token_hash};
+use crate::security::{clean_email, new_token, token_hash};
 use crate::state::AppState;
 use crate::store::{LoginCode, OAuthIdentity, OAuthState, Tx, User, new_id};
 
@@ -105,11 +107,6 @@ const REDIRECT_MAX: usize = 2048;
 const VERIFIER_LEN: RangeInclusive<usize> = 43..=200;
 /// The longest code a provider may send to the callback.
 const PROVIDER_CODE_MAX: usize = 2048;
-/// `start` and `link` requests per [`START_WINDOW_SECS`] per client address (see the module
-/// documentation).
-pub const START_LIMIT: usize = 600;
-/// The window of [`START_LIMIT`]: ten minutes.
-pub const START_WINDOW_SECS: u64 = 600;
 /// The provider error codes (RFC 6749 section 4.1.2.1) passed through to the app as they are.
 /// (`access_denied` becomes `cancelled`.)
 const PROVIDER_ERRORS: [&str; 6] = [
@@ -158,16 +155,7 @@ const NOT_THIS_LINK: &str = "this code was not issued to this app and account; s
 const IDENTITY_TAKEN: &str = "that provider account already signs in to another account here";
 const ONLY_WAY_IN: &str = "this is the only way into the account; set a password first";
 
-/// The limit on `start` and `link`; one per app.
-#[derive(Debug)]
-struct Limits {
-    start: RateLimit,
-}
-
 pub(crate) fn router() -> Router<AppState> {
-    let limits = Arc::new(Limits {
-        start: RateLimit::new(START_LIMIT, START_WINDOW_SECS),
-    });
     Router::new()
         .route("/api/auth/oauth/{name}/start", get(start))
         .route("/api/auth/oauth/{name}/link", post(link))
@@ -176,7 +164,6 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/auth/oauth/link/finish", post(link_finish))
         .route("/api/me/providers", get(providers))
         .route("/api/me/providers/{name}/unlink", post(unlink))
-        .layer(Extension(limits))
 }
 
 // ------------------------------------------------------------------ checks
@@ -264,13 +251,15 @@ fn check_verifier(verifier: &str) -> Result<(), ApiError> {
     }
 }
 
-/// 429 when the client address is over `limit` (the request counts).
-fn limited(limit: &RateLimit, ip: &str, now: f64) -> Result<(), ApiError> {
-    if limit.check(ip, now) {
-        Ok(())
-    } else {
-        Err(ApiError::RateLimited)
-    }
+/// 429 (with `Retry-After`) when the client address is over O1; the request counts. A database
+/// error refuses the request too: a limit is never skipped.
+async fn limited(state: &AppState, ip: &str) -> Result<(), ApiError> {
+    let checks = [Check::new(limits::O1, limits::key(&[ip]))];
+    let (verdict, _) = state
+        .limits
+        .check(state.store.as_ref(), state.clock.now(), &checks, None)
+        .await?;
+    limits::refused(&verdict)
 }
 
 /// This server's callback address for `provider`, as registered with the provider.
@@ -362,12 +351,11 @@ struct StartQuery {
 /// 404 for a provider that is not set up, 400 for a bad `redirect_uri` or challenge (see [`begin`]).
 async fn start(
     State(state): State<AppState>,
-    Extension(limits): Extension<Arc<Limits>>,
     ClientAddr(ip): ClientAddr,
     ApiPath(name): ApiPath<String>,
     ApiQuery(query): ApiQuery<StartQuery>,
 ) -> Result<Response, ApiError> {
-    limited(&limits.start, &ip, state.clock.now())?;
+    limited(&state, &ip).await?;
     let (Some(redirect_uri), Some(challenge)) = (&query.redirect_uri, &query.code_challenge) else {
         return Err(ApiError::Unprocessable(
             "redirect_uri and code_challenge are required".into(),
@@ -403,13 +391,12 @@ struct LinkIn {
 /// as `start`.
 async fn link(
     State(state): State<AppState>,
-    Extension(limits): Extension<Arc<Limits>>,
     ClientAddr(ip): ClientAddr,
     current: CurrentUser,
     ApiPath(name): ApiPath<String>,
     ApiJson(body): ApiJson<LinkIn>,
 ) -> Result<Json<Value>, ApiError> {
-    limited(&limits.start, &ip, state.clock.now())?;
+    limited(&state, &ip).await?;
     if let Some(password) = &body.current_password {
         max_len("current_password", password, CHECKED_PASSWORD_MAX)?;
     }

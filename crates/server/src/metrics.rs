@@ -76,6 +76,8 @@ static MAIL_FAILURES: AtomicU64 = AtomicU64::new(0);
 static MAIL_REFUSED: AtomicU64 = AtomicU64::new(0);
 static UPLOADS_CUT_SHORT: AtomicU64 = AtomicU64::new(0);
 static LARGE_BODIES_REFUSED: AtomicU64 = AtomicU64::new(0);
+static SIGN_IN_FAILURES: AtomicU64 = AtomicU64::new(0);
+static RATE_LIMITED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Seconds, as the nanoseconds the histograms of durations count in.
 const fn secs(s: f64) -> u64 {
@@ -224,6 +226,52 @@ const DB_POOLS: [(DbPool, &str); 4] = [
     (DbPool::Nodes, "nodes"),
 ];
 
+/// The sign-in, reset and OAuth-start limits (their numbers are in `limits.rs`), in the order
+/// [`Counters::rate_limited`] counts them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitName {
+    /// Sign-ins per email address and client address.
+    L1 = 0,
+    /// Sign-ins per email address.
+    L2 = 1,
+    /// Reset requests per email address.
+    R1 = 2,
+    /// OAuth starts per client address.
+    O1 = 3,
+    /// Failed sign-ins per network.
+    N1 = 4,
+    /// Reset requests per network.
+    N2 = 5,
+    /// Failed sign-ins on one account from unknown networks.
+    C1 = 6,
+}
+
+impl LimitName {
+    /// The label value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::L1 => "L1",
+            Self::L2 => "L2",
+            Self::R1 => "R1",
+            Self::O1 => "O1",
+            Self::N1 => "N1",
+            Self::N2 => "N2",
+            Self::C1 => "C1",
+        }
+    }
+}
+
+/// Every [`LimitName`], in label order.
+pub const LIMIT_NAMES: [LimitName; 7] = [
+    LimitName::L1,
+    LimitName::L2,
+    LimitName::R1,
+    LimitName::O1,
+    LimitName::N1,
+    LimitName::N2,
+    LimitName::C1,
+];
+
 /// Which limit refused a blob upload, in the order [`Counters::uploads_refused`] counts them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadLimit {
@@ -358,6 +406,16 @@ pub fn mail_failed() {
 /// A message was not sent because as many were being sent as the server sends at once.
 pub fn mail_refused() {
     MAIL_REFUSED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A request was refused by `limit`.
+pub fn rate_limited(limit: LimitName) {
+    RATE_LIMITED[limit as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// A sign-in failed on a wrong password.
+pub fn sign_in_failed() {
+    SIGN_IN_FAILURES.fetch_add(1, Ordering::Relaxed);
 }
 
 /// A blob upload was refused because as many were running as `limit` allows.
@@ -495,6 +553,10 @@ pub struct Counters {
     pub uploads_cut_short: u64,
     /// Requests with large bodies refused because as many were being read as the server reads.
     pub large_bodies_refused: u64,
+    /// Sign-ins that failed on a wrong password.
+    pub sign_in_failures: u64,
+    /// Requests refused by a sign-in, reset or OAuth-start limit, by [`LimitName`].
+    pub rate_limited: [u64; 7],
 }
 
 /// Reads every counter.
@@ -534,6 +596,8 @@ pub fn counters() -> Counters {
         mail_refused: get(&MAIL_REFUSED),
         uploads_cut_short: get(&UPLOADS_CUT_SHORT),
         large_bodies_refused: get(&LARGE_BODIES_REFUSED),
+        sign_in_failures: get(&SIGN_IN_FAILURES),
+        rate_limited: std::array::from_fn(|i| get(&RATE_LIMITED[i])),
     }
 }
 
@@ -821,6 +885,12 @@ pub fn render(state: &AppState) -> String {
     );
 
     t.gauge(
+        "sign_in_alarm",
+        "Whether the sign-in alarm is on (1) or off (0): failed sign-ins across the cluster are at \
+         the alarm's threshold, and the per-network limit is lowered.",
+        usize::from(state.limits.alarm_on()),
+    );
+    t.gauge(
         "purge_running",
         "Whether the purger has, or may have, something left to remove (1) or not (0).",
         usize::from(state.purger.busy()),
@@ -936,6 +1006,19 @@ pub fn render(state: &AppState) -> String {
         "mail_refused_total",
         "Messages not sent because as many were on their way as the server sends at once.",
         c.mail_refused,
+    );
+    t.counter(
+        "sign_in_failures_total",
+        "Sign-ins that failed on a wrong password.",
+        c.sign_in_failures,
+    );
+    t.counters(
+        "rate_limited_total",
+        "Requests refused by a sign-in, reset or OAuth-start limit.",
+        "limit",
+        LIMIT_NAMES
+            .iter()
+            .map(|l| (l.as_str(), c.rate_limited[*l as usize])),
     );
     t.gauge(
         "mail_sending",

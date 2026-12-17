@@ -67,6 +67,8 @@ pub struct AppState {
     /// How long an answer of `/api/ready` is given again ([`crate::routes::meta::READY_CACHE`];
     /// tests change it).
     pub ready_cache: Duration,
+    /// The sign-in, reset and OAuth-start limits, counted in the database ([`crate::limits`]).
+    pub limits: Arc<crate::limits::Limits>,
 }
 
 /// What the revoking steps of [`AppState::commit_then`] know of the commit.
@@ -192,6 +194,7 @@ impl AppState {
             settings.max_blob_uploads_per_user,
         );
         let exports = Arc::new(Exports::from_settings(&settings));
+        let limits = Arc::new(crate::limits::Limits::new(settings.sign_in_alarm));
         let cluster = crate::cluster::Cluster::new(
             crate::bus::LocalBus::new(),
             crate::cluster::ClusterTiming::for_dead_after(settings.node_dead_after),
@@ -219,6 +222,7 @@ impl AppState {
             purger: Purger::default(),
             org_queue: OrgQueue::default(),
             ready_cache: crate::routes::meta::READY_CACHE,
+            limits,
         }
     }
 
@@ -449,6 +453,7 @@ impl AppState {
         stop_wait: Duration,
     ) {
         self.purger.signal_stop();
+        self.limits.stop();
         // (So that no step after a commit waits for a mail server while the journal waits.)
         self.mail.stop_waiting();
         self.hub.shutdown().await;
@@ -507,5 +512,6 @@ impl AppState {
 pub fn app(state: AppState) -> axum::Router {
     state.wake_purger();
     crate::cluster::start_node(&state);
+    crate::limits::start(&state);
     crate::routes::router(state)
 }

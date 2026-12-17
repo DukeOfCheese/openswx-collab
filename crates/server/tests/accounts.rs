@@ -273,6 +273,88 @@ async fn sign_in_limits_are_per_address_and_per_client() {
 }
 
 #[tokio::test]
+async fn a_cluster_peer_names_the_client_and_a_stranger_cannot() {
+    let secret = "c".repeat(32);
+    let server = TestServer::start_with(|s| {
+        s.open_registration = true;
+        s.trusted_proxies = Vec::new();
+        s.cluster_secret = "c".repeat(32);
+        s.node_address = "http://127.0.0.1:1".to_owned();
+    })
+    .await;
+    for email in ["a", "b", "c", "d"] {
+        server.register(&format!("{email}@example.com")).await;
+    }
+    let http = reqwest::Client::new();
+    // One wrong sign-in; `cluster` and `named` are the headers a caller sends (each value once, or
+    // several for "doubled"; none for "missing").
+    let attempt = |email: &str, cluster: Vec<String>, named: Vec<String>| {
+        let mut r = http
+            .post(server.url("/api/auth/login"))
+            .json(&json!({"email": format!("{email}@example.com"), "password": "wrong"}));
+        for v in cluster {
+            r = r.header("x-oswx-cluster", v);
+        }
+        for v in named {
+            r = r.header("x-oswx-client-address", v);
+        }
+        async move { r.send().await.unwrap().status() }
+    };
+    let one = |v: &str| vec![v.to_owned()];
+
+    // A peer that knows the secret names the client: eleven clients, eleven L1 keys, no limit.
+    for n in 1..=11 {
+        let status = attempt("a", one(&secret), one(&format!("198.51.100.{n}"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "client {n}");
+    }
+
+    // A wrong secret (too short, too long, the right one with a letter more) is a stranger: its
+    // address header is ignored and every attempt is counted as the peer, 127.0.0.1.
+    let wrong = ["c".repeat(31), "c".repeat(33), format!("{secret}x")];
+    for n in 1..=10 {
+        let status = attempt("b", one(&wrong[n % 3]), one(&format!("198.51.100.{n}"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "stranger {n}");
+    }
+    assert_eq!(
+        attempt("b", one(&wrong[0]), one("198.51.100.11")).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // The address header alone is the client's own.
+    for n in 1..=10 {
+        let status = attempt("c", Vec::new(), one(&format!("198.51.100.{n}"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "bare {n}");
+    }
+    assert_eq!(
+        attempt("c", Vec::new(), one("198.51.100.11")).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // A vouched request whose address header is missing, doubled, or not an address is counted as
+    // the peer.
+    let shapes: [Vec<String>; 5] = [
+        Vec::new(),
+        vec!["198.51.100.1".to_owned(), "198.51.100.2".to_owned()],
+        one("junk"),
+        one("1.2.3.4:80"),
+        one(""),
+    ];
+    for n in 0..10 {
+        let status = attempt("d", one(&secret), shapes[n % 5].clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "shape {n}");
+    }
+    assert_eq!(
+        attempt("d", one(&secret), one("198.51.100.99")).await,
+        StatusCode::UNAUTHORIZED,
+        "a good address is another client"
+    );
+    assert_eq!(
+        attempt("d", one(&secret), Vec::new()).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
 async fn a_401_for_a_missing_malformed_unknown_or_expired_token() {
     let server = start_at_t0(|s| s.session_days = 1).await;
     let (token, _) = server.register("ada@example.com").await;

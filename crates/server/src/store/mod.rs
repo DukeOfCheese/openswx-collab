@@ -1107,6 +1107,48 @@ pub trait Store: Send + Sync + 'static {
     /// Deletes the nodes last seen before `before`; answers how many.
     async fn forget_old_nodes(&self, before: f64) -> anyhow::Result<u64>;
 
+    /// Takes back one attempt counted in a bucket (`count - 1` where the count is above 0): a
+    /// success that does not count against a limit.
+    async fn take_back_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()>;
+
+    /// Deletes every bucket of one key; answers how many rows went.
+    async fn delete_rate_key(&self, kind: &str, key: &str) -> anyhow::Result<u64>;
+
+    /// In one transaction: deletes every bucket of each `(kind, key)` in `clears`, and takes back one
+    /// attempt in each `(kind, key, bucket)` of `take_backs` (what a successful sign-in forgets).
+    async fn forget_rate_counts(
+        &self,
+        clears: &[(&str, &str)],
+        take_backs: &[(&str, &str, i64)],
+    ) -> anyhow::Result<()>;
+
+    /// Counts one attempt in a bucket, outside any request transaction (the sign-in alarm's).
+    async fn add_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()>;
+
+    /// The sum of the counts of every key of a kind, buckets from `from_bucket` on.
+    async fn rate_total(&self, kind: &str, from_bucket: i64) -> anyhow::Result<i64>;
+
+    /// Deletes the buckets of a kind before `before_bucket`; answers how many rows went.
+    async fn sweep_rate_counts(&self, kind: &str, before_bucket: i64) -> anyhow::Result<u64>;
+
+    /// How many rows `rate_counts` holds.
+    async fn rate_count_rows(&self) -> anyhow::Result<u64>;
+
+    /// Whether the account signed in successfully from `network` at or after `since`.
+    async fn sign_in_network_known(
+        &self,
+        user_id: &str,
+        network: &str,
+        since: f64,
+    ) -> anyhow::Result<bool>;
+
+    /// Deletes the remembered networks last used before `before`; answers how many.
+    async fn forget_sign_in_networks(&self, before: f64) -> anyhow::Result<u64>;
+
+    /// An account's failed sign-ins from unknown networks since its last reset (0 for no such
+    /// account).
+    async fn failed_sign_ins(&self, user_id: &str) -> anyhow::Result<i64>;
+
     /// An assembly's component references, by component id.
     async fn assembly_refs(&self, assembly_id: &str) -> anyhow::Result<Vec<AssemblyRefRow>>;
 
@@ -1607,7 +1649,7 @@ pub trait Tx: Send {
     async fn user_org_ids(&mut self, user_id: &str) -> anyhow::Result<Vec<Id>>;
 
     /// Empties an account (it is not removed: history refers to it): its sessions, sign-in
-    /// providers, login codes, password resets, memberships and project roles go; its address
+    /// providers, login codes, password resets, remembered sign-in networks, memberships and project roles go; its address
     /// becomes `email` and its name `name`; it has no password, is no admin, is not verified, is
     /// disabled, and is deleted at `now`.
     async fn erase_user(
@@ -1616,6 +1658,35 @@ pub trait Tx: Send {
         email: &str,
         name: &str,
         now: f64,
+    ) -> anyhow::Result<()>;
+
+    /// Counts one attempt in a bucket of a key (inserts 1, or adds 1).
+    async fn add_rate_count(&mut self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()>;
+
+    /// `(bucket, count)` of a key from `from_bucket` on, for counts above 0, oldest first.
+    async fn rate_buckets(
+        &mut self,
+        kind: &str,
+        key: &str,
+        from_bucket: i64,
+    ) -> anyhow::Result<Vec<(i64, i64)>>;
+
+    /// Counts a failed sign-in of an account unless it already has `max`; `true` when it was
+    /// counted (so parallel attempts cannot pass `max`).
+    async fn count_failed_sign_in(&mut self, user_id: &str, max: i64) -> anyhow::Result<bool>;
+
+    /// Sets an account's failed sign-ins to 0.
+    async fn clear_failed_sign_ins(&mut self, user_id: &str) -> anyhow::Result<()>;
+
+    /// Remembers a successful sign-in from `network` at `now`; forgets the account's networks last
+    /// used before `forget_before` and all but the `keep` most recent.
+    async fn remember_sign_in_network(
+        &mut self,
+        user_id: &str,
+        network: &str,
+        now: f64,
+        keep: i64,
+        forget_before: f64,
     ) -> anyhow::Result<()>;
 
     /// The ids of every document of an organisation, deleted ones included, by id.

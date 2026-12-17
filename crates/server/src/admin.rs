@@ -322,9 +322,18 @@ pub async fn reset_password(
         tx.set_user_password(&user.id, Some(&hash)).await?;
         tx.delete_user_sessions(&user.id).await?;
         tx.delete_user_password_resets(&user.id).await?;
+        tx.clear_failed_sign_ins(&user.id).await?;
         tx.commit()
             .await
             .context("the change could not be stored")?;
+        // The password is set: what follows cannot undo it. A server that is running counts
+        // sign-ins per address; the count of the address is lifted (the other counts expire).
+        if let Err(e) = store
+            .delete_rate_key("L2", &crate::limits::key(&[&email]))
+            .await
+        {
+            tracing::warn!("the sign-in count of the address could not be cleared: {e:#}");
+        }
         Ok(format!(
             "the password of {email} is set; its sessions are ended"
         ))

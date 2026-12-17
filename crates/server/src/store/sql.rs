@@ -719,6 +719,64 @@ pub const LIVE_NODES: &str = "SELECT node_id, address, state, started_at, seen_a
 /// [`super::Store::forget_old_nodes`].
 pub const FORGET_OLD_NODES: &str = "DELETE FROM nodes WHERE seen_at < $1";
 
+/// [`super::Tx::add_rate_count`]: one more attempt in a bucket (bind kind, key, bucket).
+pub const ADD_RATE_COUNT: &str = "INSERT INTO rate_counts (kind, key, bucket, count) \
+     VALUES ($1, $2, $3, 1) \
+     ON CONFLICT (kind, key, bucket) DO UPDATE SET count = rate_counts.count + 1";
+
+/// [`super::Tx::rate_buckets`]: the buckets of a key from one on, oldest first.
+pub const RATE_BUCKETS: &str = "SELECT bucket, count FROM rate_counts \
+     WHERE kind = $1 AND key = $2 AND bucket >= $3 AND count > 0 ORDER BY bucket";
+
+/// [`super::Store::take_back_rate_count`].
+pub const TAKE_BACK_RATE_COUNT: &str = "UPDATE rate_counts SET count = count - 1 \
+     WHERE kind = $1 AND key = $2 AND bucket = $3 AND count > 0";
+
+/// [`super::Store::delete_rate_key`].
+pub const DELETE_RATE_KEY: &str = "DELETE FROM rate_counts WHERE kind = $1 AND key = $2";
+
+/// [`super::Store::rate_total`].
+pub const RATE_TOTAL: &str = "SELECT CAST(COALESCE(SUM(count), 0) AS BIGINT) FROM rate_counts \
+     WHERE kind = $1 AND bucket >= $2";
+
+/// [`super::Store::sweep_rate_counts`].
+pub const SWEEP_RATE_COUNTS: &str = "DELETE FROM rate_counts WHERE kind = $1 AND bucket < $2";
+
+/// [`super::Store::rate_count_rows`].
+pub const RATE_COUNT_ROWS: &str = "SELECT COUNT(*) FROM rate_counts";
+
+/// [`super::Tx::count_failed_sign_in`]: one more failure unless the account is at its ceiling
+/// (bind the id, the ceiling).
+pub const COUNT_FAILED_SIGN_IN: &str = "UPDATE users SET failed_sign_ins = failed_sign_ins + 1 \
+     WHERE id = $1 AND failed_sign_ins < $2";
+
+/// [`super::Tx::clear_failed_sign_ins`].
+pub const CLEAR_FAILED_SIGN_INS: &str = "UPDATE users SET failed_sign_ins = 0 WHERE id = $1";
+
+/// [`super::Store::failed_sign_ins`].
+pub const FAILED_SIGN_INS: &str = "SELECT failed_sign_ins FROM users WHERE id = $1";
+
+/// [`super::Tx::remember_sign_in_network`]: the upsert (bind user, network, time) ...
+pub const REMEMBER_SIGN_IN_NETWORK: &str = "INSERT INTO sign_in_networks \
+     (user_id, network, last_success_at) VALUES ($1, $2, $3) \
+     ON CONFLICT (user_id, network) DO UPDATE SET last_success_at = $3";
+
+/// ... the account's rows older than a time (bind user, time) ...
+pub const FORGET_USER_NETWORKS_BEFORE: &str =
+    "DELETE FROM sign_in_networks WHERE user_id = $1 AND last_success_at < $2";
+
+/// ... and its rows beyond the most recent few (bind user, how many to keep).
+pub const KEEP_RECENT_NETWORKS: &str = "DELETE FROM sign_in_networks WHERE user_id = $1 \
+     AND network NOT IN (SELECT network FROM sign_in_networks WHERE user_id = $1 \
+     ORDER BY last_success_at DESC, network LIMIT $2)";
+
+/// [`super::Store::sign_in_network_known`] (bind user, network, since).
+pub const SIGN_IN_NETWORK_KNOWN: &str = "SELECT COUNT(*) FROM sign_in_networks \
+     WHERE user_id = $1 AND network = $2 AND last_success_at >= $3";
+
+/// [`super::Store::forget_sign_in_networks`].
+pub const FORGET_SIGN_IN_NETWORKS: &str = "DELETE FROM sign_in_networks WHERE last_success_at < $1";
+
 /// [`super::Tx::node`].
 pub const NODE: &str = "SELECT node_id, address, state, started_at, seen_at, dead_after \
      FROM nodes WHERE node_id = $1";
@@ -748,6 +806,9 @@ pub const DELETE_ALL_USER_IDENTITIES: &str = "DELETE FROM oauth_identities WHERE
 
 /// ... its unused login codes ...
 pub const DELETE_USER_LOGIN_CODES: &str = "DELETE FROM login_codes WHERE user_id = $1";
+
+/// ... the networks it signed in from (personal data; the row stays, so no cascade) ...
+pub const DELETE_USER_SIGN_IN_NETWORKS: &str = "DELETE FROM sign_in_networks WHERE user_id = $1";
 
 /// ... its memberships ...
 pub const DELETE_USER_ORG_MEMBERS: &str = "DELETE FROM org_members WHERE user_id = $1";

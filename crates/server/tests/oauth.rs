@@ -1176,6 +1176,78 @@ async fn start_is_limited_per_client_and_exchange_is_not() {
 }
 
 #[tokio::test]
+async fn o1_is_shared_by_two_nodes_and_says_how_long() {
+    if !common::on_postgres() {
+        return;
+    }
+    // a manual clock (shared by the second node), 40 s into a 60 s bucket: the wait is exact
+    let first = TestServer::start_custom(google, |s| s.clock = Clock::manual(T0 + 40.0)).await;
+    let second = first.second_node(|_| {}).await;
+    let c = challenge(VERIFIER);
+    let params = [("redirect_uri", REDIRECT), ("code_challenge", c.as_str())];
+    // one client address, 300 starts on each node: 600, the whole budget
+    for _ in 0..300 {
+        for server in [&first, &second] {
+            assert_eq!(
+                start(server, "google", &params).await.status(),
+                StatusCode::FOUND
+            );
+        }
+    }
+    // all 600 are in one bucket: it leaves the window at T0 + 60 + 600, 620 s after now
+    for server in [&first, &second] {
+        let r = start(server, "google", &params).await;
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(r.headers().get("retry-after").unwrap(), "620");
+    }
+}
+
+#[tokio::test]
+async fn a_failing_limit_check_refuses_a_start_without_redirecting() {
+    let (server, flaky) = TestServer::start_flaky(google).await;
+    let c = challenge(VERIFIER);
+    let params = [("redirect_uri", REDIRECT), ("code_challenge", c.as_str())];
+    flaky.fail_rate_counts(true);
+    let r = start(&server, "google", &params).await;
+    assert!(r.status().is_server_error(), "{}", r.status());
+    assert!(r.headers().get("location").is_none());
+    // and it recovers
+    flaky.fail_rate_counts(false);
+    assert_eq!(
+        start(&server, "google", &params).await.status(),
+        StatusCode::FOUND
+    );
+}
+
+#[tokio::test]
+async fn o1_ignores_a_forged_client_address() {
+    let server = TestServer::start_with(|s| {
+        google(s);
+        s.trusted_proxies = Vec::new();
+    })
+    .await;
+    let c = challenge(VERIFIER);
+    let params = [("redirect_uri", REDIRECT), ("code_challenge", c.as_str())];
+    // no cluster secret: the header names nobody, so the 601st start is refused whatever it claims
+    let forged = |n: usize| {
+        browser()
+            .get(server.url("/api/auth/oauth/google/start"))
+            .query(&params)
+            .header(
+                "x-oswx-client-address",
+                format!("198.51.{}.{}", n / 250, n % 250 + 1),
+            )
+            .send()
+    };
+    for n in 0..600 {
+        assert_eq!(forged(n).await.unwrap().status(), StatusCode::FOUND, "{n}");
+    }
+    let r = forged(600).await.unwrap();
+    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(r.headers().get("retry-after").is_some());
+}
+
+#[tokio::test]
 async fn a_store_error_after_the_state_is_taken_still_goes_back_to_the_app() {
     let server = TestServer::start_with(|s| {
         google(s);

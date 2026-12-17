@@ -60,8 +60,8 @@ async fn applied(store: &SqliteStore) -> Vec<i64> {
 }
 
 const CURRENT: SchemaStatus = SchemaStatus {
-    current: Some(3),
-    latest: 3,
+    current: Some(4),
+    latest: 4,
     pending: Vec::new(),
     unknown: Vec::new(),
 };
@@ -102,7 +102,7 @@ async fn reopening_is_a_no_op_and_keeps_the_data() {
     for auto_migrate in [true, false] {
         let store = SqliteStore::open(&url, auto_migrate).await.unwrap();
         assert_eq!(store.schema_status().await.unwrap(), CURRENT);
-        assert_eq!(applied(&store).await, vec![1, 2, 3]);
+        assert_eq!(applied(&store).await, vec![1, 2, 3, 4]);
         assert_eq!(count(&store, "orgs").await, 1);
         store.close().await;
     }
@@ -127,12 +127,12 @@ fn copy_migrations(to: &Path) {
     }
 }
 
-/// Migrations of a "newer binary": the real ones plus `0004_extra.sql`.
+/// Migrations of a "newer binary": the real ones plus `0005_extra.sql`.
 async fn newer_migrator(dir: &TempDir) -> &'static Migrator {
     let to = dir.path().join("migrations");
     copy_migrations(&to);
     std::fs::write(
-        to.join("0004_extra.sql"),
+        to.join("0005_extra.sql"),
         "CREATE TABLE extra (id BIGINT);\n",
     )
     .unwrap();
@@ -151,8 +151,8 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         err,
         SchemaError::Outdated {
-            current: Some(3),
-            latest: 4
+            current: Some(4),
+            latest: 5
         }
     );
     assert!(err.to_string().contains("migrate"), "{err}");
@@ -163,8 +163,8 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         store.schema_status().await.unwrap(),
         SchemaStatus {
-            current: Some(4),
-            latest: 4,
+            current: Some(5),
+            latest: 5,
             pending: vec![],
             unknown: vec![],
         }
@@ -172,13 +172,13 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(count(&store, "extra").await, 0);
     store.close().await;
 
-    // Now this binary (which knows only 0001 to 0003) meets a database written by the newer one.
+    // Now this binary (which knows only 0001 to 0004) meets a database written by the newer one.
     let err = schema_error(SqliteStore::open(&url, true).await);
     assert_eq!(
         err,
         SchemaError::Newer {
-            unknown: vec![4],
-            latest: 3
+            unknown: vec![5],
+            latest: 4
         }
     );
     assert!(err.to_string().contains("newer version"), "{err}");
@@ -195,14 +195,14 @@ async fn connect_then_migrate_builds_the_schema() {
         store.schema_status().await.unwrap(),
         SchemaStatus {
             current: None,
-            latest: 3,
-            pending: vec![1, 2, 3],
+            latest: 4,
+            pending: vec![1, 2, 3, 4],
             unknown: vec![],
         }
     );
     assert_eq!(store.migrate().await.unwrap(), CURRENT);
     assert_eq!(store.migrate().await.unwrap(), CURRENT);
-    assert_eq!(applied(&store).await, vec![1, 2, 3]);
+    assert_eq!(applied(&store).await, vec![1, 2, 3, 4]);
 }
 
 #[tokio::test]
@@ -228,7 +228,7 @@ async fn a_migration_version_this_binary_does_not_know_is_refused() {
             err,
             SchemaError::Newer {
                 unknown: vec![9999],
-                latest: 3
+                latest: 4
             }
         );
     }
@@ -1351,8 +1351,10 @@ async fn the_schema_is_exactly_as_expected() {
         "password_resets",
         "project_members",
         "projects",
+        "rate_counts",
         "room_leases",
         "sessions",
+        "sign_in_networks",
         "snapshots",
         "users",
         "versions",
@@ -1459,6 +1461,10 @@ projects.org_id VARCHAR(32) NN
 projects.name VARCHAR(200) NN
 projects.created_at DOUBLE PRECISION NN
 projects.deleted_at DOUBLE PRECISION
+rate_counts.kind VARCHAR(8) NN pk1
+rate_counts.key VARCHAR(64) NN pk2
+rate_counts.bucket BIGINT NN pk3
+rate_counts.count BIGINT NN
 room_leases.document_id VARCHAR(32) NN pk1
 room_leases.node_id VARCHAR(64) NN
 room_leases.epoch BIGINT NN
@@ -1468,6 +1474,9 @@ sessions.user_id VARCHAR(32) NN
 sessions.created_at DOUBLE PRECISION NN
 sessions.expires_at DOUBLE PRECISION NN
 sessions.label VARCHAR(200) NN =''
+sign_in_networks.user_id VARCHAR(32) NN pk1
+sign_in_networks.network VARCHAR(64) NN pk2
+sign_in_networks.last_success_at DOUBLE PRECISION NN
 snapshots.document_id VARCHAR(32) NN pk1
 snapshots.epoch BIGINT NN pk2
 snapshots.seq BIGINT NN pk3
@@ -1483,6 +1492,7 @@ users.disabled BOOLEAN NN =FALSE
 users.email_verified BOOLEAN NN =FALSE
 users.created_at DOUBLE PRECISION NN
 users.deleted_at DOUBLE PRECISION
+users.failed_sign_ins BIGINT NN =0
 versions.id VARCHAR(32) NN pk1
 versions.document_id VARCHAR(32) NN
 versions.seq BIGINT NN
@@ -1527,9 +1537,11 @@ versions.created_at DOUBLE PRECISION NN";
         "projects (id) ix_projects_deleted",
         "projects (org_id) ix_projects_org_id",
         "projects unique (id) pk",
+        "rate_counts unique (kind, key, bucket) pk",
         "room_leases unique (document_id) pk",
         "sessions (user_id) ix_sessions_user_id",
         "sessions unique (token_hash) pk",
+        "sign_in_networks unique (user_id, network) pk",
         "snapshots unique (document_id, epoch, seq) pk",
         "users unique (email) ix_users_email",
         "users unique (id) pk",
@@ -1559,6 +1571,7 @@ versions.created_at DOUBLE PRECISION NN";
         "projects.org_id -> orgs.id CASCADE",
         "room_leases.document_id -> documents.id CASCADE",
         "sessions.user_id -> users.id CASCADE",
+        "sign_in_networks.user_id -> users.id CASCADE",
         "snapshots.document_id -> documents.id CASCADE",
         "versions.document_id -> documents.id CASCADE",
     ];
@@ -1699,4 +1712,184 @@ async fn beat(store: &impl Store, node: &str, now: f64, within: f64) -> anyhow::
         .heartbeat_node(node, &oswx_server::clock::Clock::manual(now), within)
         .await?
         .is_some())
+}
+
+// ---- Rate counts, failed sign-ins and known networks (migration 0004); on PostgreSQL by the
+// script, since they go through the test server's store.
+
+#[tokio::test]
+async fn rate_counts_add_read_take_back_and_sweep() {
+    let server = TestServer::start().await;
+    let store = &server.state.store;
+    let (k, k2) = ("a".repeat(64), "b".repeat(64));
+
+    let mut tx = store.begin().await.unwrap();
+    tx.add_rate_count("L1", &k, 16).await.unwrap();
+    tx.add_rate_count("L1", &k, 16).await.unwrap();
+    tx.add_rate_count("L1", &k, 17).await.unwrap();
+    assert_eq!(
+        tx.rate_buckets("L1", &k, 16).await.unwrap(),
+        [(16, 2), (17, 1)],
+        "the transaction sees its own writes"
+    );
+    tx.commit().await.unwrap();
+
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.rate_buckets("L1", &k, 16).await.unwrap(),
+        [(16, 2), (17, 1)]
+    );
+    assert_eq!(tx.rate_buckets("L1", &k, 17).await.unwrap(), [(17, 1)]);
+    assert!(tx.rate_buckets("L2", &k, 0).await.unwrap().is_empty());
+    tx.rollback().await.unwrap();
+
+    for _ in 0..3 {
+        store.take_back_rate_count("L1", &k, 16).await.unwrap();
+    }
+    let mut tx = store.begin().await.unwrap();
+    assert_eq!(
+        tx.rate_buckets("L1", &k, 0).await.unwrap(),
+        [(17, 1)],
+        "bucket 16 stopped at 0 and is not listed"
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(store.rate_total("L1", 0).await.unwrap(), 1);
+
+    store.add_rate_count("L1", &k2, 17).await.unwrap();
+    assert_eq!(store.rate_total("L1", 0).await.unwrap(), 2);
+    assert_eq!(store.rate_total("L1", 18).await.unwrap(), 0);
+    assert_eq!(store.rate_count_rows().await.unwrap(), 3);
+
+    assert_eq!(store.sweep_rate_counts("L1", 17).await.unwrap(), 1);
+    assert_eq!(store.delete_rate_key("L1", &k).await.unwrap(), 1);
+    assert_eq!(store.rate_total("N1", 0).await.unwrap(), 0);
+    assert_eq!(store.rate_count_rows().await.unwrap(), 1);
+
+    // A rolled-back transaction leaves no row.
+    let mut tx = store.begin().await.unwrap();
+    tx.add_rate_count("N1", &k, 5).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(store.rate_count_rows().await.unwrap(), 1);
+    assert_eq!(store.rate_total("N1", 0).await.unwrap(), 0);
+}
+
+/// Makes one account, committed.
+async fn account(store: &Arc<dyn Store>, email: &str) -> String {
+    let id = new_id();
+    let mut tx = store.begin().await.unwrap();
+    tx.insert_user(&user(&id, email)).await.unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+#[tokio::test]
+async fn failed_sign_ins_count_to_a_ceiling() {
+    let server = TestServer::start().await;
+    let store = &server.state.store;
+    let id = account(store, "ada@example.com").await;
+    assert_eq!(store.failed_sign_ins(&id).await.unwrap(), 0);
+
+    let mut tx = store.begin().await.unwrap();
+    for _ in 0..3 {
+        assert!(tx.count_failed_sign_in(&id, 3).await.unwrap());
+    }
+    assert!(!tx.count_failed_sign_in(&id, 3).await.unwrap(), "full");
+    tx.commit().await.unwrap();
+    assert_eq!(store.failed_sign_ins(&id).await.unwrap(), 3);
+
+    let mut tx = store.begin().await.unwrap();
+    tx.clear_failed_sign_ins(&id).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(store.failed_sign_ins(&id).await.unwrap(), 0);
+
+    let mut tx = store.begin().await.unwrap();
+    assert!(!tx.count_failed_sign_in("nobody", 3).await.unwrap());
+    tx.commit().await.unwrap();
+    assert_eq!(store.failed_sign_ins("nobody").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn known_networks_are_kept_twenty_and_ninety_days() {
+    let server = TestServer::start().await;
+    let store = &server.state.store;
+    let id = account(store, "ada@example.com").await;
+    let other = account(store, "bob@example.com").await;
+
+    let mut tx = store.begin().await.unwrap();
+    for t in 1..=22 {
+        tx.remember_sign_in_network(&id, &format!("n{t}"), t as f64, 20, 0.0)
+            .await
+            .unwrap();
+    }
+    tx.remember_sign_in_network(&other, "n1", 1.0, 20, 0.0)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(store.sign_in_network_known(&id, "n22", 0.0).await.unwrap());
+    assert!(store.sign_in_network_known(&id, "n3", 0.0).await.unwrap());
+    assert!(!store.sign_in_network_known(&id, "n2", 0.0).await.unwrap());
+    assert!(!store.sign_in_network_known(&id, "n1", 0.0).await.unwrap());
+    assert!(!store.sign_in_network_known(&id, "n22", 23.0).await.unwrap());
+    assert!(
+        store
+            .sign_in_network_known(&other, "n1", 0.0)
+            .await
+            .unwrap(),
+        "another account's rows are left alone"
+    );
+
+    // Remembering again moves a network up; older rows than `forget_before` go.
+    let mut tx = store.begin().await.unwrap();
+    tx.remember_sign_in_network(&id, "n5", 100.0, 20, 50.0)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(store.sign_in_network_known(&id, "n5", 99.0).await.unwrap());
+    assert!(!store.sign_in_network_known(&id, "n22", 0.0).await.unwrap());
+    assert!(
+        store
+            .sign_in_network_known(&other, "n1", 0.0)
+            .await
+            .unwrap(),
+        "forget_before is the account's own"
+    );
+
+    assert_eq!(store.forget_sign_in_networks(200.0).await.unwrap(), 2);
+    assert!(!store.sign_in_network_known(&id, "n5", 0.0).await.unwrap());
+}
+
+#[tokio::test]
+async fn erasing_an_account_forgets_its_networks() {
+    let server = TestServer::start().await;
+    let store = &server.state.store;
+    let id = account(store, "ada@example.com").await;
+    let mut tx = store.begin().await.unwrap();
+    tx.remember_sign_in_network(&id, "203.0.113.0", 5.0, 20, 0.0)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        store
+            .sign_in_network_known(&id, "203.0.113.0", 0.0)
+            .await
+            .unwrap()
+    );
+
+    let mut tx = store.begin().await.unwrap();
+    tx.erase_user(
+        &id,
+        &format!("deleted-{id}@deleted.invalid"),
+        "Deleted user",
+        9.0,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        !store
+            .sign_in_network_known(&id, "203.0.113.0", 0.0)
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.forget_sign_in_networks(f64::MAX).await.unwrap(), 0);
 }

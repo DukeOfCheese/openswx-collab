@@ -42,6 +42,10 @@ pub enum ApiError {
     TooLarge,
     /// 429 `too many attempts; try again in a few minutes`.
     RateLimited,
+    /// 429 as [`ApiError::RateLimited`], with `Retry-After: <seconds>`.
+    LimitedFor(u64),
+    /// 429 `too many failed sign-ins: ...`, without `Retry-After` (waiting will not help).
+    TooManyFailedSignIns,
     /// 429 with the message: the server is doing as much of this as it does at once.
     Busy(&'static str),
     /// 501 with the message.
@@ -64,7 +68,10 @@ impl ApiError {
             Self::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::PaymentRequired(_) => StatusCode::PAYMENT_REQUIRED,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::RateLimited | Self::Busy(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::RateLimited
+            | Self::LimitedFor(_)
+            | Self::TooManyFailedSignIns
+            | Self::Busy(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -84,7 +91,7 @@ impl ApiError {
             Self::Unprocessable(_) => "unprocessable",
             Self::PaymentRequired(_) => "refused_by_extension",
             Self::TooLarge => "too_large",
-            Self::RateLimited => "rate_limited",
+            Self::RateLimited | Self::LimitedFor(_) | Self::TooManyFailedSignIns => "rate_limited",
             Self::Busy(_) => "busy",
             Self::NotImplemented(_) => "not_implemented",
             Self::Unavailable(_) => "unavailable",
@@ -109,7 +116,12 @@ impl ApiError {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("conflict"),
             Self::TooLarge => "too large",
-            Self::RateLimited => "too many attempts; try again in a few minutes",
+            Self::RateLimited | Self::LimitedFor(_) => {
+                "too many attempts; try again in a few minutes"
+            }
+            Self::TooManyFailedSignIns => {
+                "too many failed sign-ins: reset your password, or sign in from a network you have used before"
+            }
             Self::Internal(_) => "server error",
         }
     }
@@ -165,7 +177,13 @@ impl IntoResponse for ApiError {
             }
             _ => {}
         }
-        detail_response(self.status(), self.detail())
+        let mut response = detail_response(self.status(), self.detail());
+        if let Self::LimitedFor(seconds) = &self {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, (*seconds).max(1).into());
+        }
+        response
     }
 }
 
@@ -246,5 +264,48 @@ where
             Ok(Query(value)) => Ok(Self(value)),
             Err(rejection) => Err(ApiError::BadRequest(rejection.body_text())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn body(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn limited_answers_say_how_long_to_wait() {
+        let response = ApiError::LimitedFor(620).into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "620");
+        assert_eq!(
+            body(response).await,
+            serde_json::json!({"detail": "too many attempts; try again in a few minutes"})
+        );
+        assert_eq!(ApiError::LimitedFor(1).kind(), "rate_limited");
+
+        // Never `Retry-After: 0`.
+        let response = ApiError::LimitedFor(0).into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "1");
+
+        let response = ApiError::TooManyFailedSignIns.into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().get("retry-after").is_none());
+        assert_eq!(
+            body(response).await,
+            serde_json::json!({"detail": "too many failed sign-ins: reset your password, or sign in from a network you have used before"})
+        );
+        assert_eq!(ApiError::TooManyFailedSignIns.kind(), "rate_limited");
+
+        // The old answer stays, without a wait.
+        let response = ApiError::RateLimited.into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(response.headers().get("retry-after").is_none());
     }
 }

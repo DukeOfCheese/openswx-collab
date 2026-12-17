@@ -160,8 +160,8 @@ openswx-collab-server create-admin you@example.org
 openswx-collab-server reset-password someone@example.org
 ```
 
-`reset-password` does not lift the sign-in limits of the running server (429 `too many attempts`): see
-[What the error answers mean](#what-the-error-answers-mean).
+`reset-password` lifts the hourly sign-in limit (L2) on the address and its ceiling on failed sign-ins from new
+networks (429), as a reset by email does: see [What the error answers mean](#what-the-error-answers-mean).
 
 ## Sign-in with Google or GitHub
 
@@ -234,6 +234,7 @@ to start while it is set**, naming `UPLOAD_MEMORY`. With the defaults, sixteen S
 | `OSWX_COLLAB_MAX_CONNECTIONS_PER_ADDRESS` | `512` | connections from one address, as the connection arrives (an IPv6 address counts as its /64); a trusted proxy's connections are not counted (limit connections per client in the proxy); 0: no limit |
 | `OSWX_COLLAB_MAX_LARGE_BODIES` | `16` | request bodies over 1 MiB (document creation, up to 8 MB) read at once; one more: 503 |
 | `OSWX_COLLAB_MAX_EXPORTS` | `2` | organisation exports running at once, and account exports at once apart from them; one more: 429. An account runs one export at a time. A client that reads an export more slowly than `MIN_UPLOAD_RATE` on average loses it, and so does one that pauses for longer than the time it has in hand against that rate: at most `UPLOAD_RATE_GRACE` (30 s by default) and never more than 60 s; 60 s when `MIN_UPLOAD_RATE=0`. An export takes at most 30 minutes |
+| `OSWX_COLLAB_SIGN_IN_ALARM` | `300` | failed sign-ins in ten minutes, over all accounts and all servers, 1 to 1000000, at which the alarm turns on and the limit per network (N1) drops from 100 to 20 failures in ten minutes; it turns off when the count falls below. `oswx_collab_sign_in_alarm` shows it |
 | `OSWX_COLLAB_SHUTDOWN_TIMEOUT` | `8` | seconds an orderly stop may take before the process ends anyway |
 | `OSWX_COLLAB_METRICS_TOKEN` | | the bearer token `GET /metrics` asks for: 16 to 256 printable ASCII characters, no spaces; empty: no `/metrics` (404) |
 | `OSWX_COLLAB_CLUSTER_SECRET` | | the secret every server of a cluster shares: 32 to 256 characters, set on each of them; PostgreSQL only (an error with SQLite); never logged. Empty: one server. See [Several servers](#several-servers) |
@@ -261,7 +262,11 @@ its soft limit to the hard limit and warns in the log when that is still below w
 needs. If it runs out anyway, it closes an idle connection for each one it cannot accept (so a health check
 can still get in) and logs that at most once a minute. A request head must arrive within 30 s, and a kept-alive connection idle for 30 s is closed.
 
-`/metrics` is Prometheus text (requests, rooms, connections, the journal, uploads, mail). **Make the token
+`/metrics` is Prometheus text (requests, rooms, connections, the journal, uploads, mail, sign-in limits).
+Three of them watch sign-in guessing: `oswx_collab_sign_in_failures_total` (wrong passwords, on this
+server), `oswx_collab_rate_limited_total{limit="L1|L2|R1|O1|N1|N2|C1"}` (requests refused by each limit, on
+this server; see the 429 paragraph below for what each is) and the gauge `oswx_collab_sign_in_alarm` (1
+while the alarm is on). **Make the token
 long and random** (`openssl rand -hex 32`): it is compared in constant time, but it is all that stands
 between the internet and the server's counters. Better still, do not route `/metrics` through the public
 proxy at all.
@@ -381,25 +386,60 @@ For someone reading the server's logs or a user's report:
 - **500 `server error`**: something unexpected; the log has the cause (a database refusing a duplicate a
   route did not expect, a storage error). Report it.
 - **402**: an extension (seat limits, a paid plan) refused; the message says why.
-- **429**: sign-in attempts (10 in 10 minutes for one email address from one client address, and 100 in
-  an hour for one email address from anywhere, both cleared by a success; see the next paragraph) and
-  OAuth starts from one address (600 in 10 minutes), an IPv6 client counting as its /64 for all of them; an account's or organisation's
+- **429**: a sign-in or OAuth limit (the next paragraph), uploads or exports at once: an account's or organisation's
   uploads at once; one export at a time per account, and `MAX_EXPORTS` organisation exports and as many
   account exports per server. Password reset requests over their limit (5 an hour) still
   answer 202, and nothing is sent.
 
-**A password sign-in refused by the limit on the address.** The limit of 100 attempts an hour for one email
-address makes guessing from many addresses slow, but it also lets someone keep an account (an admin's too)
-from signing in with its password, by guessing wrong from ten addresses. What still works:
+**Sign-in and OAuth limits.** They are counted in the database (the table `rate_counts`), so every server
+on it counts the same and nothing needs forwarding between servers. Each answer is 429 `too many attempts; try
+again in a few minutes` with a `Retry-After` header naming the wait in seconds, except C1. A client is its
+address (an IPv6 address counts as its /64); a network is its IPv4 /24 or IPv6 /64.
+
+| limit | what is counted | at most |
+|---|---|---|
+| L1 | sign-ins for one email address from one client | 10 in 10 minutes |
+| L2 | sign-ins for one email address, from anywhere | 100 in an hour |
+| N1 | failed sign-ins, any account, from one network | 100 in 10 minutes (20 while the alarm is on) |
+| C1 | failed sign-ins for one account from networks it has not signed in from | 100 in all (no window) |
+| R1 | password reset requests for one email address (with the client, and from anywhere) | 5 in an hour |
+| N2 | password reset requests from one network | 20 in an hour |
+| O1 | OAuth starts and links from one client | 600 in 10 minutes |
+
+A success clears L1 and L2 for the address (and takes back its count in
+N1) and C1 for the account. A sign-in from a network the account signed in from in the last 90 days (up to
+20 networks are remembered) bypasses C1 and does not count in it; L2 is counted there but not enforced (L1 and N1 still apply).
+Reset requests over R1 or N2 still answer 202, and nothing is sent. C1 answers 429 `too many failed
+sign-ins: reset your password, or sign in from a network you have used before`, **without `Retry-After`**,
+as waiting does not end it. The same refusal costs the same time for an address with an account and for one
+without. The wait named is exact except at a bucket boundary or across clock skew (see below). If the database
+fails while a limit is checked, the request is refused (500, or the error's own status): a limit is never skipped.
+`rate_counts` holds only hashes (SHA-256) of the address, client and network, never the text; likewise
+`sign_in_networks`. The hashes keep the text out of the tables and logs, but they are **not anonymous**: they are
+unkeyed, so anyone with the database can recover a network (there are only 2^24 IPv4 /24s) or an address from
+its hash. `sign_in_networks` is personal data: it is kept 90 days and erased with the account. Over a million
+rows the alarm turns on and keys not yet counted for L1, L2 and R1 are neither recorded nor enforced.
+
+**The limits are not exact to the attempt.** Each count is kept in buckets of a tenth of its window (60 s
+for the 10-minute limits, 360 s for the hourly ones). On PostgreSQL two attempts either side of a bucket
+boundary lock different rows and may both pass, and servers whose clocks differ see the boundary at
+different times; so a limit can let one attempt more than its maximum through per bucket boundary (or
+within the clock skew between servers), never more.
+
+**A password sign-in refused by a limit on the address.** The limits of 100 attempts an hour (L2) and 100
+failures (C1) for one email address make guessing from many addresses slow, but they also let someone keep
+an account (an admin's too) from signing in with its password, by guessing wrong from many addresses. What
+still works:
 
 - **sessions already open** (openswx stays signed in): the limits apply only to signing in;
 - **a sign-in with Google or GitHub**, if the account has one linked: it is not counted against the address;
-- **a password reset by email**: once the link is used, both sign-in limits on that address are lifted, for
-  every client, and the owner signs in at once (whoever reads the mail controls the account anyway);
-- **waiting**: an attempt counts for an hour, so the refusals stop an hour after the guessing stops;
-- **`openswx-collab-server reset-password`** sets the password, but it runs as a separate process and does
-  not lift the limits of the running server: the counts are kept in memory, so they go only with a server
-  restart (which forgets every count, for every account) or by waiting.
+- **a sign-in from a network the account has used** (in the last 90 days): C1 does not apply there;
+- **a password reset**, by email or with `openswx-collab-server reset-password`: L2 and C1 for the account
+  are lifted, and so is L1 for the client that completes the reset (the command is not a client of its own
+  address, so it lifts L2 and C1 only). Other clients' L1 counts, and N1, cannot be found from the account and
+  expire within 10 minutes;
+- **waiting**: L1, L2 and N1 count only their window, so the refusals stop an hour at most after the guessing
+  stops (C1 has no window: it ends with a reset, or a sign-in from a known network).
 
 ## Leaving
 

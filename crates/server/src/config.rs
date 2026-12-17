@@ -25,6 +25,13 @@ const CLUSTER_SECRET_LEN: std::ops::RangeInclusive<usize> = 32..=256;
 /// The values of `OSWX_COLLAB_NODE_DEAD_AFTER`, in seconds.
 const NODE_DEAD_AFTER_RANGE: std::ops::RangeInclusive<f64> = 4.0..=60.0;
 
+/// What `OSWX_COLLAB_SIGN_IN_ALARM` is when unset: failed sign-ins in ten minutes, over all accounts,
+/// at which the server tightens the limit per network.
+pub const SIGN_IN_ALARM_DEFAULT: u64 = 300;
+
+/// The values of `OSWX_COLLAB_SIGN_IN_ALARM`.
+const SIGN_IN_ALARM_RANGE: std::ops::RangeInclusive<u64> = 1..=1_000_000;
+
 /// `http://` or `https://`, a host, an optional port and nothing after it, at most 512 characters.
 fn node_address_fits(address: &str) -> bool {
     let Some(rest) = address
@@ -315,6 +322,9 @@ pub struct Settings {
     pub node_address: String,
     /// Seconds without a heartbeat before the other servers take a server for dead.
     pub node_dead_after: f64,
+    /// Failed sign-ins in ten minutes, over all accounts, at which the server tightens the limit
+    /// per network (`OSWX_COLLAB_SIGN_IN_ALARM`, 1 to 1000000).
+    pub sign_in_alarm: u64,
 }
 
 impl Default for Settings {
@@ -386,6 +396,7 @@ impl Default for Settings {
             cluster_secret: String::new(),
             node_address: String::new(),
             node_dead_after: crate::cluster::DEAD_AFTER,
+            sign_in_alarm: SIGN_IN_ALARM_DEFAULT,
         }
     }
 }
@@ -597,6 +608,19 @@ impl Settings {
                     ConfigError::new(
                         "NODE_DEAD_AFTER",
                         "a number of seconds, 4 to 60 (the same on every server of a cluster)",
+                    )
+                })?;
+        }
+        if let Some(raw) = e.get("SIGN_IN_ALARM") {
+            s.sign_in_alarm = raw
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|v| SIGN_IN_ALARM_RANGE.contains(v))
+                .ok_or_else(|| {
+                    ConfigError::new(
+                        "SIGN_IN_ALARM",
+                        "a whole number of failed sign-ins, 1 to 1000000",
                     )
                 })?;
         }
@@ -832,6 +856,7 @@ impl fmt::Debug for Settings {
             .field("cluster_secret", &secret(&self.cluster_secret))
             .field("node_address", &self.node_address)
             .field("node_dead_after", &self.node_dead_after)
+            .field("sign_in_alarm", &self.sign_in_alarm)
             .finish()
     }
 }
@@ -1346,6 +1371,23 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn the_sign_in_alarm_is_1_to_a_million_whole_failures() {
+        assert_eq!(read(&[]).sign_in_alarm, SIGN_IN_ALARM_DEFAULT);
+        assert_eq!(SIGN_IN_ALARM_DEFAULT, 300);
+        for (good, v) in [("1", 1), ("1000000", 1_000_000), (" 42 ", 42)] {
+            assert_eq!(read(&[("SIGN_IN_ALARM", good)]).sign_in_alarm, v);
+        }
+        for bad in ["0", "1000001", "-1", "2.5", "abc", ""] {
+            assert_eq!(
+                refused(&[("SIGN_IN_ALARM", bad)]).var,
+                "OSWX_COLLAB_SIGN_IN_ALARM",
+                "{bad}"
+            );
+        }
+        assert!(format!("{:?}", Settings::default()).contains("sign_in_alarm: 300"));
     }
 
     fn net(s: &str) -> IpNet {

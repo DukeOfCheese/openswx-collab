@@ -158,6 +158,7 @@ fn help_names_the_commands_and_the_settings_and_version_the_version() {
         "OSWX_COLLAB_CLUSTER_SECRET",
         "OSWX_COLLAB_NODE_ADDRESS",
         "OSWX_COLLAB_NODE_DEAD_AFTER",
+        "OSWX_COLLAB_SIGN_IN_ALARM",
         "OSWX_COLLAB_LOG",
     ] {
         assert!(help.contains(word), "the help does not say {word}");
@@ -207,14 +208,14 @@ fn migrate_and_db_status_say_where_the_schema_is() {
     assert!(!dir.path().join("not").exists());
     // (With upgrading at start turned off: `migrate` is the way to do it then.)
     let manual = [("OSWX_COLLAB_AUTO_MIGRATE", "0")];
-    assert_eq!(ok(dir.path(), &["migrate"], &manual), "schema none -> 3");
+    assert_eq!(ok(dir.path(), &["migrate"], &manual), "schema none -> 4");
     assert_eq!(
         ok(dir.path(), &["migrate"], &manual),
-        "schema 3: up to date"
+        "schema 4: up to date"
     );
     assert_eq!(
         ok(dir.path(), &["db-status"], &manual),
-        "database at 3; this server needs 3"
+        "database at 4; this server needs 4"
     );
     // A database of some other program: refused, with why, and nothing is changed.
     let other = TempDir::new().unwrap();

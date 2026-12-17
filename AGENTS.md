@@ -30,6 +30,9 @@ client speaks protocol 2, and is changed only for fixes to that line.
     (judge, write to the journal, then broadcast). `conn.rs` (a connection's queue and writer; soft
     frames), `locks.rs`, `presence.rs`, `history.rs` (undo, revert), `rebuild.rs`, `people.rs`,
     `welcome.rs`, `lifecycle.rs` (unload, snapshots).
+  - `client_addr.rs` (who the client is: the peer, `X-Forwarded-For` from trusted proxies, or the node
+    forwarding for it; `network_of`), `limits.rs` (the sign-in, reset and OAuth-start limits, counted in
+    `rate_counts` so every node counts alike; **the numbers live there**, docs quote them).
   - `bus.rs` (the `Bus` trait and `LocalBus`: how a node tells the others what to do),
     `cluster.rs` (nodes, heartbeat, fencing, the start guard, `AppState::everywhere()`).
   - `journal.rs` (the one writer that makes changes durable, in batches), `lease.rs` (who holds a
@@ -81,7 +84,11 @@ client speaks protocol 2, and is changed only for fixes to that line.
    message that other people receive.
 7. **Tokens are stored hashed** (SHA-256). Never log a token, a password, an invite, a login code or
    document content; a panic is logged with its location only. `Debug` of anything holding a secret
-   redacts it.
+   redacts it. The same for email and IP addresses: `rate_counts.key` is the SHA-256 of the key text, and
+   `sign_in_networks` holds a hash too. Those hashes keep the text out of tables and logs but are **not
+   anonymous** (unkeyed: a /24 or an address can be recovered from its hash), so `sign_in_networks` is
+   personal data: kept 90 days (`limits::KNOWN_NETWORK_FOR`) and erased with the account (`ON DELETE
+   CASCADE`). Do not describe them as anonymous.
 8. **Every table change comes with a migration**, written for SQLite and for PostgreSQL in
    `crates/server/migrations/`, in SQL both read alike (`$n` placeholders, no dialect functions) unless the
    two files must differ. The tests compare the two schemas. Never edit a migration that has been
