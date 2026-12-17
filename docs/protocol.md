@@ -499,11 +499,11 @@ the session and role again. Nothing in a client changes. What a client can notic
 
 - The `hello` is carried to the holder as it came in. The `welcome` is the holder's, and goes out first;
   everything after it follows, and a client that reads slowly is treated as the holder treats any slow
-  client (soft frames dropped, then 4408 `too_slow`, or the connection closed when `write_timeout` passes
+  client (soft frames dropped, then closed 4408 (too slow), or the connection closed when `write_timeout` passes
   with nothing of what it was sent read).
 - A close from the holder reaches the client with its code and reason (a reason is cut at 123 bytes, the
   most a close frame holds); a close from the client reaches the holder the same way. A client frame that
-  cannot be read (too large, malformed) closes with 1002.
+  cannot be read (too large, malformed) closes with 1002; through the relay that includes a frame just over the limit, which a direct connection closes with 1009.
 - A holder that cannot be reached within 5 s, sends no `welcome` within the `hello` timeout, goes silent
   for 8 s after it (the server pings it every 2 s), or drops the connection without a close frame, ends
   the connection with **4410** and the reason `the document is open on another server; reconnect`. Reconnect
@@ -513,7 +513,7 @@ the session and role again. Nothing in a client changes. What a client can notic
   `error` `moved` and closed 4410 as before.
 
 `POST /api/documents/{id}/restore` is forwarded likewise: the server that is not the holder sends the
-client's `Authorization` and `Content-Type` (and nothing else of its headers) to the holder and passes the
+client's `Authorization` (and nothing else of its headers) to the holder, with its own `Content-Type` (the body is encoded again), the cluster secret and the client's address, and passes the
 answer back with its status and body unchanged, including its refusals (409 `locked` with its conflicts, 404,
 422) and its `Content-Type` and `Retry-After`. The forward follows no redirect and takes at most 0.8 times
 `request_timeout`; a holder that cannot be reached, does not answer in time, redirects, answers with
@@ -523,7 +523,7 @@ another server, or any request on a server without a cluster secret, for a docum
 Who is online (`online` in `GET /api/projects/{id}/documents` and the document list) covers documents held by
 other servers too: each server publishes its rooms' lists to the others (names cut to 64 characters, at most
 once a second per room, every list again every 30 s, retracted when the server stops), and drops those of a
-server that is no longer alive. A list may be up to a second or two behind. One server publishes nothing.
+server that is no longer alive. A list may be up to a second or two behind. Without a cluster secret nothing is published.
 
 ### Reconnecting
 

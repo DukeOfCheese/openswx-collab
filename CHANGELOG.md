@@ -41,6 +41,7 @@ protocol or the database; the change is listed here).
   `OSWX_COLLAB_NODE_DEAD_AFTER` never closes documents (only a heartbeat found lapsed does).
 
 ### Changed
+- `moved` / close 4410 now also means a document open on another server could not be relayed (it is no longer sent just because another server holds it).
 - Sign-in, reset and OAuth-start limits are kept in the database, not in memory, so every server shares them
   (a restart no longer forgets them); the old in-memory OAuth limiter is gone. A limit can let one attempt
   more than its maximum through per bucket boundary, or within the clock skew between servers. A database
