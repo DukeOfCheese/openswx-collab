@@ -796,10 +796,18 @@ impl Blobs for LocalBlobs {
                 Err(err) if is_absent(&err) => return Ok(()),
                 // Another remover (a second node's purger) may be taking the same folder apart
                 // (on Windows that answers "access denied" to the second): look again.
-                Err(_) if tries < 20 => {
+                Err(err)
+                    if tries < 20
+                        && matches!(
+                            err.kind(),
+                            std::io::ErrorKind::PermissionDenied
+                                | std::io::ErrorKind::DirectoryNotEmpty
+                        ) =>
+                {
                     tries += 1;
                     tokio::time::sleep(Duration::from_millis(25)).await;
-                    if !path.exists() {
+                    // (A folder that cannot be looked at is taken to be still there.)
+                    if matches!(tokio::fs::try_exists(&path).await, Ok(false)) {
                         return Ok(());
                     }
                 }

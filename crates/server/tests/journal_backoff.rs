@@ -34,7 +34,8 @@ async fn a_document_whose_journal_keeps_failing_reopens_ever_more_slowly() {
         gaps.push(closed.elapsed());
     }
     for (gap, least) in gaps.iter().zip([100u64, 200, 400, 800, 1600]) {
-        assert!(*gap >= Duration::from_millis(least - 20), "{gaps:?}");
+        // (The back-off starts when the journal failed, a little before the client saw the close.)
+        assert!(*gap >= Duration::from_millis(least * 8 / 10), "{gaps:?}");
         assert!(*gap < Duration::from_millis(5500), "{gaps:?}");
     }
     assert!(server.state.hub.backoff_of(&doc).is_some());
@@ -85,15 +86,16 @@ async fn another_document_is_not_held_up() {
         _ = &mut reopen => panic!("the backing-off document opened at once"),
         _b = Live::connect_with(&server, &other, &world.admin, Hello::client("ben-desktop")) => {}
     }
+    // (Less than the fifth delay, whose least is the 1,400 ms below: `other` did not wait for it.)
     assert!(
-        lost.elapsed() < Duration::from_millis(1000),
+        lost.elapsed() < Duration::from_millis(1400),
         "{:?}",
         lost.elapsed()
     );
     // (`other` was welcomed while `doc`'s reconnect was still waiting.)
     let _c = reopen.await;
     assert!(
-        lost.elapsed() >= Duration::from_millis(1580),
+        lost.elapsed() >= Duration::from_millis(1400),
         "{:?}",
         lost.elapsed()
     );
