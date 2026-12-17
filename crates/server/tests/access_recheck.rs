@@ -126,25 +126,82 @@ async fn a_disabled_account_is_closed() {
     assert_eq!(bob.closed().await.0, 4401);
 }
 
+/// Calls `recheck_access` in a task of its own.
+fn spawn_recheck(server: &TestServer) -> tokio::task::JoinHandle<usize> {
+    let state = server.state.clone();
+    tokio::spawn(async move {
+        state
+            .hub
+            .recheck_access(&*state.store, state.clock.now())
+            .await
+    })
+}
+
+async fn settle() {
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+}
+
+fn end_session(world: &World) -> String {
+    format!(
+        "DELETE FROM sessions WHERE token_hash = '{}'",
+        token_hash(&world.admin)
+    )
+}
+
 #[tokio::test]
-async fn rechecks_that_overlap_each_see_a_round_after_their_call() {
+async fn a_call_made_while_a_round_runs_gets_a_round_that_sees_what_changed_since() {
     let (server, _flaky, world, doc) = setup().await;
     let mut ada = Live::connect(&server, &doc, &world.admin).await;
-    server
-        .sql(&format!(
-            "DELETE FROM sessions WHERE token_hash = '{}'",
-            token_hash(&world.admin)
-        ))
-        .await;
+    let gate = server.state.hub.recheck_gate();
+    gate.shut();
+    // Round 1 has read (her session works) and is held before it closes.
+    let first = spawn_recheck(&server);
+    gate.until_waiting(1).await;
+    server.sql(&end_session(&world)).await;
+    let second = spawn_recheck(&server);
+    settle().await;
+    gate.open();
+    assert_eq!(first.await.unwrap(), 0, "round 1 read before the change");
+    assert_eq!(second.await.unwrap(), 1, "round 2 read after it");
+    assert_eq!(ada.closed().await.0, 4401);
+}
+
+#[tokio::test]
+async fn calls_that_arrive_together_are_covered_by_one_round() {
+    let (server, _flaky, world, doc) = setup().await;
+    let mut ada = Live::connect(&server, &doc, &world.admin).await;
+    server.sql(&end_session(&world)).await;
     let (a, b, c) = tokio::join!(recheck(&server), recheck(&server), recheck(&server));
-    // (One round closed her; the calls that were covered by it answer 0.)
     assert_eq!(a + b + c, 1);
     assert_eq!(ada.closed().await.0, 4401);
 }
 
 #[tokio::test]
+async fn a_round_that_was_cancelled_covers_nobody() {
+    let (server, _flaky, world, doc) = setup().await;
+    let mut ada = Live::connect(&server, &doc, &world.admin).await;
+    let gate = server.state.hub.recheck_gate();
+    gate.shut();
+    let a = spawn_recheck(&server);
+    gate.until_waiting(1).await;
+    // b and c ask while a runs; both are covered by the round b begins.
+    let b = spawn_recheck(&server);
+    let c = spawn_recheck(&server);
+    settle().await;
+    server.sql(&end_session(&world)).await;
+    a.abort();
+    settle().await;
+    // b's round is held at the gate, and cancelled there.
+    b.abort();
+    settle().await;
+    gate.open();
+    assert_eq!(c.await.unwrap(), 1, "c ran a round of its own");
+    assert_eq!(ada.closed().await.0, 4401);
+}
+
+#[tokio::test]
 async fn an_out_of_place_hub_opens_nothing() {
-    let (server, flaky, world, doc) = setup().await;
+    let (server, flaky, _world, doc) = setup().await;
     let hub = &server.state.hub;
     assert!(!hub.is_out_of_place());
     hub.set_out_of_place(true);
@@ -158,7 +215,6 @@ async fn an_out_of_place_hub_opens_nothing() {
     assert_eq!(flaky.store_calls(), before, "the store was not touched");
     hub.set_out_of_place(false);
     hub.open(&server.state, &doc).await.expect("it opens");
-    drop(world);
 }
 
 #[tokio::test]

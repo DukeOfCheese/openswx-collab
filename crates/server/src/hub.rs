@@ -276,6 +276,8 @@ struct Inner {
     recheck: tokio::sync::Mutex<RecheckRounds>,
     /// How many access rechecks were asked for.
     rechecks_asked: AtomicU64,
+    /// Tests shut it to hold a recheck round after its reads and before its closes.
+    recheck_gate: room::Gate,
     /// The document sockets open ([`Hub::take_socket`]).
     sockets: AtomicUsize,
     sweeper: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -777,6 +779,12 @@ impl Hub {
         self.inner.out_of_place.store(out, Ordering::SeqCst);
     }
 
+    /// A gate that holds an access recheck after it read and before it closes (for tests).
+    #[doc(hidden)]
+    pub fn recheck_gate(&self) -> &room::Gate {
+        &self.inner.recheck_gate
+    }
+
     /// Whether the node is out of place ([`Hub::set_out_of_place`]).
     pub fn is_out_of_place(&self) -> bool {
         self.inner.out_of_place.load(Ordering::SeqCst)
@@ -793,16 +801,22 @@ impl Hub {
     /// One round runs at a time. A call made while one runs waits for it and then runs a round of
     /// its own (the one running may have read before the change the caller knows of); calls that
     /// meanwhile arrive too are covered by that one round, and answer 0. Answers how many
-    /// connections this call's round closed.
+    /// connections this call's round closed. A round that is cancelled covers nobody.
+    ///
+    /// Locks that wait detached are not released here (as [`Hub::drop_user`] does): this is the
+    /// backstop for a missed revocation, and those locks expire with their grace period.
     pub async fn recheck_access(&self, store: &dyn Store, now: f64) -> usize {
         let ticket = self.inner.rechecks_asked.fetch_add(1, Ordering::SeqCst) + 1;
         let mut rounds = self.inner.recheck.lock().await;
         if rounds.covered >= ticket {
             return 0;
         }
-        // Every call asked for so far is covered by the round that begins now.
-        rounds.covered = self.inner.rechecks_asked.load(Ordering::SeqCst);
-        self.recheck_round(store, now).await
+        // Every call asked for before the round begins is covered by it, once it has run (a round
+        // that is cancelled covers nobody).
+        let upto = self.inner.rechecks_asked.load(Ordering::SeqCst);
+        let closed = self.recheck_round(store, now).await;
+        rounds.covered = upto;
+        closed
     }
 
     async fn recheck_round(&self, store: &dyn Store, now: f64) -> usize {
@@ -839,18 +853,21 @@ impl Hub {
         let mut failed = false;
 
         // The sessions, one read each. `Some(true)`: it works; `Some(false)`: it does not.
-        let mut tokens: Vec<&str> = seen.iter().map(|s| s.token_hash.as_str()).collect();
+        let mut tokens: Vec<String> = seen.iter().map(|s| s.token_hash.clone()).collect();
         tokens.sort_unstable();
         tokens.dedup();
-        let sessions: HashMap<&str, Option<bool>> = futures_util::stream::iter(tokens)
-            .map(|token| async move { (token, session_works(store, token, now).await) })
+        let sessions: HashMap<String, Option<bool>> = futures_util::stream::iter(tokens)
+            .map(|token: String| async move {
+                let works = session_works(store, &token, now).await;
+                (token, works)
+            })
             .buffer_unordered(RECHECK_AT_ONCE)
             .collect()
             .await;
         let mut ended: Vec<ConnId> = Vec::new();
         let mut alive: Vec<&Seen> = Vec::new();
         for s in &seen {
-            match sessions.get(s.token_hash.as_str()).copied().flatten() {
+            match sessions.get(&s.token_hash).copied().flatten() {
                 Some(false) => ended.push(s.conn),
                 Some(true) => alive.push(s),
                 None => failed = true,
@@ -858,20 +875,24 @@ impl Hub {
         }
 
         // The roles, one read per account and project.
-        let mut pairs: Vec<(&Id, &Id)> = alive.iter().map(|s| (&s.user, &s.project)).collect();
+        let mut pairs: Vec<(Id, Id)> = alive
+            .iter()
+            .map(|s| (s.user.clone(), s.project.clone()))
+            .collect();
         pairs.sort_unstable();
         pairs.dedup();
-        let roles: HashMap<(&Id, &Id), Option<Option<ProjectRole>>> =
+        let roles: HashMap<(Id, Id), Option<Option<ProjectRole>>> =
             futures_util::stream::iter(pairs)
-                .map(|(user, project)| async move {
-                    ((user, project), role_now(store, user, project).await)
+                .map(|pair: (Id, Id)| async move {
+                    let role = role_now(store, &pair.0, &pair.1).await;
+                    (pair, role)
                 })
                 .buffer_unordered(RECHECK_AT_ONCE)
                 .collect()
                 .await;
         let mut changed: Vec<(ConnId, &Id, ProjectRole)> = Vec::new();
         for s in &alive {
-            match roles.get(&(&s.user, &s.project)).copied().flatten() {
+            match roles.get(&(s.user.clone(), s.project.clone())).copied().flatten() {
                 Some(now) if now != Some(s.role) => changed.push((s.conn, &s.project, s.role)),
                 Some(_) => {}
                 None => failed = true,
@@ -880,6 +901,7 @@ impl Hub {
         if failed {
             tracing::warn!("an access recheck could not read everything; those connections stay");
         }
+        self.inner.recheck_gate.pass().await;
 
         // Closes what is still as it was seen (a connection that settled again was judged by its
         // own handshake).
