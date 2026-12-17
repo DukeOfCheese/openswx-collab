@@ -25,7 +25,8 @@
 //! connection is reset, not before (crash takeover is a later part of the cluster work).
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message as ClientMessage, WebSocket};
 use bytes::Bytes;
@@ -40,12 +41,19 @@ use crate::client_addr::{CLIENT_ADDRESS_HEADER, CLUSTER_HEADER};
 use crate::room::close;
 use crate::room::conn::{Outbox, Pushed};
 use crate::state::AppState;
-use crate::ws::{HELD_ELSEWHERE, drain, frame_limit, send_refusal};
+use crate::ws::{HELD_ELSEWHERE, READ_BUFFER, drain, frame_limit, send_refusal};
 
 /// How long the connection to the holder (TCP, and the upgrade) may take.
 pub const RELAY_CONNECT_WAIT: Duration = Duration::from_secs(5);
 /// How often the relay looks whether this node closed the client's connection.
 pub const RELAY_CLOSED_CHECK: Duration = Duration::from_secs(1);
+/// How long a holder has to send the welcome after the hello (a document may be loading).
+pub const RELAY_WELCOME_WAIT: Duration = crate::ws::HELLO_TIMEOUT;
+/// How often the relay pings an idle holder.
+pub const RELAY_PING_EVERY: Duration = Duration::from_secs(2);
+/// How long a holder that has welcomed the client may send nothing at all (pongs included) before the
+/// relay gives up on it. Not counted while the relay waits for the client's queue.
+pub const RELAY_SILENT_AFTER: Duration = Duration::from_secs(8);
 /// How long the other side is given to answer a close.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// What the holder is told when this node closed the client.
@@ -66,15 +74,17 @@ enum End {
     ClientClosed,
     /// The client sent a close (with its code and reason, or none), or went away (`None`).
     Client(Option<Option<(u16, String)>>),
+    /// The client's frame could not be read (too large, malformed): it is closed 1002.
+    ClientBad,
     /// This node closed the client (its access ended, a stop).
     Here,
 }
 
 /// Relays a client's WebSocket to the node that holds `doc` at `address`, until either side ends.
-/// `hello` is the client's first frame, as it came; `client` is the client's address.
+/// `holder` is the holder's node id and address. `hello` is the client's first frame, as it came; `client` is the client's address.
 pub async fn relay(
     state: &AppState,
-    address: &str,
+    (node_id, address): (&str, &str),
     doc: &str,
     hello: Bytes,
     client: &str,
@@ -93,25 +103,46 @@ pub async fn relay(
         connect(state, url, client, write_wait, hello),
     )
     .await;
-    let Ok(Ok(upstream)) = connected else {
-        tracing::warn!("a relay to the node holding a document failed to start");
-        moved(&outbox);
-        return drain(stream).await;
+    let upstream = match connected {
+        Ok(Ok(upstream)) => upstream,
+        failed => {
+            let kind = match failed {
+                Ok(Err(e)) => e.to_string(),
+                _ => "timeout".to_owned(),
+            };
+            tracing::warn!(
+                node = node_id,
+                "a relay to the holder failed to start: {kind}"
+            );
+            moved(&outbox);
+            return drain(stream).await;
+        }
     };
-    let (mut sink, mut holder) = upstream.split();
+    let (sink, mut holder) = upstream.split();
+    let sink = tokio::sync::Mutex::new(sink);
 
-    let mut welcomed = false;
+    let started = Instant::now();
+    let welcomed = AtomicBool::new(false);
+    // When the holder last sent anything, as milliseconds after `started`.
+    let last_read = AtomicU64::new(0);
+    // Whether `down` waits for the client's queue (then it reads nothing, and write_timeout rules).
+    let parked = AtomicBool::new(false);
+    let touch = || last_read.store(millis(started), Ordering::Relaxed);
     let mut client_done = false;
     let down = async {
         loop {
-            match holder.next().await {
+            let next = holder.next().await;
+            touch();
+            match next {
                 Some(Ok(Message::Binary(frame))) => {
-                    if !welcomed {
-                        welcomed = true;
+                    if !welcomed.swap(true, Ordering::Relaxed) {
                         outbox.release(frame);
                         continue;
                     }
+                    parked.store(true, Ordering::Relaxed);
                     outbox.room_for(frame.len()).await;
+                    parked.store(false, Ordering::Relaxed);
+                    touch();
                     match outbox.push(frame) {
                         Pushed::Queued => {}
                         Pushed::Closed | Pushed::TooSlow => return End::ClientClosed,
@@ -140,14 +171,16 @@ pub async fn relay(
                 Some(Ok(ClientMessage::Close(frame))) => {
                     return End::Client(Some(frame.map(|f| (f.code, f.reason.to_string()))));
                 }
-                Some(Err(_)) | None => return End::Client(None),
+                Some(Err(_)) => return End::ClientBad,
+                None => return End::Client(None),
             };
-            if !send(&mut sink, message, write_wait).await {
+            if !send_locked(&sink, message, write_wait).await {
                 return End::HolderStuck;
             }
         }
     };
     let watch = async {
+        let mut pinged = Instant::now();
         loop {
             tokio::time::sleep(RELAY_CLOSED_CHECK).await;
             if state.hub.is_closing() {
@@ -155,6 +188,32 @@ pub async fn relay(
             }
             if outbox.is_closed() {
                 return End::Here;
+            }
+            // A holder that stopped answering (the client's own node answers the client's pings,
+            // so only this notices it).
+            if parked.load(Ordering::Relaxed) {
+                continue;
+            }
+            let welcomed = welcomed.load(Ordering::Relaxed);
+            let silent = Duration::from_millis(
+                millis(started).saturating_sub(last_read.load(Ordering::Relaxed)),
+            );
+            let limit = if welcomed {
+                RELAY_SILENT_AFTER
+            } else {
+                RELAY_WELCOME_WAIT
+            };
+            if silent > limit {
+                return End::HolderLost;
+            }
+            if welcomed && pinged.elapsed() >= RELAY_PING_EVERY {
+                pinged = Instant::now();
+                send_locked(
+                    &sink,
+                    Message::Ping(Bytes::new()),
+                    write_wait.min(CLOSE_WAIT),
+                )
+                .await;
             }
         }
     };
@@ -168,11 +227,13 @@ pub async fn relay(
     let closing = |code: u16, reason: &str| {
         Some(Message::Close(Some(CloseFrame {
             code: CloseCode::from(code),
-            reason: reason.chars().take(100).collect::<String>().into(),
+            reason: cut(reason, MAX_REASON).into(),
         })))
     };
     let to_holder = match &end {
-        End::Holder(..) | End::HolderLost | End::HolderStuck => None,
+        End::Holder(..) => Some(Message::Close(None)),
+        End::HolderLost | End::HolderStuck => None,
+        End::ClientBad => closing(close::PROTOCOL_ERROR, "unreadable frame"),
         End::ClientClosed | End::Here => {
             closing(outbox.close_code().unwrap_or(close::NORMAL), CLOSED_HERE)
         }
@@ -191,8 +252,9 @@ pub async fn relay(
                 outbox.close(*code, reason);
             }
         }
+        End::ClientBad => outbox.close(close::PROTOCOL_ERROR, "unreadable frame"),
         End::HolderLost | End::HolderStuck => {
-            if welcomed {
+            if welcomed.load(Ordering::Relaxed) {
                 outbox.close(close::MOVED, HELD_ELSEWHERE);
             } else {
                 moved(&outbox);
@@ -205,7 +267,15 @@ pub async fn relay(
         End::ClientClosed | End::Here => {}
     }
     if let Some(message) = to_holder {
-        let _ = tokio::time::timeout(write_wait.min(CLOSE_WAIT), sink.send(message)).await;
+        // (For a close from the holder: answer it.)
+        let answering = matches!(end, End::Holder(..));
+        let mut sink = sink.lock().await;
+        if answering {
+            let _ = tokio::time::timeout(CLOSE_WAIT, sink.close()).await;
+        } else {
+            let _ = tokio::time::timeout(write_wait.min(CLOSE_WAIT), sink.send(message)).await;
+        }
+        drop(sink);
         // Let the holder answer, so that it sees a close and not a reset.
         let _ = tokio::time::timeout(CLOSE_WAIT, async {
             while let Some(Ok(message)) = holder.next().await {
@@ -234,7 +304,10 @@ async fn connect(
     headers.insert(CLUSTER_HEADER, state.settings.cluster_secret.parse()?);
     headers.insert(CLIENT_ADDRESS_HEADER, client.parse()?);
     let mut config = WebSocketConfig::default();
-    config.max_write_buffer_size = 2 * frame_limit(&state.settings);
+    // (As a client's socket here: not the 128 KiB the layer fills and allocates by default.)
+    config.read_buffer_size = READ_BUFFER;
+    config.write_buffer_size = READ_BUFFER;
+    config.max_write_buffer_size = (2 * frame_limit(&state.settings)).max(2 * READ_BUFFER);
     config.max_message_size = None;
     config.max_frame_size = None;
     let (mut upstream, _) =
@@ -254,4 +327,31 @@ where
         tokio::time::timeout(wait, sink.send(message)).await,
         Ok(Ok(()))
     )
+}
+
+/// Locks the sink and sends one message to the holder, within `wait`.
+async fn send_locked<S>(sink: &tokio::sync::Mutex<S>, message: Message, wait: Duration) -> bool
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let Ok(mut sink) = tokio::time::timeout(wait, sink.lock()).await else {
+        return false;
+    };
+    send(&mut *sink, message, wait).await
+}
+
+fn millis(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The longest close reason that fits a close frame (125 bytes less the two of the code).
+const MAX_REASON: usize = 123;
+
+/// `text` cut to at most `max` bytes, on a character boundary.
+fn cut(text: &str, max: usize) -> String {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }

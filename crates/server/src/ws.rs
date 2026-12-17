@@ -75,7 +75,7 @@ const MAX_REASON: usize = 120;
 /// filled with zeros for every connection at its first read: with it an idle connection cost the
 /// server about 170 KB, with this about 25 KB (`bench/results/README.md`). Messages here are
 /// mostly far smaller; a larger frame grows the buffer while it is read.
-const READ_BUFFER: usize = 8 * 1024;
+pub(crate) const READ_BUFFER: usize = 8 * 1024;
 
 /// The largest frame a client may send: `max_change_bytes` plus room for the envelope.
 pub fn frame_limit(settings: &crate::Settings) -> usize {
@@ -173,6 +173,8 @@ async fn serve(
         }
     };
     let (hello_bytes, hello) = hello;
+    // Kept only for a relay: it holds the token.
+    let mut hello_bytes = Some(hello_bytes);
     let ClientMsg::Hello {
         protocol,
         token,
@@ -344,7 +346,7 @@ async fn serve(
                 drop(registration);
                 return drain(stream).await;
             }
-            Err(OpenError::HeldElsewhere { address, .. }) => {
+            Err(OpenError::HeldElsewhere { node_id, address }) => {
                 // One hop only, and none without a cluster secret (the holder could not tell
                 // this node's relay from a client's).
                 if vouched || state.settings.cluster_secret.is_empty() {
@@ -354,9 +356,9 @@ async fn serve(
                 }
                 crate::relay::relay(
                     &state,
-                    &address,
+                    (&node_id, &address),
                     &document_id,
-                    hello_bytes,
+                    hello_bytes.take().unwrap_or_default(),
                     &client_addr,
                     outbox,
                     stream,
@@ -430,6 +432,8 @@ async fn serve(
         drop(registration);
         return drain(stream).await;
     };
+    // (It holds the token, and shares the read buffer: not for the connection's life.)
+    drop(hello_bytes);
     conn::read(stream, conn, outbox, heard, room, max).await;
     drop(registration);
 }

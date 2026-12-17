@@ -45,6 +45,11 @@
 //! since. It holds nothing more meanwhile: its queues keep their limits, and a frame that must
 //! arrive still closes it when they are broken.
 //!
+//! A document held by another node is relayed to the client through its [`Outbox`] ([`crate::relay`]), which
+//! waits for [`Outbox::room_for`] before each frame: a relayed client that takes nothing is therefore
+//! closed by `write_timeout` on its own node (the holder's `TOO_SLOW` bounds only what the relay has
+//! read), not by `TOO_SLOW` here.
+//!
 //! A connection already closing gracefully ([`Outbox::close`]: its queued frames, then the close
 //! frame) is never taken for frozen: a client that stops reading then is ended by the server's
 //! socket write timeout (`write_timeout`, 60 s by default), which closes any connection whose

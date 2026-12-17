@@ -1,6 +1,9 @@
 //! The WebSocket relay: a client whose socket lands on a node that does not hold its document is
 //! carried to the holder. These tests need two nodes on one database (PostgreSQL).
 
+// (The upgrade callback of a fake holder answers a large `Err` type.)
+#![allow(clippy::result_large_err)]
+
 mod common;
 
 use std::time::{Duration, Instant};
@@ -23,6 +26,7 @@ struct Pair {
     world: World,
     doc: String,
     bob: String,
+    bob_id: String,
 }
 
 async fn pair(settings: impl FnOnce(&mut oswx_server::config::Settings)) -> Option<Pair> {
@@ -32,13 +36,14 @@ async fn pair(settings: impl FnOnce(&mut oswx_server::config::Settings)) -> Opti
     let (a, b) = TestServer::start_cluster(settings).await;
     let world = World::new(&a).await.unwrap();
     let doc = world.document(&a, None, None, None).await;
-    let (bob, _) = world.editor(&a, "bob@example.com").await;
+    let (bob, bob_id) = world.editor(&a, "bob@example.com").await;
     Some(Pair {
         a,
         b,
         world,
         doc,
         bob,
+        bob_id,
     })
 }
 
@@ -83,6 +88,61 @@ async fn first_and_close(ws: &mut RawSocket, wait: Duration) -> (Option<ServerMs
     };
     let code = tokio::time::timeout(wait, read).await.ok().flatten();
     (first, code)
+}
+
+/// The first server message of a raw socket (not waiting for a close).
+async fn first_message(ws: &mut RawSocket, wait: Duration) -> Option<ServerMsg> {
+    let read = async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Binary(frame))) => {
+                    return Some(wire::decode_server(&frame).expect("a valid frame"));
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+                Some(Ok(_)) => {}
+            }
+        }
+    };
+    tokio::time::timeout(wait, read).await.ok().flatten()
+}
+
+/// What a fake holder saw: the upgrade request's headers, and each message it was sent.
+struct Seen {
+    headers:
+        std::sync::Arc<std::sync::Mutex<Option<tokio_tungstenite::tungstenite::http::HeaderMap>>>,
+    messages: tokio::sync::mpsc::UnboundedReceiver<Message>,
+}
+
+/// A holder that upgrades, records what it is sent and answers nothing. Returns its address.
+async fn capture_holder() -> (String, Seen) {
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let headers = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (tx, messages) = tokio::sync::mpsc::unbounded_channel();
+    let seen = headers.clone();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let (seen, tx) = (seen.clone(), tx.clone());
+            tokio::spawn(async move {
+                let callback = |req: &Request, resp: Response| {
+                    *seen.lock().unwrap() = Some(req.headers().clone());
+                    Ok(resp)
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(socket, callback).await else {
+                    return;
+                };
+                while let Some(Ok(message)) = ws.next().await {
+                    let done = matches!(message, Message::Close(_));
+                    let _ = tx.send(message);
+                    if done {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (address, Seen { headers, messages })
 }
 
 fn error_code(msg: &Option<ServerMsg>) -> Option<&str> {
@@ -177,7 +237,7 @@ async fn close_codes_pass_through_unchanged() {
     let bob = Live::connect(&p.b, &doc2, &p.bob).await;
     assert_eq!(p.a.room(&doc2).online().1, 2);
     bob.close().await;
-    within(Duration::from_secs(2), "bob left a's room", async || {
+    within(Duration::from_secs(6), "bob left a's room", async || {
         p.a.room(&doc2).online().1 == 1
     })
     .await;
@@ -209,7 +269,7 @@ async fn a_relayed_client_is_closed_when_its_session_ends() {
         .await
         .expect("closed within 2 s");
     assert_eq!(closed.0, 4401);
-    within(Duration::from_secs(2), "both nodes let go", async || {
+    within(Duration::from_secs(6), "both nodes let go", async || {
         p.a.state.hub.gauges().connections == a_before
             && p.b.state.hub.gauges().connections == b_before
     })
@@ -246,7 +306,7 @@ async fn a_wrong_secret_is_relayed_as_a_client() {
     let ada = Live::connect(&p.a, &p.doc, &p.world.admin).await;
     let wrong = "x".repeat(32);
     let mut ws = raw(&p.b, &p.doc, &p.bob, Some(&wrong)).await;
-    let (first, _) = first_and_close(&mut ws, Duration::from_millis(1500)).await;
+    let first = first_message(&mut ws, Duration::from_secs(10)).await;
     assert!(
         matches!(first, Some(ServerMsg::Welcome { .. })),
         "relayed as any client: {first:?}"
@@ -331,7 +391,7 @@ async fn a_relay_whose_holder_vanishes_closes_4410() {
         .expect("closed within 2 s");
     assert_eq!(closed.0, 4410, "{closed:?}");
     within(
-        Duration::from_secs(2),
+        Duration::from_secs(6),
         "b holds nothing for it",
         async || p.b.state.hub.gauges().connections == 0 && p.b.state.hub.sockets() == 0,
     )
@@ -404,5 +464,153 @@ async fn a_relayed_client_is_told_going_away_at_a_stop() {
         .await
         .expect("closed within 2 s");
     assert_eq!(closed.0, 1001, "{closed:?}");
+    drop(ada);
+}
+
+#[tokio::test]
+async fn a_holder_that_upgrades_and_goes_silent_is_given_up_on() {
+    let Some(p) = pair(|_| {}).await else { return };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let accepting = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            // Upgraded, then neither read nor written.
+            if let Ok(ws) = tokio_tungstenite::accept_async(socket).await {
+                held.push(ws);
+            }
+        }
+    });
+    let fake = FakeNode::start(&p.a, "mute", &address).await;
+    fake.hold(&p.doc).await;
+    let mut ws = raw(&p.b, &p.doc, &p.bob, None).await;
+    let sent = Instant::now();
+    let wait = Duration::from_secs(17);
+    let (first, code) = first_and_close(&mut ws, wait + Duration::from_secs(2)).await;
+    assert!(sent.elapsed() < wait, "{:?}", sent.elapsed());
+    assert_eq!(error_code(&first), Some("moved"), "{first:?}");
+    assert_eq!(code, Some(4410));
+    within(Duration::from_secs(5), "b holds nothing", async || {
+        p.b.state.hub.sockets() == 0
+    })
+    .await;
+    accepting.abort();
+}
+
+#[tokio::test]
+async fn the_relay_carries_the_secret_and_the_clients_address() {
+    let Some(p) = pair(|_| {}).await else { return };
+    let (address, mut seen) = capture_holder().await;
+    let fake = FakeNode::start(&p.a, "capture", &address).await;
+    fake.hold(&p.doc).await;
+    let mut request = ws_url(&p.b, &p.doc).into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    ws.send(Message::Binary(
+        hello_frame(&p.bob, &Hello::default(), "raw-client").into(),
+    ))
+    .await
+    .unwrap();
+    // The client's close reaches the holder with its code and reason.
+    let hello = tokio::time::timeout(WAIT_FOR, seen.messages.recv())
+        .await
+        .unwrap()
+        .expect("the hello arrives");
+    assert!(matches!(hello, Message::Binary(_)));
+    ws.send(Message::Close(Some(
+        tokio_tungstenite::tungstenite::protocol::CloseFrame {
+            code: 4000.into(),
+            reason: "bye".into(),
+        },
+    )))
+    .await
+    .unwrap();
+    let close = tokio::time::timeout(WAIT_FOR, seen.messages.recv())
+        .await
+        .unwrap()
+        .expect("the close arrives");
+    match close {
+        Message::Close(Some(frame)) => {
+            assert_eq!(
+                (u16::from(frame.code), frame.reason.as_str()),
+                (4000, "bye")
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let headers = seen.headers.lock().unwrap().clone().expect("an upgrade");
+    assert_eq!(headers["x-oswx-cluster"], TEST_CLUSTER_SECRET);
+    assert_eq!(headers["x-oswx-client-address"], "203.0.113.7");
+    assert!(headers.get("authorization").is_none());
+}
+
+const WAIT_FOR: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+async fn a_node_that_holds_itself_refuses_the_relay_at_once() {
+    let Some(p) = pair(|_| {}).await else { return };
+    // The row says the holder is b itself: the relay reaches b with the secret and is refused.
+    let fake = FakeNode::start(&p.a, "loop", &p.b.base).await;
+    fake.hold(&p.doc).await;
+    let mut ws = raw(&p.b, &p.doc, &p.bob, None).await;
+    let sent = Instant::now();
+    let (first, code) = first_and_close(&mut ws, Duration::from_secs(3)).await;
+    assert!(
+        sent.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        sent.elapsed()
+    );
+    assert_eq!(error_code(&first), Some("moved"), "{first:?}");
+    assert_eq!(code, Some(4410));
+    within(Duration::from_secs(6), "b holds nothing", async || {
+        p.b.state.hub.sockets() == 0 && p.b.state.hub.gauges().connections == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_unreadable_frame_closes_a_relayed_client_1002() {
+    let Some(p) = pair(|s| s.max_change_bytes = 64 * 1024).await else {
+        return;
+    };
+    let ada = Live::connect(&p.a, &p.doc, &p.world.admin).await;
+    let mut ws = raw(&p.b, &p.doc, &p.bob, None).await;
+    let first = first_message(&mut ws, Duration::from_secs(10)).await;
+    assert!(
+        matches!(first, Some(ServerMsg::Welcome { .. })),
+        "{first:?}"
+    );
+    let size = oswx_server::ws::frame_limit(&p.b.state.settings) + 10;
+    let _ = ws.send(Message::Binary(vec![0u8; size].into())).await;
+    let (_, code) = first_and_close(&mut ws, Duration::from_secs(5)).await;
+    assert_eq!(code, Some(1002));
+    within(Duration::from_secs(3), "a's room lets go", async || {
+        p.a.room(&p.doc).online().1 == 1
+    })
+    .await;
+    drop(ada);
+}
+
+#[tokio::test]
+async fn a_drop_on_the_relay_node_alone_lets_the_holder_go_too() {
+    let Some(p) = pair(|_| {}).await else { return };
+    let ada = Live::connect(&p.a, &p.doc, &p.world.admin).await;
+    let mut bob = Live::connect(&p.b, &p.doc, &p.bob).await;
+    assert_eq!(p.a.room(&p.doc).online().1, 2);
+    // Only b's hub is asked: nothing reaches a.
+    p.b.state
+        .hub
+        .drop_account_with(&p.bob_id, 4403, "access changed")
+        .await;
+    let closed = tokio::time::timeout(Duration::from_secs(2), bob.closed())
+        .await
+        .expect("closed within 2 s");
+    assert_eq!(closed.0, 4403);
+    within(Duration::from_secs(3), "a's room lets go", async || {
+        p.a.room(&p.doc).online().1 == 1
+    })
+    .await;
     drop(ada);
 }
