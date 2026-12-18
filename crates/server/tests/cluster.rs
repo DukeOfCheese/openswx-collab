@@ -1175,6 +1175,40 @@ async fn a_restarted_heartbeat_keeps_the_fence_deadline() {
     );
 }
 
+/// The node's first start: its deadline is counted from the first `now`, so that a heartbeat part that
+/// ends before its first beat (here: it panics as it starts, with the node's row unreadable) and starts
+/// again does not push the fence back by the time the restart took.
+#[tokio::test]
+async fn a_heartbeat_restarted_before_its_first_beat_keeps_its_first_deadline() {
+    if !common::on_postgres() {
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let (server, flaky) =
+        TestServer::start_flaky_full(five_seconds, new_journal, |s| s.cluster.mark_started()).await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut live =
+        Live::connect_with(&server, &doc, &world.admin, Hello::client("ada-desktop")).await;
+    // The node task starts now (the server's own never did), with no beat yet: its row cannot be
+    // read, and its heartbeat part panics as it starts, and again runs a second later.
+    flaky.fail_node_reads(true);
+    let mut node = server.state.clone();
+    node.cluster = server.state.cluster.renewed();
+    node.cluster.panic_next_beat();
+    let clock = node.cluster.timing().clock.clone();
+    let began = clock.now();
+    oswx_server::cluster::start_node(&node);
+    let closed = closed_within(&mut live, 10).await;
+    let after = clock.now() - began;
+    assert_eq!(closed.0, 4410);
+    // (`dead_after` 5: the node fences itself 3 s after it started, not 3 s after its restart.)
+    assert!(
+        (2.9..3.6).contains(&after),
+        "the fence came {after:.3} s after the node started"
+    );
+}
+
 #[tokio::test]
 async fn the_fence_lands_before_another_node_may_take() {
     if !common::on_postgres() {

@@ -117,8 +117,8 @@ impl Cluster {
         &self.bus
     }
 
-    /// Makes the heartbeat part of the node task panic at its next beat (for tests of the
-    /// supervision: the part starts again).
+    /// Makes the heartbeat part of the node task panic at its next beat, or when it starts if it
+    /// has not (for tests of the supervision: the part starts again).
     #[doc(hidden)]
     pub fn panic_next_beat(&self) {
         self.panic_beat.store(true, Ordering::SeqCst);
@@ -443,6 +443,12 @@ impl Beats {
             remember(now);
             now
         };
+        // (A test's bug: the flag is taken, so that it panics once. Here the part has not begun to
+        // beat: what a restart does from here is what the first deadline above is for.)
+        assert!(
+            !panic_beat.swap(false, Ordering::SeqCst),
+            "the heartbeat was told to panic (a test)"
+        );
         let mut started_at = timing.clock.now();
         let mut fenced = hub.is_out_of_place();
         // The node's row: kept if `may_start` made it, made here if not. (An error is not "no
