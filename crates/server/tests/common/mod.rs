@@ -768,19 +768,36 @@ impl TestServer {
     /// channel ([`test_channel`]), as two machines would; on SQLite the two share one `LocalBus`.
     /// Returns once both buses listen and both nodes' rows are live.
     pub async fn start_cluster(settings: impl FnOnce(&mut Settings)) -> (TestServer, TestServer) {
+        let (first, second, _) =
+            Self::start_cluster_ext(Arc::new(NoExtensions), Arc::new(NoExtensions), settings).await;
+        (first, second)
+    }
+
+    /// [`TestServer::start_cluster`] with an extension instance for each node (as two processes
+    /// have: memory of their own). Also returns the nodes' [`PgBus`]es, the first's first (none on
+    /// SQLite), for a test that breaks one's connection.
+    pub async fn start_cluster_ext(
+        first_ext: Arc<dyn Extensions>,
+        second_ext: Arc<dyn Extensions>,
+        settings: impl FnOnce(&mut Settings),
+    ) -> (TestServer, TestServer, Vec<Arc<PgBus>>) {
         let mut settings = Some(settings);
         let mut buses = Vec::new();
-        let first = Self::start_custom(
+        let first = Self::start_inner(
+            first_ext,
             |s| {
                 clustered(s);
                 (settings.take().expect("called once"))(s);
             },
             |state| buses.extend(pg_bus_for(state)),
+            new_journal,
         )
         .await;
         // (The settings of the first are the second's: `second_node` starts from them.)
         let second = first
-            .second_node_custom(clustered, |state| buses.extend(pg_bus_for(state)))
+            .second_node_with(second_ext, clustered, |state| {
+                buses.extend(pg_bus_for(state))
+            })
             .await;
         for bus in &buses {
             bus.listening(oswx_server::pgbus::LISTEN_WAIT)
@@ -807,7 +824,7 @@ impl TestServer {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        (first, second)
+        (first, second, buses)
     }
 
     async fn serve(
