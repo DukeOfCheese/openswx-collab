@@ -57,9 +57,24 @@ pub const SET_USER_ADMIN: &str = "UPDATE users SET is_server_admin = $2 WHERE id
 pub const EXTENSION_MIGRATIONS: &str =
     "SELECT version, checksum FROM extension_migrations ORDER BY version";
 
-/// Records one extension migration as applied.
-pub const INSERT_EXTENSION_MIGRATION: &str =
-    "INSERT INTO extension_migrations (version, checksum, applied_at) VALUES ($1, $2, $3)";
+/// Records one extension migration as applied, with the scope it declared.
+pub const INSERT_EXTENSION_MIGRATION: &str = "INSERT INTO extension_migrations (version, checksum, \
+     applied_at, scope) VALUES ($1, $2, $3, $4)";
+
+/// [`super::Store::job_lease`].
+pub const JOB_LEASE: &str =
+    "SELECT name, node_id, epoch, expires_at FROM job_leases WHERE name = $1";
+
+/// [`super::Tx::insert_job_lease`]: nothing when the job has a row.
+pub const INSERT_JOB_LEASE: &str = "INSERT INTO job_leases (name, node_id, epoch, expires_at) \
+     VALUES ($1, $2, $3, $4) ON CONFLICT (name) DO NOTHING";
+
+/// [`super::Tx::set_job_lease`].
+pub const SET_JOB_LEASE: &str =
+    "UPDATE job_leases SET node_id = $2, epoch = $3, expires_at = $4 WHERE name = $1";
+
+/// [`super::Tx::release_job_leases`]: the epoch stays, so that the next holder's is higher.
+pub const RELEASE_JOB_LEASES: &str = "UPDATE job_leases SET node_id = $2 WHERE node_id = $1";
 
 /// [`super::Tx::insert_session`].
 pub const INSERT_SESSION: &str = "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, label) \
@@ -944,6 +959,11 @@ dialects! {
         "SELECT document_id, node_id, epoch, expires_at FROM room_leases WHERE document_id = $1",
         "SELECT document_id, node_id, epoch, expires_at FROM room_leases \
          WHERE document_id = $1 FOR UPDATE";
+
+    /// [`crate::store::Tx::lock_job_lease`], answering the whole row.
+    LOCK_JOB_LEASE:
+        "SELECT name, node_id, epoch, expires_at FROM job_leases WHERE name = $1",
+        "SELECT name, node_id, epoch, expires_at FROM job_leases WHERE name = $1 FOR UPDATE";
 
     /// [`crate::store::Tx::change_broke`], answering the column.
     CHANGE_BROKE:
