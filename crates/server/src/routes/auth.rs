@@ -41,6 +41,7 @@ use crate::security::{
     check_password_len, clean_email, hash_password, new_token, token_hash, verify_dummy,
     verify_password,
 };
+use crate::sessions::LABEL_MAX;
 use crate::state::{AppState, Committed};
 use crate::store::{PasswordReset, Session, Tx, User, new_id};
 
@@ -48,8 +49,6 @@ use crate::store::{PasswordReset, Session, Tx, User, new_id};
 pub(crate) const EMAIL_MAX: usize = 320;
 /// The longest account name (the column's size).
 pub(crate) const NAME_MAX: usize = 200;
-/// The longest session label kept; longer ones are cut, as the Python server does.
-const LABEL_MAX: usize = 200;
 /// The longest invite, reset token or login code accepted (real ones are 43 characters).
 pub(crate) const TOKEN_MAX: usize = 256;
 /// The longest password accepted where one is only checked, never set (sign-in, the current
@@ -234,15 +233,37 @@ struct LoginIn {
     label: String,
 }
 
-async fn login(
-    State(state): State<AppState>,
-    ClientAddr(ip): ClientAddr,
-    meta: RequestMeta,
-    ApiJson(body): ApiJson<LoginIn>,
-) -> Result<Json<Value>, ApiError> {
-    max_len("email", &body.email, EMAIL_MAX)?;
-    max_len("password", &body.password, CHECKED_PASSWORD_MAX)?;
-    let email = clean_email(&body.email).unwrap_or_default();
+/// What a successful [`check`] leaves for the sign-in that follows it.
+struct SignInTrail {
+    network: String,
+    network_key: String,
+    login_key: String,
+    email_key: String,
+    counted: limits::Counted,
+}
+
+/// Checks an email address and password for a sign-in from client `address` (as
+/// [`ClientAddr`] gives it: an IPv6 address cut to its /64): the sizes, the limits (the attempt is
+/// counted before the password is checked), the network check and the password itself, with one
+/// scrypt run for every refusal, so the timing does not tell them apart. Does not start a session
+/// or clear any count: that is for the caller, which is why `POST /api/auth/login` and
+/// [`check_password`] share what comes before it.
+///
+/// # Errors
+///
+/// [`ApiError::WrongCredentials`] for an unknown address, a wrong password, an account with no
+/// password and a disabled or deleted account alike; 429 when a limit refuses; 422 for a field too
+/// long; a database error.
+async fn check(
+    state: &AppState,
+    address: &str,
+    email: &str,
+    password: &str,
+) -> Result<(User, SignInTrail), ApiError> {
+    let ip = address;
+    max_len("email", email, EMAIL_MAX)?;
+    max_len("password", password, CHECKED_PASSWORD_MAX)?;
+    let email = clean_email(email).unwrap_or_default();
     let now = state.clock.now();
     let user = if email.is_empty() {
         None
@@ -250,7 +271,7 @@ async fn login(
         state.store.user_by_email(&email).await?
     };
     // What the limits keep is hashed: an address, a client or a network is never stored.
-    let network = network_of(&ip);
+    let network = network_of(ip);
     let network_key = state.limits.key(&[&network]);
     let active = user.as_ref().filter(|u| u.active());
     // A network the account has signed in from lately is the owner's (an address-less request
@@ -267,7 +288,7 @@ async fn login(
             .await?
             && active.is_some()
     };
-    let login_key = state.limits.key(&[&email, &ip]);
+    let login_key = state.limits.key(&[&email, ip]);
     let email_key = state.limits.key(&[&email]);
     let mut checks = vec![Check::new(limits::L1, login_key.clone()).capped(true)];
     if !email.is_empty() {
@@ -295,8 +316,8 @@ async fn login(
         Some(User {
             password_hash: Some(hash),
             ..
-        }) => verify_password(&body.password, hash).await,
-        _ => verify_dummy(&body.password).await,
+        }) => verify_password(password, hash).await,
+        _ => verify_dummy(password).await,
     };
     // Checked again here rather than trusting that `verify_dummy` is always false.
     let Some(user) = user.filter(|u| accepted && u.active()) else {
@@ -310,6 +331,53 @@ async fn login(
         }
         return Err(ApiError::WrongCredentials);
     };
+    let trail = SignInTrail {
+        network,
+        network_key,
+        login_key,
+        email_key,
+        counted,
+    };
+    Ok((user, trail))
+}
+
+/// Everything sign-in does before it starts a session: the sizes, the limits (shared with
+/// `POST /api/auth/login`, so a failure here counts there and the other way round), the network
+/// check, one scrypt run for every refusal. `address` is the client's, as [`ClientAddr`] gives it
+/// (`""` when it is not known). The caller starts the session ([`crate::sessions::issue`]).
+///
+/// A success takes back none of the counts: `login` does that for itself.
+///
+/// # Errors
+///
+/// [`ApiError::WrongCredentials`] (an unknown address, a wrong password, no password, a disabled
+/// or deleted account), 429 from a limit, 422 for a field too long, or a database error.
+pub async fn check_password(
+    state: &AppState,
+    address: &str,
+    email: &str,
+    password: &str,
+) -> Result<User, ApiError> {
+    check(state, address, email, password)
+        .await
+        .map(|(user, _)| user)
+}
+
+async fn login(
+    State(state): State<AppState>,
+    ClientAddr(ip): ClientAddr,
+    meta: RequestMeta,
+    ApiJson(body): ApiJson<LoginIn>,
+) -> Result<Json<Value>, ApiError> {
+    let (user, trail) = check(&state, &ip, &body.email, &body.password).await?;
+    let now = state.clock.now();
+    let SignInTrail {
+        network,
+        network_key,
+        login_key,
+        email_key,
+        counted,
+    } = trail;
     let mut tx = state.store.begin().await?;
     tx.delete_expired_user_sessions(&user.id, now).await?;
     let token = start_session(&mut *tx, &state.settings, &user.id, &body.label, now).await?;
