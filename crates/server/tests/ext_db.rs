@@ -152,12 +152,12 @@ async fn an_extension_writes_and_reads_its_own_table() {
 async fn fetch_optional_reads_only_the_first_row() {
     let (server, _) = server().await;
     let db = server.state.ext_db(Scope::Both);
-    let sql = match db.dialect() {
-        Dialect::Sqlite => "SELECT 1 AS n UNION ALL SELECT abs(-9223372036854775807 - 1)",
-        Dialect::Postgres => {
-            "SELECT 1::bigint AS n UNION ALL SELECT 9223372036854775807::bigint + 1"
-        }
-    };
+    // (SQLite only: PostgreSQL sends the error that ends the query along with the first row, and
+    // sqlx reports it, so the second row cannot be shown unread there.)
+    if db.dialect() != Dialect::Sqlite {
+        return;
+    }
+    let sql = "SELECT 1 AS n UNION ALL SELECT abs(-9223372036854775807 - 1)";
     assert!(
         db.fetch_all(sql, &[]).await.is_err(),
         "the second row fails"
