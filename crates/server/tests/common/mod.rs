@@ -1833,6 +1833,17 @@ impl Store for FlakyStore {
         self.inner().schema_status().await
     }
 
+    fn ext_db(&self) -> oswx_server::ext_db::ExtDb {
+        self.inner().ext_db()
+    }
+
+    async fn job_lease(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<Option<oswx_server::store::JobLeaseRow>> {
+        self.inner().job_lease(name).await
+    }
+
     async fn begin(&self) -> anyhow::Result<Box<dyn Tx>> {
         self.before_begin();
         Ok(self.flaky(self.inner().begin().await?))
@@ -2500,6 +2511,29 @@ impl Tx for FlakyTx<'_> {
 
     async fn set_user_admin(&mut self, id: &str, admin: bool) -> anyhow::Result<()> {
         self.inner.set_user_admin(id, admin).await
+    }
+
+    fn ext(&mut self) -> &mut dyn oswx_server::ext_db::ExtConn {
+        self.inner.ext()
+    }
+
+    async fn insert_job_lease(&mut self, name: &str) -> anyhow::Result<bool> {
+        self.inner.insert_job_lease(name).await
+    }
+
+    async fn lock_job_lease(
+        &mut self,
+        name: &str,
+    ) -> anyhow::Result<Option<oswx_server::store::JobLeaseRow>> {
+        self.inner.lock_job_lease(name).await
+    }
+
+    async fn set_job_lease(&mut self, row: &oswx_server::store::JobLeaseRow) -> anyhow::Result<()> {
+        self.inner.set_job_lease(row).await
+    }
+
+    async fn release_job_leases(&mut self, node_id: &str) -> anyhow::Result<()> {
+        self.inner.release_job_leases(node_id).await
     }
 
     async fn insert_session(&mut self, session: &Session) -> anyhow::Result<()> {

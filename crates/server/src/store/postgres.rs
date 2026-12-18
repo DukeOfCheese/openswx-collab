@@ -67,8 +67,8 @@ use sqlx::{Acquire, ConnectOptions, Connection, Postgres, Transaction};
 
 use super::{
     AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
-    ExtensionSchema, Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef,
-    NewChange, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow,
+    ExtensionSchema, Folder, HistoryRow, Id, Invite, JobLeaseRow, LoginCode, Member, Membership,
+    NestedRef, NewChange, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow,
     PasswordReset, PinnedComponent, Project, ProjectMember, ProjectWithRole, RoomLease,
     SchemaError, SchemaStatus, Session, SnapshotRow, Store, Tx, UndoTarget, User, Version,
     VersionWithAuthor, sql,
@@ -370,7 +370,7 @@ impl PgStore {
             sqlx::query("LOCK TABLE extension_migrations IN ACCESS EXCLUSIVE MODE")
                 .execute(&mut *tx)
                 .await?;
-            q::apply_extension_migrations(&mut tx, &super::sqls(extension)).await?;
+            q::apply_extension_migrations(&mut tx, extension).await?;
             Ok(tx.commit().await?)
         }
         .await;
@@ -411,6 +411,11 @@ impl PgStore {
     /// A connection for reads (each statement sees what was committed when it started).
     pub async fn reader(&self) -> Result<PoolConnection<Postgres>> {
         Ok(metrics::acquiring(DbPool::Reads, self.reads.acquire()).await?)
+    }
+
+    /// This database as the extension's ([`crate::ext_db::ExtDb`]).
+    pub(crate) fn ext_backend(&self) -> crate::ext_db::Backend {
+        crate::ext_db::Backend::Postgres(self.clone())
     }
 
     /// Closes every connection.

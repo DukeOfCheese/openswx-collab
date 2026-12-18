@@ -50,8 +50,8 @@ use sqlx::{Acquire, Sqlite, Transaction};
 
 use super::{
     AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
-    ExtensionSchema, Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef,
-    NewChange, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow,
+    ExtensionSchema, Folder, HistoryRow, Id, Invite, JobLeaseRow, LoginCode, Member, Membership,
+    NestedRef, NewChange, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow,
     PasswordReset, PinnedComponent, Project, ProjectMember, ProjectWithRole, RoomLease,
     SchemaError, SchemaStatus, Session, SnapshotRow, Store, Tx, UndoTarget, User, Version,
     VersionWithAuthor, sql,
@@ -206,7 +206,7 @@ impl SqliteStore {
     /// Applies the extension migrations the database has not had, in one write transaction.
     async fn run_extension_migrations(&self, extension: &[crate::ext::Migration]) -> Result<()> {
         let mut tx = self.begin_tx().await?;
-        q::apply_extension_migrations(tx.conn(), &super::sqls(extension)).await?;
+        q::apply_extension_migrations(tx.conn(), extension).await?;
         tx.commit_tx().await
     }
 
@@ -246,6 +246,11 @@ impl SqliteStore {
     /// A read-only connection (`query_only`), for reads.
     pub async fn reader(&self) -> Result<PoolConnection<Sqlite>> {
         Ok(metrics::acquiring(DbPool::Reads, self.readers.acquire()).await?)
+    }
+
+    /// This database as the extension's ([`crate::ext_db::ExtDb`]).
+    pub(crate) fn ext_backend(&self) -> crate::ext_db::Backend {
+        crate::ext_db::Backend::Sqlite(self.clone())
     }
 
     /// Closes every connection.

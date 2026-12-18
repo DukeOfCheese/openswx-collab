@@ -255,6 +255,12 @@ impl AppState {
         self.org_queue.turn(org).await
     }
 
+    /// The extension's access to the database for `scope`. (In 4a every scope is the one
+    /// database.)
+    pub fn ext_db(&self, scope: crate::ext::Scope) -> crate::ext_db::ExtDb {
+        self.store.ext_db().with_scope(scope)
+    }
+
     /// Tells the purger that something was marked deleted (or that the server has just started).
     pub fn wake_purger(&self) {
         self.purger.wake(self.store.clone(), self.blobs.clone());
@@ -569,5 +575,12 @@ pub fn app(state: AppState) -> axum::Router {
     crate::cluster::start_node(&state);
     crate::online::start_publisher(&state);
     crate::limits::start(&state);
+    // Last, so that the extension finds a complete node. (Its panic is logged and never stops
+    // the server.)
+    let ext = state.ext.clone();
+    let started = state.clone();
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ext.start(started))).is_err() {
+        tracing::error!("an extension hook panicked: start");
+    }
     crate::routes::router(state)
 }

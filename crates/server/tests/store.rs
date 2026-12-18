@@ -60,8 +60,8 @@ async fn applied(store: &SqliteStore) -> Vec<i64> {
 }
 
 const CURRENT: SchemaStatus = SchemaStatus {
-    current: Some(4),
-    latest: 4,
+    current: Some(5),
+    latest: 5,
     pending: Vec::new(),
     unknown: Vec::new(),
 };
@@ -102,7 +102,7 @@ async fn reopening_is_a_no_op_and_keeps_the_data() {
     for auto_migrate in [true, false] {
         let store = SqliteStore::open(&url, auto_migrate).await.unwrap();
         assert_eq!(store.schema_status().await.unwrap(), CURRENT);
-        assert_eq!(applied(&store).await, vec![1, 2, 3, 4]);
+        assert_eq!(applied(&store).await, vec![1, 2, 3, 4, 5]);
         assert_eq!(count(&store, "orgs").await, 1);
         store.close().await;
     }
@@ -127,12 +127,12 @@ fn copy_migrations(to: &Path) {
     }
 }
 
-/// Migrations of a "newer binary": the real ones plus `0005_extra.sql`.
+/// Migrations of a "newer binary": the real ones plus `0006_extra.sql`.
 async fn newer_migrator(dir: &TempDir) -> &'static Migrator {
     let to = dir.path().join("migrations");
     copy_migrations(&to);
     std::fs::write(
-        to.join("0005_extra.sql"),
+        to.join("0006_extra.sql"),
         "CREATE TABLE extra (id BIGINT);\n",
     )
     .unwrap();
@@ -151,8 +151,8 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         err,
         SchemaError::Outdated {
-            current: Some(4),
-            latest: 5
+            current: Some(5),
+            latest: 6
         }
     );
     assert!(err.to_string().contains("migrate"), "{err}");
@@ -163,8 +163,8 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         store.schema_status().await.unwrap(),
         SchemaStatus {
-            current: Some(5),
-            latest: 5,
+            current: Some(6),
+            latest: 6,
             pending: vec![],
             unknown: vec![],
         }
@@ -172,13 +172,13 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(count(&store, "extra").await, 0);
     store.close().await;
 
-    // Now this binary (which knows only 0001 to 0004) meets a database written by the newer one.
+    // Now this binary (which knows only 0001 to 0005) meets a database written by the newer one.
     let err = schema_error(SqliteStore::open(&url, true).await);
     assert_eq!(
         err,
         SchemaError::Newer {
-            unknown: vec![5],
-            latest: 4
+            unknown: vec![6],
+            latest: 5
         }
     );
     assert!(err.to_string().contains("newer version"), "{err}");
@@ -195,14 +195,14 @@ async fn connect_then_migrate_builds_the_schema() {
         store.schema_status().await.unwrap(),
         SchemaStatus {
             current: None,
-            latest: 4,
-            pending: vec![1, 2, 3, 4],
+            latest: 5,
+            pending: vec![1, 2, 3, 4, 5],
             unknown: vec![],
         }
     );
     assert_eq!(store.migrate().await.unwrap(), CURRENT);
     assert_eq!(store.migrate().await.unwrap(), CURRENT);
-    assert_eq!(applied(&store).await, vec![1, 2, 3, 4]);
+    assert_eq!(applied(&store).await, vec![1, 2, 3, 4, 5]);
 }
 
 #[tokio::test]
@@ -228,7 +228,7 @@ async fn a_migration_version_this_binary_does_not_know_is_refused() {
             err,
             SchemaError::Newer {
                 unknown: vec![9999],
-                latest: 4
+                latest: 5
             }
         );
     }
@@ -1342,6 +1342,7 @@ async fn the_schema_is_exactly_as_expected() {
         "extension_migrations",
         "folders",
         "invites",
+        "job_leases",
         "login_codes",
         "nodes",
         "oauth_identities",
@@ -1353,6 +1354,7 @@ async fn the_schema_is_exactly_as_expected() {
         "projects",
         "rate_counts",
         "room_leases",
+        "server_locks",
         "sessions",
         "sign_in_networks",
         "snapshots",
@@ -1404,6 +1406,7 @@ documents.deleted_at DOUBLE PRECISION
 extension_migrations.version BIGINT NN pk1
 extension_migrations.checksum VARCHAR(64) NN
 extension_migrations.applied_at DOUBLE PRECISION NN
+extension_migrations.scope VARCHAR(16) NN ='both'
 folders.id VARCHAR(32) NN pk1
 folders.project_id VARCHAR(32) NN
 folders.parent_id VARCHAR(32)
@@ -1419,6 +1422,10 @@ invites.created_by VARCHAR(32) NN
 invites.created_at DOUBLE PRECISION NN
 invites.expires_at DOUBLE PRECISION NN
 invites.accepted_by VARCHAR(32)
+job_leases.name VARCHAR(64) NN pk1
+job_leases.node_id VARCHAR(64) NN
+job_leases.epoch BIGINT NN
+job_leases.expires_at DOUBLE PRECISION NN
 login_codes.code_hash VARCHAR(64) NN pk1
 login_codes.user_id VARCHAR(32) NN
 login_codes.challenge VARCHAR(64) NN =''
@@ -1469,6 +1476,7 @@ room_leases.document_id VARCHAR(32) NN pk1
 room_leases.node_id VARCHAR(64) NN
 room_leases.epoch BIGINT NN
 room_leases.expires_at DOUBLE PRECISION NN
+server_locks.name VARCHAR(32) NN pk1
 sessions.token_hash VARCHAR(64) NN pk1
 sessions.user_id VARCHAR(32) NN
 sessions.created_at DOUBLE PRECISION NN
@@ -1521,6 +1529,7 @@ versions.created_at DOUBLE PRECISION NN";
         "invites (org_id) ix_invites_org_id",
         "invites unique (id) pk",
         "invites unique (token_hash) u",
+        "job_leases unique (name) pk",
         "login_codes unique (code_hash) pk",
         "nodes unique (node_id) pk",
         "oauth_identities (user_id) ix_oauth_identities_user_id",
@@ -1539,6 +1548,7 @@ versions.created_at DOUBLE PRECISION NN";
         "projects unique (id) pk",
         "rate_counts unique (kind, key, bucket) pk",
         "room_leases unique (document_id) pk",
+        "server_locks unique (name) pk",
         "sessions (user_id) ix_sessions_user_id",
         "sessions unique (token_hash) pk",
         "sign_in_networks unique (user_id, network) pk",
