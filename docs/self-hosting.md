@@ -555,8 +555,8 @@ The servers talk to each other over **PgBus**: PostgreSQL's `LISTEN` and `NOTIFY
 `oswx_bus` of the database they share (each server holds two more connections for it, one to listen and
 one to send, besides the heartbeat's). It carries what one server tells the others: a session or role that
 ended (so the connections close at once), who is online in a document, and what a room tells its clients.
-It delivers a message **at most once**: a message is not sent if it is over 7,000 bytes, and one that is lost (a dropped
-connection, a listener that fell behind) is not repeated. Nothing depends on one message arriving: a
+It delivers a message **at most once**: a message is not sent if it is over 7,000 bytes, and one that is
+lost (a dropped connection, a listener that fell behind) is not repeated. Nothing depends on one message arriving: a
 server that notices a gap checks all its sessions and open connections against the database at once, and
 every server does it every `OSWX_COLLAB_ACCESS_RECHECK` seconds (30 by default) anyway, so a lost
 revocation takes effect within that time at worst. The recheck runs on every server, with or without a
