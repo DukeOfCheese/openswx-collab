@@ -8,8 +8,19 @@
 //! was given to [`JobLease::fence`] inside its transaction: the row is locked, and a node whose
 //! lease moved on gets [`LostJobLease`] and writes nothing.
 //!
-//! A node that is draining or out of place claims nothing; a node that stops releases its leases
-//! ([`release_all`]), so the next claim of another node takes them at once.
+//! A node that is draining or out of place claims nothing. Beginning a drain ends the node's jobs and
+//! releases their leases ([`crate::state::AppState::begin_drain`]), so another node takes them at
+//! its next tick; a node that stops does the same ([`release_all`]). A run in progress is ended when
+//! its node goes out of place (polled every [`OUT_OF_PLACE_POLL`]): that happens `SKEW_AND_BEAT`
+//! seconds before the node's row lapses and another node may take the job.
+//!
+//! What this guarantees, plainly: a job holds its lease on one node at a time, and the runs of one
+//! job do not overlap in the normal course of things. They can overlap in a failure (a run that
+//! does not end promptly when its node is cut off, or clock skew beyond `SKEW_AND_BEAT`); the only
+//! thing that is exclusive is what the job writes through [`JobLease::fence`]. A job that must not
+//! act twice does its writes in a fenced transaction; work that is not a database write (mail,
+//! blobs, bus messages) is at-least-once. Keep a job's work async: a run is ended by dropping its
+//! future, and a blocking task it spawned is not ended with it.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -24,6 +35,9 @@ use crate::store::{JobLeaseRow, Store, Tx};
 
 /// The longest job name, in bytes.
 pub const JOB_NAME_MAX: usize = 64;
+
+/// How often a run in progress looks at whether its node is out of place.
+const OUT_OF_PLACE_POLL: Duration = Duration::from_millis(100);
 
 /// The shortest interval between two claims of a job.
 pub const MIN_EVERY: Duration = Duration::from_secs(1);
@@ -234,17 +248,28 @@ where
                 continue;
             }
         };
-        let (job, state) = (job.clone(), state.clone());
+        let (job, for_job) = (job.clone(), state.clone());
         let mut run = AbortOnDrop(tokio::spawn(async move {
-            match job(state, lease).await {
+            match job(for_job, lease).await {
                 Ok(()) => {}
                 Err(e) => tracing::error!("the job {name} failed: {e:#}"),
             }
         }));
-        if let Err(e) = (&mut run.0).await
-            && e.is_panic()
-        {
-            tracing::error!("the job {name} panicked");
+        let outcome = loop {
+            tokio::select! {
+                done = &mut run.0 => break Some(done),
+                () = tokio::time::sleep(OUT_OF_PLACE_POLL) => {
+                    if state.hub.is_out_of_place() {
+                        break None;
+                    }
+                }
+            }
+        };
+        match outcome {
+            // (`run` is dropped here, which ends it.)
+            None => tracing::warn!("the job {name} was ended: this node is out of place"),
+            Some(Err(e)) if e.is_panic() => tracing::error!("the job {name} panicked"),
+            Some(_) => {}
         }
     }
 }

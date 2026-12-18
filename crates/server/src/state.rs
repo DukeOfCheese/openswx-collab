@@ -492,6 +492,19 @@ impl AppState {
         }
         self.cluster.set_draining();
         self.hub.begin_drain();
+        // (The jobs are handed over: another node takes them at its next tick, rather than after
+        // the drain, which may be long.)
+        self.job_set.stop().await;
+        match tokio::time::timeout(
+            DRAIN_ROW_WAIT,
+            crate::jobs::release_all(self.store.as_ref(), &self.node_id),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("the node's job leases could not be released: {e:#}"),
+            Err(_) => tracing::warn!("the node's job leases could not be released in time"),
+        }
         match tokio::time::timeout(
             DRAIN_ROW_WAIT,
             self.store

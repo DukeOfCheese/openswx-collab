@@ -23,6 +23,27 @@ enum Mode {
     Count,
     /// The first run errs, the second panics, the others succeed.
     ErrThenPanic,
+    /// Starts, then sleeps for a minute; notes when it begins and when it is cancelled.
+    Long,
+}
+
+/// Notes the moment it is dropped.
+struct Cancelled(Arc<Mutex<Option<Instant>>>);
+
+impl Drop for Cancelled {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = Some(Instant::now());
+    }
+}
+
+/// Stops the node's heartbeat task for good (as `crash` does), so that nothing clears the hub's
+/// out-of-place flag or refreshes the node's row.
+async fn stop_beating(server: &TestServer) {
+    let task = server.state.node_task.lock().unwrap().take();
+    if let Some(task) = task {
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 /// An extension that registers one job, and records the epoch of every run.
@@ -30,6 +51,8 @@ struct Probe {
     mode: Mode,
     runs: Arc<Mutex<Vec<i64>>>,
     calls: Arc<AtomicUsize>,
+    began: Arc<Mutex<Option<Instant>>>,
+    cancelled: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Probe {
@@ -38,6 +61,8 @@ impl Probe {
             mode,
             runs: Arc::default(),
             calls: Arc::default(),
+            began: Arc::default(),
+            cancelled: Arc::default(),
         })
     }
 
@@ -60,14 +85,22 @@ impl Extensions for Probe {
         let runs = self.runs.clone();
         let calls = self.calls.clone();
         let mode = self.mode;
+        let (began, cancelled) = (self.began.clone(), self.cancelled.clone());
         state.jobs().run_once(
             JOB,
             Duration::from_secs(1),
             move |_state, lease: JobLease| {
                 let runs = runs.clone();
+                let (began, cancelled) = (began.clone(), cancelled.clone());
                 let n = calls.fetch_add(1, Ordering::SeqCst);
                 async move {
                     runs.lock().unwrap().push(lease.epoch);
+                    if mode == Mode::Long {
+                        *began.lock().unwrap() = Some(Instant::now());
+                        let _noted = Cancelled(cancelled);
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        return Ok(());
+                    }
                     if mode == Mode::ErrThenPanic {
                         if n == 0 {
                             anyhow::bail!("this run fails");
@@ -149,14 +182,12 @@ async fn a_job_moves_when_its_node_dies() {
     let ((holder, held), (_other, taker)) = holder_of((a, p1), (b, p2)).await;
     let first = *held.epochs().last().unwrap();
     holder.crash().await;
-    let crashed = Instant::now();
     until(
         Duration::from_secs_f64(DEAD_AFTER + 2.0),
         "the other node to run the job",
         || !taker.epochs().is_empty(),
     )
     .await;
-    assert!(crashed.elapsed() < Duration::from_secs_f64(DEAD_AFTER + 2.0));
     assert_eq!(taker.epochs()[0], first + 1);
 }
 
@@ -201,7 +232,8 @@ async fn a_stale_job_lease_cannot_write() {
         .await
         .unwrap()
         .expect("A takes a free job");
-    // A is held up: its row is stale. B takes the job.
+    // A is held up: its heartbeat is gone and its row is stale. B takes the job.
+    stop_beating(&a).await;
     a.sql(&format!(
         "UPDATE nodes SET seen_at = 0 WHERE node_id = '{}'",
         a.state.node_id
@@ -253,21 +285,14 @@ async fn a_draining_or_out_of_place_node_runs_no_job() {
     })
     .await;
 
-    // (The heartbeat clears the flag when it is well; hold it up, as a node that cannot beat would.)
-    let hub = server.state.hub.clone();
-    let hold = tokio::spawn(async move {
-        loop {
-            hub.set_out_of_place(true);
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    });
+    // (The heartbeat clears the flag whenever it is well: stop it, so that the flag stays.)
+    stop_beating(&server).await;
+    server.state.hub.set_out_of_place(true);
     tokio::time::sleep(Duration::from_millis(500)).await;
     let n = probe.epochs().len();
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(probe.epochs().len(), n, "out of place: no run");
 
-    hold.abort();
-    let _ = hold.await;
     server.state.hub.set_out_of_place(false);
     until(Duration::from_secs(3), "runs again", || {
         probe.epochs().len() > n
@@ -309,4 +334,97 @@ async fn job_names_are_checked() {
     assert_eq!(jobs::MIN_EVERY, Duration::from_secs(1));
     // Twice on one node: logged and ignored, no panic.
     assert!(ok("fine.name_1", s));
+}
+
+#[tokio::test]
+async fn a_job_moves_when_its_node_drains() {
+    if !common::on_postgres() {
+        return;
+    }
+    let (p1, p2) = (Probe::new(Mode::Count), Probe::new(Mode::Count));
+    let (a, b, _) = TestServer::start_cluster_ext(p1.clone(), p2.clone(), |_| {}).await;
+    let ((holder, held), (_other, taker)) = holder_of((a, p1), (b, p2)).await;
+    let first = *held.epochs().last().unwrap();
+    assert!(holder.state.begin_drain().await);
+    let ran_before = held.epochs().len();
+    until(
+        Duration::from_secs(2),
+        "the other node to run the job",
+        || !taker.epochs().is_empty(),
+    )
+    .await;
+    assert_eq!(taker.epochs()[0], first + 1);
+    assert_eq!(
+        held.epochs().len(),
+        ran_before,
+        "the draining node ran no more"
+    );
+}
+
+#[tokio::test]
+async fn released_leases_are_taken_while_the_node_still_lives() {
+    if !common::on_postgres() {
+        return;
+    }
+    let (a, b, _) =
+        TestServer::start_cluster_ext(Probe::new(Mode::Count), Probe::new(Mode::Count), |_| {})
+            .await;
+    let name = "hand.released";
+    let now = a.state.cluster.timing().clock.now();
+    let held = jobs::claim(a.state.store.as_ref(), name, &a.state.node_id, now, 60.0)
+        .await
+        .unwrap()
+        .unwrap();
+    let now = b.state.cluster.timing().clock.now();
+    assert!(
+        jobs::claim(b.state.store.as_ref(), name, &b.state.node_id, now, 60.0)
+            .await
+            .unwrap()
+            .is_none(),
+        "A is alive and holds it"
+    );
+    jobs::release_all(a.state.store.as_ref(), &a.state.node_id)
+        .await
+        .unwrap();
+    let taken = jobs::claim(b.state.store.as_ref(), name, &b.state.node_id, now, 60.0)
+        .await
+        .unwrap()
+        .expect("a released job is taken");
+    assert_eq!(taken.epoch, held.epoch + 1);
+}
+
+#[tokio::test]
+async fn a_run_ends_when_its_node_goes_out_of_place_before_the_other_node_starts_it() {
+    if !common::on_postgres() {
+        return;
+    }
+    const DEAD_AFTER: f64 = 5.0;
+    let (p1, p2) = (Probe::new(Mode::Long), Probe::new(Mode::Long));
+    let (a, b, _) =
+        TestServer::start_cluster_ext(p1.clone(), p2.clone(), |s| s.node_dead_after = DEAD_AFTER)
+            .await;
+    let ((holder, held), (_other, taker)) = holder_of((a, p1), (b, p2)).await;
+    until(Duration::from_secs(2), "the run to begin", || {
+        held.began.lock().unwrap().is_some()
+    })
+    .await;
+    // The node can no longer beat, and (as its self-fence does, `SKEW_AND_BEAT` before anyone may
+    // take its leases) goes out of place.
+    stop_beating(&holder).await;
+    holder.state.hub.set_out_of_place(true);
+    until(Duration::from_secs(1), "the run to be cancelled", || {
+        held.cancelled.lock().unwrap().is_some()
+    })
+    .await;
+    until(
+        Duration::from_secs_f64(DEAD_AFTER + 4.0),
+        "the other node to start the job",
+        || taker.began.lock().unwrap().is_some(),
+    )
+    .await;
+    let (cancelled, began) = (
+        held.cancelled.lock().unwrap().unwrap(),
+        taker.began.lock().unwrap().unwrap(),
+    );
+    assert!(cancelled < began, "the old run ended before the new began");
 }
