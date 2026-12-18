@@ -26,7 +26,11 @@ macro_rules! store_impl {
             /// of them are applied to a database that was empty; the ones an older database has
             /// not had, only when `auto_migrate` is true
             /// ([`SchemaError::ExtensionOutdated`] otherwise).
-            async fn bring_up_to_date(&self, auto_migrate: bool, extension: &[&str]) -> Result<()> {
+            async fn bring_up_to_date(
+                &self,
+                auto_migrate: bool,
+                extension: &[crate::ext::Migration],
+            ) -> Result<()> {
                 self.check_unchanged().await?;
                 let status = self.schema_status().await?;
                 let was_empty = status.current.is_none();
@@ -60,9 +64,12 @@ macro_rules! store_impl {
             /// non-empty `extension` carries ([`SchemaError::ExtensionNewer`]). A binary with
             /// no extension (the open-source server) takes a database that has had some: their
             /// tables are none of its business.
-            pub async fn extension_schema(&self, extension: &[&str]) -> Result<ExtensionSchema> {
+            pub async fn extension_schema(
+                &self,
+                extension: &[crate::ext::Migration],
+            ) -> Result<ExtensionSchema> {
                 let applied = q::extension_migrations(&mut *self.reader().await?).await?;
-                let schema = ExtensionSchema::compare(&applied, extension)?;
+                let schema = ExtensionSchema::compare(&applied, &$crate::store::sqls(extension))?;
                 if schema.unknown() > 0 && !extension.is_empty() {
                     bail!(SchemaError::ExtensionNewer {
                         applied: schema.applied,
@@ -75,7 +82,10 @@ macro_rules! store_impl {
             /// Applies the `extension` migrations the database has not had, in order and in one
             /// transaction (all of them or none), after [`Self::migrate`] has put the server's
             /// own schema in place; answers the status afterwards.
-            pub async fn migrate_extension(&self, extension: &[&str]) -> Result<ExtensionSchema> {
+            pub async fn migrate_extension(
+                &self,
+                extension: &[crate::ext::Migration],
+            ) -> Result<ExtensionSchema> {
                 if self.extension_schema(extension).await?.pending() > 0 {
                     self.refuse_nested()?;
                     self.run_extension_migrations(extension)

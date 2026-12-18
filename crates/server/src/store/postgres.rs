@@ -219,7 +219,7 @@ impl PgStore {
         url: &str,
         auto_migrate: bool,
         config: PgConfig,
-        extension: &[&str],
+        extension: &[crate::ext::Migration],
     ) -> Result<Self> {
         let store = Self::connect(url, config).await?;
         store.bring_up_to_date(auto_migrate, extension).await?;
@@ -363,14 +363,14 @@ impl PgStore {
     /// Applies the extension migrations the database has not had, in one transaction on a
     /// connection of its own. The record is locked for the transaction, so that two servers
     /// started at once apply them once: the second waits, and then finds them applied.
-    async fn run_extension_migrations(&self, extension: &[&str]) -> Result<()> {
+    async fn run_extension_migrations(&self, extension: &[crate::ext::Migration]) -> Result<()> {
         let mut conn = self.unhurried().await?;
         let ran = async {
             let mut tx = sqlx::Connection::begin(&mut conn).await?;
             sqlx::query("LOCK TABLE extension_migrations IN ACCESS EXCLUSIVE MODE")
                 .execute(&mut *tx)
                 .await?;
-            q::apply_extension_migrations(&mut tx, extension).await?;
+            q::apply_extension_migrations(&mut tx, &super::sqls(extension)).await?;
             Ok(tx.commit().await?)
         }
         .await;

@@ -134,7 +134,7 @@ impl SqliteStore {
     pub async fn open_with_extension(
         url: &str,
         auto_migrate: bool,
-        extension: &[&str],
+        extension: &[crate::ext::Migration],
     ) -> Result<Self> {
         let store = Self::connect(url).await?;
         store.bring_up_to_date(auto_migrate, extension).await?;
@@ -204,9 +204,9 @@ impl SqliteStore {
     }
 
     /// Applies the extension migrations the database has not had, in one write transaction.
-    async fn run_extension_migrations(&self, extension: &[&str]) -> Result<()> {
+    async fn run_extension_migrations(&self, extension: &[crate::ext::Migration]) -> Result<()> {
         let mut tx = self.begin_tx().await?;
-        q::apply_extension_migrations(tx.conn(), extension).await?;
+        q::apply_extension_migrations(tx.conn(), &super::sqls(extension)).await?;
         tx.commit_tx().await
     }
 

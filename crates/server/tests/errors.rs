@@ -53,16 +53,18 @@ async fn json_error_kept() -> (StatusCode, axum::Json<Value>) {
 }
 
 impl Extensions for Raw {
-    fn routes(&self, state: AppState) -> Router {
-        Router::new()
-            .route("/api/test/raw-path/{n}", get(raw_path))
-            .route("/api/test/raw-query", get(raw_query))
-            .route("/api/test/path/{n}", get(api_path))
-            .route("/api/test/query", get(api_query))
-            .route("/api/test/boom", post(boom))
-            .route("/api/test/teapot", get(plain_text_error))
-            .route("/api/test/conflict", get(json_error_kept))
-            .with_state(state)
+    fn routes(&self, state: AppState) -> Vec<oswx_server::ext::ExtRoutes> {
+        vec![oswx_server::ext::ExtRoutes::new(
+            Router::new()
+                .route("/api/test/raw-path/{n}", get(raw_path))
+                .route("/api/test/raw-query", get(raw_query))
+                .route("/api/test/path/{n}", get(api_path))
+                .route("/api/test/query", get(api_query))
+                .route("/api/test/boom", post(boom))
+                .route("/api/test/teapot", get(plain_text_error))
+                .route("/api/test/conflict", get(json_error_kept))
+                .with_state(state),
+        )]
     }
 }
 

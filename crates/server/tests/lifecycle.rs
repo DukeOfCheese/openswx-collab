@@ -210,22 +210,26 @@ impl Extensions for Recording {
         Duration::from_millis(200)
     }
 
-    async fn member_removed(&self, org: &Id, user: &Id) {
+    async fn member_removed(&self, _ctx: &oswx_server::ext::Context, org: &Id, user: &Id) {
         lock(&self.0.calls).push(format!("member_removed {org} {user}"));
     }
 
-    async fn before_org_delete(&self, org: &Id) -> Result<(), String> {
+    async fn before_org_delete(
+        &self,
+        _ctx: &oswx_server::ext::Context,
+        org: &Id,
+    ) -> Result<(), oswx_server::ext::Refusal> {
         lock(&self.0.calls).push(format!("before_org_delete {org}"));
         if self.0.hang.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
         match lock(&self.0.refuse).clone() {
-            Some(why) => Err(why),
+            Some(why) => Err(why.into()),
             None => Ok(()),
         }
     }
 
-    async fn on_event(&self, event: &Event) {
+    async fn on_event(&self, _ctx: &oswx_server::ext::Context, event: &Event) {
         lock(&self.0.events).push(serde_json::to_value(event).unwrap());
     }
 }

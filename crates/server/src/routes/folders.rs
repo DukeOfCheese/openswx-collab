@@ -32,6 +32,7 @@ use serde_json::json;
 use crate::access::{CurrentUser, recheck_project, require_project};
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
 use crate::ext::{Event, emit};
+use crate::routes::RequestMeta;
 use crate::routes::assemblies::in_use;
 use crate::routes::documents::{NO_FOLDER_HERE, folder_in, present};
 use crate::routes::orgs::clean_name;
@@ -160,9 +161,11 @@ struct FolderIn {
 async fn create_folder(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath(project_id): ApiPath<String>,
     ApiJson(body): ApiJson<FolderIn>,
 ) -> Result<(StatusCode, ApiJson<serde_json::Value>), ApiError> {
+    let ctx = meta.context(Some(&user));
     let name = clean_name(&body.name)?;
     let (project, _) = require_project(
         state.store.as_ref(),
@@ -203,11 +206,9 @@ async fn create_folder(
     };
     let ext = state.ext.clone();
     state
-        .commit_then(
-            (tx, turn),
-            |_| async {},
-            async move { emit(&ext, event).await },
-        )
+        .commit_then((tx, turn), |_| async {}, async move {
+            emit(&ext, &ctx, event).await
+        })
         .await?;
     Ok((StatusCode::CREATED, ApiJson(folder_out(&folder))))
 }
@@ -270,9 +271,11 @@ struct FolderPatch {
 async fn patch_folder(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath(folder_id): ApiPath<String>,
     ApiJson(body): ApiJson<FolderPatch>,
 ) -> Result<ApiJson<serde_json::Value>, ApiError> {
+    let ctx = meta.context(Some(&user));
     if body.name.is_none() && body.parent_id.is_none() {
         return Err(ApiError::Unprocessable("give name or parent_id".into()));
     }
@@ -330,7 +333,7 @@ async fn patch_folder(
     state
         .commit_then((tx, turn), |_| async {}, async move {
             for event in events {
-                emit(&ext, event).await;
+                emit(&ext, &ctx, event).await;
             }
         })
         .await?;
@@ -358,9 +361,11 @@ struct DeleteQuery {
 async fn delete_folder(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath(folder_id): ApiPath<String>,
     ApiQuery(query): ApiQuery<DeleteQuery>,
 ) -> Result<StatusCode, ApiError> {
+    let ctx = meta.context(Some(&user));
     // Deleting the documents too takes the role a single document delete takes.
     let delete_contents = matches!(query.contents.unwrap_or_default(), Contents::Delete);
     let need = if delete_contents {
@@ -443,7 +448,7 @@ async fn delete_folder(
             },
             async move {
                 for event in events {
-                    emit(&ext, event).await;
+                    emit(&ext, &ctx, event).await;
                 }
             },
         )

@@ -1172,9 +1172,10 @@ struct BlobQuota {
 impl oswx_server::ext::Extensions for BlobQuota {
     async fn quota(
         &self,
+        _ctx: &oswx_server::ext::Context,
         _org: &oswx_server::store::Id,
         what: oswx_server::ext::Quota,
-    ) -> Result<(), String> {
+    ) -> Result<(), oswx_server::ext::Refusal> {
         if let oswx_server::ext::Quota::BlobBytes(n) = what {
             self.asked.lock().unwrap().push(n);
             if n > self.max {

@@ -742,6 +742,20 @@ pub(crate) async fn within_time(
     next: Next,
 ) -> Response {
     let limit = Duration::from_secs_f64(state.settings.request_timeout);
+    within(&state, limit, req, next).await
+}
+
+/// [`within_time`] with a limit of its own (a group of an extension's routes, see
+/// [`crate::ext::ExtRoutes::timeout`]).
+pub(crate) async fn within_for(
+    State((state, limit)): State<(AppState, Duration)>,
+    req: Request,
+    next: Next,
+) -> Response {
+    within(&state, limit, req, next).await
+}
+
+async fn within(state: &AppState, limit: Duration, req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let route = req.extensions().get::<MatchedPath>().cloned();
     let clock = Arc::new(BodyClock::new(limit, state.settings.min_upload_rate));

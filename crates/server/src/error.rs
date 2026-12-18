@@ -38,6 +38,10 @@ pub enum ApiError {
     Unprocessable(String),
     /// 402 with the message (an extension refused, e.g. a seat limit).
     PaymentRequired(String),
+    /// An extension refused ([`crate::ext::Refusal`]): its status (400 to 499, else 402); the
+    /// `detail` is its message, or `{"code", "message", "url"?}` unless it was made from a plain
+    /// string.
+    Refused(crate::ext::Refusal),
     /// 413 `too large`.
     TooLarge,
     /// 429 `too many attempts; try again in a few minutes`.
@@ -70,6 +74,7 @@ impl ApiError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::PaymentRequired(_) => StatusCode::PAYMENT_REQUIRED,
+            Self::Refused(r) => r.clone().clamped().status,
             Self::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::RateLimited
             | Self::LimitedFor(_)
@@ -93,7 +98,7 @@ impl ApiError {
             Self::Conflict(_) | Self::ConflictWith(_) => "conflict",
             Self::BadRequest(_) => "bad_request",
             Self::Unprocessable(_) => "unprocessable",
-            Self::PaymentRequired(_) => "refused_by_extension",
+            Self::PaymentRequired(_) | Self::Refused(_) => "refused_by_extension",
             Self::TooLarge => "too_large",
             Self::RateLimited | Self::LimitedFor(_) | Self::TooManyFailedSignIns => "rate_limited",
             Self::Busy(_) => "busy",
@@ -120,6 +125,7 @@ impl ApiError {
                 .get("message")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("conflict"),
+            Self::Refused(r) => &r.message,
             Self::TooLarge => "too large",
             Self::RateLimited | Self::LimitedFor(_) => {
                 "too many attempts; try again in a few minutes"
@@ -183,6 +189,19 @@ impl IntoResponse for ApiError {
                     Json(serde_json::json!({
                         "detail": {"code": "outcome_unknown", "message": OUTCOME_UNKNOWN}
                     })),
+                )
+                    .into_response();
+            }
+            Self::Refused(refusal) if !refusal.is_plain() => {
+                let refusal = refusal.clone().clamped();
+                let mut detail =
+                    serde_json::json!({"code": refusal.code, "message": refusal.message});
+                if let (Some(url), Some(map)) = (&refusal.url, detail.as_object_mut()) {
+                    map.insert("url".to_owned(), url.clone().into());
+                }
+                return (
+                    refusal.status,
+                    Json(serde_json::json!({ "detail": detail })),
                 )
                     .into_response();
             }

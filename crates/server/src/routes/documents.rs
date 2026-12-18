@@ -39,8 +39,9 @@ use crate::content::{
     without_local_keys,
 };
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, detail_response};
-use crate::ext::{Event, Quota, check_quota, emit};
+use crate::ext::{Context, Event, Quota, check_quota, emit};
 use crate::record::{AssemblyRef, ChosenPart};
+use crate::routes::RequestMeta;
 use crate::routes::assemblies::in_use;
 use crate::routes::history;
 use crate::routes::orgs::clean_name;
@@ -265,9 +266,11 @@ async fn parse_body(request: Request, state: &AppState) -> Result<Parsed, Box<Re
 async fn create_document(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath(project_id): ApiPath<String>,
     request: Request,
 ) -> Response {
+    let ctx = meta.context(Some(&user));
     let found = require_project(
         state.store.as_ref(),
         &user.id,
@@ -279,14 +282,14 @@ async fn create_document(
         Ok((project, _)) => project,
         Err(err) => return err.into_response(),
     };
-    if let Err(err) = check_quota(&state.ext, &project.org_id, Quota::Documents).await {
+    if let Err(err) = check_quota(&state.ext, &ctx, &project.org_id, Quota::Documents).await {
         return err.into_response();
     }
     let body = match parse_body(request, &state).await {
         Ok(body) => body,
         Err(rejection) => return *rejection,
     };
-    create(state, user, project.id, project.org_id, body)
+    create(state, user, ctx, project.id, project.org_id, body)
         .await
         .into_response()
 }
@@ -294,6 +297,7 @@ async fn create_document(
 async fn create(
     state: AppState,
     user: CurrentUser,
+    ctx: Context,
     project_id: String,
     org_id: String,
     body: Parsed,
@@ -407,7 +411,7 @@ async fn create(
     };
     let ext = state.ext.clone();
     state
-        .after_commit(async move { emit(&ext, event).await })
+        .after_commit(async move { emit(&ext, &ctx, event).await })
         .await;
     Ok((StatusCode::CREATED, ApiJson(doc_out(&document, Some(role)))))
 }
@@ -604,9 +608,11 @@ struct PatchIn {
 async fn patch_document(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath(document_id): ApiPath<String>,
     ApiJson(body): ApiJson<PatchIn>,
 ) -> Result<ApiJson<serde_json::Value>, ApiError> {
+    let ctx = meta.context(Some(&user));
     if body.name.is_none() && body.folder_id.is_none() {
         return Err(ApiError::Unprocessable("give name or folder_id".into()));
     }
@@ -658,7 +664,7 @@ async fn patch_document(
     state
         .commit_then((tx, turn), |_| async {}, async move {
             for event in events {
-                emit(&ext, event).await;
+                emit(&ext, &ctx, event).await;
             }
         })
         .await?;
@@ -670,8 +676,10 @@ async fn patch_document(
 async fn delete_document(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath(document_id): ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
+    let ctx = meta.context(Some(&user));
     let (doc, project, _) = require_document(
         state.store.as_ref(),
         &user.id,
@@ -716,7 +724,7 @@ async fn delete_document(
                     .close_document(&doc.id, "the document was deleted")
                     .await;
             },
-            async move { emit(&ext, event).await },
+            async move { emit(&ext, &ctx, event).await },
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)

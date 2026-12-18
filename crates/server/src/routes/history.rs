@@ -58,6 +58,7 @@ use crate::forward::{forward_json, holder_url};
 use crate::hub::OpenError;
 use crate::record::decode_ops;
 use crate::room::{Landed, LockRule, ServerChangeError, ServerChangeOptions};
+use crate::routes::RequestMeta;
 use crate::routes::orgs::clean_name;
 use crate::security::ProjectRole;
 use crate::snapshot::{LoadError, state_at};
@@ -321,9 +322,11 @@ struct VersionIn {
 async fn create_version(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath(document_id): ApiPath<String>,
     ApiJson(body): ApiJson<VersionIn>,
 ) -> Result<(StatusCode, ApiJson<serde_json::Value>), ApiError> {
+    let ctx = meta.context(Some(&user));
     let (doc, project, _) = require_document(
         state.store.as_ref(),
         &user.id,
@@ -391,7 +394,7 @@ async fn create_version(
             // room has heard of the version, only the event is left.)
             announce_newer(&after, &doc.id, seq).await;
             after.everywhere().notify(&doc.id, created).await;
-            emit(&after.ext, event).await;
+            emit(&after.ext, &ctx, event).await;
         })
         .await?;
     Ok((
@@ -466,8 +469,10 @@ pub fn reference_updates(part: &str, components: Vec<String>) -> Vec<oswx_core::
 async fn delete_version(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath((document_id, version_id)): ApiPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
+    let ctx = meta.context(Some(&user));
     let (doc, project, _) = require_document(
         state.store.as_ref(),
         &user.id,
@@ -493,11 +498,9 @@ async fn delete_version(
     };
     let ext = state.ext.clone();
     state
-        .commit_then(
-            (tx, turn),
-            |_| async {},
-            async move { emit(&ext, event).await },
-        )
+        .commit_then((tx, turn), |_| async {}, async move {
+            emit(&ext, &ctx, event).await
+        })
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -548,15 +551,18 @@ fn refusal_message(r: &Refusal) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // (extractors)
 async fn restore(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     Vouched(vouched): Vouched,
     ClientAddr(client): ClientAddr,
     headers: HeaderMap,
     ApiPath(document_id): ApiPath<String>,
     ApiJson(body): ApiJson<RestoreIn>,
 ) -> Result<Response, ApiError> {
+    let ctx = meta.context(Some(&user));
     // The role is checked once, here: the write happens in the room's journal, so there is no REST
     // transaction to read it again in.
     let (doc, project, _) = require_document(
@@ -634,7 +640,7 @@ async fn restore(
                 };
                 let ext = state.ext.clone();
                 state
-                    .after_commit(async move { emit(&ext, event).await })
+                    .after_commit(async move { emit(&ext, &ctx, event).await })
                     .await;
                 return Ok(ApiJson(json!({"seq": new_seq})).into_response());
             }

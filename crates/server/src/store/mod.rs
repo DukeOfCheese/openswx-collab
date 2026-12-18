@@ -283,6 +283,11 @@ pub struct ExtensionSchema {
     pub known: usize,
 }
 
+/// The SQL of each of an extension's migrations, in order.
+pub(crate) fn sqls(migrations: &[crate::ext::Migration]) -> Vec<&'static str> {
+    migrations.iter().map(|m| m.sql).collect()
+}
+
 impl ExtensionSchema {
     /// How many this binary carries that the database has not had.
     pub fn pending(&self) -> usize {

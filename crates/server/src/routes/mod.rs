@@ -16,7 +16,13 @@
 //! (`max_large_bodies`; the blob upload has its own limits, [`crate::uploads`]).
 //!
 //! **Time limits.** Every route but the blob upload is answered within `request_timeout`
-//! ([`crate::serve::within_time`]); extension routes too.
+//! ([`crate::serve::within_time`]); extension routes too, unless their group asks for another
+//! limit ([`crate::ext::ExtRoutes::timeout`]). Each group of an extension's routes has its own body
+//! limit as well (those over [`DEFAULT_BODY_LIMIT`] also count as large bodies).
+//!
+//! **Request ids.** Every answer (but a panic's) carries `x-request-id`, 32 lower-case hex digits
+//! made for the request; the request's own header of that name is ignored. A handler that tells
+//! an extension who acts takes [`RequestMeta`] and makes a [`crate::ext::Context`] with it.
 
 pub mod assemblies;
 pub mod auth;
@@ -36,16 +42,25 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use http_body_util::{BodyExt, Limited};
 use tokio::sync::Semaphore;
 use tower_http::catch_panic::CatchPanicLayer;
 
+use crate::access::CurrentUser;
 use crate::error::{ApiError, detail_response};
+use crate::ext::{CLIENT_MAX, Context, USER_AGENT_MAX};
 use crate::state::AppState;
+
+/// The header every answer carries with the request's id.
+pub const REQUEST_ID_HEADER: &str = "x-request-id";
+/// The request header in which a client says which program it is (`openswx/0.9`): read into
+/// [`Context::client`] when it is at most [`CLIENT_MAX`] bytes of `[A-Za-z0-9._/-]`.
+pub const CLIENT_HEADER: &str = "x-oswx-client";
 
 /// The largest request body a route takes unless it says otherwise: 1 MiB.
 pub const DEFAULT_BODY_LIMIT: usize = 1 << 20;
@@ -82,8 +97,6 @@ pub(crate) fn router(state: AppState) -> Router {
     let large: Router<AppState> =
         with_body_limit(blobs::upload_router(), state.settings.max_blob_bytes);
 
-    let extensions = with_body_limit(state.ext.routes(state.clone()), DEFAULT_BODY_LIMIT);
-
     // Everything but the blob upload must be answered within `request_timeout`; an upload takes
     // as long as its bytes keep coming (see `crate::serve`).
     let in_time = || middleware::from_fn_with_state(state.clone(), crate::serve::within_time);
@@ -91,23 +104,141 @@ pub(crate) fn router(state: AppState) -> Router {
     // size takes no place).
     let large_bodies = Arc::new(Semaphore::new(state.settings.max_large_bodies.max(1)));
     let creation = documents::create_router().layer(middleware::from_fn_with_state(
-        large_bodies,
+        large_bodies.clone(),
         few_large_bodies,
     ));
+    // Each group of an extension's routes has its own body limit and time limit.
+    let mut extensions = Router::new();
+    for group in state.ext.routes(state.clone()) {
+        let group = group.checked();
+        let mut routes = group.router;
+        if group.body_limit > DEFAULT_BODY_LIMIT {
+            routes = routes.layer(middleware::from_fn_with_state(
+                large_bodies.clone(),
+                few_large_bodies,
+            ));
+        }
+        routes = with_body_limit(routes, group.body_limit);
+        routes = match group.timeout {
+            Some(limit) => routes.layer(middleware::from_fn_with_state(
+                (state.clone(), limit),
+                crate::serve::within_for,
+            )),
+            None => routes.layer(in_time()),
+        };
+        extensions = extensions.merge(routes);
+    }
     with_body_limit(standard, DEFAULT_BODY_LIMIT)
         .merge(with_body_limit(creation, documents::MAX_DOCUMENT_BODY))
         .layer(in_time())
         .merge(large)
         .with_state(state.clone())
-        .merge(extensions.layer(in_time()))
+        .merge(extensions)
         .fallback(not_found)
         // After every merge: it applies to the routes registered so far.
         .method_not_allowed_fallback(method_not_allowed)
         // The limits above replace axum's own 2 MB default, which would cap the larger routes.
         .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn(json_errors))
+        .layer(middleware::from_fn(request_id))
         // Outermost: also catches a panic in the layers above.
         .layer(CatchPanicLayer::custom(panicked))
+}
+
+/// The id of a request, in its extensions (see [`request_id`]).
+#[derive(Debug, Clone)]
+struct RequestId(String);
+
+/// A fresh request id: 32 lower-case hex digits.
+fn new_request_id() -> String {
+    use rand::RngExt as _;
+    let mut bytes = [0u8; 16];
+    rand::rng().fill(&mut bytes[..]);
+    hex::encode(bytes)
+}
+
+/// Gives the request an id of its own (whatever `x-request-id` it came with) and puts it in the
+/// answer's header.
+async fn request_id(mut req: Request, next: Next) -> Response {
+    let id = new_request_id();
+    req.extensions_mut().insert(RequestId(id.clone()));
+    let mut response = next.run(req).await;
+    if let Ok(value) = HeaderValue::from_str(&id) {
+        response.headers_mut().insert(REQUEST_ID_HEADER, value);
+    }
+    response
+}
+
+/// What a request says about itself, read once and bounded: for the [`Context`] of the hooks.
+#[derive(Debug, Clone)]
+pub struct RequestMeta {
+    /// The client's address ([`crate::client_addr`]); empty without one.
+    pub address: String,
+    /// The `User-Agent`, at most [`USER_AGENT_MAX`] characters.
+    pub user_agent: Option<String>,
+    /// The [`CLIENT_HEADER`], if it is well formed.
+    pub client: Option<String>,
+    pub request_id: String,
+}
+
+impl RequestMeta {
+    /// The context of a hook for this request, acted by `user` if the request is signed in.
+    pub fn context(&self, user: Option<&CurrentUser>) -> Context {
+        Context {
+            actor: user.map(|u| u.id.clone()),
+            session_hash: user.map(|u| u.token_hash.clone()),
+            address: (!self.address.is_empty()).then(|| self.address.clone()),
+            user_agent: self.user_agent.clone(),
+            client: self.client.clone(),
+            request_id: Some(self.request_id.clone()),
+        }
+    }
+}
+
+/// The `User-Agent`: its text with the control characters dropped, cut to [`USER_AGENT_MAX`].
+fn bounded_user_agent(value: &[u8]) -> Option<String> {
+    let text: String = String::from_utf8_lossy(value)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(USER_AGENT_MAX)
+        .collect();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The client header's text if it is 1 to [`CLIENT_MAX`] bytes of `[A-Za-z0-9._/-]`.
+fn bounded_client(value: &[u8]) -> Option<String> {
+    let ok = !value.is_empty()
+        && value.len() <= CLIENT_MAX
+        && value
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'));
+    ok.then(|| String::from_utf8_lossy(value).into_owned())
+}
+
+impl FromRequestParts<AppState> for RequestMeta {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let request_id = parts
+            .extensions
+            .get::<RequestId>()
+            .map_or_else(new_request_id, |id| id.0.clone());
+        Ok(Self {
+            address: crate::client_addr::full_address(parts, state),
+            user_agent: parts
+                .headers
+                .get(header::USER_AGENT)
+                .and_then(|v| bounded_user_agent(v.as_bytes())),
+            client: parts
+                .headers
+                .get(CLIENT_HEADER)
+                .and_then(|v| bounded_client(v.as_bytes())),
+            request_id,
+        })
+    }
 }
 
 /// The backstop for [`ApiError`]'s promise that every error is `{"detail": "..."}`: a 4xx or 5xx
@@ -248,6 +379,23 @@ async fn method_not_allowed(req: Request) -> Response {
 mod tests {
     use super::*;
     use axum::routing::{get, post};
+
+    #[test]
+    fn the_client_and_user_agent_headers_are_bounded() {
+        assert_eq!(
+            bounded_client(b"openswx/0.9").as_deref(),
+            Some("openswx/0.9")
+        );
+        for bad in [&b""[..], b"a b", b"a\x7f", b"caf\xe9", &[b'a'; 65]] {
+            assert_eq!(bounded_client(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            bounded_user_agent(&[b'u'; 10_000]).unwrap().len(),
+            USER_AGENT_MAX
+        );
+        assert_eq!(bounded_user_agent(b"a\x07b\x7fc").as_deref(), Some("abc"));
+        assert_eq!(bounded_user_agent(b""), None);
+    }
 
     async fn serve(router: Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
