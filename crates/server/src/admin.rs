@@ -20,8 +20,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 
+use crate::accounts::{AccountRefusal, set_disabled};
 use crate::config::{Database, Settings};
-use crate::ext::{Dialect, Extensions, Migration, check_migrations};
+use crate::ext::{
+    Context as ExtContext, Dialect, Event, Extensions, Migration, check_migrations, emit,
+};
 use crate::security::{PASSWORD_LEN, clean_email, hash_password};
 use crate::store::postgres::PgConfig;
 use crate::store::{
@@ -240,7 +243,7 @@ fn checked_email(email: &str) -> anyhow::Result<String> {
 /// ended and every reset link withdrawn.
 pub async fn create_admin(
     settings: &Settings,
-    ext: &dyn Extensions,
+    ext: &Arc<dyn Extensions>,
     email: &str,
     name: Option<&str>,
     password: &str,
@@ -255,24 +258,26 @@ pub async fn create_admin(
         None => email.split('@').next().unwrap_or_default().to_owned(),
     };
     let hash = hash_password(password).await;
-    let db = Db::open(settings, ext).await?;
+    let db = Db::open(settings, ext.as_ref()).await?;
     let done = async {
         let store = db.store();
         let mut tx = store.begin().await?;
-        let line = match tx.user_by_email(&email).await? {
+        let (line, id, was_admin) = match tx.user_by_email(&email).await? {
             Some(user) => {
                 tx.lock_user(&user.id).await?;
                 tx.set_user_password(&user.id, Some(&hash)).await?;
                 tx.set_user_admin(&user.id, true).await?;
                 tx.delete_user_sessions(&user.id).await?;
                 tx.delete_user_password_resets(&user.id).await?;
-                format!(
+                let line = format!(
                     "{email} is now a server admin; its password is set and its sessions are ended"
-                )
+                );
+                (line, user.id, user.is_server_admin)
             }
             None => {
+                let id = new_id();
                 tx.insert_user(&User {
-                    id: new_id(),
+                    id: id.clone(),
                     email: email.clone(),
                     name,
                     password_hash: Some(hash),
@@ -283,12 +288,22 @@ pub async fn create_admin(
                     deleted_at: None,
                 })
                 .await?;
-                format!("created the server admin {email}")
+                (format!("created the server admin {email}"), id, false)
             }
         };
         tx.commit()
             .await
             .context("the change could not be stored")?;
+        // Stored: the extensions hear of it, and nothing they do can undo it.
+        let ctx = ExtContext::cli();
+        if !was_admin {
+            let granted = Event::ServerAdminGranted {
+                user: id.clone(),
+                by: None,
+            };
+            emit(ext, &ctx, granted).await;
+        }
+        emit(ext, &ctx, Event::PasswordSetByOperator { user: id }).await;
         Ok(line)
     }
     .await;
@@ -300,14 +315,14 @@ pub async fn create_admin(
 /// withdraws every reset link. An error when there is no such account.
 pub async fn reset_password(
     settings: &Settings,
-    ext: &dyn Extensions,
+    ext: &Arc<dyn Extensions>,
     email: &str,
     password: &str,
 ) -> anyhow::Result<String> {
     let email = checked_email(email)?;
     checked_password(password)?;
     let hash = hash_password(password).await;
-    let db = Db::open(settings, ext).await?;
+    let db = Db::open(settings, ext.as_ref()).await?;
     let done = async {
         let store = db.store();
         let mut tx = store.begin().await?;
@@ -322,6 +337,14 @@ pub async fn reset_password(
         tx.commit()
             .await
             .context("the change could not be stored")?;
+        emit(
+            ext,
+            &ExtContext::cli(),
+            Event::PasswordSetByOperator {
+                user: user.id.clone(),
+            },
+        )
+        .await;
         // The password is set: what follows cannot undo it. A server that is running counts
         // sign-ins per address; the count of the address is lifted (the other counts expire).
         // The hashes are keyed: with no cluster secret the running server's key lives in its
@@ -341,6 +364,69 @@ pub async fn reset_password(
             );
         }
         Ok(said)
+    }
+    .await;
+    db.close().await;
+    done
+}
+
+/// `disable-account <email>`: the account cannot sign in, its sessions end, and its open
+/// documents close when the running server next rechecks access (within 30 s by default). Refused
+/// for the last active server admin.
+pub async fn disable_account(
+    settings: &Settings,
+    ext: &Arc<dyn Extensions>,
+    email: &str,
+) -> anyhow::Result<String> {
+    set_account_disabled(settings, ext, email, true).await
+}
+
+/// `enable-account <email>`: lets a disabled account sign in again.
+pub async fn enable_account(
+    settings: &Settings,
+    ext: &Arc<dyn Extensions>,
+    email: &str,
+) -> anyhow::Result<String> {
+    set_account_disabled(settings, ext, email, false).await
+}
+
+async fn set_account_disabled(
+    settings: &Settings,
+    ext: &Arc<dyn Extensions>,
+    email: &str,
+    disabled: bool,
+) -> anyhow::Result<String> {
+    let email = checked_email(email)?;
+    let db = Db::open(settings, ext.as_ref()).await?;
+    let done = async {
+        let store = db.store();
+        let mut tx = store.begin().await?;
+        let Some(user) = tx.user_by_email(&email).await? else {
+            bail!("no account with the address {email}");
+        };
+        let changed = match set_disabled(&mut *tx, &user.id, disabled, None).await? {
+            Ok(changed) => changed,
+            Err(AccountRefusal::NoSuchAccount) => bail!("no account with the address {email}"),
+            Err(refusal) => bail!("{refusal}"),
+        };
+        tx.commit()
+            .await
+            .context("the change could not be stored")?;
+        if !changed {
+            let state = if disabled { "disabled" } else { "enabled" };
+            return Ok(format!("account {email} is already {state}"));
+        }
+        let ctx = ExtContext::cli();
+        let user = user.id;
+        if disabled {
+            emit(ext, &ctx, Event::AccountDisabled { user, by: None }).await;
+            Ok(format!(
+                "account {email} disabled; its sessions ended (open documents close within 30 s)"
+            ))
+        } else {
+            emit(ext, &ctx, Event::AccountEnabled { user, by: None }).await;
+            Ok(format!("account {email} enabled"))
+        }
     }
     .await;
     db.close().await;

@@ -9,7 +9,11 @@
 //! openswx-collab-server db-status
 //! openswx-collab-server create-admin <email> [name]
 //! openswx-collab-server reset-password <email>
+//! openswx-collab-server disable-account <email>
+//! openswx-collab-server enable-account <email>
 //! ```
+//!
+//! [`run_with`] adds the commands of an edition ([`ExtCommand`]) beside these.
 //!
 //! Settings come from `OSWX_COLLAB_*` environment variables ([`SETTINGS_HELP`] lists them; so
 //! does `--help`). A setting that cannot be read ends the program before anything is opened,
@@ -34,12 +38,14 @@
 //! cluster first drains for `OSWX_COLLAB_DRAIN_GRACE` (5 s unless set), and the timeout counts from
 //! the end of that, so raise `stop_grace_period` above both. Told a second time, it ends at once.
 
+use std::future::Future;
 use std::io::IsTerminal as _;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 use oswx_server::config::Storage;
 use oswx_server::ext::Extensions;
 use oswx_server::serve::{Stopped, serve};
@@ -196,6 +202,50 @@ enum Command {
         /// The account's email address
         email: String,
     },
+    /// Stop an account from signing in and end its sessions
+    DisableAccount {
+        /// The account's email address
+        email: String,
+    },
+    /// Let a disabled account sign in again
+    EnableAccount {
+        /// The account's email address
+        email: String,
+    },
+}
+
+/// What a command of an edition answers: the line to print, or the error to end with.
+pub type CommandFuture = Pin<Box<dyn Future<Output = anyhow::Result<String>> + Send>>;
+
+/// What an edition's command is given: the settings and the extensions the program runs with.
+#[derive(Clone)]
+pub struct CommandEnv {
+    pub settings: Arc<Settings>,
+    pub ext: Arc<dyn Extensions>,
+}
+
+impl CommandEnv {
+    /// Opens the database for the extensions (bringing its schema up to date as
+    /// `OSWX_COLLAB_AUTO_MIGRATE` allows, as the server's own start does). Close it when done.
+    pub async fn open(&self) -> anyhow::Result<admin::Db> {
+        // (On a thread of its own, so that this future is `Send` whatever opening a database
+        // holds across its awaits: a command's future must be `Send`, and the compiler cannot
+        // show that of `Db::open`.)
+        let (settings, ext) = (Arc::clone(&self.settings), Arc::clone(&self.ext));
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            handle.block_on(admin::Db::open(&settings, ext.as_ref()))
+        })
+        .await?
+    }
+}
+
+/// A command an edition adds to the program: its `clap` definition (its name is the
+/// subcommand's) and what it does.
+#[derive(Clone)]
+pub struct ExtCommand {
+    pub command: clap::Command,
+    pub run: Arc<dyn Fn(CommandEnv, clap::ArgMatches) -> CommandFuture + Send + Sync>,
 }
 
 /// The program's own environment variables, which are not settings of the server.
@@ -211,7 +261,38 @@ const USAGE: u8 = 2;
 /// The program: reads the command line and the environment, does what was asked with the
 /// extensions `ext`, and answers the exit code (see the crate documentation).
 pub fn run(ext: Arc<dyn Extensions>) -> ExitCode {
-    let cli = Cli::parse();
+    run_with(ext, Vec::new())
+}
+
+/// [`run`] with the commands of an edition beside the built-in ones.
+///
+/// # Panics
+///
+/// Before anything runs, if a command is named like a built-in one (or like another of
+/// `commands`); the panic's message is the name.
+pub fn run_with(ext: Arc<dyn Extensions>, commands: Vec<ExtCommand>) -> ExitCode {
+    let mut app = Cli::command();
+    for added in &commands {
+        let name = added.command.get_name();
+        let taken =
+            |c: &clap::Command| c.get_name() == name || c.get_all_aliases().any(|a| a == name);
+        assert!(
+            !app.get_subcommands().any(taken),
+            "the command {name} is already taken by another command"
+        );
+        app = app.subcommand(added.command.clone());
+    }
+    let matches = app.get_matches();
+    let added = matches
+        .subcommand_name()
+        .and_then(|name| commands.iter().find(|c| c.command.get_name() == name));
+    let cli = match added {
+        Some(_) => None,
+        None => match Cli::from_arg_matches(&matches) {
+            Ok(cli) => Some(cli),
+            Err(e) => e.exit(),
+        },
+    };
     let settings = match Settings::from_process_env() {
         Ok(settings) => settings,
         Err(e) => return wrong(&e.to_string()),
@@ -227,40 +308,63 @@ pub fn run(ext: Arc<dyn Extensions>) -> ExitCode {
         Ok(runtime) => runtime,
         Err(e) => return failed(&format!("the runtime could not be started: {e}")),
     };
+    let settings = Arc::new(settings);
     let code = runtime.block_on(async {
+        if let (Some(added), None) = (added, &cli) {
+            let (_, sub) = matches.subcommand().expect("the command was found by name");
+            let env = CommandEnv {
+                settings: Arc::clone(&settings),
+                ext: Arc::clone(&ext),
+            };
+            return finish((added.run)(env, sub.clone()).await);
+        }
+        let Some(cli) = cli else {
+            return failed("no command");
+        };
         let answer = match cli.command {
             Command::Serve { host, port } => {
+                let settings = Arc::unwrap_or_clone(settings);
                 return run_server(settings, ext, SocketAddr::new(host, port)).await;
             }
             command => command,
         };
-        let ext = ext.as_ref();
         let answer = match answer {
             Command::Serve { .. } => unreachable!("served above"),
-            Command::Migrate => admin::migrate(&settings, ext).await,
-            Command::DbStatus => admin::db_status(&settings, ext).await,
+            Command::Migrate => admin::migrate(&settings, ext.as_ref()).await,
+            Command::DbStatus => admin::db_status(&settings, ext.as_ref()).await,
             Command::CreateAdmin { email, name } => match password() {
                 Ok(password) => {
-                    admin::create_admin(&settings, ext, &email, name.as_deref(), &password).await
+                    admin::create_admin(&settings, &ext, &email, name.as_deref(), &password).await
                 }
                 Err(e) => Err(e),
             },
             Command::ResetPassword { email } => match password() {
-                Ok(password) => admin::reset_password(&settings, ext, &email, &password).await,
+                Ok(password) => admin::reset_password(&settings, &ext, &email, &password).await,
                 Err(e) => Err(e),
             },
-        };
-        match answer {
-            Ok(line) => {
-                println!("{line}");
-                ExitCode::SUCCESS
+            Command::DisableAccount { email } => {
+                admin::disable_account(&settings, &ext, &email).await
             }
-            Err(e) => failed(&format!("{e:#}")),
-        }
+            Command::EnableAccount { email } => {
+                admin::enable_account(&settings, &ext, &email).await
+            }
+        };
+        finish(answer)
     });
     // (Nothing that is still running on the runtime is waited for.)
     runtime.shutdown_background();
     code
+}
+
+/// Prints a command's line and exits 0, or prints its error and exits 1.
+fn finish(answer: anyhow::Result<String>) -> ExitCode {
+    match answer {
+        Ok(line) => {
+            println!("{line}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => failed(&format!("{e:#}")),
+    }
 }
 
 fn wrong(message: &str) -> ExitCode {
