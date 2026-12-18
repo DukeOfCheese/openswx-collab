@@ -36,8 +36,17 @@ openswx-collab-server migrate             # upgrade the database (whatever AUTO_
 openswx-collab-server db-status           # where the database is, and what this version needs
 openswx-collab-server create-admin <email> [name]
 openswx-collab-server reset-password <email>
+openswx-collab-server disable-account <email>
+openswx-collab-server enable-account <email>
 openswx-collab-server --help              # every setting, with its default
 ```
+
+`disable-account` stops an account from signing in and ends its sessions; its open documents close within
+`OSWX_COLLAB_ACCESS_RECHECK` (30 s by default), or at once through `PUT /api/admin/users/{id}/disabled`.
+`enable-account` lets it sign in again; the sessions it had stay ended. Both leave an account that is already
+as asked alone and say so. `disable-account` is refused for the last active server admin (exit 1). An edition
+with extensions may add commands of its own beside these (see "Seat limits and other extensions"); a name a
+built-in command has is not available to it.
 
 `create-admin` and `reset-password` take the password from `OSWX_COLLAB_PASSWORD`, or ask for it twice on
 the terminal.
@@ -189,6 +198,11 @@ networks (429), as a reset by email does: see [What the error answers mean](#wha
 (The limits' hashes are keyed; without `OSWX_COLLAB_CLUSTER_SECRET` the running server's key lives in its memory
 alone, so the command cannot find the address's L2 count and it expires on its own within the hour. With the
 secret set, give the command the same one.)
+
+A server admin can also find an account by its address and disable or enable it over the REST API
+(`GET /api/admin/users?email=` and `PUT /api/admin/users/{user_id}/disabled`, in
+[the protocol](protocol.md)), without a shell on the server. The command line is for when nobody can sign
+in. Neither can disable the last server admin, and neither can disable your own account over the API.
 
 ## Sign-in with Google or GitHub
 
@@ -413,7 +427,8 @@ For someone reading the server's logs or a user's report:
   (`REQUEST_TIMEOUT`), a full upload memory, too many large bodies at once, or a full server.
 - **500 `server error`**: something unexpected; the log has the cause (a database refusing a duplicate a
   route did not expect, a storage error). Report it.
-- **402**: an extension (seat limits, a paid plan) refused; the message says why.
+- **402**, or another 4xx with a `code`: an extension (seat limits, a paid plan) refused; the message says why.
+  Every answer carries an `x-request-id`, which an extension's log also has: ask for it with a report.
 - **429**: a sign-in or OAuth limit (the next paragraph), uploads or exports at once: an account's or organisation's
   uploads at once; one export at a time per account, and `MAX_EXPORTS` organisation exports and as many
   account exports per server. Password reset requests over their limit (5 an hour) still
@@ -619,8 +634,49 @@ answers as before (4410 `moved` for a WebSocket, 503 `busy` for REST). So:
 ## Seat limits and other extensions
 
 Not in the open server or its image: an edition with extensions (seat limits, billing) is a program of its
-own that calls `oswx_serverd::run` with its extensions (`crates/server/src/ext.rs`). Without one there is
-no limit. When an extension refuses something the answer is 402; when it does not answer within 5 s, 409.
+own that calls `oswx_serverd::run` with its extensions, or `oswx_serverd::run_with` to add commands of its own
+(`crates/server/src/ext.rs`, `crates/serverd/src/lib.rs`). Without one there is no limit. When an extension
+refuses something the answer is 402, or another 4xx with a code (see "Refusals by an extension" in
+[the protocol](protocol.md)); when it does not answer within 5 s, 409.
+
+What an extension author should know, as the open server keeps it:
+
+- **Hooks are told who acts.** Every hook takes a `Context`: the account, the hash of the session (never
+  the token), the address, the `User-Agent` (at most 256 characters), the `x-oswx-client` header and the
+  request's id. A command line action has the client `cli`. A hook is bounded by `hook_timeout` (5 s): one
+  that times out or panics is a refusal (409) when it is asked before the change, and is logged and ignored
+  when it is told after it.
+- **Routes** come in groups (`ExtRoutes`), each with its own body limit (up to 64 MiB) and time limit
+  (1 s to 600 s). They may not set a fallback or repeat a route the server has. A request with a method a route does not
+  have gets the server's own 405, which runs outside an extension's layers (a guard, a header). A route
+  that must look like a 404 to those not meant to see it (a hidden console, say) needs a fallback of its
+  own for the other methods, or the 405 shows that the path exists.
+- **Tables.** `AppState::ext_db(scope)` gives SQL access to the extension's own tables on both databases
+  (`$1, $2, ...` placeholders), and a hook that runs inside the server's transaction can write there too, so
+  its rows commit or roll back with the change. Migrations are `Migration { id, scope, sql }`, the same ids
+  and scopes for SQLite and PostgreSQL, applied after the server's own; the scope (`directory`, `region` or
+  `both`) says where the tables belong once regions exist, and today every scope is the one database. A
+  released migration is never edited.
+- **The bus.** `Everywhere::ext(topic, payload)` tells the extension of every node, itself included. A topic
+  is 1 to 64 bytes of `a-z 0-9 _ . -` and a payload at most 4,096 bytes of JSON text, without the zero
+  character. Delivery is **at most once**, and at most 64 messages are handled at once on a node: past that a
+  message is dropped and the extension's `on_bus_gap` is called, which means "you may have missed messages".
+  A payload is **not authenticated**: anyone who can write to the database's notification channel can send
+  one. Treat a message as a nudge to look at the database again, never as proof of anything, and poll as the
+  backstop.
+- **Jobs.** `AppState::jobs().run_once(name, every, job)`, called from `Extensions::start` on every node,
+  runs a named job on one node of the cluster at a time (`^[a-z][a-z0-9_.]{0,63}$`, at least 1 s apart).
+  The job holds its lease on one node at a time, under an epoch that rises when the holder changes, and a
+  node takes it only from one that is not alive or has let it go. Only what the job writes through
+  `JobLease::fence` in a transaction is exclusive: a job that must not act twice does its database writes
+  that way. Anything else it does (mail, files, bus messages) is **at least once**, because two runs can
+  overlap in a failure. How soon another node takes over depends on the servers' clocks agreeing: keep
+  them within the allowance under "Several servers" (1 s). A draining or stopping node hands its jobs
+  over at once; one that lost its place ends its run.
+- **Commands.** `run_with(ext, commands)` adds `ExtCommand`s to the program; `CommandEnv::open` opens the
+  database for them. The program exits 0 with the line printed, or 1 with the error.
+- **Tests.** The crate feature `testing` of `oswx-server` gives a real server per test
+  (`oswx_server::testing`). Never enable it in a release build.
 
 ## Limits to know about
 

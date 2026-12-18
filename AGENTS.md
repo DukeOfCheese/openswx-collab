@@ -50,10 +50,16 @@ client speaks protocol 2, and is changed only for fixes to that line.
   - `store/` (the `Store` trait; `sqlite.rs`, `postgres.rs`, shared SQL in `sql.rs`), `blobs.rs` and
     `blobs/s3.rs` (files), `migrations/{sqlite,postgres}/` (the schema, embedded in the binary).
   - `serve.rs` (the serving loop: time limits, connection limits, stopping), `config.rs` (settings),
-    `metrics.rs`, `admin.rs` (`migrate`, `db-status`, `create-admin`), `ext.rs` (`Extensions`: what a paid
-    edition plugs in), `error.rs` (`ApiError`), `clock.rs`.
+    `metrics.rs`, `admin.rs` (`migrate`, `db-status`, `create-admin`, `disable-account`, `enable-account`),
+    `ext.rs` (`Extensions`: what a paid edition plugs in; every hook takes a `Context` and a refusing hook
+    refuses with `Refusal`), `error.rs` (`ApiError`), `clock.rs`.
+  - `ext_db.rs` (an extension's SQL access to its own tables, on both databases), `jobs.rs` (named jobs
+    that run once per cluster under a lease fenced by epoch; only `JobLease::fence` writes are exclusive),
+    `accounts.rs` (disabling and enabling an account, shared by the route and the commands),
+    `routes/admin_users.rs` (`/api/admin/users`).
   - `tests/`: integration tests, each with a real server (`tests/common/mod.rs`: `TestServer`, `World`,
-    `Live`, a v2 client). `hardening.rs` has the hostile-input pattern.
+    `Live`, a v2 client; with the `testing` feature it is also the crate's `oswx_server::testing`, for an
+    extension's own tests). `hardening.rs` has the hostile-input pattern.
 - `crates/serverd/` (`oswx-serverd`): the program `openswx-collab-server` (command line, logging, signals,
   exit codes). `run(ext)` is the whole program, for an edition's own `main`.
 - `crates/loadgen/`: the load generator. Results: `bench/results/README.md`.
@@ -98,8 +104,9 @@ client speaks protocol 2, and is changed only for fixes to that line.
 8. **Every table change comes with a migration**, written for SQLite and for PostgreSQL in
    `crates/server/migrations/`, in SQL both read alike (`$n` placeholders, no dialect functions) unless the
    two files must differ. The tests compare the two schemas. Never edit a migration that has been
-   released; add a new one. An extension's migrations are `(id, sql)` pairs, the same ids for both
-   databases.
+   released; add a new one. Every public migration from `0005` starts with the line `-- scope: both`,
+   `-- scope: directory` or `-- scope: region`, the same in both dialects (a test fails otherwise). An
+   extension's migrations are `Migration { id, scope, sql }`, the same ids and scopes for both databases.
 9. **One node holds a document.** An open document, its locks, presence and recent change ids live in the
    memory of the node that holds its lease (`room_leases`, checked by epoch in every journal write).
    Several processes on one PostgreSQL database are supported, with a cluster secret and never on SQLite.
@@ -116,6 +123,7 @@ client speaks protocol 2, and is changed only for fixes to that line.
 ```bash
 cargo fmt --check
 cargo clippy --workspace --all-targets -j 2 -- -D warnings
+cargo clippy -p oswx-server --features testing --all-targets -j 2 -- -D warnings   # the `testing` harness
 cargo test --workspace -j 2                     # SQLite; files in a folder and in an in-process S3
 python tools/test_postgres_rust.py              # the server's suite on PostgreSQL
 # the wheel's tests, after a change to crates/core-py or to the engine (a venv with pytest and msgpack):
