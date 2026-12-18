@@ -385,7 +385,7 @@ struct Recorder(std::sync::Mutex<Vec<Value>>);
 
 #[async_trait::async_trait]
 impl oswx_server::ext::Extensions for Recorder {
-    async fn on_event(&self, event: &oswx_server::ext::Event) {
+    async fn on_event(&self, _ctx: &oswx_server::ext::Context, event: &oswx_server::ext::Event) {
         self.0
             .lock()
             .unwrap()

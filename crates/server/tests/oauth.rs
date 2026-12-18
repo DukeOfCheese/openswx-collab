@@ -808,7 +808,12 @@ struct SeatsRunOut(Mutex<usize>);
 
 #[async_trait]
 impl Extensions for SeatsRunOut {
-    async fn may_add_member(&self, _org: &Id, _current: usize) -> Result<(), String> {
+    async fn may_add_member(
+        &self,
+        _ctx: &oswx_server::ext::Context,
+        _org: &Id,
+        _current: usize,
+    ) -> Result<(), oswx_server::ext::Refusal> {
         let mut left = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if *left == 0 {
             return Err("no seats".into());
@@ -1502,7 +1507,7 @@ struct Recording(Arc<Events>);
 
 #[async_trait]
 impl Extensions for Recording {
-    async fn on_event(&self, event: &Event) {
+    async fn on_event(&self, _ctx: &oswx_server::ext::Context, event: &Event) {
         self.0
             .0
             .lock()

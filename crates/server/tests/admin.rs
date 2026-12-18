@@ -9,7 +9,7 @@ use std::sync::Arc;
 use common::{PgSchema, TestServer, on_postgres};
 use oswx_server::admin::{self, Db};
 use oswx_server::ext::{
-    Dialect, Extensions, Migration, MigrationsError, NoExtensions, check_migrations,
+    Dialect, Extensions, Migration, MigrationsError, NoExtensions, Scope, check_migrations,
 };
 use oswx_server::security::verify_password;
 use oswx_server::store::{ExtensionSchema, SchemaError, Session, new_id};
@@ -20,7 +20,26 @@ use tempfile::TempDir;
 /// `list` as migrations named for their place: `one`, `two`, ...
 fn by_place(list: &[&'static str]) -> Vec<Migration> {
     const IDS: [&str; 4] = ["one", "two", "three", "four"];
-    IDS.iter().copied().zip(list.iter().copied()).collect()
+    IDS.iter()
+        .copied()
+        .zip(list.iter().copied())
+        .map(|(id, sql)| Migration {
+            id,
+            scope: Scope::Both,
+            sql,
+        })
+        .collect()
+}
+
+/// `(id, sql)` pairs as migrations of the scope `both`.
+fn both(list: &[(&'static str, &'static str)]) -> Vec<Migration> {
+    list.iter()
+        .map(|&(id, sql)| Migration {
+            id,
+            scope: Scope::Both,
+            sql,
+        })
+        .collect()
 }
 
 /// An extension that brings these migrations.
@@ -45,13 +64,16 @@ impl Extensions for PerDialect {
 }
 
 /// An extension whose migrations are exactly these, in both dialects.
-struct Named(Vec<Migration>, Vec<Migration>);
+struct Named(
+    Vec<(&'static str, &'static str)>,
+    Vec<(&'static str, &'static str)>,
+);
 
 impl Extensions for Named {
     fn migrations(&self, dialect: Dialect) -> Vec<Migration> {
         match dialect {
-            Dialect::Sqlite => self.0.clone(),
-            Dialect::Postgres => self.1.clone(),
+            Dialect::Sqlite => both(&self.0),
+            Dialect::Postgres => both(&self.1),
         }
     }
 }

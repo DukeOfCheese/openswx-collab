@@ -221,7 +221,12 @@ struct TwoSeats;
 
 #[async_trait]
 impl Extensions for TwoSeats {
-    async fn may_add_member(&self, _org: &Id, current_members: usize) -> Result<(), String> {
+    async fn may_add_member(
+        &self,
+        _ctx: &oswx_server::ext::Context,
+        _org: &Id,
+        current_members: usize,
+    ) -> Result<(), oswx_server::ext::Refusal> {
         if current_members < 2 {
             Ok(())
         } else {
@@ -940,10 +945,15 @@ struct SeatsRunOut(Mutex<usize>);
 
 #[async_trait]
 impl Extensions for SeatsRunOut {
-    async fn may_add_member(&self, _org: &Id, _current: usize) -> Result<(), String> {
+    async fn may_add_member(
+        &self,
+        _ctx: &oswx_server::ext::Context,
+        _org: &Id,
+        _current: usize,
+    ) -> Result<(), oswx_server::ext::Refusal> {
         let mut left = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if *left == 0 {
-            return Err(String::new());
+            return Err(String::new().into());
         }
         *left -= 1;
         Ok(())
@@ -1172,20 +1182,25 @@ struct Recording(Arc<Recorder>);
 
 #[async_trait]
 impl Extensions for Recording {
-    async fn may_add_member(&self, _org: &Id, current: usize) -> Result<(), String> {
+    async fn may_add_member(
+        &self,
+        _ctx: &oswx_server::ext::Context,
+        _org: &Id,
+        current: usize,
+    ) -> Result<(), oswx_server::ext::Refusal> {
         self.0.push(format!("hook may_add_member {current}"));
         Ok(())
     }
 
-    async fn member_added(&self, _org: &Id, _user: &Id) {
+    async fn member_added(&self, _ctx: &oswx_server::ext::Context, _org: &Id, _user: &Id) {
         self.0.push("hook member_added".into());
     }
 
-    async fn member_removed(&self, _org: &Id, _user: &Id) {
+    async fn member_removed(&self, _ctx: &oswx_server::ext::Context, _org: &Id, _user: &Id) {
         self.0.push("hook member_removed".into());
     }
 
-    async fn on_event(&self, event: &Event) {
+    async fn on_event(&self, _ctx: &oswx_server::ext::Context, event: &Event) {
         let v = serde_json::to_value(event).unwrap();
         self.0.push(v["type"].as_str().unwrap().to_owned());
         self.0
@@ -1195,7 +1210,12 @@ impl Extensions for Recording {
             .push(v);
     }
 
-    async fn quota(&self, _org: &Id, what: Quota) -> Result<(), String> {
+    async fn quota(
+        &self,
+        _ctx: &oswx_server::ext::Context,
+        _org: &Id,
+        what: Quota,
+    ) -> Result<(), oswx_server::ext::Refusal> {
         self.0.push(format!("hook quota {what:?}"));
         Ok(())
     }
@@ -1683,7 +1703,12 @@ impl Extensions for HangingSeats {
         Duration::from_secs(1)
     }
 
-    async fn may_add_member(&self, org: &Id, _current: usize) -> Result<(), String> {
+    async fn may_add_member(
+        &self,
+        _ctx: &oswx_server::ext::Context,
+        org: &Id,
+        _current: usize,
+    ) -> Result<(), oswx_server::ext::Refusal> {
         let slow = self.slow.load(Ordering::SeqCst)
             && *org == *self.slow_org.lock().unwrap_or_else(PoisonError::into_inner);
         if slow {
@@ -1757,7 +1782,12 @@ struct TwoSeatsTogether {
 
 #[async_trait]
 impl Extensions for TwoSeatsTogether {
-    async fn may_add_member(&self, _org: &Id, current: usize) -> Result<(), String> {
+    async fn may_add_member(
+        &self,
+        _ctx: &oswx_server::ext::Context,
+        _org: &Id,
+        current: usize,
+    ) -> Result<(), oswx_server::ext::Refusal> {
         if self.gate.load(Ordering::SeqCst) {
             self.both.wait().await;
         }
@@ -1841,7 +1871,7 @@ struct PanicsAfterHub(Hub, Arc<Mutex<Vec<String>>>);
 
 #[async_trait]
 impl Extensions for PanicsAfterHub {
-    async fn member_removed(&self, _org: &Id, user: &Id) {
+    async fn member_removed(&self, _ctx: &oswx_server::ext::Context, _org: &Id, user: &Id) {
         let dropped = self
             .0
             .recorded()
@@ -1854,7 +1884,7 @@ impl Extensions for PanicsAfterHub {
         panic!("a broken member_removed hook");
     }
 
-    async fn on_event(&self, _event: &Event) {
+    async fn on_event(&self, _ctx: &oswx_server::ext::Context, _event: &Event) {
         panic!("a broken audit sink");
     }
 }
@@ -1927,7 +1957,12 @@ struct DemotesTheCaller(Arc<dyn Store>, Mutex<Option<(Id, Id)>>);
 
 #[async_trait]
 impl Extensions for DemotesTheCaller {
-    async fn may_add_member(&self, _org: &Id, _current: usize) -> Result<(), String> {
+    async fn may_add_member(
+        &self,
+        _ctx: &oswx_server::ext::Context,
+        _org: &Id,
+        _current: usize,
+    ) -> Result<(), oswx_server::ext::Refusal> {
         let target = self.1.lock().unwrap().clone();
         if let Some((org, user)) = target {
             let mut tx = self.0.begin().await.unwrap();
@@ -2162,7 +2197,7 @@ impl Extensions for SlowEvents {
         Duration::from_secs(600)
     }
 
-    async fn on_event(&self, _event: &Event) {
+    async fn on_event(&self, _ctx: &oswx_server::ext::Context, _event: &Event) {
         self.0.pass().await;
     }
 }
@@ -2390,7 +2425,12 @@ struct MemberQuota {
 
 #[async_trait]
 impl Extensions for MemberQuota {
-    async fn quota(&self, _org: &Id, what: Quota) -> Result<(), String> {
+    async fn quota(
+        &self,
+        _ctx: &oswx_server::ext::Context,
+        _org: &Id,
+        what: Quota,
+    ) -> Result<(), oswx_server::ext::Refusal> {
         match what {
             Quota::Members if self.full.load(Ordering::SeqCst) => {
                 Err("this plan has no more members".into())

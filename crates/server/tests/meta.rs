@@ -214,12 +214,14 @@ impl Extensions for TestExtension {
         json!({"edition": "test", "seats": 5})
     }
 
-    fn routes(&self, state: AppState) -> Router {
-        Router::new()
-            .route("/api/test/echo", post(echo_count))
-            .route("/api/test/fail", post(fail))
-            .route("/api/test/missing", axum::routing::get(missing))
-            .with_state(state)
+    fn routes(&self, state: AppState) -> Vec<oswx_server::ext::ExtRoutes> {
+        vec![oswx_server::ext::ExtRoutes::new(
+            Router::new()
+                .route("/api/test/echo", post(echo_count))
+                .route("/api/test/fail", post(fail))
+                .route("/api/test/missing", axum::routing::get(missing))
+                .with_state(state),
+        )]
     }
 }
 

@@ -133,6 +133,25 @@ pub(crate) fn client_ip(
     client.to_string()
 }
 
+/// The client's address whole (an IPv6 one is not cut to its /64): what [`ClientAddr`] counts
+/// from, and what a hook's [`crate::ext::Context`] carries. `""` without a peer.
+pub(crate) fn full_address(parts: &Parts, state: &AppState) -> String {
+    // A node of the cluster names the client it saw; a stranger's copy of the header is ignored.
+    if cluster_vouched(&parts.headers, &state.settings.cluster_secret) {
+        let mut named = parts.headers.get_all(CLIENT_ADDRESS_HEADER).iter();
+        if let (Some(value), None) = (named.next(), named.next())
+            && let Some(ip) = value.to_str().ok().and_then(|v| v.parse::<IpAddr>().ok())
+        {
+            return ip.to_string();
+        }
+    }
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    client_ip(peer, &parts.headers, &state.settings.trusted_proxies)
+}
+
 impl FromRequestParts<AppState> for ClientAddr {
     type Rejection = std::convert::Infallible;
 
@@ -140,23 +159,10 @@ impl FromRequestParts<AppState> for ClientAddr {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        // A node of the cluster names the client it saw; a stranger's copy of the header is ignored.
-        if cluster_vouched(&parts.headers, &state.settings.cluster_secret) {
-            let mut named = parts.headers.get_all(CLIENT_ADDRESS_HEADER).iter();
-            if let (Some(value), None) = (named.next(), named.next())
-                && let Some(ip) = value.to_str().ok().and_then(|v| v.parse::<IpAddr>().ok())
-            {
-                return Ok(Self(counted_as(ip).to_string()));
-            }
-        }
-        let peer = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|c| c.0);
-        let ip = client_ip(peer, &parts.headers, &state.settings.trusted_proxies);
-        Ok(Self(match ip.parse::<IpAddr>() {
+        let address = full_address(parts, state);
+        Ok(Self(match address.parse::<IpAddr>() {
             Ok(ip) => counted_as(ip).to_string(),
-            Err(_) => ip,
+            Err(_) => address,
         }))
     }
 }

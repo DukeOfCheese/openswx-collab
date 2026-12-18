@@ -30,9 +30,10 @@ use crate::access::CurrentUser;
 use crate::client_addr::{ClientAddr, network_of};
 use crate::config::Settings;
 use crate::error::{ApiError, ApiJson};
-use crate::ext::{Event, emit};
+use crate::ext::{Event, MeView, emit};
 use crate::limits::{self, Check, Verdict};
 use crate::mail::{Mailed, reset_text, send_after_commit};
+use crate::routes::RequestMeta;
 use crate::routes::meta::{Registration, registration_for};
 use crate::routes::orgs::{accept_invite, approve_invite, find_invite};
 use crate::routes::reset_page::reset_page;
@@ -135,6 +136,7 @@ struct RegisterIn {
 /// 402; [`accept_invite`]: 404 `this invite has just been used` or 409 "try again" on a race).
 async fn register(
     State(state): State<AppState>,
+    meta: RequestMeta,
     ApiJson(body): ApiJson<RegisterIn>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     max_len("email", &body.email, EMAIL_MAX)?;
@@ -152,7 +154,9 @@ async fn register(
     let password_hash = hash_password(&body.password).await;
     let now = state.clock.now();
     // The seat hook is asked before the transaction (never while it holds the writer).
-    let approval = approve_invite(&state, body.invite.as_deref(), &email, None, now).await?;
+    let user_id = new_id();
+    let ctx = meta.context(None).with_actor(&user_id);
+    let approval = approve_invite(&state, &ctx, body.invite.as_deref(), &email, None, now).await?;
 
     // (Joining an organisation changes it: this request takes its turn, as any other does.)
     let turn = match &approval {
@@ -175,7 +179,7 @@ async fn register(
     };
     let first = mode == Registration::FirstUser;
     let user = User {
-        id: new_id(),
+        id: user_id,
         email,
         name,
         password_hash: Some(password_hash),
@@ -207,9 +211,9 @@ async fn register(
     let ext = state.ext.clone();
     state
         .commit_then((tx, turn), |_| async {}, async move {
-            emit(&ext, registered).await;
+            emit(&ext, &ctx, registered).await;
             if let Some(accepted) = accepted {
-                accepted.announce(ext).await;
+                accepted.announce(ext, ctx).await;
             }
         })
         .await?;
@@ -233,6 +237,7 @@ struct LoginIn {
 async fn login(
     State(state): State<AppState>,
     ClientAddr(ip): ClientAddr,
+    meta: RequestMeta,
     ApiJson(body): ApiJson<LoginIn>,
 ) -> Result<Json<Value>, ApiError> {
     max_len("email", &body.email, EMAIL_MAX)?;
@@ -323,8 +328,11 @@ async fn login(
         user: user.id.clone(),
     };
     let ext = state.ext.clone();
+    let ctx = meta.context(None).with_actor(&user.id);
     state
-        .commit_then(tx, |_| async {}, async move { emit(&ext, signed_in).await })
+        .commit_then(tx, |_| async {}, async move {
+            emit(&ext, &ctx, signed_in).await
+        })
         .await?;
     // The session exists: what follows is housekeeping and never changes the answer. The
     // sign-in counts of this client and address are forgotten (N1 counts the failures of every
@@ -342,11 +350,16 @@ async fn login(
 
 /// Ends the session of the token presented (only that one), and closes the document connections
 /// made with it.
-async fn logout(State(state): State<AppState>, user: CurrentUser) -> Result<StatusCode, ApiError> {
+async fn logout(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    meta: RequestMeta,
+) -> Result<StatusCode, ApiError> {
     let mut tx = state.store.begin().await?;
     tx.delete_session(&user.token_hash).await?;
     let (revoker, hash) = (state.clone(), user.token_hash.clone());
     let ext = state.ext.clone();
+    let ctx = meta.context(Some(&user));
     state
         .commit_then(
             tx,
@@ -358,7 +371,7 @@ async fn logout(State(state): State<AppState>, user: CurrentUser) -> Result<Stat
                     .drop_session_with(&hash, code, reason)
                     .await;
             },
-            async move { emit(&ext, Event::SignedOut { user: user.id }).await },
+            async move { emit(&ext, &ctx, Event::SignedOut { user: user.id }).await },
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -376,7 +389,29 @@ async fn load(state: &AppState, user: &CurrentUser) -> Result<User, ApiError> {
 }
 
 async fn me(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
-    Ok(Json(me_out(&load(&state, &user).await?)))
+    let account = load(&state, &user).await?;
+    let owns_an_org = state
+        .store
+        .orgs_of_user(&account.id)
+        .await?
+        .iter()
+        .any(|org| org.role == "owner");
+    let extra = crate::ext::me_info(
+        &state.ext,
+        &MeView {
+            user: &account.id,
+            is_server_admin: account.is_server_admin,
+            owns_an_org,
+        },
+    );
+    let mut out = me_out(&account);
+    // The extension adds keys; the server's own are never replaced.
+    if let (Some(out), Value::Object(extra)) = (out.as_object_mut(), extra) {
+        for (key, value) in extra {
+            out.entry(key).or_insert(value);
+        }
+    }
+    Ok(Json(out))
 }
 
 #[derive(Debug, Deserialize)]
@@ -420,6 +455,7 @@ pub(crate) async fn confirm(
 async fn update_me(
     State(state): State<AppState>,
     current: CurrentUser,
+    meta: RequestMeta,
     ApiJson(body): ApiJson<MeIn>,
 ) -> Result<Json<Value>, ApiError> {
     let name = match &body.name {
@@ -469,6 +505,7 @@ async fn update_me(
     let changed = password_hash.is_some();
     let (revoker, ext) = (state.clone(), state.ext.clone());
     let (revoked, announced) = (user.id.clone(), user.id.clone());
+    let ctx = meta.context(Some(&current));
     state
         .commit_then(
             tx,
@@ -484,7 +521,7 @@ async fn update_me(
             },
             async move {
                 if changed {
-                    emit(&ext, Event::PasswordChanged { user: announced }).await;
+                    emit(&ext, &ctx, Event::PasswordChanged { user: announced }).await;
                 }
             },
         )
@@ -509,6 +546,7 @@ struct ResetIn {
 async fn request_reset(
     State(state): State<AppState>,
     ClientAddr(ip): ClientAddr,
+    meta: RequestMeta,
     ApiJson(body): ApiJson<ResetIn>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     if !state.mailer.configured() {
@@ -584,7 +622,7 @@ async fn request_reset(
                 }
             }
             let requested = Event::PasswordResetRequested { user: user.id };
-            emit(&after.ext, requested).await;
+            emit(&after.ext, &meta.context(None), requested).await;
         })
         .await?;
     Ok(answer)
@@ -626,6 +664,7 @@ struct ResetConfirmIn {
 async fn confirm_reset(
     State(state): State<AppState>,
     ClientAddr(ip): ClientAddr,
+    meta: RequestMeta,
     ApiJson(body): ApiJson<ResetConfirmIn>,
 ) -> Result<Json<Value>, ApiError> {
     max_len("token", &body.token, TOKEN_MAX)?;
@@ -668,6 +707,7 @@ async fn confirm_reset(
     // (Stored as `clean_email` gives it, as sign-in keys it.)
     let signed_in_as = clean_email(&user.email).unwrap_or_else(|_| user.email.clone());
     let ext = state.ext.clone();
+    let ctx = meta.context(None).with_actor(&user.id);
     state
         .commit_then(
             tx,
@@ -688,7 +728,7 @@ async fn confirm_reset(
             async move {
                 tracing::info!(user = %user.id, "password set through a reset link");
                 let completed = Event::PasswordResetCompleted { user: user.id };
-                emit(&ext, completed).await;
+                emit(&ext, &ctx, completed).await;
             },
         )
         .await?;

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 
 use crate::config::{Database, Settings};
-use crate::ext::{Dialect, Extensions, check_migrations};
+use crate::ext::{Dialect, Extensions, Migration, check_migrations};
 use crate::security::{PASSWORD_LEN, clean_email, hash_password};
 use crate::store::postgres::PgConfig;
 use crate::store::{
@@ -124,15 +124,11 @@ impl Db {
     }
 }
 
-/// The SQL of the extension's migrations for `dialect`, once they are known to keep the rule of
+/// The extension's migrations for `dialect`, once they are known to keep the rule of
 /// [`Extensions::migrations`] (the same steps for both dialects).
-fn migrations_of(ext: &dyn Extensions, dialect: Dialect) -> anyhow::Result<Vec<&'static str>> {
+fn migrations_of(ext: &dyn Extensions, dialect: Dialect) -> anyhow::Result<Vec<Migration>> {
     check_migrations(ext)?;
-    Ok(ext
-        .migrations(dialect)
-        .into_iter()
-        .map(|(_, sql)| sql)
-        .collect())
+    Ok(ext.migrations(dialect))
 }
 
 fn version(v: Option<i64>) -> String {
