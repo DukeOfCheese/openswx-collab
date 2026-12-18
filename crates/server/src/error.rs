@@ -259,6 +259,113 @@ impl<T: Serialize> IntoResponse for ApiJson<T> {
     }
 }
 
+/// What a form that does not parse, or lacks a field, is told. Fixed: a decode error can quote the
+/// input, and a form can carry a password.
+pub const BAD_FORM: &str = "the form could not be read";
+
+/// What a request whose body is not a form is told.
+pub const NOT_A_FORM: &str = "send the body as application/x-www-form-urlencoded";
+
+/// A form body (`application/x-www-form-urlencoded`). Use this rather than `axum::Form`: another
+/// content type is 415, a body that does not parse, lacks a field, or is not UTF-8 once decoded is
+/// 422 [`BAD_FORM`] (a body that cannot be read at all is 400 [`BAD_FORM`]), a decoded
+/// value holding the zero character is 422 [`ZERO_CHARACTER`], and a body over the route's limit is
+/// 413, each with a `{"detail": "..."}` body. The refusals are fixed texts: neither a value nor the
+/// body is ever put in an answer or a log (a form can carry a password).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApiForm<T>(pub T);
+
+impl<T, S> FromRequest<S> for ApiForm<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let is_form = req
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|essence| {
+                essence
+                    .trim()
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+            });
+        if !is_form {
+            return Err(detail_response(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                NOT_A_FORM,
+            ));
+        }
+        let bytes = match axum::body::Bytes::from_request(req, state).await {
+            Ok(bytes) => bytes,
+            Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+                return Err(ApiError::TooLarge.into_response());
+            }
+            Err(_) => return Err(detail_response(StatusCode::BAD_REQUEST, BAD_FORM)),
+        };
+        let bad = || detail_response(StatusCode::UNPROCESSABLE_ENTITY, BAD_FORM);
+        // The decoder passes a bad escape (`%ZZ`) through as text; a form with one is refused.
+        let escapes_ok = bytes.iter().enumerate().all(|(i, b)| {
+            *b != b'%'
+                || bytes
+                    .get(i + 1..i + 3)
+                    .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+        });
+        if !escapes_ok || !decodes_to_utf8(&bytes) {
+            return Err(bad());
+        }
+        let pairs: Vec<(String, String)> =
+            serde_urlencoded::from_bytes(&bytes).map_err(|_| bad())?;
+        if pairs
+            .iter()
+            .any(|(k, v)| k.contains('\0') || v.contains('\0'))
+        {
+            return Err(ApiError::Unprocessable(ZERO_CHARACTER.into()).into_response());
+        }
+        serde_urlencoded::from_bytes(&bytes)
+            .map(Self)
+            .map_err(|_| bad())
+    }
+}
+
+/// Whether a form body, percent-decoded (`+` is a space), is valid UTF-8: the decoder would
+/// otherwise replace what is not with U+FFFD, and binary data is refused (rule 4). Assumes the
+/// escapes are well formed. `&` and `=` are ASCII, so checking the body whole checks every key and
+/// value.
+fn decodes_to_utf8(body: &[u8]) -> bool {
+    let hex = |b: u8| {
+        char::from(b)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let mut decoded = Vec::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        match body[i] {
+            b'%' => {
+                let value = body
+                    .get(i + 1..i + 3)
+                    .and_then(|h| Some(hex(h[0])? << 4 | hex(h[1])?));
+                let Some(value) = value else { return false };
+                decoded.push(value);
+                i += 3;
+            }
+            b'+' => {
+                decoded.push(b' ');
+                i += 1;
+            }
+            b => {
+                decoded.push(b);
+                i += 1;
+            }
+        }
+    }
+    std::str::from_utf8(&decoded).is_ok()
+}
+
 /// Path parameters. Use this rather than `axum::extract::Path`: a segment that does not parse is 400
 /// with a `{"detail": "..."}` body rather than plain text.
 #[derive(Debug, Clone, Copy, Default)]
@@ -344,5 +451,148 @@ mod tests {
         let response = ApiError::RateLimited.into_response();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(response.headers().get("retry-after").is_none());
+    }
+
+    #[derive(Debug, serde::Deserialize, PartialEq)]
+    struct Login {
+        email: String,
+        password: String,
+    }
+
+    fn form_request(content_type: Option<&str>, body: &str) -> Request {
+        let mut r = Request::builder().method("POST").uri("/");
+        if let Some(c) = content_type {
+            r = r.header("content-type", c);
+        }
+        r.body(axum::body::Body::from(body.to_owned())).unwrap()
+    }
+
+    const FORM: &str = "application/x-www-form-urlencoded";
+
+    async fn read(content_type: Option<&str>, body: &str) -> Result<ApiForm<Login>, Box<Response>> {
+        ApiForm::<Login>::from_request(form_request(content_type, body), &())
+            .await
+            .map_err(Box::new)
+    }
+
+    #[tokio::test]
+    async fn a_form_body_is_read() {
+        let ApiForm(login) = read(Some(FORM), "email=a%40b.c&password=p+w%26x")
+            .await
+            .unwrap();
+        assert_eq!(
+            login,
+            Login {
+                email: "a@b.c".into(),
+                password: "p w&x".into()
+            }
+        );
+        // A charset parameter and another spelling of the type are the same type.
+        let ok = read(
+            Some("Application/X-WWW-Form-Urlencoded; charset=UTF-8"),
+            "email=a&password=b",
+        )
+        .await;
+        assert!(ok.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_form_of_another_type_is_415() {
+        for ct in [Some("application/json"), Some("text/plain"), None] {
+            let response = read(ct, "email=a&password=b").await.unwrap_err();
+            assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            assert_eq!(
+                body(*response).await,
+                serde_json::json!({"detail": NOT_A_FORM})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_malformed_form_is_422() {
+        // A bad escape, and a missing field: the answer is fixed text; no value is in it (the
+        // password here must never come back, whatever the decoder says).
+        for text in [
+            "email=a&password=hunter2-%ZZ",
+            "email=a&password=%ZZ",
+            "email=ada%40example.com",
+            "password=hunter2-secret",
+            "email=a&email=b&password=hunter2-secret",
+            // Not UTF-8: from a bad escape, in a key, and as raw bytes (below).
+            "email=a&password=hunter2-%FF",
+            "email=a&password=hunter2-%C3%28",
+            "em%FFail=a&password=hunter2",
+        ] {
+            let response = read(Some(FORM), text).await.unwrap_err();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{text}"
+            );
+            let answer = body(*response).await;
+            assert_eq!(answer, serde_json::json!({"detail": BAD_FORM}), "{text}");
+            assert!(!answer.to_string().contains("hunter2"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_form_of_raw_bytes_that_are_not_utf8_is_422() {
+        let mut raw = b"email=a&password=hunter2-".to_vec();
+        raw.push(0xFF);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", FORM)
+            .body(axum::body::Body::from(raw))
+            .unwrap();
+        let response = ApiForm::<Login>::from_request(request, &())
+            .await
+            .unwrap_err();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let answer = body(response).await;
+        assert_eq!(answer, serde_json::json!({"detail": BAD_FORM}));
+    }
+
+    #[tokio::test]
+    async fn a_form_with_the_zero_character_is_422() {
+        for text in [
+            "email=a%00b&password=x",
+            "email=a&password=%00",
+            "em%00ail=a&password=x",
+        ] {
+            let response = read(Some(FORM), text).await.unwrap_err();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{text}"
+            );
+            assert_eq!(
+                body(*response).await,
+                serde_json::json!({"detail": ZERO_CHARACTER})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_form_over_the_limit_is_413() {
+        use tower_service::Service;
+        async fn handler(ApiForm(login): ApiForm<Login>) -> String {
+            login.email
+        }
+        let mut app = axum::Router::new()
+            .route("/", axum::routing::post(handler))
+            .layer(axum::extract::DefaultBodyLimit::max(32));
+        let small = app
+            .call(form_request(Some(FORM), "email=a&password=b"))
+            .await
+            .unwrap();
+        assert_eq!(small.status(), StatusCode::OK);
+        let big = format!("email=a&password={}", "x".repeat(64));
+        let response = app.call(form_request(Some(FORM), &big)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            body(response).await,
+            serde_json::json!({"detail": "too large"})
+        );
     }
 }

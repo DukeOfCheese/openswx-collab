@@ -94,7 +94,8 @@ use crate::limits::{self, Check};
 use crate::oauth::{Identity, OAuthError, Provider};
 use crate::routes::RequestMeta;
 use crate::routes::auth::{
-    CHECKED_PASSWORD_MAX, EMAIL_MAX, NAME_MAX, TOKEN_MAX, confirm, max_len, me_out, start_session,
+    CHECKED_PASSWORD_MAX, EMAIL_MAX, NAME_MAX, TOKEN_MAX, confirm, full_lifetime, max_len, me_out,
+    start_session,
 };
 use crate::routes::meta::{Registration, registration_for};
 use crate::routes::orgs::{
@@ -1006,7 +1007,15 @@ async fn exchange_for_session(
         _ => return used_up(&state, tx, ApiError::Forbidden(DISABLED)).await,
     };
     tx.delete_expired_user_sessions(&user.id, now).await?;
-    let token = start_session(&mut *tx, &state.settings, &user.id, label, now).await?;
+    let token = start_session(
+        &mut *tx,
+        &state.settings,
+        &user.id,
+        label,
+        now,
+        full_lifetime(&state.settings),
+    )
+    .await?;
     tx.clear_failed_sign_ins(&user.id).await?;
     let network = network_of(ip);
     if !network.is_empty() {
