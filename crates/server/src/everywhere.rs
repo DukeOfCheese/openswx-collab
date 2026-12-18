@@ -3,6 +3,7 @@
 //! publishes it on the bus ([`crate::bus`]); [`listener`] applies on this node what the other
 //! nodes publish.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -164,7 +165,7 @@ impl Everywhere<'_> {
 }
 
 /// How many extension messages are handed to the extension at once on one node; the rest are
-/// dropped with a warning (the bus is at most once, and the extension polls as its backstop).
+/// dropped with a warning and the extension is told of a gap ([`Extensions::on_bus_gap`]).
 pub const EXT_AT_ONCE: usize = 64;
 
 /// What a node knows to apply what another sent: the effects' targets, and the clock that dates
@@ -181,6 +182,8 @@ struct Listener {
     ext: Arc<dyn Extensions>,
     /// Bounds the extension messages handed over at once.
     ext_slots: Arc<Semaphore>,
+    /// Whether a gap told to the extension for a dropped message is still on its way.
+    ext_gap_pending: Arc<AtomicBool>,
 }
 
 /// What [`recover`] needs, and nothing else: the listener holds this rather than the whole state.
@@ -329,6 +332,14 @@ async fn apply(l: &Listener, from: &str, msg: BusMsg) {
         BusMsg::Ext { topic, payload } => {
             let Ok(permit) = Arc::clone(&l.ext_slots).try_acquire_owned() else {
                 tracing::warn!("the extension is too slow: a bus message was dropped");
+                // (Told as a gap, at most one at a time: a flood does not spawn one per message.)
+                if !l.ext_gap_pending.swap(true, Ordering::SeqCst) {
+                    let (extension, pending) = (l.ext.clone(), l.ext_gap_pending.clone());
+                    tokio::spawn(async move {
+                        pending.store(false, Ordering::SeqCst);
+                        ext::deliver_bus_gap(&extension).await;
+                    });
+                }
                 return;
             };
             let extension = l.ext.clone();
@@ -360,6 +371,7 @@ pub(crate) fn listener(state: &AppState) -> impl Future<Output = ()> + Send + 's
         drop_users: Arc::new(Semaphore::new(DROP_USER_AT_ONCE)),
         ext: state.ext.clone(),
         ext_slots: Arc::new(Semaphore::new(EXT_AT_ONCE)),
+        ext_gap_pending: Arc::default(),
     };
     let recoverer = Recoverer {
         recovery: Recovery::of(state),

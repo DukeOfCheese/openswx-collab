@@ -153,7 +153,7 @@ async fn a_slow_extension_does_not_hold_up_the_bus() {
         .expect("b's connection was closed in time");
     assert_eq!(closed.0, 4401);
     // (The extension did get the message, and is still busy with it.)
-    assert_eq!(on_b.count(), 1);
+    until("b's extension was told", 2, || on_b.count() == 1).await;
 }
 
 #[tokio::test]
@@ -186,4 +186,27 @@ async fn an_oversized_or_badly_named_topic_is_refused() {
     assert_eq!(exact.to_string().len(), EXT_PAYLOAD_MAX);
     e.ext(&"a".repeat(EXT_TOPIC_MAX), exact).await.unwrap();
     until("the bounds were accepted", 2, || rec.count() == 1).await;
+}
+
+#[tokio::test]
+async fn a_message_dropped_for_a_slow_extension_is_told_as_a_gap() {
+    use oswx_server::everywhere::EXT_AT_ONCE;
+    let on_a = Arc::new(Recorder::default());
+    let on_b = Arc::new(Recorder {
+        slow: Duration::from_secs(60),
+        ..Recorder::default()
+    });
+    let (a, _b, _) = TestServer::start_cluster_ext(on_a, on_b.clone(), |_| {}).await;
+    for n in 0..EXT_AT_ONCE + 6 {
+        a.state
+            .everywhere()
+            .ext("licence", json!({"n": n}))
+            .await
+            .unwrap();
+    }
+    until("b's extension was told of the gap", 5, || {
+        on_b.gaps.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    assert!(on_b.count() <= EXT_AT_ONCE);
 }

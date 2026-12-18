@@ -510,6 +510,11 @@ async fn a_forged_ext_message_is_dropped() {
         ext("licence", r#""a\u0000b""#),
         ext("licence", r#"{"k\u0000":1}"#),
         ext("licence", r#"{"a":["ok","b\u0000"]}"#),
+        // Nested deeper than the parser reads.
+        ext(
+            "licence",
+            &format!("{}{}", "[".repeat(200), "]".repeat(200)),
+        ),
         // A topic that is not text, and one that is missing.
         r#"{"v":1,"from":"x","k":"ext","topic":7,"payload":{}}"#.to_owned(),
         r#"{"v":1,"from":"x","k":"ext","payload":{}}"#.to_owned(),
