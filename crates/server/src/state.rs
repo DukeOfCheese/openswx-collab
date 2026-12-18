@@ -485,7 +485,8 @@ impl AppState {
         self.hub.begin_drain();
         match tokio::time::timeout(
             DRAIN_ROW_WAIT,
-            self.cluster.write_draining(self.store.as_ref(), &self.node_id),
+            self.cluster
+                .write_draining(self.store.as_ref(), &self.node_id),
         )
         .await
         {

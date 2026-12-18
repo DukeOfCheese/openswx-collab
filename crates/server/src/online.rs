@@ -435,7 +435,10 @@ mod tests {
         board.seen_alive("n1");
         assert!(!board.has_left("n1"), "no waiting for the next refresh");
         board.seen_alive("n3");
-        assert!(!board.has_left("n3"), "a node never seen alive is no different");
+        assert!(
+            !board.has_left("n3"),
+            "a node never seen alive is no different"
+        );
         assert!(!board.has_left("n2"));
     }
 
