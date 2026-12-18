@@ -326,3 +326,62 @@ async fn one_server_stops_as_before() {
     let took = begun.elapsed();
     assert!(took < Duration::from_secs(2), "the stop took {took:?}");
 }
+
+/// A node registering again as the drain begins: its row was built before the drain (it said `live`),
+/// and is written after the drain's own write of `draining`. Once the drain has returned, no row
+/// of the node says `live` again.
+#[tokio::test]
+async fn a_registration_in_flight_at_the_drain_does_not_write_live_after_it() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !common::on_postgres() {
+        return;
+    }
+    let (server, flaky) = TestServer::start_flaky_full(
+        |s| {
+            clustered(s);
+            s.node_dead_after = 5.0;
+        },
+        common::new_journal,
+        |_| {},
+    )
+    .await;
+    let until = Instant::now() + Duration::from_secs(5);
+    while row(&server).await.is_none() {
+        assert!(Instant::now() < until, "the node never registered");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The row is marked stopped (by someone else): the node's next beat finds it lapsed and
+    // registers again, and the registration waits at the gate, its row built as `live`.
+    flaky.refresh_gate.shut();
+    server
+        .state
+        .store
+        .set_node_state(&server.state.node_id, "stopped")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), flaky.refresh_gate.until_waiting(1))
+        .await
+        .expect("the node registers again");
+    // The drain begins meanwhile, and the registration goes on a moment after.
+    let state = server.state.clone();
+    let drain = tokio::spawn(async move { state.begin_drain().await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    flaky.refresh_gate.open();
+    assert!(drain.await.unwrap());
+    // (The registration lands now, if it was not waited for: look for `live` for a while.)
+    let until = Instant::now() + Duration::from_millis(1_500);
+    let mut seen = Vec::new();
+    while Instant::now() < until {
+        if let Some(r) = row(&server).await {
+            seen.push(r.state);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        seen.iter().any(|s| s == "draining") && seen.iter().all(|s| s == "draining"),
+        "the row said {:?}",
+        seen.iter().collect::<std::collections::BTreeSet<_>>()
+    );
+}

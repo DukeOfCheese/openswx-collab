@@ -673,21 +673,29 @@ mod tests {
     use crate::bus::{BusMsg, Envelope};
     use oswx_core::wire::{ServerMsg, encode_server};
 
-    /// Every piece, in the worst envelope (long ids and node name), goes through the bus encoder,
-    /// and together the pieces hold every component once, in order.
+    /// An id of the most bytes the bus takes ([`crate::pgbus::ID_MAX`]) whose JSON text is the
+    /// longest: a control character is written as `\u0001`, six bytes for one.
+    fn widest_id() -> String {
+        "\u{1}".repeat(crate::pgbus::ID_MAX)
+    }
+
+    /// Every piece, in the worst envelope (the node and the assembly named by the longest ids the
+    /// bus takes, as wide as they go in its JSON text), goes through the bus encoder, and together
+    /// the pieces hold every component once, in order.
     fn check(part: &str, ids: Vec<String>) -> usize {
         let pieces = reference_updates(part, ids.clone());
         let mut all = Vec::new();
         for msg in &pieces {
             let frame = encode_server(msg);
             let envelope = Envelope {
-                from: "n".repeat(64),
+                from: widest_id(),
                 msg: BusMsg::Notify {
-                    doc: "d".repeat(64),
+                    doc: widest_id(),
                     frame,
                 },
             };
-            crate::pgbus::encode(&envelope).expect("a piece fits the bus");
+            let text = crate::pgbus::encode(&envelope).expect("a piece fits the bus");
+            assert!(text.len() <= crate::pgbus::MAX_PAYLOAD);
             let ServerMsg::ReferenceUpdate {
                 document,
                 components,
@@ -709,7 +717,7 @@ mod tests {
         assert_eq!(check("part", vec!["c1".into()]), 1);
         for (count, width) in [(300, 50), (5_000, 8), (200, 300), (40, 31), (3, 1_500)] {
             let ids = (0..count).map(|n| format!("{n:0>width$}")).collect();
-            let pieces = check(&"p".repeat(64), ids);
+            let pieces = check(&widest_id(), ids);
             assert!(pieces >= 1);
         }
         assert!(

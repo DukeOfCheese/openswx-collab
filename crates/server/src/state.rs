@@ -474,8 +474,9 @@ impl AppState {
     /// the node's row says `draining` (the others still count it alive and relay to it, but a
     /// client is not sent here for a document nobody holds), and `/api/ready` says 503. Answers
     /// `false`, and does nothing, on a server with no cluster secret (it has no one to hand its
-    /// documents to). The row is written within [`DRAIN_ROW_WAIT`]; a failure is a warning (the
-    /// heartbeat's re-registration, or the stop's `stopped`, says it later).
+    /// documents to). The row is written within [`DRAIN_ROW_WAIT`], after a registration that is
+    /// writing it (one that read the node as not draining must not say `live` over this); a failure
+    /// is a warning (the heartbeat's re-registration, or the stop's `stopped`, says it later).
     pub async fn begin_drain(&self) -> bool {
         if self.settings.cluster_secret.is_empty() {
             return false;
@@ -484,8 +485,8 @@ impl AppState {
         self.hub.begin_drain();
         match tokio::time::timeout(
             DRAIN_ROW_WAIT,
-            self.store
-                .set_node_state(&self.node_id, crate::cluster::DRAINING),
+            self.cluster
+                .write_draining(self.store.as_ref(), &self.node_id),
         )
         .await
         {
