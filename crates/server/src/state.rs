@@ -71,6 +71,9 @@ pub struct AppState {
     pub ready_cache: Duration,
     /// The sign-in, reset and OAuth-start limits, counted in the database ([`crate::limits`]).
     pub limits: Arc<crate::limits::Limits>,
+    /// The background jobs this node runs when it holds their leases ([`crate::jobs`]); ended by
+    /// [`AppState::shutdown`], which then releases the leases.
+    pub job_set: Arc<crate::jobs::JobSet>,
 }
 
 /// What the revoking steps of [`AppState::commit_then`] know of the commit.
@@ -238,6 +241,7 @@ impl AppState {
             org_queue: OrgQueue::default(),
             ready_cache: crate::routes::meta::READY_CACHE,
             limits,
+            job_set: Arc::default(),
         }
     }
 
@@ -511,6 +515,8 @@ impl AppState {
     ) {
         self.purger.signal_stop();
         self.limits.stop();
+        // (No job starts a run from here on; the leases are released with the node's last writes.)
+        self.job_set.stop().await;
         // (So that no step after a commit waits for a mail server while the journal waits.)
         self.mail.stop_waiting();
         self.hub.shutdown().await;
@@ -538,6 +544,17 @@ impl AppState {
             );
         }
         self.journal.close().await;
+        // (A job another node may take at once: bounded like the next write.)
+        match tokio::time::timeout(
+            stop_wait,
+            crate::jobs::release_all(self.store.as_ref(), &self.node_id),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("the node's job leases could not be released: {e:#}"),
+            Err(_) => tracing::warn!("the node's job leases could not be released in time"),
+        }
         // (Last of the writes, and bounded: a stuck database must not use up the stop's time.)
         // (A STOPPED that is skipped costs the others only `dead_after` seconds of waiting.)
         match tokio::time::timeout(stop_wait, self.store.set_node_state(&self.node_id, STOPPED))

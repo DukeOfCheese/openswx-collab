@@ -27,7 +27,14 @@ pub struct HeldElsewhere {
     pub address: String,
 }
 
-use crate::store::{RoomLease, Store};
+use crate::store::{NodeRow, RoomLease, Store};
+
+/// Whether a lease's holder still counts as alive: it has a row in `nodes`, is not `stopped` and
+/// was seen within `dead_after` seconds of `now`. A lease whose holder is not alive may be taken
+/// ([`acquire`], and a job's lease in [`crate::jobs::claim`]).
+pub(crate) fn holder_is_alive(node: Option<&NodeRow>, now: f64, dead_after: f64) -> bool {
+    node.is_some_and(|n| n.state != crate::cluster::STOPPED && n.seen_at >= now - dead_after)
+}
 
 /// Takes the room lease of `doc` for `node_id` until `now + dead_after`, in one transaction, and
 /// answers the new epoch: 1 for a document that never had a lease (a new document's snapshot was
@@ -57,8 +64,7 @@ pub async fn acquire(
         && !row.node_id.is_empty()
         && row.node_id != node_id
         && let Some(holder) = tx.node(&row.node_id).await?
-        && holder.state != crate::cluster::STOPPED
-        && holder.seen_at >= now - dead_after
+        && holder_is_alive(Some(&holder), now, dead_after)
     {
         tx.rollback().await?;
         return Err(HeldElsewhere {
