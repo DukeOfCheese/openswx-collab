@@ -80,6 +80,8 @@ protocol or the database; the change is listed here).
 - A server forgets that another server left the cluster after a minute (it kept the last 1,024 for ever), and
   a relay to a holder that has come back is no longer closed 4410 because the holder was still marked as
   gone for up to a second.
+- A server that registers again as it starts to drain no longer leaves its row saying `live`: the drain's
+  write of `draining` waits for a registration that is writing the row, and none writes `live` after it.
 
 ### Changed
 - A server that lost its place in the cluster (its heartbeat failed) now closes its clients and refuses new
