@@ -625,6 +625,8 @@ impl TestServer {
             oswx_server::purge::RETRY,
         );
         state.org_queue = oswx_server::org_queue::OrgQueue::default();
+        // (Its own jobs: the first's stay with the first.)
+        state.job_set = Arc::default();
         let db = open_store(&state.settings, state.ext.as_ref()).await;
         let reopened: Arc<dyn Store> = db.store();
         match &self.store_kind {
@@ -715,6 +717,8 @@ impl TestServer {
             oswx_server::purge::RETRY,
         );
         state.org_queue = oswx_server::org_queue::OrgQueue::default();
+        // (Its own jobs: the first's stay with the first.)
+        state.job_set = Arc::default();
         state.after_commits = Arc::default();
         state.http = Arc::default();
         state.mail = Arc::new(oswx_server::mail::MailSends::new(s.max_mail_sends));

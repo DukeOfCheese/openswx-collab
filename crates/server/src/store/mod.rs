@@ -813,7 +813,8 @@ pub struct NodeRow {
 }
 
 /// One background job's lease (`job_leases`): which node runs it, fenced by `epoch`. `node_id` is
-/// empty when nobody holds it.
+/// empty when nobody holds it. `expires_at` is informational: whether a holder may be replaced is
+/// judged from its row in `nodes` ([`crate::lease::holder_is_alive`]), never from it.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct JobLeaseRow {
     pub name: String,
