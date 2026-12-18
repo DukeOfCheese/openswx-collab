@@ -170,3 +170,32 @@ async fn issue_never_outlives_session_days() {
         .unwrap();
     assert_eq!(row.expires_at, 1000.0 + 3600.0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn successful_check_passwords_leave_no_counts_behind() {
+    let server = TestServer::start().await;
+    let (_, ada) = server.register("ada@example.com").await;
+    let client = "198.51.100.9";
+    // More than L1's ten in a row: each success takes its own count back, so none is refused.
+    for k in 0..11 {
+        let user = check_password(&server.state, client, "ada@example.com", PASSWORD)
+            .await
+            .unwrap_or_else(|e| panic!("try {k}: {e:?}"));
+        assert_eq!(user.id, ada);
+    }
+    let failed: i64 = server
+        .scalar(&format!(
+            "SELECT failed_sign_ins FROM users WHERE id = '{ada}'"
+        ))
+        .await;
+    assert_eq!(failed, 0, "C1 is back to nothing");
+    // The login route is not held back either.
+    let (status, body) = server
+        .post(
+            "/api/auth/login",
+            None,
+            json!({"email": "ada@example.com", "password": PASSWORD}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

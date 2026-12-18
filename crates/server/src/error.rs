@@ -267,7 +267,8 @@ pub const BAD_FORM: &str = "the form could not be read";
 pub const NOT_A_FORM: &str = "send the body as application/x-www-form-urlencoded";
 
 /// A form body (`application/x-www-form-urlencoded`). Use this rather than `axum::Form`: another
-/// content type is 415, a body that does not parse or lacks a field is 422 [`BAD_FORM`], a decoded
+/// content type is 415, a body that does not parse, lacks a field, or is not UTF-8 once decoded is
+/// 422 [`BAD_FORM`] (a body that cannot be read at all is 400 [`BAD_FORM`]), a decoded
 /// value holding the zero character is 422 [`ZERO_CHARACTER`], and a body over the route's limit is
 /// 413, each with a `{"detail": "..."}` body. The refusals are fixed texts: neither a value nor the
 /// body is ever put in an answer or a log (a form can carry a password).
@@ -313,7 +314,7 @@ where
                     .get(i + 1..i + 3)
                     .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
         });
-        if !escapes_ok {
+        if !escapes_ok || !decodes_to_utf8(&bytes) {
             return Err(bad());
         }
         let pairs: Vec<(String, String)> =
@@ -328,6 +329,41 @@ where
             .map(Self)
             .map_err(|_| bad())
     }
+}
+
+/// Whether a form body, percent-decoded (`+` is a space), is valid UTF-8: the decoder would
+/// otherwise replace what is not with U+FFFD, and binary data is refused (rule 4). Assumes the
+/// escapes are well formed. `&` and `=` are ASCII, so checking the body whole checks every key and
+/// value.
+fn decodes_to_utf8(body: &[u8]) -> bool {
+    let hex = |b: u8| {
+        char::from(b)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let mut decoded = Vec::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        match body[i] {
+            b'%' => {
+                let value = body
+                    .get(i + 1..i + 3)
+                    .and_then(|h| Some(hex(h[0])? << 4 | hex(h[1])?));
+                let Some(value) = value else { return false };
+                decoded.push(value);
+                i += 3;
+            }
+            b'+' => {
+                decoded.push(b' ');
+                i += 1;
+            }
+            b => {
+                decoded.push(b);
+                i += 1;
+            }
+        }
+    }
+    std::str::from_utf8(&decoded).is_ok()
 }
 
 /// Path parameters. Use this rather than `axum::extract::Path`: a segment that does not parse is 400
@@ -482,6 +518,10 @@ mod tests {
             "email=ada%40example.com",
             "password=hunter2-secret",
             "email=a&email=b&password=hunter2-secret",
+            // Not UTF-8: from a bad escape, in a key, and as raw bytes (below).
+            "email=a&password=hunter2-%FF",
+            "email=a&password=hunter2-%C3%28",
+            "em%FFail=a&password=hunter2",
         ] {
             let response = read(Some(FORM), text).await.unwrap_err();
             assert_eq!(
@@ -493,6 +533,24 @@ mod tests {
             assert_eq!(answer, serde_json::json!({"detail": BAD_FORM}), "{text}");
             assert!(!answer.to_string().contains("hunter2"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_form_of_raw_bytes_that_are_not_utf8_is_422() {
+        let mut raw = b"email=a&password=hunter2-".to_vec();
+        raw.push(0xFF);
+        let request = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header("content-type", FORM)
+            .body(axum::body::Body::from(raw))
+            .unwrap();
+        let response = ApiForm::<Login>::from_request(request, &())
+            .await
+            .unwrap_err();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let answer = body(response).await;
+        assert_eq!(answer, serde_json::json!({"detail": BAD_FORM}));
     }
 
     #[tokio::test]

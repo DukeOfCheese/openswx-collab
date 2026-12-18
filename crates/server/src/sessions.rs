@@ -22,9 +22,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::error::ApiError;
-use crate::security::{new_token, token_hash};
+use crate::routes::auth::start_session;
 use crate::state::{AppState, Committed};
-use crate::store::{Id, Session, Store};
+use crate::store::{Id, Store};
 
 /// The longest session label kept; longer ones are cut, as the Python server does.
 pub const LABEL_MAX: usize = 200;
@@ -201,21 +201,8 @@ pub async fn issue(
     lifetime: Duration,
 ) -> anyhow::Result<String> {
     let now = state.clock.now();
-    let cap = f64::from(state.settings.session_days) * 86400.0;
-    let token = new_token();
     let mut tx = state.store.begin().await?;
-    tx.insert_session(&Session {
-        token_hash: token_hash(&token),
-        user_id: user.to_owned(),
-        created_at: now,
-        expires_at: now + lifetime.as_secs_f64().min(cap),
-        label: label
-            .chars()
-            .filter(|c| *c != '\0')
-            .take(LABEL_MAX)
-            .collect(),
-    })
-    .await?;
+    let token = start_session(&mut *tx, &state.settings, user, label, now, lifetime).await?;
     tx.commit().await?;
     Ok(token)
 }

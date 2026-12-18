@@ -19,6 +19,8 @@
 //! `OSWX_COLLAB_TRUSTED_PROXIES` or a node of the cluster is taken at its word (see
 //! [`crate::client_addr`]); an IPv6 client is counted by its /64.
 
+use std::time::Duration;
+
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -93,20 +95,28 @@ pub fn me_out(u: &User) -> Value {
     json!({"id": u.id, "email": u.email, "name": u.name, "is_server_admin": u.is_server_admin})
 }
 
-/// Starts a session for `user_id` and answers its token (only the hash is stored). Does not commit.
+/// How long a session lasts when nothing asks for less: `session_days`.
+pub(crate) fn full_lifetime(settings: &Settings) -> Duration {
+    Duration::from_secs(u64::from(settings.session_days) * 86400)
+}
+
+/// Starts a session for `user_id` and answers its token (only the hash is stored). It lasts
+/// `lifetime`, never longer than `session_days`. Does not commit.
 pub(crate) async fn start_session(
     tx: &mut dyn Tx,
     settings: &Settings,
     user_id: &str,
     label: &str,
     now: f64,
+    lifetime: Duration,
 ) -> anyhow::Result<String> {
+    let cap = f64::from(settings.session_days) * 86400.0;
     let token = new_token();
     tx.insert_session(&Session {
         token_hash: token_hash(&token),
         user_id: user_id.to_owned(),
         created_at: now,
-        expires_at: now + f64::from(settings.session_days) * 86400.0,
+        expires_at: now + lifetime.as_secs_f64().min(cap),
         label: label
             .chars()
             .filter(|c| *c != '\0')
@@ -203,7 +213,15 @@ async fn register(
         }
         None => None,
     };
-    let token = start_session(&mut *tx, &state.settings, &user.id, "", now).await?;
+    let token = start_session(
+        &mut *tx,
+        &state.settings,
+        &user.id,
+        "",
+        now,
+        full_lifetime(&state.settings),
+    )
+    .await?;
     let registered = Event::Registered {
         user: user.id.clone(),
     };
@@ -240,6 +258,43 @@ struct SignInTrail {
     login_key: String,
     email_key: String,
     counted: limits::Counted,
+}
+
+impl SignInTrail {
+    /// What a successful sign-in writes, in the transaction that makes it: the account's failure
+    /// count (C1) is cleared and the network is remembered as one it signs in from.
+    async fn record_in(&self, tx: &mut dyn Tx, user: &str, now: f64) -> anyhow::Result<()> {
+        tx.clear_failed_sign_ins(user).await?;
+        if !self.network.is_empty() {
+            tx.remember_sign_in_network(
+                user,
+                &self.network_key,
+                now,
+                limits::KNOWN_NETWORKS_MAX,
+                now - limits::KNOWN_NETWORK_FOR,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// After the sign-in is committed: this attempt's counts are forgotten (N1 counts the
+    /// failures of every account, so only this attempt's count is taken back). Never fails the
+    /// sign-in.
+    async fn forget_counts(&self, state: &AppState) {
+        let cleared = state
+            .limits
+            .forget_after_sign_in(
+                &*state.store,
+                &self.login_key,
+                &self.email_key,
+                &self.counted,
+            )
+            .await;
+        if let Err(e) = cleared {
+            tracing::warn!("the sign-in counts could not be cleared after a sign-in: {e:#}");
+        }
+    }
 }
 
 /// Checks an email address and password for a sign-in from client `address` (as
@@ -346,7 +401,8 @@ async fn check(
 /// check, one scrypt run for every refusal. `address` is the client's, as [`ClientAddr`] gives it
 /// (`""` when it is not known). The caller starts the session ([`crate::sessions::issue`]).
 ///
-/// A success takes back none of the counts: `login` does that for itself.
+/// A success puts the counts right as `login` does (this attempt's counts taken back, C1
+/// cleared, the network remembered), so a second sign-in path does not run into the limits.
 ///
 /// # Errors
 ///
@@ -358,9 +414,15 @@ pub async fn check_password(
     email: &str,
     password: &str,
 ) -> Result<User, ApiError> {
-    check(state, address, email, password)
-        .await
-        .map(|(user, _)| user)
+    let (user, trail) = check(state, address, email, password).await?;
+    // As `login` does once the sign-in is made: this client's counts are taken back (a success is
+    // not an attempt that counts), and C1 and the known network are put right.
+    let now = state.clock.now();
+    let mut tx = state.store.begin().await?;
+    trail.record_in(&mut *tx, &user.id, now).await?;
+    tx.commit().await?;
+    trail.forget_counts(state).await;
+    Ok(user)
 }
 
 async fn login(
@@ -371,27 +433,18 @@ async fn login(
 ) -> Result<Json<Value>, ApiError> {
     let (user, trail) = check(&state, &ip, &body.email, &body.password).await?;
     let now = state.clock.now();
-    let SignInTrail {
-        network,
-        network_key,
-        login_key,
-        email_key,
-        counted,
-    } = trail;
     let mut tx = state.store.begin().await?;
     tx.delete_expired_user_sessions(&user.id, now).await?;
-    let token = start_session(&mut *tx, &state.settings, &user.id, &body.label, now).await?;
-    tx.clear_failed_sign_ins(&user.id).await?;
-    if !network.is_empty() {
-        tx.remember_sign_in_network(
-            &user.id,
-            &network_key,
-            now,
-            limits::KNOWN_NETWORKS_MAX,
-            now - limits::KNOWN_NETWORK_FOR,
-        )
-        .await?;
-    }
+    let token = start_session(
+        &mut *tx,
+        &state.settings,
+        &user.id,
+        &body.label,
+        now,
+        full_lifetime(&state.settings),
+    )
+    .await?;
+    trail.record_in(&mut *tx, &user.id, now).await?;
     let signed_in = Event::SignedIn {
         user: user.id.clone(),
     };
@@ -402,17 +455,8 @@ async fn login(
             emit(&ext, &ctx, signed_in).await
         })
         .await?;
-    // The session exists: what follows is housekeeping and never changes the answer. The
-    // sign-in counts of this client and address are forgotten (N1 counts the failures of every
-    // account, so only this attempt's count is taken back).
-    let store = &*state.store;
-    let cleared = state
-        .limits
-        .forget_after_sign_in(store, &login_key, &email_key, &counted)
-        .await;
-    if let Err(e) = cleared {
-        tracing::warn!("the sign-in counts could not be cleared after a sign-in: {e:#}");
-    }
+    // The session exists: what follows is housekeeping and never changes the answer.
+    trail.forget_counts(&state).await;
     Ok(Json(json!({"token": token, "user": me_out(&user)})))
 }
 
