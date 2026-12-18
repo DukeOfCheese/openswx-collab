@@ -669,7 +669,8 @@ pub trait Extensions: Send + Sync + 'static {
     }
 
     /// A message another node (or this one) published for the extension on the bus
-    /// ([`crate::bus`]); at most once.
+    /// ([`crate::bus`]); at most once. At most [`crate::everywhere::EXT_AT_ONCE`] are handled at
+    /// once per node; beyond that a message is dropped and [`Extensions::on_bus_gap`] follows.
     async fn on_bus(&self, _topic: &str, _payload: &Value) {}
 
     /// The node may have missed bus messages: drop what is cached from them. (The extension must

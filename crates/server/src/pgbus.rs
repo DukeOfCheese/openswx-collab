@@ -123,6 +123,11 @@ pub fn encode(envelope: &Envelope) -> anyhow::Result<String> {
             put("people", Value::Array(people));
             put("count", (*count).into());
         }
+        BusMsg::Ext { topic, payload } => {
+            put("k", "ext".into());
+            put("topic", topic.clone().into());
+            put("payload", payload.clone());
+        }
     }
     let text = Value::Object(o).to_string();
     anyhow::ensure!(
@@ -259,6 +264,20 @@ pub fn decode(payload: &str) -> Result<Option<Envelope>, DecodeError> {
                 .and_then(|c| u32::try_from(c).ok())
                 .ok_or_else(|| DecodeError::field("count"))?,
         },
+        "ext" => {
+            let topic = text(&o, "topic", 1, crate::bus::EXT_TOPIC_MAX)?.to_owned();
+            let payload = o
+                .get("payload")
+                .cloned()
+                .ok_or_else(|| DecodeError::field("payload"))?;
+            crate::bus::check_ext(&topic, &payload).map_err(|e| {
+                DecodeError::field(match e {
+                    crate::bus::BusRefused::Topic => "topic",
+                    _ => "payload",
+                })
+            })?;
+            BusMsg::Ext { topic, payload }
+        }
         _ => return Ok(None),
     };
     Ok(Some(Envelope { from, msg }))
