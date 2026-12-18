@@ -398,8 +398,10 @@ async fn check(
 
 /// Everything sign-in does before it starts a session: the sizes, the limits (shared with
 /// `POST /api/auth/login`, so a failure here counts there and the other way round), the network
-/// check, one scrypt run for every refusal. `address` is the client's, as [`ClientAddr`] gives it
-/// (`""` when it is not known). The caller starts the session ([`crate::sessions::issue`]).
+/// check, one scrypt run for every refusal. `address` is the client's, in any form (the whole
+/// address of [`RequestMeta::address`] or the cut one of [`ClientAddr`]; `""` when it is not
+/// known): it is counted as [`ClientAddr`] counts it, an IPv6 address by its /64.
+/// The caller starts the session ([`crate::sessions::issue`]).
 ///
 /// A success puts the counts right as `login` does (this attempt's counts taken back, C1
 /// cleared, the network remembered), so a second sign-in path does not run into the limits.
@@ -414,7 +416,12 @@ pub async fn check_password(
     email: &str,
     password: &str,
 ) -> Result<User, ApiError> {
-    let (user, trail) = check(state, address, email, password).await?;
+    // Cutting an address twice changes nothing, so the cut form `login` passes counts alike.
+    let counted = match address.parse::<std::net::IpAddr>() {
+        Ok(ip) => crate::serve::counted_as(ip).to_string(),
+        Err(_) => address.to_owned(),
+    };
+    let (user, trail) = check(state, &counted, email, password).await?;
     // As `login` does once the sign-in is made: this client's counts are taken back (a success is
     // not an attempt that counts), and C1 and the known network are put right.
     let now = state.clock.now();
