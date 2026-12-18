@@ -1455,6 +1455,8 @@ pub struct FlakyStore {
     pub release_gate: Arc<oswx_server::room::Gate>,
     /// How many `release_room_lease` calls have returned.
     pub releases_done: AtomicUsize,
+    /// Shut: every `refresh_node` (a node registering again) parks here before it writes its row.
+    pub refresh_gate: Arc<oswx_server::room::Gate>,
     /// Set: every `insert_oauth_identity` inserts its row twice, so that the database refuses the
     /// second as a duplicate key (a sign-in that meets a taken key on every try).
     duplicate_identities: Arc<AtomicBool>,
@@ -1535,6 +1537,7 @@ impl FlakyStore {
             erase_gate: Arc::default(),
             release_gate: Arc::default(),
             releases_done: AtomicUsize::new(0),
+            refresh_gate: Arc::default(),
             duplicate_identities: Arc::default(),
             mark_gate: Arc::default(),
             org_gate: Arc::default(),
@@ -2199,6 +2202,7 @@ impl Store for FlakyStore {
         node: &NodeRow,
         clock: &oswx_server::clock::Clock,
     ) -> anyhow::Result<f64> {
+        self.refresh_gate.pass().await;
         self.inner().refresh_node(node, clock).await
     }
 

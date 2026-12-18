@@ -111,6 +111,14 @@ protocol or the database; the change is listed here).
 - A relayed connection clears its take-over at the connection limit once the holder has welcomed it, and the
   relay pings a holder only when it has sent nothing for 2 s.
 - With a cluster secret the start-up check of open files counts the second socket of each relayed client.
+- A server forgets that another server left the cluster after a minute (it kept the last 1,024 for ever), and
+  a relay to a holder that has come back is no longer closed 4410 because the holder was still marked as
+  gone for up to a second.
+- A server that registers again as it starts to drain no longer leaves its row saying `live`: the drain's
+  write of `draining` waits for a registration that is writing the row, and none writes `live` after it.
+- `docs/protocol.md` says that the pieces of a long `reference.update` stand alone (the bus is at most once:
+  a lost piece is made good by the client's periodic `GET .../references`), and the test that the pieces
+  fit the bus now uses the longest ids it takes, as wide as they are in its JSON text.
 
 ### Changed
 - **For extension authors (breaking):** the refusing and notifying hooks (`may_add_member`, `member_added`, `member_removed`,

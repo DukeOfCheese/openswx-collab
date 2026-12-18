@@ -76,6 +76,10 @@ pub struct Cluster {
     panic_beat: Arc<AtomicBool>,
     /// The node is stopping: its row says `draining` from now on.
     draining: Arc<AtomicBool>,
+    /// Held while the node writes its whole row (a registration, which reads `draining` to say
+    /// what the row's state is) and by the drain's own write of the state, so that a registration
+    /// that began before the drain cannot land after it.
+    row_writes: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Cluster {
@@ -87,6 +91,7 @@ impl Cluster {
             started: Arc::default(),
             panic_beat: Arc::default(),
             draining: Arc::default(),
+            row_writes: Arc::default(),
         }
     }
 
@@ -98,6 +103,19 @@ impl Cluster {
     /// Marks the node draining: every row it writes from now on (a re-registration) says so.
     pub(crate) fn set_draining(&self) {
         self.draining.store(true, Ordering::SeqCst);
+    }
+
+    /// Writes the node's row as `draining` ([`Cluster::set_draining`] first), after any
+    /// registration that is writing its row now: that one read `draining` before the drain began
+    /// and would say `live` over what is written here; the ones that begin after this has the
+    /// turn read it set.
+    pub(crate) async fn write_draining(
+        &self,
+        store: &dyn Store,
+        node_id: &str,
+    ) -> anyhow::Result<()> {
+        let _turn = self.row_writes.lock().await;
+        store.set_node_state(node_id, DRAINING).await
     }
 
     /// The same bus and timing, with the node task not started (a server started again in the same
@@ -117,8 +135,8 @@ impl Cluster {
         &self.bus
     }
 
-    /// Makes the heartbeat part of the node task panic at its next beat (for tests of the
-    /// supervision: the part starts again).
+    /// Makes the heartbeat part of the node task panic at its next beat, or when it starts if it
+    /// has not (for tests of the supervision: the part starts again).
     #[doc(hidden)]
     pub fn panic_next_beat(&self) {
         self.panic_beat.store(true, Ordering::SeqCst);
@@ -399,6 +417,7 @@ struct Beats {
     one_server_only: bool,
     panic_beat: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
+    row_writes: Arc<tokio::sync::Mutex<()>>,
     /// The `seen_at` (f64 bits; 0: none yet) of the last successful beat, kept across restarts of
     /// the part, so that a restart does not push the fence deadline back.
     last_good: Arc<AtomicU64>,
@@ -417,6 +436,7 @@ impl Beats {
             one_server_only,
             panic_beat,
             draining,
+            row_writes,
             last_good,
         } = self;
         let stall_fences = !one_server_only;
@@ -443,6 +463,12 @@ impl Beats {
             remember(now);
             now
         };
+        // (A test's bug: the flag is taken, so that it panics once. Here the part has not begun to
+        // beat: what a restart does from here is what the first deadline above is for.)
+        assert!(
+            !panic_beat.swap(false, Ordering::SeqCst),
+            "the heartbeat was told to panic (a test)"
+        );
         let mut started_at = timing.clock.now();
         let mut fenced = hub.is_out_of_place();
         // The node's row: kept if `may_start` made it, made here if not. (An error is not "no
@@ -470,6 +496,8 @@ impl Beats {
             last_ok = row.seen_at;
             remember(last_ok);
         } else {
+            // (The turn is held from reading `draining` to the row being written.)
+            let turn = row_writes.lock().await;
             let row = node_row(&node_id, &address, started_at, &timing, &draining);
             let made = watched(
                 store.refresh_node(&row, &timing.clock),
@@ -480,6 +508,7 @@ impl Beats {
                 stall_fences,
             )
             .await;
+            drop(turn);
             match made {
                 Ok(seen_at) => {
                     last_ok = seen_at;
@@ -585,6 +614,7 @@ impl Beats {
                             }
                         };
                     if free {
+                        let turn = row_writes.lock().await;
                         let row = node_row(&node_id, &address, started_at, &timing, &draining);
                         let again = watched(
                             store.refresh_node(&row, &timing.clock),
@@ -595,6 +625,7 @@ impl Beats {
                             stall_fences,
                         )
                         .await;
+                        drop(turn);
                         match again {
                             Ok(seen_at) => {
                                 last_ok = seen_at;
@@ -669,6 +700,7 @@ pub fn start_node(state: &AppState) {
         one_server_only: one_server_only(&state.settings),
         panic_beat: state.cluster.panic_beat.clone(),
         draining: state.cluster.draining.clone(),
+        row_writes: state.cluster.row_writes.clone(),
         last_good: Arc::default(),
     };
     // (Subscribed now, so that nothing published after this call is missed.)

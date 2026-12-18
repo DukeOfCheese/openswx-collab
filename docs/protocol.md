@@ -533,9 +533,10 @@ the session and role again. Nothing in a client changes. What a client can notic
   cannot be read (too large, malformed) closes with 1002; through the relay that includes a frame just over the limit, which a direct connection closes with 1009.
 - A holder that cannot be reached within 5 s, sends no `welcome` within the `hello` timeout, goes silent
   for 8 s after it (the server pings it when nothing has come from it for 2 s; a holder whose queue for the
-  document is full stops answering pings, so a relayed client may be closed after 8 s where a direct one would wait), or drops the connection without a close frame, or is no longer alive (its heartbeat lapsed), ends
-  the connection with **4410** and the reason `the document is open on another server; reconnect`. Reconnect
-  at once: the next connection lands on whichever server holds the document by then.
+  document is full stops answering pings, so a relayed client may be closed after 8 s where a direct one
+  would wait), or drops the connection without a close frame, or is no longer alive (its heartbeat
+  lapsed), ends the connection with **4410** and the reason `the document is open on another server;
+  reconnect`. Reconnect at once: the next connection lands on whichever server holds the document by then.
 - A server that is stopping hands its documents over: for the drain grace it serves what it holds and
   answers a document it does not hold `error` `moved` and closes 4410 with the reason `this server is
   stopping; reconnect`; then each room closes its clients with the same code and reason once its snapshot
@@ -630,7 +631,10 @@ Editing a part or a subassembly never changes an assembly. When one gets a new n
 an assembly that uses an older state of it receives `reference.update {document, components}` (nothing
 more: not everyone in the assembly may be allowed to know about the document). The server may send
 several `reference.update` messages for one new version, each with some of the components: take each as
-adding its components to the ones that have an update available, never as the whole list. And `GET .../references`
+adding its components to the ones that have an update available, never as the whole list. Each message
+stands alone, and the server's bus between its nodes carries a message at most once, so one of several
+can be lost while the others arrive; the check a client makes from time to time with `GET .../references`
+makes it good (and is what finds an update announced while the client was away). And `GET .../references`
 reports `update_available`, `latest_version`, `newer_edits` and `changes_since_pinned` per component, and
 the document's `kind` (`part` or `assembly`) for each one the caller can open (a document the caller
 cannot open, or that does not exist, is `{"id", "accessible": false}`, with no `kind`). Only direct

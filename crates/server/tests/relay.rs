@@ -814,3 +814,31 @@ async fn a_relay_that_panics_closes_its_client_and_lets_go() {
     again.close().await;
     ada.close().await;
 }
+
+/// A holder that lapsed and came back: the board still says it left until its next refresh of the
+/// live set, up to a second later. A relay that starts in that window must not be closed for it:
+/// finding the holder alive, in the database, says it has not.
+#[tokio::test]
+async fn a_holder_that_came_back_is_not_taken_for_one_that_left() {
+    let Some(p) = pair(|_| {}).await else { return };
+    let ada = Live::connect(&p.a, &p.doc, &p.world.admin).await;
+    let (a_id, board) = (p.a.state.node_id.clone(), &p.b.state.online_board);
+    // (As an earlier refresh saw it: alive, then gone. The refresh that would take it back out is
+    // up to a second away; no await between this and the open below, but the open.)
+    let now = p.b.state.cluster.timing().clock.now();
+    board.set_live([a_id.clone()].into(), now);
+    board.set_live(Default::default(), now);
+    assert!(board.has_left(&a_id));
+    // Node b opens the document: a holds it, and its row says it is alive.
+    match p.b.state.hub.open(&p.b.state, &p.doc).await {
+        Err(oswx_server::hub::OpenError::HeldElsewhere { node_id, .. }) => {
+            assert_eq!(node_id, a_id)
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+    assert!(
+        !board.has_left(&a_id),
+        "a holder found alive in the database has not left"
+    );
+    drop(ada);
+}
