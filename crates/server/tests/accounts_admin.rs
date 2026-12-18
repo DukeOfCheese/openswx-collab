@@ -84,6 +84,9 @@ async fn a_server_admin_disables_and_enables_an_account() {
     let token = server.login("bob@example.com", PASSWORD).await;
     let (status, _) = server.get("/api/me", Some(&token)).await;
     assert_eq!(status, StatusCode::OK);
+    // A token from before the disable stays dead: enabling revives no old session.
+    let (status, _) = server.get("/api/me", Some(&bob)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
