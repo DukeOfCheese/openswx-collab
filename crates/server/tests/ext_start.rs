@@ -6,14 +6,15 @@ mod common;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use oswx_server::ext::{Dialect, Extensions, Migration};
+use oswx_server::ext::{Dialect, Extensions, Migration, Scope};
 
 /// The probe extension's migrations. (One place, so that the shape of `Migration` is spelled once.)
 fn probe(_dialect: Dialect) -> Vec<Migration> {
-    vec![(
-        "0001_probe",
-        "CREATE TABLE ext_probe (id VARCHAR(8) PRIMARY KEY)",
-    )]
+    vec![Migration {
+        id: "0001_probe",
+        scope: Scope::Both,
+        sql: "CREATE TABLE ext_probe (id VARCHAR(8) PRIMARY KEY)",
+    }]
 }
 
 struct Probe;
