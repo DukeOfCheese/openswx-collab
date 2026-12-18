@@ -36,9 +36,10 @@ enum DialectName {
 struct Cli {
     #[arg(long, value_enum, global = true, default_value = "v1")]
     dialect: DialectName,
-    /// Base URL of the server.
-    #[arg(long, global = true, default_value = "http://127.0.0.1:8791")]
-    url: String,
+    /// Base URL of the server; several nodes of one cluster as `a,b,..` (setup uses the first, the
+    /// connections are spread over all).
+    #[arg(long, global = true, default_value = "http://127.0.0.1:8791", value_parser = parse_urls_arg)]
+    url: UrlList,
     /// How long to run (`30s`, `2m`, `500ms`).
     #[arg(long, global = true, default_value = "30s", value_parser = parse_duration)]
     duration: Duration,
@@ -115,6 +116,33 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs_f64(secs))
 }
 
+/// `--url a,b,..`: each `http(s)://`, no trailing slash, at least one, no empty entry.
+pub fn parse_urls(raw: &str) -> anyhow::Result<Vec<String>> {
+    let mut urls = Vec::new();
+    for u in raw.split(',') {
+        let u = u.trim();
+        if u.is_empty() {
+            bail!("empty entry in the url list");
+        }
+        if !(u.starts_with("http://") || u.starts_with("https://")) {
+            bail!("{u}: the url must start with http:// or https://");
+        }
+        if u.ends_with('/') {
+            bail!("{u}: no trailing slash");
+        }
+        urls.push(u.to_owned());
+    }
+    Ok(urls)
+}
+
+/// The parsed `--url` (a newtype: clap would take a bare `Vec` for a repeated option).
+#[derive(Clone)]
+struct UrlList(Vec<String>);
+
+fn parse_urls_arg(raw: &str) -> anyhow::Result<UrlList> {
+    parse_urls(raw).map(UrlList)
+}
+
 fn host_info() -> Host {
     let mut sys = System::new();
     sys.refresh_cpu_all();
@@ -164,6 +192,19 @@ fn positive(name: &str, n: usize) -> Result<()> {
     }
 }
 
+/// Setup on the first node; the target then knows them all.
+async fn setup(
+    dialect: &Arc<dyn Dialect>,
+    urls: &[String],
+    docs: usize,
+    features: usize,
+    doc_bytes: usize,
+) -> Result<crate::dialect::Target> {
+    let mut target = dialect.setup(&urls[0], docs, features, doc_bytes).await?;
+    target.nodes = urls.to_vec();
+    Ok(target)
+}
+
 async fn run(cli: Cli) -> Result<Report> {
     let dialect: Arc<dyn Dialect> = match cli.dialect {
         DialectName::V1 => Arc::new(v1::V1::new()),
@@ -182,7 +223,7 @@ async fn run(cli: Cli) -> Result<Report> {
                 if !(rate.is_finite() && rate > 0.0) {
                     bail!("--rate must be positive");
                 }
-                let target = dialect.setup(&cli.url, 1, features, 0).await?;
+                let target = setup(&dialect, &cli.url.0, 1, features, 0).await?;
                 let r = scenarios::edit_run(
                     dialect.clone(),
                     target.clone(),
@@ -205,7 +246,7 @@ async fn run(cli: Cli) -> Result<Report> {
                 if !(rate.is_finite() && rate > 0.0) {
                     bail!("--rate must be positive");
                 }
-                let target = dialect.setup(&cli.url, docs, features, 0).await?;
+                let target = setup(&dialect, &cli.url.0, docs, features, 0).await?;
                 let r = scenarios::edit_run(
                     dialect.clone(),
                     target.clone(),
@@ -223,14 +264,14 @@ async fn run(cli: Cli) -> Result<Report> {
                 features,
             } => {
                 positive("times", times)?;
-                let target = dialect.setup(&cli.url, 1, features, doc_bytes).await?;
+                let target = setup(&dialect, &cli.url.0, 1, features, doc_bytes).await?;
                 let r = scenarios::open_run(dialect.clone(), target.clone(), times).await?;
                 let p = json!({"doc_bytes": doc_bytes, "times": times, "features": features});
                 ("open", p, "open", target, r)
             }
             Scenario::Idle { connections } => {
                 positive("connections", connections)?;
-                let target = dialect.setup(&cli.url, 1, 1, 0).await?;
+                let target = setup(&dialect, &cli.url.0, 1, 1, 0).await?;
                 let pid = cli.pid;
                 let sample = move || pid.and_then(process_rss);
                 let r = scenarios::idle_run(
@@ -261,6 +302,7 @@ async fn run(cli: Cli) -> Result<Report> {
         params,
         dialect: dialect.name().to_owned(),
         server: target.server.clone(),
+        nodes: target.nodes.clone(),
         database: cli.database,
         loadgen_commit: git_commit(),
         started_at,
@@ -314,6 +356,18 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn urls_are_split_and_checked() {
+        assert_eq!(
+            parse_urls("http://a:1,http://b:2").unwrap(),
+            vec!["http://a:1", "http://b:2"]
+        );
+        assert_eq!(parse_urls("https://a").unwrap().len(), 1);
+        for bad in ["", "http://a:1,", "ftp://a", "http://a:1/"] {
+            assert!(parse_urls(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn durations() {

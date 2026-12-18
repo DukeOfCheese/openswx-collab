@@ -429,13 +429,16 @@ impl Purger {
                     // through the projects (its mark woke the purger, so the next sweep starts
                     // at once and removes them, and it), or it holds a project that is not
                     // marked, which is a failure: it waits for its next try, backing off.
-                    anyhow::ensure!(
-                        gone || held_up || self.inner.again.load(Ordering::SeqCst),
-                        "it still has projects"
-                    );
                     if gone {
                         crate::metrics::purge_removed();
                         tracing::info!(org = %org, "a deleted organisation was removed");
+                    } else if !(held_up || self.inner.again.load(Ordering::SeqCst)) {
+                        // Not removed by this purger: either another purger removed it first
+                        // (done), or it still holds a project (a failure).
+                        anyhow::ensure!(
+                            !self.org_still_listed(store, org).await?,
+                            "it still has projects"
+                        );
                     }
                     Ok(())
                 });
@@ -447,6 +450,21 @@ impl Purger {
             }
         }
         Ok(())
+    }
+
+    /// Whether the organisation is still among those marked deleted whose rows are there.
+    async fn org_still_listed(&self, store: &dyn Store, org: &str) -> anyhow::Result<bool> {
+        let mut after = String::new();
+        loop {
+            let page = store.deleted_orgs(&after, LIST).await?;
+            if page.iter().any(|id| id == org) {
+                return Ok(true);
+            }
+            match page.last() {
+                Some(last) if page.len() as i64 == LIST => after.clone_from(last),
+                _ => return Ok(false),
+            }
+        }
     }
 
     /// A page of the work list; `None` when the database could not say (logged; the sweep ends
@@ -532,9 +550,20 @@ impl Purger {
             let mut tx = store.begin().await?;
             let gone = tx.purge_project(project).await?;
             tx.commit().await?;
-            anyhow::ensure!(gone, "it still has documents");
-            crate::metrics::purge_removed();
-            tracing::info!(project = %project, "a deleted project was removed");
+            if gone {
+                crate::metrics::purge_removed();
+                tracing::info!(project = %project, "a deleted project was removed");
+            } else {
+                // Another purger may have removed it first (it was marked, so it is gone then);
+                // it is a failure only if documents are still there.
+                anyhow::ensure!(
+                    store
+                        .documents_of_deleted_project(project, "", 1)
+                        .await?
+                        .is_empty(),
+                    "it still has documents"
+                );
+            }
             Ok(())
         })
         .await?;
@@ -569,11 +598,15 @@ impl Purger {
         let mut tx = store.begin().await?;
         let gone = tx.purge_document(document).await?;
         tx.commit().await?;
-        anyhow::ensure!(
-            gone,
-            "its row was not removed (its project is not marked deleted)"
-        );
-        crate::metrics::purge_removed();
+        if gone {
+            crate::metrics::purge_removed();
+        } else {
+            // Another purger may have removed the row first: that is done, not a failure.
+            anyhow::ensure!(
+                store.document_by_id(document).await?.is_none(),
+                "its row was not removed (its project is not marked deleted)"
+            );
+        }
         Ok(())
     }
 }

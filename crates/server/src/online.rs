@@ -7,7 +7,7 @@
 //! burst: the publisher sends at most [`ONLINE_PER_TICK`] a tick, changes first, and a refresh
 //! sends only the lists last published [`ONLINE_REFRESH`] ago, spread by when they were first sent.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -61,9 +61,10 @@ pub(crate) enum Step {
     },
 }
 
-/// What to publish this tick: first the changes (a new or different list, an empty list for a
-/// document no longer in `rooms`), then the lists last published [`ONLINE_REFRESH`] ago or more, the
-/// oldest first; at most `cap` in all. What is left over is decided again next tick. `rooms` holds
+/// What to publish this tick: first the retractions (an empty list for a document no longer in
+/// `rooms`, by id: a stale list stays visible until it is taken back), then the new or different
+/// lists, then the lists last published [`ONLINE_REFRESH`] ago or more, the oldest first; at most
+/// `cap` in all. What is left over is decided again next tick. `rooms` holds
 /// the rooms with someone in them.
 pub(crate) fn plan(
     published: &HashMap<Id, Sent>,
@@ -72,7 +73,13 @@ pub(crate) fn plan(
     cap: usize,
 ) -> Vec<Step> {
     let refresh = ONLINE_REFRESH.as_secs_f64();
-    let mut steps = Vec::new();
+    let mut retractions: Vec<&Id> = published
+        .keys()
+        .filter(|doc| !rooms.contains_key(*doc))
+        .collect();
+    // (By id, so that a tick is the same whatever the map's order, and a cut one comes next.)
+    retractions.sort();
+    let mut changes = Vec::new();
     let mut due = Vec::new();
     for (doc, (people, count)) in rooms {
         match published.get(doc) {
@@ -81,31 +88,27 @@ pub(crate) fn plan(
                     due.push((sent.at, doc));
                 }
             }
-            _ => steps.push(Step::Put {
-                doc: doc.clone(),
-                people: people.clone(),
-                count: *count,
-            }),
+            _ => changes.push(doc),
         }
     }
-    for doc in published.keys().filter(|doc| !rooms.contains_key(*doc)) {
-        steps.push(Step::Retract { doc: doc.clone() });
-    }
-    // (The oldest first; ties by id, so that a tick is the same whatever the map's order.)
+    changes.sort();
+    // (The oldest first; ties by id.)
     due.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    steps.truncate(cap);
-    for (_, doc) in due {
-        if steps.len() >= cap {
-            break;
-        }
+    let put = |doc: &Id| {
         let (people, count) = rooms[doc].clone();
-        steps.push(Step::Put {
+        Step::Put {
             doc: doc.clone(),
             people,
             count,
-        });
-    }
-    steps
+        }
+    };
+    retractions
+        .into_iter()
+        .map(|doc| Step::Retract { doc: doc.clone() })
+        .chain(changes.into_iter().map(put))
+        .chain(due.into_iter().map(|(_, doc)| put(doc)))
+        .take(cap)
+        .collect()
 }
 
 /// Who is online in the documents the other nodes hold.
@@ -114,12 +117,22 @@ pub struct OnlineBoard {
     inner: Mutex<Inner>,
     /// Set once the publisher runs (a state's clone shares it).
     started: AtomicBool,
+    /// Set once the publisher has sent its last retraction (the hub closed).
+    retracted: AtomicBool,
 }
+
+/// How many nodes [`OnlineBoard::has_left`] remembers.
+const LEFT_MAX: usize = 1_024;
 
 #[derive(Debug, Default)]
 struct Inner {
     entries: HashMap<Id, Entry>,
     live: HashSet<String>,
+    /// The nodes that were in the live set at one refresh and are not at a later one (a node that
+    /// is back in it is taken out again). A node never seen alive is not here: a holder that only
+    /// just started may not be in the set yet. At most [`LEFT_MAX`], the oldest dropped first (a
+    /// cluster that keeps replacing its nodes would otherwise grow this for ever).
+    left: VecDeque<String>,
     /// Since when each node that has lists is not in the live set.
     missing: HashMap<String, f64>,
 }
@@ -203,7 +216,47 @@ impl OnlineBoard {
                 .is_none_or(|since| now - since < ONLINE_GRACE)
         });
         inner.missing = missing;
+        let gone: Vec<String> = inner.live.difference(&nodes).cloned().collect();
+        inner.left.retain(|n| !nodes.contains(n));
+        for n in gone {
+            if !inner.left.contains(&n) {
+                inner.left.push_back(n);
+            }
+        }
+        while inner.left.len() > LEFT_MAX {
+            inner.left.pop_front();
+        }
         inner.live = nodes;
+    }
+
+    /// Whether `node` was alive at one refresh of the live set ([`OnlineBoard::set_live`]) and is
+    /// not at the latest: its row lapsed (or it stopped). A node never seen alive is not said to
+    /// have left, and neither is any before the first refresh.
+    pub fn has_left(&self, node: &str) -> bool {
+        self.lock().left.iter().any(|n| n == node)
+    }
+
+    /// Waits (at most `wait`) until the publisher has taken back every list it published, which
+    /// it does once the hub is closing. True at once when the publisher never ran (a server on its
+    /// own tells nobody), and true when it has finished by the end of the wait.
+    pub async fn wait_retracted(&self, wait: Duration) -> bool {
+        if !self.started.load(Ordering::SeqCst) {
+            return true;
+        }
+        let done = async {
+            while !self.retracted.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(wait, done).await.is_ok()
+    }
+
+    /// Forgets every list (the bus may have lost some: the nodes publish theirs again within
+    /// [`ONLINE_REFRESH`]). Which nodes are alive stays as it is.
+    pub fn clear(&self) {
+        let mut inner = self.lock();
+        inner.entries.clear();
+        inner.missing.clear();
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -259,6 +312,7 @@ pub fn start_publisher(state: &AppState) {
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
+                state.online_board.retracted.store(true, Ordering::SeqCst);
                 return;
             }
             let now = timing.clock.now();
@@ -321,8 +375,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_retraction_is_waited_for_only_once_the_publisher_runs() {
+        let board = OnlineBoard::default();
+        // (Never ran: nothing to wait for.)
+        assert!(board.wait_retracted(Duration::from_secs(60)).await);
+        board.started.store(true, Ordering::SeqCst);
+        assert!(!board.wait_retracted(Duration::from_millis(30)).await);
+        board.retracted.store(true, Ordering::SeqCst);
+        assert!(board.wait_retracted(Duration::from_secs(60)).await);
+    }
+
     fn live(nodes: &[&str]) -> HashSet<String> {
         nodes.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_node_has_left_only_after_it_was_seen_alive_and_is_not() {
+        let board = OnlineBoard::default();
+        assert!(!board.has_left("n1"), "nothing is known before a refresh");
+        board.set_live(live(&["n2"]), 100.0);
+        assert!(!board.has_left("n1"), "never seen alive: not left");
+        board.set_live(live(&["n1", "n2"]), 101.0);
+        assert!(!board.has_left("n1"));
+        board.set_live(live(&["n2"]), 102.0);
+        assert!(board.has_left("n1"));
+        assert!(board.has_left("n1"), "and it stays so");
+        assert!(!board.has_left("n2"));
+        board.set_live(live(&["n1", "n2"]), 103.0);
+        assert!(!board.has_left("n1"), "back");
+    }
+
+    #[test]
+    fn the_nodes_remembered_as_left_are_capped_and_the_oldest_go_first() {
+        let board = OnlineBoard::default();
+        for n in 0..LEFT_MAX + 10 {
+            board.set_live(live(&[&format!("n{n}")]), n as f64);
+        }
+        // (The last node is still alive; the ones before it left, the first nine are forgotten.)
+        assert_eq!(board.lock().left.len(), LEFT_MAX);
+        assert!(!board.has_left("n0"));
+        assert!(!board.has_left("n8"));
+        assert!(board.has_left("n9"));
+        assert!(board.has_left(&format!("n{}", LEFT_MAX + 8)));
+        assert!(!board.has_left(&format!("n{}", LEFT_MAX + 9)));
     }
 
     #[test]
@@ -414,6 +510,70 @@ mod tests {
         assert_eq!(published.len(), 1_000);
         // Nothing changed: nothing to say.
         assert!(plan(&published, &rooms, 5.0, 256).is_empty());
+    }
+
+    /// Ids of the steps of one kind.
+    fn ids(steps: &[Step], retract: bool) -> Vec<Id> {
+        steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Retract { doc } if retract => Some(doc.clone()),
+                Step::Put { doc, .. } if !retract => Some(doc.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_plan_sends_retractions_before_changes() {
+        // 300 documents published and no longer open; 300 new rooms.
+        let mut published = HashMap::new();
+        let old = rooms(300, 1);
+        let first = plan(&published, &old, 0.0, 1_000);
+        apply(&mut published, &first, 0.0);
+        let open: HashMap<Id, (Vec<Online>, usize)> = (0..300)
+            .map(|i| (format!("n{i}"), (vec![ada()], 1)))
+            .collect();
+        let steps = plan(&published, &open, 1.0, 256);
+        assert_eq!(ids(&steps, true).len(), 256, "tick 1: retractions only");
+        assert!(ids(&steps, false).is_empty(), "tick 1: no put");
+        apply(&mut published, &steps, 1.0);
+        let steps = plan(&published, &open, 2.0, 256);
+        assert_eq!(
+            ids(&steps, true).len(),
+            44,
+            "tick 2: the rest of the retractions"
+        );
+        assert_eq!(ids(&steps, false).len(), 212, "tick 2: then the puts");
+        assert!(
+            steps[..44]
+                .iter()
+                .all(|s| matches!(s, Step::Retract { .. })),
+            "the retractions come first"
+        );
+    }
+
+    #[test]
+    fn a_retraction_cut_by_the_cap_is_sent_next_tick() {
+        let mut published = HashMap::new();
+        let all = rooms(257, 1);
+        let first = plan(&published, &all, 0.0, 1_000);
+        apply(&mut published, &first, 0.0);
+        let none = HashMap::new();
+        let steps = plan(&published, &none, 1.0, 256);
+        let sent = ids(&steps, true);
+        assert_eq!(sent.len(), 256);
+        let mut sorted = sent.clone();
+        sorted.sort();
+        assert_eq!(sent, sorted, "by id");
+        apply(&mut published, &steps, 1.0);
+        let steps = plan(&published, &none, 2.0, 256);
+        assert_eq!(steps.len(), 1, "the last one, by id");
+        let last = ids(&steps, true).remove(0);
+        assert!(!sent.contains(&last));
+        assert!(sent.iter().all(|id| *id < last));
+        apply(&mut published, &steps, 2.0);
+        assert!(plan(&published, &none, 3.0, 256).is_empty());
     }
 
     #[test]

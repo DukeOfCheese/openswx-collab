@@ -167,6 +167,8 @@ pub struct Report {
     pub params: serde_json::Value,
     pub dialect: String,
     pub server: String,
+    /// Every node the run connected to (the first one also served setup).
+    pub nodes: Vec<String>,
     pub database: Option<String>,
     pub loadgen_commit: Option<String>,
     pub started_at: String,

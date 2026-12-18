@@ -237,6 +237,9 @@ async fn serve(
             let message = "too many connections";
             return refuse(socket, "too_many_connections", message, close::TOO_MANY).await;
         }
+        Err(RegisterError::ShuttingDown) if state.hub.is_draining() => {
+            return refuse(socket, "moved", crate::hub::DRAIN_REASON, close::MOVED).await;
+        }
         Err(RegisterError::ShuttingDown) => {
             let message = "the server is shutting down";
             return refuse(socket, "shutting_down", message, close::GOING_AWAY).await;
@@ -343,6 +346,16 @@ async fn serve(
                 drop(registration);
                 return drain(stream).await;
             }
+            Err(OpenError::Draining) => {
+                send_refusal(&outbox, "moved", crate::hub::DRAIN_REASON, close::MOVED);
+                drop(registration);
+                return drain(stream).await;
+            }
+            Err(OpenError::ShuttingDown) if state.hub.is_draining() => {
+                send_refusal(&outbox, "moved", crate::hub::DRAIN_REASON, close::MOVED);
+                drop(registration);
+                return drain(stream).await;
+            }
             Err(OpenError::ShuttingDown) => {
                 let message = "the server is shutting down";
                 send_refusal(&outbox, "shutting_down", message, close::GOING_AWAY);
@@ -370,7 +383,17 @@ async fn serve(
                 drop(registration);
                 return;
             }
-            Err(e @ (OpenError::Failed(_) | OpenError::LostPlace)) => {
+            Err(OpenError::LostPlace) => {
+                send_refusal(
+                    &outbox,
+                    "moved",
+                    "this server lost its place; reconnect",
+                    close::MOVED,
+                );
+                drop(registration);
+                return drain(stream).await;
+            }
+            Err(e @ OpenError::Failed(_)) => {
                 server_error(e.into());
                 send_refusal(&outbox, "server_error", "try again", close::SERVER_ERROR);
                 drop(registration);

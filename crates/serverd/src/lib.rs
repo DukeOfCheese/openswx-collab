@@ -30,8 +30,9 @@
 //! **Stopping.** `serve` stops on Ctrl-C (SIGINT), SIGTERM or SIGHUP (on Windows: Ctrl-C,
 //! Ctrl-Break, the console closing, the system shutting down): it stops accepting connections, closes every open
 //! document with its snapshot written, writes out the journal and ends, all within
-//! `OSWX_COLLAB_SHUTDOWN_TIMEOUT` (8 s unless set; `docker stop` kills after 10). Told a second
-//! time, it ends at once.
+//! `OSWX_COLLAB_SHUTDOWN_TIMEOUT` (8 s unless set; `docker stop` kills after 10). A server of a
+//! cluster first drains for `OSWX_COLLAB_DRAIN_GRACE` (5 s unless set), and the timeout counts from
+//! the end of that, so raise `stop_grace_period` above both. Told a second time, it ends at once.
 
 use std::io::IsTerminal as _;
 use std::net::{IpAddr, SocketAddr};
@@ -106,9 +107,12 @@ Settings (environment variables; the default is in brackets):
                                    apart from them; one more: 429 [2]
     OSWX_COLLAB_WRITE_TIMEOUT      seconds a client may take nothing of an answer [60]
     OSWX_COLLAB_SHUTDOWN_TIMEOUT   seconds an orderly stop may take [8]
+    OSWX_COLLAB_DRAIN_GRACE        seconds a server of a cluster goes on serving, marked draining,
+                                   after it is told to stop, before its own stop begins; the
+                                   stop's time (above) counts from then; 0 to 300 [5]
     OSWX_COLLAB_METRICS_TOKEN      the bearer token GET /metrics asks for; empty: no /metrics []
     OSWX_COLLAB_CLUSTER_SECRET     the secret every server of a cluster shares, 32 to 256
-                                   characters (PostgreSQL only; not ready yet: see the docs) []
+                                   characters (PostgreSQL only; see the docs) []
     OSWX_COLLAB_NODE_ADDRESS       how the other servers reach this one, http://host[:port] or
                                    https://host[:port]; needed with a cluster secret []
     OSWX_COLLAB_NODE_DEAD_AFTER    seconds without a heartbeat before the other servers take this

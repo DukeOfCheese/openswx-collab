@@ -127,6 +127,15 @@ const PURGER_WAIT: Duration = Duration::from_secs(2);
 /// How long shutdown waits to mark the node stopped.
 const NODE_STOP_WAIT: Duration = Duration::from_secs(2);
 
+/// How long the stop waits for the online publisher's last retractions to be sent.
+const RETRACT_WAIT: Duration = Duration::from_secs(2);
+
+/// How long the stop waits for what this node published on the bus to be sent.
+const BUS_FLUSH_WAIT: Duration = Duration::from_secs(2);
+
+/// How long beginning a drain waits for the node's row to say `draining`.
+const DRAIN_ROW_WAIT: Duration = Duration::from_secs(2);
+
 /// How long shutdown waits for the steps after REST commits that are still running.
 const AFTER_COMMIT_WAIT: Duration = Duration::from_secs(10);
 
@@ -400,6 +409,16 @@ impl AppState {
         let mailer = Arc::new(SmtpMailer::new(&settings)?);
         let oauth = Arc::new(HttpProviders::new(&settings)?);
         let mut state = Self::new(settings, store, blobs);
+        // (A server that shares its database with others talks to them through it.)
+        if !crate::cluster::one_server_only(&state.settings)
+            && let Ok(crate::config::Database::Postgres(url)) = state.settings.database()
+        {
+            let bus = crate::pgbus::PgBus::start(&url, crate::pgbus::PG_CHANNEL);
+            bus.listening(crate::pgbus::LISTEN_WAIT)
+                .await
+                .map_err(|e| anyhow::anyhow!("the bus could not listen: {e:#}"))?;
+            state.cluster = crate::cluster::Cluster::new(bus, state.cluster.timing().clone());
+        }
         state.mailer = mailer;
         state.oauth = oauth;
         state.ext = ext;
@@ -451,6 +470,32 @@ impl AppState {
         .await;
     }
 
+    /// Begins the drain of a server that is about to stop: the hub opens no room it does not hold,
+    /// the node's row says `draining` (the others still count it alive and relay to it, but a
+    /// client is not sent here for a document nobody holds), and `/api/ready` says 503. Answers
+    /// `false`, and does nothing, on a server with no cluster secret (it has no one to hand its
+    /// documents to). The row is written within [`DRAIN_ROW_WAIT`]; a failure is a warning (the
+    /// heartbeat's re-registration, or the stop's `stopped`, says it later).
+    pub async fn begin_drain(&self) -> bool {
+        if self.settings.cluster_secret.is_empty() {
+            return false;
+        }
+        self.cluster.set_draining();
+        self.hub.begin_drain();
+        match tokio::time::timeout(
+            DRAIN_ROW_WAIT,
+            self.store
+                .set_node_state(&self.node_id, crate::cluster::DRAINING),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("the node's row could not be marked draining: {e:#}"),
+            Err(_) => tracing::warn!("the node's row could not be marked draining in time"),
+        }
+        true
+    }
+
     async fn shutdown_with(
         &self,
         after_commit_wait: Duration,
@@ -463,6 +508,10 @@ impl AppState {
         // (So that no step after a commit waits for a mail server while the journal waits.)
         self.mail.stop_waiting();
         self.hub.shutdown().await;
+        // (What this node told the others of who is online is taken back, and sent, before it
+        // goes.)
+        self.online_board.wait_retracted(RETRACT_WAIT).await;
+        self.cluster.bus().flush(BUS_FLUSH_WAIT).await;
         // (The task ends first: it must not register the node live again after it is stopped.)
         let task = self
             .node_task

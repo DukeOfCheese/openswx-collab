@@ -244,7 +244,7 @@ with the connection kept. Every `code` an `error` frame carries:
 | `server_full` | 4429 | the server holds as many document connections as it may (`max_connections` less an eighth, and less at least 256, kept for REST); sent at once, before the `hello` is read. Try again later, with back-off |
 | `not_found` | 4404 | the document does not exist, was deleted, or is not yours to open (the same answer) |
 | `busy` | 4408 | the server could not take the join in time; reconnect |
-| `moved` | 4410 | the document is open on another server and could not be relayed to it (the holder is unreachable, or the request came from another server; see 4410 below): reconnect |
+| `moved` | 4410 | the document is open on another server and could not be relayed to it (the holder is unreachable, or the request came from another server), or this server is stopping (it drains) or has lost its place in the cluster; see 4410 below: reconnect at once |
 | `shutting_down` | 1001 | |
 | `server_error` | 1011 | try again |
 | `bad_message` | none | after the `welcome`: a text frame, or one that is not a valid message; it was ignored |
@@ -507,9 +507,18 @@ the session and role again. Nothing in a client changes. What a client can notic
   cannot be read (too large, malformed) closes with 1002; through the relay that includes a frame just over the limit, which a direct connection closes with 1009.
 - A holder that cannot be reached within 5 s, sends no `welcome` within the `hello` timeout, goes silent
   for 8 s after it (the server pings it when nothing has come from it for 2 s; a holder whose queue for the
-  document is full stops answering pings, so a relayed client may be closed after 8 s where a direct one would wait), or drops the connection without a close frame, ends
+  document is full stops answering pings, so a relayed client may be closed after 8 s where a direct one would wait), or drops the connection without a close frame, or is no longer alive (its heartbeat lapsed), ends
   the connection with **4410** and the reason `the document is open on another server; reconnect`. Reconnect
   at once: the next connection lands on whichever server holds the document by then.
+- A server that is stopping hands its documents over: for the drain grace it serves what it holds and
+  answers a document it does not hold `error` `moved` and closes 4410 with the reason `this server is
+  stopping; reconnect`; then each room closes its clients with the same code and reason once its snapshot
+  is written and its lease released (a relayed client too). Reconnect at once: the document is free.
+- A server that has lost its place in the cluster (its heartbeat failed for too long, so another server
+  may hold its documents) closes what it holds and refuses a document it does not hold with `error` `moved`
+  and 4410, reason `this server lost its place; reconnect`, until it is back. It was 1011 `server_error`
+  before. As for any 4410, reconnect at once and resend what was not acknowledged: a resend that was stored
+  is answered with its seq.
 - One hop: a request that proves the cluster secret (another server's) is never relayed again, and a
   server without a cluster secret relays nothing. In both cases a document held elsewhere is answered
   `error` `moved` and closed 4410 as before.
@@ -593,7 +602,9 @@ the active alternate position, whether the explode is shown) is a per-user key a
 
 Editing a part or a subassembly never changes an assembly. When one gets a new named version, everyone in
 an assembly that uses an older state of it receives `reference.update {document, components}` (nothing
-more: not everyone in the assembly may be allowed to know about the document), and `GET .../references`
+more: not everyone in the assembly may be allowed to know about the document). The server may send
+several `reference.update` messages for one new version, each with some of the components: take each as
+adding its components to the ones that have an update available, never as the whole list. And `GET .../references`
 reports `update_available`, `latest_version`, `newer_edits` and `changes_since_pinned` per component, and
 the document's `kind` (`part` or `assembly`) for each one the caller can open (a document the caller
 cannot open, or that does not exist, is `{"id", "accessible": false}`, with no `kind`). Only direct
@@ -624,7 +635,7 @@ use.
 | 4404 | the document is gone (or not yours) | close it; locks were released |
 | 4408 | too slow, or the server could not take you now | reconnect at once and resend |
 | 4409 | the same client id connected again | do not reconnect from this connection (another one of yours has the document) |
-| 4410 | **moved / reconnect**: the document was reloaded (the journal could not say whether a change was stored, the server lost the document's lease, its room stopped unexpectedly, it had to start the join again), or it is open on another server that the relay could not reach or that went quiet (see [Several servers](#several-servers)), or, without a cluster secret or on a request from another server, it is open elsewhere and was not relayed | reconnect at once and resend everything unanswered; resends that were stored are answered with their seq |
+| 4410 | **moved / reconnect**: the document was reloaded (the journal could not say whether a change was stored, the server lost the document's lease, its room stopped unexpectedly, it had to start the join again), or it is open on another server that the relay could not reach or that went quiet (see [Several servers](#several-servers)), or, without a cluster secret or on a request from another server, it is open elsewhere and was not relayed, or the server is stopping and hands its documents over (reason `this server is stopping; reconnect`), or it lost its place in the cluster (reason `this server lost its place; reconnect`; it was 1011 before) | reconnect at once and resend everything unanswered; resends that were stored are answered with their seq |
 | 4426 | protocol version | update the app |
 | 4429 | too many document connections for this account (`error` `too_many_connections`), or on this server (`server_full`) | for the account: close another; reconnecting at once will not help (a reconnect that races its own old connection at the cap can get it too: try again after a moment). For the server: try again later, with back-off |
 

@@ -329,6 +329,55 @@ mod tests {
         }
     }
 
+    /// A dialect that only records which node each connection was told to use.
+    struct Recorder(std::sync::Mutex<Vec<(usize, String)>>);
+
+    #[async_trait]
+    impl Dialect for Recorder {
+        fn name(&self) -> &'static str {
+            "stub"
+        }
+        async fn setup(&self, _: &str, _: usize, _: usize, _: usize) -> anyhow::Result<Target> {
+            unreachable!()
+        }
+        async fn connect(&self, target: &Target, n: usize) -> anyhow::Result<Box<dyn Peer>> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((n, target.node_for(n).to_owned()));
+            Ok(Box::new(Fake(VecDeque::new())))
+        }
+    }
+
+    fn target(docs: usize, nodes: &[&str]) -> Target {
+        Target {
+            base_url: nodes[0].into(),
+            nodes: nodes.iter().map(|s| (*s).into()).collect(),
+            token: String::new(),
+            documents: (0..docs).map(|d| format!("d{d}")).collect(),
+            features: 1,
+            document_bytes: 0,
+            server: String::new(),
+        }
+    }
+
+    async fn used(docs: usize, count: usize) -> Vec<String> {
+        let rec = Arc::new(Recorder(Default::default()));
+        let dialect: Arc<dyn Dialect> = rec.clone();
+        let t = Arc::new(target(docs, &["a", "b"]));
+        connect_all(&dialect, &t, count, &mut Metrics::default()).await;
+        let mut v = rec.0.lock().unwrap().clone();
+        v.sort();
+        v.into_iter().map(|(_, u)| u).collect()
+    }
+
+    #[tokio::test]
+    async fn connections_are_spread_over_the_nodes() {
+        assert_eq!(used(1, 5).await, ["a", "b", "a", "b", "a"]);
+        // Two documents, four connections: each document is opened on both nodes.
+        assert_eq!(used(2, 4).await, ["a", "a", "b", "b"]);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn counters_reconcile() {
         let steps = vec![

@@ -1,0 +1,52 @@
+{
+  "scenario": "open",
+  "params": {
+    "doc_bytes": 5000000,
+    "features": 100,
+    "times": 20
+  },
+  "dialect": "v2",
+  "server": "openswx-collab 0.2.0 (protocol 2)",
+  "nodes": [
+    "http://127.0.0.1:8791",
+    "http://127.0.0.1:8792"
+  ],
+  "database": "postgres",
+  "loadgen_commit": "c4e2bdf",
+  "started_at": "2026-12-17T16:01:57Z",
+  "note": "scenario open-5mb run 3 - rust server 0.2.0 on postgres - server and loadgen on same machine - 2 nodes",
+  "host": {
+    "os": "Windows 11 Education",
+    "cpu": "11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz",
+    "cpu_threads": 16,
+    "ram_bytes": 16964685824
+  },
+  "duration_s": 0.6120201,
+  "document_bytes": 5000770,
+  "changes_sent": 0,
+  "accepted": 0,
+  "rejected": {},
+  "timeouts": 0,
+  "errors": 0,
+  "protocol_errors": 0,
+  "dropped_connections": 0,
+  "close_codes": {},
+  "connect_failed": 0,
+  "latency_kind": "open",
+  "latency_ms": {
+    "count": 19,
+    "p50": 18.175,
+    "p90": 51.423,
+    "p99": 56.159,
+    "max": 56.159
+  },
+  "latency_from_schedule_ms": null,
+  "latency_note": "latency_ms is service time: from just before an edit is sent until its answer arrives. latency_from_schedule_ms is measured from the slot the edit was scheduled for (a fixed interval per editor), so a stalled server also shows as waiting for the edits queued behind the stall; no slot is skipped. An edit with no answer after 30 s counts as a timeout and enters both as 30000 ms. For `open`, first_open_ms is the first, cold sample and latency_ms covers the remaining ones.",
+  "first_open_ms": 34.493900000000004,
+  "welcome_bytes": {
+    "min": 4997998,
+    "max": 4997999
+  },
+  "accepted_per_s": 0.0,
+  "server_rss_bytes": null
+}

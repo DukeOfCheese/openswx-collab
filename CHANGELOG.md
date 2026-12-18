@@ -7,12 +7,40 @@ protocol or the database; the change is listed here).
 ## Unreleased
 
 ### Added
+- Several servers on one PostgreSQL database are ready: `PgBus` carries what a server tells the others
+  (close connections, forget sessions, tell a room's clients, who is online) over `LISTEN`/`NOTIFY` on the
+  channel `oswx_bus`, so a revocation reaches every server at once instead of after its 30 s backstop. One
+  cluster per database. It is at most once: a message over 7,000 bytes is not sent, one that is lost (a
+  connection that dropped, a listener that fell behind) is made good by every server checking its sessions
+  and roles again, and a server whose listener lost its connection does that as soon as it is back.
+  The one message that can be long, `reference.update` for an assembly with many components pinned to the
+  part, is sent as several messages (each lists some of the components; together they list all).
+- `deploy/docker-compose.rust-cluster.yml` and `deploy/Caddyfile.cluster`: two servers, PostgreSQL, Garage
+  and Caddy, which health-checks `/api/ready` and so stops sending clients to a server that is stopping;
+  `stop_grace_period` 20 s, the port is `HOST_PORT` (8787). `tools/check_deploy_rust.py` checks it.
+- A server that dies without a stop is taken over: its documents are free to the next server a client
+  reaches within `OSWX_COLLAB_NODE_DEAD_AFTER` + 2 s (7 s by default), a client relayed through another
+  server is closed 4410 as soon as the holder is no longer alive, and nothing acknowledged is lost.
+- A document whose journal could not say whether a change was stored opens again after 100 ms, then 200
+  ms and so on up to 5 s while it keeps failing, instead of at once (forgotten after 60 s).
+- `OSWX_COLLAB_ACCESS_RECHECK` (default 30 s) now does what it says: every server reads again the session
+  and role of every open document connection and closes the ones whose access ended (it was documented
+  but not run).
+- A server of a cluster that is told to stop drains first: for `OSWX_COLLAB_DRAIN_GRACE` seconds (0 to 300,
+  default 5) it goes on serving, its row says `draining` (the others still count it alive and relay to it),
+  `/api/ready` answers 503 `this server is stopping` and it opens no room it does not hold (a client for
+  another document is closed 4410 `this server is stopping; reconnect`). Then it hands its documents
+  over: each room settles the changes in flight, writes its snapshot and releases its lease, and only then
+  closes its clients 4410 with the same reason, so they find the document free on the next server at
+  once; what the node told of who is online is taken back before it ends. `OSWX_COLLAB_SHUTDOWN_TIMEOUT`
+  counts from the end of the grace; Docker's `stop_grace_period` must cover both (see "Stopping" in
+  `docs/self-hosting.md`). A server with no cluster secret does not drain and stops as before (1001).
 - Several servers relay a client to the server that holds its document: a client may connect to any
   server, which carries the WebSocket to the holder (the `hello` as it came, closes with their code and
   reason, back-pressure from a slow client to the holder). A holder that cannot be reached or goes quiet
   closes the client 4410 (`the document is open on another server; reconnect`); `moved` / 4410 now means
   the document could not be relayed. Needs the cluster secret; list the servers' private network in
-  `OSWX_COLLAB_TRUSTED_PROXIES`. Several servers are still not ready (PgBus, drain and crash takeover next).
+  `OSWX_COLLAB_TRUSTED_PROXIES`.
 - `POST /api/documents/{id}/restore` on a server that does not hold the document is forwarded to the one
   that does (its answer, refusals included, comes back unchanged; 503 `busy` when it cannot be reached;
   504 `outcome_unknown` when it timed out or failed after the request was sent: the restore may have been
@@ -34,7 +62,7 @@ protocol or the database; the change is listed here).
 - `OSWX_COLLAB_CLUSTER_SECRET`, `OSWX_COLLAB_NODE_ADDRESS` and `OSWX_COLLAB_NODE_DEAD_AFTER` (4 to 60 s,
   default 5), and a start guard: a server refuses to start while another is alive on its database, unless
   the database is PostgreSQL and the cluster secret and address are set, and refuses a server with another
-  `OSWX_COLLAB_NODE_DEAD_AFTER`. Several servers are not ready yet. The "listening" log line names the node.
+  `OSWX_COLLAB_NODE_DEAD_AFTER`. The "listening" log line names the node.
 - Servers keep a heartbeat in the database. A server that loses it (its row lapsed, or, with a cluster
   secret, the database did not answer for `OSWX_COLLAB_NODE_DEAD_AFTER` minus 2 s) closes its documents with
   4410 and takes new ones once it is back; a server that stops marks itself stopped. On PostgreSQL the
@@ -51,6 +79,9 @@ protocol or the database; the change is listed here).
 - With a cluster secret the start-up check of open files counts the second socket of each relayed client.
 
 ### Changed
+- A server that lost its place in the cluster (its heartbeat failed) now closes its clients and refuses new
+  documents with 4410 `this server lost its place; reconnect` instead of 1011 `server_error`: reconnect at
+  once, as for any 4410. `/api/ready` answers 503 `this server lost its place` meanwhile.
 - `moved` / close 4410 now also means a document open on another server could not be relayed (it is no longer sent just because another server holds it).
 - Sign-in, reset and OAuth-start limits are kept in the database, not in memory, so every server shares them
   (a restart no longer forgets them); the old in-memory OAuth limiter is gone. A limit can let one attempt

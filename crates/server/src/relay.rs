@@ -31,6 +31,13 @@
 //! node holds the document by then). A holder that stays alive but stops serving a document for
 //! longer is for the cluster's crash takeover.
 //!
+//! A holder that leaves the live set ([`crate::online::OnlineBoard::has_left`]: alive at one refresh
+//! of the set, not at a later one, so its heartbeat lapsed after `dead_after`) ends the relay at
+//! once, the client closed 4410 like any other loss of the holder: a node that died without a reset
+//! is noticed when its row lapses, not [`RELAY_SILENT_AFTER`] after its last frame, and the
+//! client's reconnect finds the document free. A holder never seen alive (one that has only just
+//! started, before the set was refreshed) is not given up on this way.
+//!
 //! A holder nothing was read from for [`RELAY_PING_EVERY`] is pinged; one that is sending is known to
 //! be alive. The relay's TLS settings (for an `https://` node address) are
 //! [`crate::tls::client_config`]'s; if they cannot be made, or the connection fails, the client is
@@ -66,7 +73,8 @@ pub const RELAY_WELCOME_WAIT: Duration = crate::ws::HELLO_TIMEOUT;
 /// How long a holder may send nothing before the relay pings it (and how often it pings after).
 pub const RELAY_PING_EVERY: Duration = Duration::from_secs(2);
 /// How long a holder that has welcomed the client may send nothing at all (pongs included) before the
-/// relay gives up on it. Not counted while the relay waits for the client's queue.
+/// relay gives up on it. Not counted while the relay waits for the client's queue. A holder that is
+/// dead (out of the live set) is given up on sooner, when its row lapses.
 pub const RELAY_SILENT_AFTER: Duration = Duration::from_secs(8);
 /// How long the other side is given to answer a close.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
@@ -181,7 +189,18 @@ pub async fn relay(
     };
     let up = async {
         loop {
-            let message = match stream.next().await {
+            let next = stream.next().await;
+            // (A test's bug: the flag is taken, so that it panics once.)
+            if matches!(next, Some(Ok(_)))
+                && state.room_hooks.panic_in_relay.load(Ordering::Relaxed)
+                && state
+                    .room_hooks
+                    .panic_in_relay
+                    .swap(false, Ordering::SeqCst)
+            {
+                panic!("the relay failed (a test)");
+            }
+            let message = match next {
                 Some(Ok(ClientMessage::Binary(frame))) => Message::Binary(frame),
                 Some(Ok(ClientMessage::Text(text))) => {
                     Message::Text(Utf8Bytes::from(text.as_str()))
@@ -205,10 +224,20 @@ pub async fn relay(
         loop {
             tokio::time::sleep(RELAY_CLOSED_CHECK).await;
             if state.hub.is_closing() {
-                outbox.close(close::GOING_AWAY, "the server is shutting down");
+                if state.hub.is_draining() {
+                    // (Handed over: the client reconnects, to wherever the document is held.)
+                    outbox.close(close::MOVED, crate::hub::DRAIN_REASON);
+                } else {
+                    outbox.close(close::GOING_AWAY, "the server is shutting down");
+                }
             }
             if outbox.is_closed() {
                 return End::Here;
+            }
+            // A holder that left the live set (its row lapsed: it crashed, or was cut off) will
+            // not answer; waiting out the silence would only delay the client's takeover.
+            if state.online_board.has_left(node_id) {
+                return End::HolderLost;
             }
             // A holder that stopped answering (the client's own node answers the client's pings,
             // so only this notices it).

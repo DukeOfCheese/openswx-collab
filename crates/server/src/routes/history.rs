@@ -421,12 +421,46 @@ async fn announce_newer(state: &AppState, part: &str, seq: i64) {
             .push(p.component_id);
     }
     for (assembly, components) in by_assembly {
-        let msg = oswx_core::wire::ServerMsg::ReferenceUpdate {
-            document: part.to_owned(),
-            components,
-        };
-        state.everywhere().notify(&assembly, msg).await;
+        for msg in reference_updates(part, components) {
+            state.everywhere().notify(&assembly, msg).await;
+        }
     }
+}
+
+/// The most an encoded `reference.update` frame may be: the bus carries a frame base64-encoded
+/// inside an envelope of at most [`crate::pgbus::MAX_PAYLOAD`] bytes, so 4,000 bytes (5,336 once
+/// encoded) leaves room for the envelope, whatever the document's id.
+const MAX_UPDATE_FRAME: usize = 4_000;
+
+/// `reference.update` for `part` and `components`, in as many messages as the bus needs: each
+/// encodes to at most [`MAX_UPDATE_FRAME`] bytes (a component id alone over it goes in a message
+/// of its own). A client takes the components of every message as one more set of components with
+/// an update available (the message adds to what it knows; it never replaces it), so a list in
+/// several messages says what one long message would.
+pub fn reference_updates(part: &str, components: Vec<String>) -> Vec<oswx_core::wire::ServerMsg> {
+    let make = |components: Vec<String>| oswx_core::wire::ServerMsg::ReferenceUpdate {
+        document: part.to_owned(),
+        components,
+    };
+    let base = oswx_core::wire::encode_server(&make(Vec::new())).len();
+    let mut out = Vec::new();
+    let mut chunk: Vec<String> = Vec::new();
+    // (A MessagePack string costs its length and up to 5 bytes of header; the array's own
+    // header grows by up to 4 bytes as it fills.)
+    let mut size = base + 4;
+    for id in components {
+        let cost = id.len() + 5;
+        if !chunk.is_empty() && size + cost > MAX_UPDATE_FRAME {
+            out.push(make(std::mem::take(&mut chunk)));
+            size = base + 4;
+        }
+        size += cost;
+        chunk.push(id);
+    }
+    if !chunk.is_empty() {
+        out.push(make(chunk));
+    }
+    out
 }
 
 async fn delete_version(
@@ -564,7 +598,7 @@ async fn restore(
             }
             // (Nothing was done: this one is shutting down, or it lost its place while the
             // document loaded.)
-            Err(OpenError::ShuttingDown | OpenError::LostPlace) => {
+            Err(OpenError::ShuttingDown | OpenError::LostPlace | OpenError::Draining) => {
                 return Err(ApiError::Unavailable(crate::error::BUSY));
             }
             Err(e) => return Err(ApiError::Internal(e.into())),
@@ -631,4 +665,58 @@ async fn restore(
         "the room of document {} went away twice during a restore",
         doc.id
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::{BusMsg, Envelope};
+    use oswx_core::wire::{ServerMsg, encode_server};
+
+    /// Every piece, in the worst envelope (long ids and node name), goes through the bus encoder,
+    /// and together the pieces hold every component once, in order.
+    fn check(part: &str, ids: Vec<String>) -> usize {
+        let pieces = reference_updates(part, ids.clone());
+        let mut all = Vec::new();
+        for msg in &pieces {
+            let frame = encode_server(msg);
+            let envelope = Envelope {
+                from: "n".repeat(64),
+                msg: BusMsg::Notify {
+                    doc: "d".repeat(64),
+                    frame,
+                },
+            };
+            crate::pgbus::encode(&envelope).expect("a piece fits the bus");
+            let ServerMsg::ReferenceUpdate {
+                document,
+                components,
+            } = msg
+            else {
+                panic!("not a reference.update");
+            };
+            assert_eq!(document, part);
+            assert!(!components.is_empty());
+            all.extend(components.iter().cloned());
+        }
+        assert_eq!(all, ids);
+        pieces.len()
+    }
+
+    #[test]
+    fn a_long_announcement_goes_in_pieces_that_each_fit_the_bus() {
+        assert_eq!(check("part", Vec::new()), 0);
+        assert_eq!(check("part", vec!["c1".into()]), 1);
+        for (count, width) in [(300, 50), (5_000, 8), (200, 300), (40, 31), (3, 1_500)] {
+            let ids = (0..count).map(|n| format!("{n:0>width$}")).collect();
+            let pieces = check(&"p".repeat(64), ids);
+            assert!(pieces >= 1);
+        }
+        assert!(
+            check(
+                "part",
+                (0..300).map(|n| format!("component-{n:0>40}")).collect()
+            ) > 1
+        );
+    }
 }

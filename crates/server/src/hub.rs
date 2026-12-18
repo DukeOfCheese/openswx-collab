@@ -23,7 +23,7 @@
 //! |---|---|---|
 //! | [`Hub::drop_account`] | every connection of the account | 4401 `sign in again` |
 //! | [`Hub::drop_session`] | every connection made with that session | 4401 `sign in again` |
-//! | [`Hub::drop_user`] | the account's connections to the organisation's documents whose role, read again now, went or differs | 4403 `your access changed` |
+//! | [`Hub::drop_user`] | its connections to the organisation's documents whose role went or differs | 4403 `your access changed` |
 //! | [`Hub::close_document`] | every connection to the document (its room unloads) | 4404 with the reason |
 //!
 //! A connection whose handshake is still working out its role when a drop concerns it is told to
@@ -64,12 +64,41 @@ const STALE_LOADS: usize = 3;
 /// How long shutdown waits for the rooms to close.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(60);
 
+/// How many reads an access recheck ([`Hub::recheck_access`]) has in flight at once.
+pub const RECHECK_AT_ONCE: usize = 8;
+
+/// A document whose journal answered `Unknown` may open again this long after the first such
+/// answer; each further one doubles it ([`Hub::note_unknown`]).
+pub const BACKOFF_FIRST: Duration = Duration::from_millis(100);
+
+/// The longest a document waits before it may open again.
+pub const BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// A back-off not renewed for this long is forgotten.
+pub const BACKOFF_FORGET: Duration = Duration::from_secs(60);
+
+/// How many documents the back-off table holds; past it the oldest entry goes.
+pub const BACKOFF_DOCS: usize = 10_000;
+
+/// A document's back-off: how long it waits now and since when.
+#[derive(Debug, Clone, Copy)]
+struct Backoff {
+    delay: Duration,
+    /// It may open again from here.
+    until: tokio::time::Instant,
+    /// When it was last renewed.
+    renewed: tokio::time::Instant,
+}
+
 /// Someone connected to a document, as the document list shows them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Online {
     pub name: String,
     pub colour: String,
 }
+
+/// What clients are told when a draining server hands a document over (4410).
+pub const DRAIN_REASON: &str = "this server is stopping; reconnect";
 
 /// Why a room could not be opened.
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +115,9 @@ pub enum OpenError {
     /// The server lost its place (fenced) each time the document loaded: try again.
     #[error("the server lost its place while the document loaded; try again")]
     LostPlace,
+    /// The server is stopping and hands its documents over: it opens no room it does not hold.
+    #[error("the server is stopping")]
+    Draining,
     #[error(transparent)]
     Failed(#[from] anyhow::Error),
 }
@@ -187,6 +219,47 @@ impl Entry {
 /// A revoked connection's room, the connection and its account.
 type Revoked = (RoomHandle, ConnId, Id);
 
+/// Whether a session still works: it exists, has not expired and belongs to an account that may
+/// sign in (read from the database, never from the cache). `None`: it could not be read.
+async fn session_works(store: &dyn Store, token_hash: &str, now: f64) -> Option<bool> {
+    let session = match store.session_by_hash(token_hash).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!("a session could not be read again: {e:#}");
+            return None;
+        }
+    };
+    let Some(session) = session.filter(|s| s.expires_at >= now) else {
+        return Some(false);
+    };
+    match store.user_by_id(&session.user_id).await {
+        Ok(user) => Some(user.is_some_and(|u| u.active())),
+        Err(e) => {
+            tracing::debug!("an account could not be read again: {e:#}");
+            None
+        }
+    }
+}
+
+/// The role of `user` in `project` now: `Some(None)` when there is none (or the project is gone);
+/// `None` when it could not be read.
+async fn role_now(store: &dyn Store, user: &Id, project: &Id) -> Option<Option<ProjectRole>> {
+    match store.project_by_id(project).await {
+        Ok(Some(p)) => match role_in_project(store, user, &p).await {
+            Ok(role) => Some(role),
+            Err(e) => {
+                tracing::debug!("a role could not be read again: {e:?}");
+                None
+            }
+        },
+        Ok(None) => Some(None),
+        Err(e) => {
+            tracing::debug!("a project could not be read again: {e:#}");
+            None
+        }
+    }
+}
+
 /// Tells the rooms of revoked connections (never under the registry lock).
 fn tell_rooms(revoked: Vec<Revoked>, code: u16, reason: &str, user_wide: bool) {
     for (room, conn, user) in revoked {
@@ -208,16 +281,37 @@ impl Registry {
     }
 }
 
+/// What the access rechecks have done so far.
+#[derive(Debug, Default)]
+struct RecheckRounds {
+    /// Every call numbered up to this one had its round begun.
+    covered: u64,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     rooms: Mutex<HashMap<Id, RoomHandle>>,
     /// One per document being opened, so that it is loaded once.
     gates: Mutex<HashMap<Id, Arc<tokio::sync::Mutex<()>>>>,
     closing: AtomicBool,
+    /// Documents whose journal answered `Unknown`, and when each may open again.
+    backoffs: Mutex<HashMap<Id, Backoff>>,
     /// How many times the hub was fenced ([`Hub::fence`]): a room that began to load before a
     /// fence and is ready after it is stale.
     fences: AtomicU64,
     registry: Mutex<Registry>,
+    /// This node lost its place in the cluster (its row lapsed): it opens no room until it is
+    /// back ([`Hub::set_out_of_place`]).
+    out_of_place: AtomicBool,
+    /// The server is stopping and hands its documents over ([`Hub::begin_drain`]): it opens no
+    /// room that is not open already.
+    draining: AtomicBool,
+    /// The access rechecks: the round running holds it ([`Hub::recheck_access`]).
+    recheck: tokio::sync::Mutex<RecheckRounds>,
+    /// How many access rechecks were asked for.
+    rechecks_asked: AtomicU64,
+    /// Tests shut it to hold a recheck round after its reads and before its closes.
+    recheck_gate: room::Gate,
     /// The document sockets open ([`Hub::take_socket`]).
     sockets: AtomicUsize,
     sweeper: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -384,6 +478,13 @@ impl Hub {
     /// The room of `doc`, loading it if it is not open: the document (which must exist and not be
     /// deleted) is leased to this process, then its head is loaded from the store.
     pub async fn open(&self, state: &AppState, doc: &str) -> Result<RoomHandle, OpenError> {
+        // (Before any read: a node out of place leases nothing.)
+        if self.is_out_of_place() && self.loaded(doc).is_none() {
+            return Err(OpenError::LostPlace);
+        }
+        if self.is_draining() && self.loaded(doc).is_none() {
+            return Err(OpenError::Draining);
+        }
         if self.inner.closing.load(Ordering::SeqCst) {
             return Err(OpenError::ShuttingDown);
         }
@@ -398,8 +499,24 @@ impl Hub {
             let _held = gate.lock().await;
             match self.current(doc).await {
                 Some(room) => Ok(room),
+                None if self.is_out_of_place() => Err(OpenError::LostPlace),
+                None if self.is_draining() => Err(OpenError::Draining),
                 None if self.inner.closing.load(Ordering::SeqCst) => Err(OpenError::ShuttingDown),
-                None => self.load_and_insert(state, doc).await,
+                None => {
+                    // (Under the gate, so the clients reconnecting at once wait together.)
+                    if let Some(until) = self.backoff_until(doc) {
+                        tokio::time::sleep_until(until).await;
+                    }
+                    if self.is_out_of_place() {
+                        Err(OpenError::LostPlace)
+                    } else if self.is_draining() {
+                        Err(OpenError::Draining)
+                    } else if self.inner.closing.load(Ordering::SeqCst) {
+                        Err(OpenError::ShuttingDown)
+                    } else {
+                        self.load_and_insert(state, doc).await
+                    }
+                }
             }
         };
         let mut gates = lock(&self.inner.gates);
@@ -410,6 +527,59 @@ impl Hub {
             gates.remove(doc);
         }
         opened
+    }
+
+    /// The document's journal answered `Unknown`: it may open again after a delay of
+    /// [`BACKOFF_FIRST`], or twice the last (at most [`BACKOFF_MAX`]). An entry not renewed for
+    /// [`BACKOFF_FORGET`] is forgotten; past [`BACKOFF_DOCS`] entries the oldest goes.
+    pub fn note_unknown(&self, doc: &str) {
+        let now = tokio::time::Instant::now();
+        let mut table = lock(&self.inner.backoffs);
+        table.retain(|_, b| now.saturating_duration_since(b.renewed) < BACKOFF_FORGET);
+        let delay = table
+            .get(doc)
+            .map_or(BACKOFF_FIRST, |b| (b.delay * 2).min(BACKOFF_MAX));
+        if !table.contains_key(doc)
+            && table.len() >= BACKOFF_DOCS
+            && let Some(oldest) = table
+                .iter()
+                .min_by_key(|(_, b)| b.renewed)
+                .map(|(k, _)| k.clone())
+        {
+            table.remove(&oldest);
+        }
+        table.insert(
+            doc.to_owned(),
+            Backoff {
+                delay,
+                until: now + delay,
+                renewed: now,
+            },
+        );
+    }
+
+    /// The document's journal wrote: its back-off is forgotten.
+    pub fn note_durable(&self, doc: &str) {
+        lock(&self.inner.backoffs).remove(doc);
+    }
+
+    /// The document's current back-off delay, if it has one (for tests).
+    #[doc(hidden)]
+    pub fn backoff_of(&self, doc: &str) -> Option<Duration> {
+        let now = tokio::time::Instant::now();
+        lock(&self.inner.backoffs)
+            .get(doc)
+            .filter(|b| now.saturating_duration_since(b.renewed) < BACKOFF_FORGET)
+            .map(|b| b.delay)
+    }
+
+    /// When the document may open again, if that is still ahead.
+    fn backoff_until(&self, doc: &str) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        lock(&self.inner.backoffs)
+            .get(doc)
+            .filter(|b| b.until > now && now.saturating_duration_since(b.renewed) < BACKOFF_FORGET)
+            .map(|b| b.until)
     }
 
     /// Takes the room `id` of `doc` out of the hub (a room ending); a newer room of the same
@@ -707,6 +877,197 @@ impl Hub {
         }
     }
 
+    /// Marks the node as out of place (`true`: it lost its place in the cluster) or back in it.
+    /// While out of place, a document whose room is not loaded is not opened: [`Hub::open`]
+    /// answers [`OpenError::LostPlace`] before any read.
+    pub fn set_out_of_place(&self, out: bool) {
+        self.inner.out_of_place.store(out, Ordering::SeqCst);
+    }
+
+    /// A gate that holds an access recheck after it read and before it closes (for tests).
+    #[doc(hidden)]
+    pub fn recheck_gate(&self) -> &room::Gate {
+        &self.inner.recheck_gate
+    }
+
+    /// The server is stopping: from now on `open` answers [`OpenError::Draining`] for a document
+    /// whose room is not loaded (a loaded room is still answered), and [`Hub::shutdown`] hands
+    /// the rooms over (closing them with 4410) instead of saying goodbye.
+    pub fn begin_drain(&self) {
+        self.inner.draining.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the server drains ([`Hub::begin_drain`]).
+    pub fn is_draining(&self) -> bool {
+        self.inner.draining.load(Ordering::SeqCst)
+    }
+
+    /// Whether the node is out of place ([`Hub::set_out_of_place`]).
+    pub fn is_out_of_place(&self) -> bool {
+        self.inner.out_of_place.load(Ordering::SeqCst)
+    }
+
+    /// Reads again, from the database, the session and the role of every settled connection, and
+    /// closes those whose session ended or expired or whose account may not sign in (4401 `sign in
+    /// again`), and those whose role went or differs from the one they joined with (4403 `your
+    /// access changed`). It is the backstop for a revocation that never arrived (a lost bus
+    /// message, a node that was away). Unsettled connections are skipped: their handshake reads
+    /// afresh. A read that fails leaves its connections open (this round; the next one reads
+    /// again). At most [`RECHECK_AT_ONCE`] reads run at once, and none holds the registry.
+    ///
+    /// One round runs at a time. A call made while one runs waits for it and then runs a round of
+    /// its own (the one running may have read before the change the caller knows of); calls that
+    /// meanwhile arrive too are covered by that one round, and answer 0. Answers how many
+    /// connections this call's round closed. A round that is cancelled covers nobody.
+    ///
+    /// Locks that wait detached are not released here (as [`Hub::drop_user`] does): this is the
+    /// backstop for a missed revocation, and those locks expire with their grace period.
+    pub async fn recheck_access(&self, store: &dyn Store, now: f64) -> usize {
+        let ticket = self.inner.rechecks_asked.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut rounds = self.inner.recheck.lock().await;
+        if rounds.covered >= ticket {
+            return 0;
+        }
+        // Every call asked for before the round begins is covered by it, once it has run (a round
+        // that is cancelled covers nobody).
+        let upto = self.inner.rechecks_asked.load(Ordering::SeqCst);
+        let closed = self.recheck_round(store, now).await;
+        rounds.covered = upto;
+        closed
+    }
+
+    async fn recheck_round(&self, store: &dyn Store, now: f64) -> usize {
+        use futures_util::StreamExt;
+
+        /// A settled connection: its account, session, project and role.
+        struct Seen {
+            conn: ConnId,
+            user: Id,
+            token_hash: String,
+            project: Id,
+            role: ProjectRole,
+        }
+        let seen: Vec<Seen> = {
+            let registry = lock(&self.inner.registry);
+            registry
+                .entries
+                .iter()
+                .filter(|(_, e)| e.revoked.is_none())
+                .filter_map(|(conn, e)| {
+                    e.settled.as_ref().map(|(project, role)| Seen {
+                        conn: *conn,
+                        user: e.user.clone(),
+                        token_hash: e.token_hash.clone(),
+                        project: project.clone(),
+                        role: *role,
+                    })
+                })
+                .collect()
+        };
+        if seen.is_empty() {
+            return 0;
+        }
+        let mut failed = false;
+
+        // The sessions, one read each. `Some(true)`: it works; `Some(false)`: it does not.
+        let mut tokens: Vec<String> = seen.iter().map(|s| s.token_hash.clone()).collect();
+        tokens.sort_unstable();
+        tokens.dedup();
+        let sessions: HashMap<String, Option<bool>> = futures_util::stream::iter(tokens)
+            .map(|token: String| async move {
+                let works = session_works(store, &token, now).await;
+                (token, works)
+            })
+            .buffer_unordered(RECHECK_AT_ONCE)
+            .collect()
+            .await;
+        let mut ended: Vec<ConnId> = Vec::new();
+        let mut alive: Vec<&Seen> = Vec::new();
+        for s in &seen {
+            match sessions.get(&s.token_hash).copied().flatten() {
+                Some(false) => ended.push(s.conn),
+                Some(true) => alive.push(s),
+                None => failed = true,
+            }
+        }
+
+        // The roles, one read per account and project.
+        let mut pairs: Vec<(Id, Id)> = alive
+            .iter()
+            .map(|s| (s.user.clone(), s.project.clone()))
+            .collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        let roles: HashMap<(Id, Id), Option<Option<ProjectRole>>> =
+            futures_util::stream::iter(pairs)
+                .map(|pair: (Id, Id)| async move {
+                    let role = role_now(store, &pair.0, &pair.1).await;
+                    (pair, role)
+                })
+                .buffer_unordered(RECHECK_AT_ONCE)
+                .collect()
+                .await;
+        let mut changed: Vec<(ConnId, &Id, ProjectRole)> = Vec::new();
+        for s in &alive {
+            match roles
+                .get(&(s.user.clone(), s.project.clone()))
+                .copied()
+                .flatten()
+            {
+                Some(now) if now != Some(s.role) => changed.push((s.conn, &s.project, s.role)),
+                Some(_) => {}
+                None => failed = true,
+            }
+        }
+        if failed {
+            tracing::warn!("an access recheck could not read everything; those connections stay");
+        }
+        self.inner.recheck_gate.pass().await;
+
+        // Closes what is still as it was seen (a connection that settled again was judged by its
+        // own handshake).
+        let close = |conns: Vec<(ConnId, Option<(&Id, ProjectRole)>)>, code: u16, reason: &str| {
+            let revoked = {
+                let mut registry = lock(&self.inner.registry);
+                let mut revoked = Vec::new();
+                let mut n = 0;
+                for (conn, was) in conns {
+                    let Some(entry) = registry.entries.get_mut(&conn) else {
+                        continue;
+                    };
+                    let same = match (&entry.settled, was) {
+                        (Some((p, r)), Some((wp, wr))) => p == wp && *r == wr,
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    };
+                    if entry.revoked.is_none() && same {
+                        revoked.extend(entry.revoke(conn, code, reason, false));
+                        n += 1;
+                    }
+                }
+                (n, revoked)
+            };
+            tell_rooms(revoked.1, code, reason, false);
+            revoked.0
+        };
+        let n_sessions = close(
+            ended.into_iter().map(|c| (c, None)).collect(),
+            close::SIGN_IN,
+            "sign in again",
+        );
+        let n_roles = close(
+            changed
+                .into_iter()
+                .map(|(c, p, r)| (c, Some((p, r))))
+                .collect(),
+            close::ACCESS_CHANGED,
+            "your access changed",
+        );
+        metrics::dropped(DropCause::Session, n_sessions);
+        metrics::dropped(DropCause::Access, n_roles);
+        n_sessions + n_roles
+    }
+
     /// Closes every connection to a document (4404, telling the clients why) and unloads its room
     /// without waiting for it and without a snapshot (the document was deleted: a later join is
     /// refused because the document is gone).
@@ -844,19 +1205,48 @@ impl Hub {
         n
     }
 
+    /// For tests of a crash: [`Hub::fence`] with no word to anybody. The rooms leave the hub, as
+    /// after a fence, but are neither closed nor told anything. Their handles are leaked
+    /// (`mem::forget`) on purpose: the clients' registrations hold handles too, and were the hub's
+    /// the last to go, dropping it would close the room in an orderly way (a snapshot, the lease
+    /// released), which could run before the test closes the pools and which a dead process does
+    /// not do. What a leaked room can still write is refused by the lease epoch (or a closed
+    /// pool). A room still loading at the crash is closed 4410 when it is ready (the fence
+    /// generation moved). Answers how many rooms it took out.
+    #[doc(hidden)]
+    pub fn fence_silently(&self) -> usize {
+        let rooms: Vec<RoomHandle> = {
+            let mut rooms = lock(&self.inner.rooms);
+            self.inner.fences.fetch_add(1, Ordering::SeqCst);
+            rooms.drain().map(|(_, r)| r).collect()
+        };
+        let n = rooms.len();
+        std::mem::forget(rooms);
+        n
+    }
+
     /// Closes every room: each stops taking frames, waits briefly for the journal's answers to
     /// changes in flight, closes its connections with `GOING_AWAY` and writes a final snapshot if
-    /// it has new changes. No room opens and no connection registers afterwards. Calling it again
-    /// does nothing more.
+    /// it has new changes. When the hub drains ([`Hub::begin_drain`]) each room is handed over
+    /// instead: it settles the answers, writes its snapshot, releases its lease and only then
+    /// closes its connections with `MOVED` ([`DRAIN_REASON`]). No room opens and no connection
+    /// registers afterwards. Calling it again does nothing more.
     pub async fn shutdown(&self) {
         self.inner.closing.store(true, Ordering::SeqCst);
         if let Some(task) = lock(&self.inner.sweeper).take() {
             task.abort();
         }
         let rooms: Vec<RoomHandle> = lock(&self.inner.rooms).drain().map(|(_, r)| r).collect();
-        let closing = rooms
-            .iter()
-            .map(|r| r.close(close::GOING_AWAY, "the server is shutting down", true));
+        let draining = self.is_draining();
+        let closing = rooms.iter().map(|r| async move {
+            if draining {
+                // (Snapshot written and lease released first, then the clients go elsewhere.)
+                r.drain(DRAIN_REASON).await;
+            } else {
+                r.close(close::GOING_AWAY, "the server is shutting down", true)
+                    .await;
+            }
+        });
         if tokio::time::timeout(SHUTDOWN_WAIT, futures_util::future::join_all(closing))
             .await
             .is_err()
@@ -928,6 +1318,32 @@ async fn load(state: &AppState, doc: &str) -> Result<RoomInit, OpenError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_backoff_doubles_to_its_cap_and_is_forgotten() {
+        let hub = Hub::new();
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            hub.note_unknown("d");
+            seen.push(hub.backoff_of("d").unwrap().as_millis());
+        }
+        assert_eq!(seen, [100, 200, 400, 800, 1600, 3200, 5000, 5000]);
+        hub.note_durable("d");
+        assert_eq!(hub.backoff_of("d"), None);
+
+        hub.note_unknown("d");
+        assert!(hub.backoff_of("d").is_some());
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert_eq!(hub.backoff_of("d"), None);
+
+        for i in 0..=BACKOFF_DOCS {
+            hub.note_unknown(&format!("doc{i}"));
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        assert_eq!(hub.backoff_of("doc0"), None);
+        assert!(hub.backoff_of(&format!("doc{BACKOFF_DOCS}")).is_some());
+        assert!(hub.backoff_of("doc1").is_some());
+    }
 
     #[test]
     fn a_registry_entry_never_prints_its_token_hash() {

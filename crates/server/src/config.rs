@@ -266,6 +266,12 @@ pub struct Settings {
     /// Seconds an orderly stop (Ctrl-C, SIGTERM) may take before the process ends anyway. Below
     /// the ten seconds `docker stop` waits before it kills.
     pub shutdown_timeout: f64,
+    /// Seconds a server of a cluster that is told to stop goes on serving, as `draining`, before
+    /// it stops (`OSWX_COLLAB_DRAIN_GRACE`, 0 to 300): the others learn it is leaving, clients
+    /// that come are sent elsewhere for documents it does not hold, and `/api/ready` says 503.
+    /// `shutdown_timeout` counts from the end of the grace. A server with no cluster secret does
+    /// not drain.
+    pub drain_grace: f64,
     /// The proxies whose `X-Forwarded-For` is believed, as addresses and CIDR ranges
     /// (`OSWX_COLLAB_TRUSTED_PROXIES`, separated by commas or spaces). The sign-in limits are kept
     /// per client address: behind a proxy that is not listed here, every client shares one.
@@ -359,6 +365,7 @@ impl Default for Settings {
             request_timeout: 60.0,
             write_timeout: 60.0,
             shutdown_timeout: 8.0,
+            drain_grace: 5.0,
             // A proxy on this machine, over IPv4 or IPv6. (uvicorn, and so the Python server,
             // believed 127.0.0.1.)
             trusted_proxies: vec![
@@ -598,6 +605,14 @@ impl Settings {
             }
             address.clone_into(&mut s.node_address);
         }
+        if let Some(raw) = e.get("DRAIN_GRACE") {
+            s.drain_grace = raw
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| (0.0..=300.0).contains(v))
+                .ok_or_else(|| ConfigError::new("DRAIN_GRACE", "a number of seconds, 0 to 300"))?;
+        }
         if let Some(raw) = e.get("NODE_DEAD_AFTER") {
             s.node_dead_after = raw
                 .trim()
@@ -824,6 +839,7 @@ impl fmt::Debug for Settings {
             .field("request_timeout", &self.request_timeout)
             .field("write_timeout", &self.write_timeout)
             .field("shutdown_timeout", &self.shutdown_timeout)
+            .field("drain_grace", &self.drain_grace)
             .field("trusted_proxies", &self.trusted_proxies)
             .field("metrics_token", &secret(&self.metrics_token))
             .field("public_url", &self.public_url)
@@ -1370,6 +1386,19 @@ mod tests {
                 "OSWX_COLLAB_NODE_DEAD_AFTER",
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn drain_grace_is_0_to_300_seconds() {
+        assert_eq!(read(&[]).drain_grace, 5.0);
+        for (good, v) in [("0", 0.0), ("300", 300.0), ("1.5", 1.5)] {
+            assert_eq!(read(&[("DRAIN_GRACE", good)]).drain_grace, v);
+        }
+        for bad in ["301", "-1", "x", "", "nan", "inf"] {
+            let e = refused(&[("DRAIN_GRACE", bad)]);
+            assert_eq!(e.var, "OSWX_COLLAB_DRAIN_GRACE", "{bad}");
+            assert!(e.to_string().contains("DRAIN_GRACE"), "{bad}");
         }
     }
 

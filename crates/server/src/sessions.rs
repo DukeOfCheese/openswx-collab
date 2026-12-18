@@ -161,6 +161,13 @@ impl Sessions {
         inner.entries.retain(|_, e| e.user_id != user_id);
     }
 
+    /// Forgets every session (the bus may have lost a revocation: each is read again).
+    pub fn forget_all(&self) {
+        let mut inner = self.lock();
+        inner.generation += 1;
+        inner.entries.clear();
+    }
+
     /// How many sessions are remembered.
     pub fn len(&self) -> usize {
         self.lock().entries.len()

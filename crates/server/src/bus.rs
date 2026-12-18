@@ -2,21 +2,30 @@
 //! (close connections, forget cached sessions, tell a room's clients something).
 //!
 //! The effects are those of [`crate::hub::Hub`] and [`crate::sessions::Sessions`], which are
-//! memory of one process; [`crate::cluster::Everywhere`] does an effect on this node and then
+//! memory of one process; [`crate::everywhere::Everywhere`] does an effect on this node and then
 //! publishes it here. [`LocalBus`] connects the nodes of one process (tests, and a single server
-//! that has no one to tell); a bus between machines is for 3b.
+//! that has no one to tell); [`crate::pgbus::PgBus`] carries them between machines over
+//! PostgreSQL's `LISTEN`/`NOTIFY`.
+//!
+//! Messages come in two classes. Only [`BusMsg::Online`] is soft (a list that the next refresh
+//! replaces anyway); every other message is must-arrive. Each class has its own channel in a
+//! [`Subscription`], so a flood of soft messages never pushes out a revocation.
 
 use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::sync::broadcast;
+use std::time::Duration;
+
+use tokio::sync::{broadcast, watch};
 
 use crate::store::Id;
 
-/// What [`LocalBus`] holds for a subscriber that is slow.
-const CAPACITY: usize = 4_096;
+/// What a bus holds, per subscriber, of the must-arrive messages while the subscriber is slow.
+pub const MUST_CAPACITY: usize = 4_096;
+/// What a bus holds, per subscriber, of the soft messages while the subscriber is slow.
+pub const SOFT_CAPACITY: usize = 1_024;
 
 /// An effect for the other nodes to apply.
 #[derive(Clone)]
@@ -47,6 +56,14 @@ pub enum BusMsg {
         people: Vec<crate::hub::Online>,
         count: u32,
     },
+}
+
+impl BusMsg {
+    /// Whether the message is soft: losing it does no harm (only [`BusMsg::Online`]). Every other
+    /// message must arrive.
+    pub fn is_soft(&self) -> bool {
+        matches!(self, Self::Online { .. })
+    }
 }
 
 // (By hand: a token hash is a secret, and a frame is document content; neither is printed.)
@@ -102,6 +119,18 @@ pub struct Envelope {
     pub msg: BusMsg,
 }
 
+/// What a subscriber reads: the two classes of message, and a count of the times the bus may have
+/// lost messages.
+pub struct Subscription {
+    /// The must-arrive messages. `Lagged` here means some were lost.
+    pub must: broadcast::Receiver<Envelope>,
+    /// The soft messages ([`BusMsg::is_soft`]).
+    pub soft: broadcast::Receiver<Envelope>,
+    /// Counts the times the bus may have lost messages (a bus between machines that lost its
+    /// connection and made it again); it changes after the bus listens once more.
+    pub gaps: watch::Receiver<u64>,
+}
+
 /// Carries [`Envelope`]s from a node to every node that listens, itself included.
 #[async_trait]
 pub trait Bus: Send + Sync + 'static {
@@ -109,20 +138,45 @@ pub trait Bus: Send + Sync + 'static {
     async fn publish(&self, envelope: Envelope) -> anyhow::Result<()>;
 
     /// Everything published from now on.
-    fn subscribe(&self) -> broadcast::Receiver<Envelope>;
+    fn subscribe(&self) -> Subscription;
+
+    /// Waits until what was published has left this node, or `wait` has passed. A bus that hands
+    /// messages over at once has nothing to wait for.
+    async fn flush(&self, _wait: Duration) {}
+
+    /// Ends the bus's own tasks at once (a test that kills a node). A [`LocalBus`] has none, so
+    /// for it this does nothing.
+    #[doc(hidden)]
+    fn stop(&self) {}
 }
 
 /// A bus inside one process.
 pub struct LocalBus {
-    tx: broadcast::Sender<Envelope>,
+    must: broadcast::Sender<Envelope>,
+    soft: broadcast::Sender<Envelope>,
+    gaps: watch::Sender<u64>,
 }
 
 impl LocalBus {
     /// A bus with no subscriber yet.
     pub fn new() -> Arc<LocalBus> {
+        Self::with_capacity(MUST_CAPACITY, SOFT_CAPACITY)
+    }
+
+    /// A bus holding `must` and `soft` messages per slow subscriber (a test of a flood).
+    pub fn with_capacity(must: usize, soft: usize) -> Arc<LocalBus> {
         Arc::new(LocalBus {
-            tx: broadcast::channel(CAPACITY).0,
+            must: broadcast::channel(must).0,
+            soft: broadcast::channel(soft).0,
+            gaps: watch::channel(0).0,
         })
+    }
+
+    /// Says to the subscribers that messages may have been lost, as a bus between machines does
+    /// when it reconnects (a test of the recovery).
+    #[doc(hidden)]
+    pub fn report_gap(&self) {
+        self.gaps.send_modify(|n| *n += 1);
     }
 }
 
@@ -130,12 +184,20 @@ impl LocalBus {
 impl Bus for LocalBus {
     async fn publish(&self, envelope: Envelope) -> anyhow::Result<()> {
         // (No receiver: nobody to tell.)
-        let _ = self.tx.send(envelope);
+        let _ = if envelope.msg.is_soft() {
+            self.soft.send(envelope)
+        } else {
+            self.must.send(envelope)
+        };
         Ok(())
     }
 
-    fn subscribe(&self) -> broadcast::Receiver<Envelope> {
-        self.tx.subscribe()
+    fn subscribe(&self) -> Subscription {
+        Subscription {
+            must: self.must.subscribe(),
+            soft: self.soft.subscribe(),
+            gaps: self.gaps.subscribe(),
+        }
     }
 }
 
@@ -153,8 +215,8 @@ mod tests {
         })
         .await
         .unwrap();
-        let mut one = bus.subscribe();
-        let mut two = bus.subscribe();
+        let mut one = bus.subscribe().must;
+        let mut two = bus.subscribe().must;
         bus.publish(Envelope {
             from: "n1".into(),
             msg: BusMsg::ForgetUser { user: "u1".into() },
@@ -166,6 +228,68 @@ mod tests {
             assert_eq!(got.from, "n1");
             assert!(matches!(got.msg, BusMsg::ForgetUser { ref user } if user == "u1"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_soft_messages_does_not_push_out_a_must() {
+        let bus = LocalBus::with_capacity(4, 4);
+        let mut sub = bus.subscribe();
+        for n in 0..100 {
+            bus.publish(Envelope {
+                from: "n".into(),
+                msg: BusMsg::Online {
+                    doc: format!("d{n}"),
+                    people: Vec::new(),
+                    count: 0,
+                },
+            })
+            .await
+            .unwrap();
+        }
+        bus.publish(Envelope {
+            from: "n".into(),
+            msg: BusMsg::DropAccount {
+                user: "u".into(),
+                code: 4401,
+                reason: "gone".into(),
+            },
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            sub.soft.recv().await,
+            Err(broadcast::error::RecvError::Lagged(_))
+        ));
+        let got = sub.must.recv().await.unwrap();
+        assert!(matches!(got.msg, BusMsg::DropAccount { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_reported_gap_reaches_the_subscribers() {
+        let bus = LocalBus::new();
+        let mut sub = bus.subscribe();
+        assert_eq!(*sub.gaps.borrow_and_update(), 0);
+        bus.report_gap();
+        sub.gaps.changed().await.unwrap();
+        assert_eq!(*sub.gaps.borrow_and_update(), 1);
+    }
+
+    #[test]
+    fn only_online_is_soft() {
+        let online = BusMsg::Online {
+            doc: "d".into(),
+            people: Vec::new(),
+            count: 0,
+        };
+        assert!(online.is_soft());
+        assert!(!BusMsg::ForgetUser { user: "u".into() }.is_soft());
+        assert!(
+            !BusMsg::Notify {
+                doc: "d".into(),
+                frame: Bytes::from_static(b"x")
+            }
+            .is_soft()
+        );
     }
 
     #[test]

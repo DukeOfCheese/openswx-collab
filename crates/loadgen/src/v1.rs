@@ -141,6 +141,7 @@ pub(crate) async fn rest_setup(
     }
     Ok(Target {
         base_url: base.to_owned(),
+        nodes: vec![base.to_owned()],
         token,
         documents,
         features,
@@ -259,30 +260,33 @@ impl Dialect for V1 {
 pub(crate) type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// A WebSocket on document `target.documents[n % documents.len()]`, nothing sent yet. The same for both
-/// dialects, so that their numbers differ only by the protocol and the server.
-pub(crate) async fn open_socket(target: &Target, n: usize) -> Result<Socket> {
+/// The WebSocket URL of connection `n`: document `documents[n % documents.len()]` on node `node_for(n)`.
+pub(crate) fn ws_url(target: &Target, n: usize) -> Result<String> {
     if target.documents.is_empty() {
         bail!("the target has no documents");
     }
     let doc = &target.documents[n % target.documents.len()];
-    let ws_base = if let Some(rest) = target.base_url.strip_prefix("https://") {
+    let node = target.node_for(n);
+    let ws_base = if let Some(rest) = node.strip_prefix("https://") {
         format!("wss://{rest}")
-    } else if let Some(rest) = target.base_url.strip_prefix("http://") {
+    } else if let Some(rest) = node.strip_prefix("http://") {
         format!("ws://{rest}")
     } else {
         bail!("the url must start with http:// or https://");
     };
+    Ok(format!("{ws_base}/api/documents/{doc}/ws"))
+}
+
+/// A WebSocket on document `target.documents[n % documents.len()]`, nothing sent yet. The same for both
+/// dialects, so that their numbers differ only by the protocol and the server.
+pub(crate) async fn open_socket(target: &Target, n: usize) -> Result<Socket> {
+    let url = ws_url(target, n)?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(1 << 30))
         .max_frame_size(None);
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(
-        format!("{ws_base}/api/documents/{doc}/ws"),
-        Some(config),
-        false,
-    )
-    .await
-    .context("WebSocket handshake")?;
+    let (ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(config), false)
+        .await
+        .context("WebSocket handshake")?;
     Ok(ws)
 }
 
@@ -475,6 +479,21 @@ impl Peer for V1Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_socket_is_opened_on_the_node_of_its_connection() {
+        let target = Target {
+            base_url: "http://a:1".into(),
+            nodes: vec!["http://a:1".into(), "https://b:2".into()],
+            token: String::new(),
+            documents: vec!["d0".into()],
+            features: 1,
+            document_bytes: 0,
+            server: String::new(),
+        };
+        assert_eq!(ws_url(&target, 0).unwrap(), "ws://a:1/api/documents/d0/ws");
+        assert_eq!(ws_url(&target, 1).unwrap(), "wss://b:2/api/documents/d0/ws");
+    }
 
     fn shared() -> Shared {
         Shared::new(0)

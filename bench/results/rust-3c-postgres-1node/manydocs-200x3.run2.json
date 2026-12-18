@@ -1,0 +1,58 @@
+{
+  "scenario": "many-docs",
+  "params": {
+    "docs": 200,
+    "editors_per_doc": 3,
+    "features": 20,
+    "rate": 1.0
+  },
+  "dialect": "v2",
+  "server": "openswx-collab 0.2.0 (protocol 2)",
+  "nodes": [
+    "http://127.0.0.1:8791"
+  ],
+  "database": "postgres",
+  "loadgen_commit": "c4e2bdf",
+  "started_at": "2026-12-17T15:21:41Z",
+  "note": "scenario manydocs-200x3 run 2 - rust server 0.2.0 on postgres - server and loadgen on same machine",
+  "host": {
+    "os": "Windows 11 Education",
+    "cpu": "11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz",
+    "cpu_threads": 16,
+    "ram_bytes": 16964685824
+  },
+  "duration_s": 60.0360909,
+  "document_bytes": 2645,
+  "changes_sent": 36000,
+  "accepted": 36000,
+  "rejected": {},
+  "timeouts": 0,
+  "errors": 0,
+  "protocol_errors": 0,
+  "dropped_connections": 0,
+  "close_codes": {},
+  "connect_failed": 0,
+  "latency_kind": "edit",
+  "latency_ms": {
+    "count": 36000,
+    "p50": 2.865,
+    "p90": 4.547,
+    "p99": 5.759,
+    "max": 29.695
+  },
+  "latency_from_schedule_ms": {
+    "count": 36000,
+    "p50": 6.251,
+    "p90": 13.567,
+    "p99": 17.695,
+    "max": 38.111
+  },
+  "latency_note": "latency_ms is service time: from just before an edit is sent until its answer arrives. latency_from_schedule_ms is measured from the slot the edit was scheduled for (a fixed interval per editor), so a stalled server also shows as waiting for the edits queued behind the stall; no slot is skipped. An edit with no answer after 30 s counts as a timeout and enters both as 30000 ms. For `open`, first_open_ms is the first, cold sample and latency_ms covers the remaining ones.",
+  "first_open_ms": null,
+  "welcome_bytes": {
+    "min": 2234,
+    "max": 2496
+  },
+  "accepted_per_s": 599.6393079616714,
+  "server_rss_bytes": null
+}

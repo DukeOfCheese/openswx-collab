@@ -218,6 +218,8 @@ pub struct Hooks {
     pub slowest_reader: usize,
     /// How often a room relays presence and drafts at most ([`LIVE_TICK`]).
     pub live_tick: Duration,
+    /// Set: the relay panics (once, the flag taken) at its next frame from the client (a bug).
+    pub panic_in_relay: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A gate tests shut to hold work at a point and open to let it go on.
@@ -374,6 +376,7 @@ impl Default for Hooks {
             frozen_after: FROZEN_AFTER,
             slowest_reader: conn::SLOWEST_READER,
             live_tick: LIVE_TICK,
+            panic_in_relay: Arc::default(),
         }
     }
 }
@@ -580,6 +583,14 @@ pub enum RoomCmd {
         code: u16,
         reason: String,
         snapshot: bool,
+        done: oneshot::Sender<()>,
+    },
+    /// A drain (the server is stopping and hands its documents over): like `Close` with
+    /// [`close::MOVED`] and a snapshot, but the journal's answers keep being settled, and the
+    /// connections are closed only after the snapshot is written and the lease released, so that a
+    /// client reconnecting elsewhere finds the document free.
+    Drain {
+        reason: String,
         done: oneshot::Sender<()>,
     },
     /// The durable head.
@@ -898,6 +909,18 @@ impl RoomHandle {
         rx.await.ok()
     }
 
+    /// Drains the room (see [`RoomCmd::Drain`]) and waits until it has ended.
+    pub async fn drain(&self, reason: &str) {
+        let (done, wait) = oneshot::channel();
+        let cmd = RoomCmd::Drain {
+            reason: reason.to_owned(),
+            done,
+        };
+        if self.send(cmd).await.is_ok() {
+            let _ = wait.await;
+        }
+    }
+
     /// Closes the room (see [`RoomCmd::Close`]) and waits until it has.
     pub async fn close(&self, code: u16, reason: &str, snapshot: bool) {
         let (done, wait) = oneshot::channel();
@@ -1030,6 +1053,9 @@ struct Closing {
     /// (which keeps joiners waiting for it to end), and it leaves the hub only after.
     idle: bool,
     done: Vec<oneshot::Sender<()>>,
+    /// A drain: closing with [`close::MOVED`] but not lost, so the journal's answers are still
+    /// settled, and the connections close after the snapshot and the release of the lease.
+    drain: bool,
     /// Stop waiting for the journal then.
     deadline: Instant,
 }
@@ -1113,6 +1139,8 @@ struct Room {
     behind: std::collections::HashSet<ConnId>,
     /// Connections that caught up and are still owed presence or drafts.
     owing: std::collections::HashSet<ConnId>,
+    /// The hub's back-off for this document was cleared by this room's first durable change.
+    backoff_cleared: bool,
     /// Counts the room as loaded for as long as it lives, however its task ends (a panic too).
     _loaded: Loaded,
 }
@@ -1150,7 +1178,7 @@ fn wind_up(control: &mut mpsc::Receiver<RoomCmd>, frames: &mut mpsc::Receiver<Ro
             RoomCmd::Join(req, Some(answer)) => {
                 let _ = answer.send(JoinAnswer::Bounced(req));
             }
-            RoomCmd::Close { done, .. } => {
+            RoomCmd::Close { done, .. } | RoomCmd::Drain { done, .. } => {
                 let _ = done.send(());
             }
             _ => {}
@@ -1219,6 +1247,7 @@ pub(crate) fn spawn(state: AppState, init: RoomInit) -> RoomHandle {
         behind: std::collections::HashSet::new(),
         owing: std::collections::HashSet::new(),
         state,
+        backoff_cleared: false,
         _loaded: Loaded::new(),
     };
     tokio::spawn(room.run(control_rx, frames_rx, internal_rx));
@@ -1406,6 +1435,13 @@ impl Room {
                 snapshot,
                 done,
             } => self.begin_close(code, &reason, snapshot, Some(done)),
+            RoomCmd::Drain { reason, done } => {
+                let fresh = self.closing.is_none();
+                self.begin_close(close::MOVED, &reason, true, Some(done));
+                if fresh && let Some(c) = &mut self.closing {
+                    c.drain = true;
+                }
+            }
             RoomCmd::Head(reply) => {
                 let _ = reply.send(self.durable.clone());
             }

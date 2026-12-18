@@ -36,6 +36,7 @@ use oswx_server::blobs::{Blobs, LocalBlobs, S3Blobs};
 use oswx_server::hub::Hub;
 use oswx_server::journal::{self, JournalWriter};
 use oswx_server::mail::MemoryMailer;
+use oswx_server::pgbus::PgBus;
 use oswx_server::sessions::Sessions;
 use oswx_server::store::postgres::PgConfig;
 use oswx_server::store::{
@@ -63,6 +64,27 @@ pub const OWN_PORT: &str = "http://127.0.0.1:0";
 pub fn clustered(s: &mut Settings) {
     s.cluster_secret = TEST_CLUSTER_SECRET.to_owned();
     s.node_address = OWN_PORT.to_owned();
+}
+
+/// The PostgreSQL channel a test's nodes talk on: `oswx_bus_` and the first 16 hex characters of
+/// the SHA-256 of the test schema's database URL. Tests run side by side in one database, and
+/// `NOTIFY` is per database, so each test's schema gets a channel of its own.
+pub fn test_channel(database_url: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let digest = hex::encode(Sha256::digest(database_url.as_bytes()));
+    format!("oswx_bus_{}", &digest[..16])
+}
+
+/// On PostgreSQL: puts a [`PgBus`] of its own on the test's channel into `state` (as a node on
+/// another machine would have), and returns it so that the test can wait for it to listen.
+fn pg_bus_for(state: &mut AppState) -> Option<Arc<PgBus>> {
+    if !on_postgres() {
+        return None;
+    }
+    let url = state.settings.database_url.clone();
+    let bus = PgBus::start(&url, &test_channel(&url));
+    state.cluster = oswx_server::cluster::Cluster::new(bus.clone(), state.cluster.timing().clone());
+    Some(bus)
 }
 
 /// A session token as the server hands it out.
@@ -641,6 +663,16 @@ impl TestServer {
     /// fake OAuth providers, mailer and extensions. On SQLite it is a second pool on the same file,
     /// fit only for tests that say so.
     pub async fn second_node(&self, settings: impl FnOnce(&mut Settings)) -> TestServer {
+        self.second_node_custom(settings, |_| {}).await
+    }
+
+    /// [`TestServer::second_node`] with the state then changed by `state` (a bus of its own, a
+    /// clock, a store double) before it serves.
+    pub async fn second_node_custom(
+        &self,
+        settings: impl FnOnce(&mut Settings),
+        state_fn: impl FnOnce(&mut AppState),
+    ) -> TestServer {
         let mut s = (*self.state.settings).clone();
         if self.own_port {
             s.node_address = OWN_PORT.to_owned();
@@ -673,7 +705,16 @@ impl TestServer {
         } else {
             oswx_server::limits::Limits::with_secret(s.sign_in_alarm, &s.cluster_secret)
         });
+        // (Its own upload quotas and export slots: they are memory of one process.)
+        state.uploads = Arc::new(oswx_server::uploads::Uploads::new(
+            s.upload_memory,
+            state.blobs.upload_memory(),
+            s.max_blob_uploads_per_org,
+            s.max_blob_uploads_per_user,
+        ));
+        state.exports = Arc::new(oswx_server::export::Exports::from_settings(&s));
         state.settings = Arc::new(s);
+        state_fn(&mut state);
         Self::serve(
             state,
             self.providers.clone(),
@@ -702,16 +743,29 @@ impl TestServer {
     }
 
     /// Two nodes on one database and one bus ([`clustered`], then `settings`, on both): the first
-    /// and `second_node` of it. Returns once both nodes' rows are live.
+    /// and `second_node` of it. On PostgreSQL each node has a [`PgBus`] of its own on the test's
+    /// channel ([`test_channel`]), as two machines would; on SQLite the two share one `LocalBus`.
+    /// Returns once both buses listen and both nodes' rows are live.
     pub async fn start_cluster(settings: impl FnOnce(&mut Settings)) -> (TestServer, TestServer) {
         let mut settings = Some(settings);
-        let first = Self::start_with(|s| {
-            clustered(s);
-            (settings.take().expect("called once"))(s);
-        })
+        let mut buses = Vec::new();
+        let first = Self::start_custom(
+            |s| {
+                clustered(s);
+                (settings.take().expect("called once"))(s);
+            },
+            |state| buses.extend(pg_bus_for(state)),
+        )
         .await;
         // (The settings of the first are the second's: `second_node` starts from them.)
-        let second = first.second_node(clustered).await;
+        let second = first
+            .second_node_custom(clustered, |state| buses.extend(pg_bus_for(state)))
+            .await;
+        for bus in &buses {
+            bus.listening(oswx_server::pgbus::LISTEN_WAIT)
+                .await
+                .expect("the node's bus listens");
+        }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let live = first
@@ -778,6 +832,49 @@ impl TestServer {
             stop: Some(stop),
             task: Some(task),
         }
+    }
+
+    /// Kills the node as far as one process can, in this order: its serve task is aborted and
+    /// awaited (before the stop sender drops, which would be an orderly stop), its node task is
+    /// aborted, its bus is stopped ([`PgBus::stop`]), its rooms leave the hub with no word to
+    /// anybody ([`Hub::fence_silently`]: no 4410, no close frame), and its database is closed (the
+    /// store's pools, the journal's included). No drain, no snapshot, no lease released, no row
+    /// marked stopped. What it had in flight is committed or it is not; the other nodes take its
+    /// documents after `dead_after`. The value is then dropped, whose second close of the pools
+    /// does no harm.
+    ///
+    /// A client connected straight to the node sees nothing end: its socket stays open and
+    /// silent (see the zombies below). A test that wants a client to see the death cuts its
+    /// [`TcpCut`] first (a reset, no close frame; or [`TcpCut::blackhole`] for none at all).
+    ///
+    /// What stays running, because nothing here can reach it: the WebSocket tasks the upgrade
+    /// spawned outside serve's own set (their sockets stay open), the rooms and the journal writer
+    /// (their handles leaked: see [`Hub::fence_silently`], so no room closes its connections; one
+    /// still loading at the crash is closed 4410 when ready), the purger and the online publisher
+    /// (which can still try to `NOTIFY`, though the bus's connections are gone). None can
+    /// write to the database any more: its pools are closed, and every journal write is fenced by
+    /// the lease epoch. A pool close waits for connections that are checked out, so a journal
+    /// transaction in flight finishes rather than dying.
+    pub async fn crash(mut self) {
+        // (Serve first, and awaited: a dropped `stop` sender is an orderly stop to it.)
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        let node = self
+            .state
+            .node_task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(node) = node {
+            node.abort();
+            let _ = node.await;
+        }
+        self.state.cluster.bus().stop();
+        self.state.hub.fence_silently();
+        self.db.close().await;
+        self.stop.take();
     }
 
     /// Stops the server as a signal stops the binary: it stops accepting and shuts the state down
@@ -1022,6 +1119,7 @@ impl Drop for FakeNode {
 pub struct TcpCut {
     addr: std::net::SocketAddr,
     cut: tokio::sync::watch::Sender<bool>,
+    hole: tokio::sync::watch::Sender<bool>,
     accepting: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -1038,6 +1136,7 @@ impl TcpCut {
         let addr = std_listener.local_addr().expect("an address");
         let listener = tokio::net::TcpListener::from_std(std_listener).expect("a listener");
         let (cut, cuts) = tokio::sync::watch::channel(false);
+        let (hole, holes) = tokio::sync::watch::channel(false);
         // (The task owns the listener: when it ends, the listener is closed.)
         let accepting = tokio::spawn(async move {
             let mut stopped = cuts.clone();
@@ -1047,12 +1146,13 @@ impl TcpCut {
                     _ = stopped.changed() => return,
                 };
                 let Ok((client, _)) = accepted else { continue };
-                tokio::spawn(carry(client, target.clone(), cuts.clone()));
+                tokio::spawn(carry(client, target.clone(), cuts.clone(), holes.clone()));
             }
         });
         TcpCut {
             addr,
             cut,
+            hole,
             accepting: Mutex::new(Some(accepting)),
         }
     }
@@ -1060,6 +1160,13 @@ impl TcpCut {
     /// `http://127.0.0.1:<port>`.
     pub fn base(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// A silent death (power loss, a partition): every connection it carries stops being copied,
+    /// in both directions, and none is ended or reset; new ones are accepted and never answered.
+    /// [`TcpCut::cut`] (or dropping this) ends them afterwards.
+    pub fn blackhole(&self) {
+        let _ = self.hole.send(true);
     }
 
     /// Drops every connection at once, with a reset, and refuses new ones: when this returns the
@@ -1091,13 +1198,21 @@ impl Drop for TcpCut {
     }
 }
 
-/// One connection of a [`TcpCut`]: bytes both ways until either side ends or the cut comes.
+/// One connection of a [`TcpCut`]: bytes both ways until either side ends or the cut comes (or the
+/// black hole, which keeps both ends open and copies nothing).
 async fn carry(
     mut client: tokio::net::TcpStream,
     target: String,
     mut cuts: tokio::sync::watch::Receiver<bool>,
+    mut holes: tokio::sync::watch::Receiver<bool>,
 ) {
     if *cuts.borrow() {
+        let _ = client.set_zero_linger();
+        return;
+    }
+    if *holes.borrow() {
+        // (Accepted and never answered, until the cut.)
+        let _ = cuts.wait_for(|cut| *cut).await;
         let _ = client.set_zero_linger();
         return;
     }
@@ -1113,8 +1228,14 @@ async fn carry(
     };
     tokio::select! {
         _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
-        _ = cuts.wait_for(|cut| *cut) => {
+        () = async { let _ = cuts.wait_for(|cut| *cut).await; } => {
             // (A zero linger makes dropping a socket reset it instead of closing it in order.)
+            let _ = client.set_zero_linger();
+            let _ = upstream.set_zero_linger();
+        }
+        () = async { let _ = holes.wait_for(|hole| *hole).await; } => {
+            // (Nothing is copied from here on, and neither socket is ended: they are held until the cut.)
+            let _ = cuts.wait_for(|cut| *cut).await;
             let _ = client.set_zero_linger();
             let _ = upstream.set_zero_linger();
         }
@@ -1260,8 +1381,10 @@ pub struct FlakyStore {
     fail_health: AtomicBool,
     fail_commit: Arc<AtomicBool>,
     fail_reverted_by: Arc<AtomicBool>,
+    fail_head_writes: Arc<AtomicBool>,
     commit_then_fail: Arc<AtomicBool>,
     fail_document_reads: AtomicBool,
+    project_read_delay: Mutex<Duration>,
     fail_project_reads: AtomicBool,
     panic_on_begin: AtomicBool,
     hang_commit: Arc<AtomicBool>,
@@ -1330,6 +1453,7 @@ pub struct FlakyStore {
     fail_part_reads: AtomicBool,
     fail_deleted_projects: AtomicBool,
     fail_heartbeats: AtomicBool,
+    fail_node_reads: AtomicBool,
     hang_heartbeats: AtomicBool,
     heartbeat_commit_delay: Mutex<Duration>,
     deleted_projects_calls: AtomicUsize,
@@ -1344,6 +1468,8 @@ impl FlakyStore {
             fail_health: AtomicBool::new(false),
             fail_commit: Arc::new(AtomicBool::new(false)),
             fail_reverted_by: Arc::new(AtomicBool::new(false)),
+            fail_head_writes: Arc::new(AtomicBool::new(false)),
+            project_read_delay: Mutex::new(Duration::ZERO),
             commit_then_fail: Arc::new(AtomicBool::new(false)),
             fail_document_reads: AtomicBool::new(false),
             fail_project_reads: AtomicBool::new(false),
@@ -1385,6 +1511,7 @@ impl FlakyStore {
             fail_part_reads: AtomicBool::new(false),
             fail_deleted_projects: AtomicBool::new(false),
             fail_heartbeats: AtomicBool::new(false),
+            fail_node_reads: AtomicBool::new(false),
             hang_heartbeats: AtomicBool::new(false),
             heartbeat_commit_delay: Mutex::new(Duration::ZERO),
             deleted_projects_calls: AtomicUsize::new(0),
@@ -1424,6 +1551,12 @@ impl FlakyStore {
     /// (`false`).
     pub fn fail_rate_counts(&self, fail: bool) {
         self.fail_rate_counts.store(fail, Ordering::SeqCst);
+    }
+
+    /// Makes [`Store::live_nodes`] fail (`true`: the node's row cannot be read) or delegate again
+    /// (`false`).
+    pub fn fail_node_reads(&self, fail: bool) {
+        self.fail_node_reads.store(fail, Ordering::SeqCst);
     }
 
     /// Makes [`Store::heartbeat_node`] fail (`true`: the database is out of reach for the node's
@@ -1571,6 +1704,7 @@ impl FlakyStore {
             savepoint: false,
             fail_commit: self.fail_commit.clone(),
             fail_reverted_by: self.fail_reverted_by.clone(),
+            fail_head_writes: self.fail_head_writes.clone(),
             commit_then_fail: self.commit_then_fail.clone(),
             hang_commit: self.hang_commit.clone(),
             refuse_change: self.refuse_change.clone(),
@@ -1643,6 +1777,21 @@ impl FlakyStore {
     /// Makes [`Store::project_by_id`] fail (`true`) or delegate again (`false`).
     pub fn fail_project_reads(&self, fail: bool) {
         self.fail_project_reads.store(fail, Ordering::SeqCst);
+    }
+
+    /// Makes every [`Tx::set_document_head`] fail (`true`) or delegate again (`false`): only a
+    /// journal batch writes a head, so a batch is answered with an error at once while leases,
+    /// loads and everything else go on.
+    pub fn fail_head_writes(&self, fail: bool) {
+        self.fail_head_writes.store(fail, Ordering::SeqCst);
+    }
+
+    /// Makes every [`Store::project_by_id`] wait this long first.
+    pub fn project_read_delay(&self, d: Duration) {
+        *self
+            .project_read_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = d;
     }
 
     pub fn fail_document_reads(&self, fail: bool) {
@@ -1757,6 +1906,11 @@ impl Store for FlakyStore {
         if self.fail_project_reads.load(Ordering::SeqCst) {
             anyhow::bail!("the flaky store was told to fail project reads");
         }
+        let delay = *self
+            .project_read_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pause(delay).await;
         self.inner().project_by_id(id).await
     }
 
@@ -2049,6 +2203,9 @@ impl Store for FlakyStore {
     }
 
     async fn live_nodes(&self, alive_since: f64) -> anyhow::Result<Vec<NodeRow>> {
+        if self.fail_node_reads.load(Ordering::SeqCst) {
+            anyhow::bail!("the node rows cannot be read (a test)");
+        }
         self.inner().live_nodes(alive_since).await
     }
 
@@ -2184,6 +2341,7 @@ pub struct FlakyTx<'a> {
     savepoint: bool,
     fail_commit: Arc<AtomicBool>,
     fail_reverted_by: Arc<AtomicBool>,
+    fail_head_writes: Arc<AtomicBool>,
     commit_then_fail: Arc<AtomicBool>,
     hang_commit: Arc<AtomicBool>,
     refuse_change: Arc<Mutex<Option<String>>>,
@@ -2260,6 +2418,7 @@ impl Tx for FlakyTx<'_> {
             savepoint: true,
             fail_commit,
             fail_reverted_by,
+            fail_head_writes: self.fail_head_writes.clone(),
             commit_then_fail,
             hang_commit,
             refuse_change,
@@ -2700,6 +2859,9 @@ impl Tx for FlakyTx<'_> {
         updated_at: f64,
     ) -> anyhow::Result<()> {
         self.head_gate.pass().await;
+        if self.fail_head_writes.load(Ordering::SeqCst) {
+            anyhow::bail!("the flaky store was told to fail head writes");
+        }
         self.inner.set_document_head(id, head_seq, updated_at).await
     }
 

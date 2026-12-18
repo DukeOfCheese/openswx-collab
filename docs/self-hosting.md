@@ -105,11 +105,35 @@ docker compose -f deploy/docker-compose.rust.yml -f deploy/docker-compose.overri
 
 Stopping: `docker stop` sends SIGTERM and waits 10 s; the server closes every open document (writing its
 snapshot) and the journal within `OSWX_COLLAB_SHUTDOWN_TIMEOUT` (8 s). Keep `stop_grace_period` above it.
+A server of a cluster also drains first (see [Stopping](#stopping)): give it at least
+`OSWX_COLLAB_DRAIN_GRACE` + `OSWX_COLLAB_SHUTDOWN_TIMEOUT` + 2 s (15 s by default).
+
+**Two servers.** `deploy/docker-compose.rust-cluster.yml` runs a cluster on one machine: two servers
+(`node1`, `node2`) on one PostgreSQL database, Garage for the files, and Caddy (`deploy/Caddyfile.cluster`)
+in front, which sends each connection to one of them in turn and health-checks `GET /api/ready` every
+second, so that a server that is stopping gets no new clients. It is a complete file, not an override:
+
+```
+# set OSWX_COLLAB_CLUSTER_SECRET (32 to 256 characters) as well as the values for PostgreSQL and Garage
+docker compose -f deploy/docker-compose.rust-cluster.yml --env-file deploy/.env up -d --build
+```
+
+The proxy is published on `127.0.0.1:${HOST_PORT}` (8787 unless set) only, so put your TLS proxy on the
+host in front of it, as in [TLS and the proxy in front](#tls-and-the-proxy-in-front). Caddy believes
+`X-Forwarded-For` only from the network's gateway (172.30.87.1), where the host's proxy arrives from, so
+that proxy **must append the client's address** to `X-Forwarded-For` and not pass on a value the client
+sent. `OSWX_COLLAB_CLUSTER_SECRET` is required (`deploy/.env.example` has a commented line for it). The
+subnet 172.30.87.0/24 is written in four places (the network's `subnet` and `gateway`, Caddy's
+`trusted_proxies`, and `OSWX_COLLAB_TRUSTED_PROXIES`): change one and you change all four. The servers
+reach each other by their service names, and `stop_grace_period` is 20 s. Two servers on one machine
+add no capacity; the file is the shape to copy for two machines, and what the tests and
+`tools/check_deploy_rust.py --docker` run.
 
 The image's health check asks `GET /api/health`. `GET /api/ready` also checks the database and the storage
-(on S3 that costs a request each time): use it for a load balancer, not every few seconds. It gives its
-answer again for a second and runs one check at a time, so many callers cost one check; it logs why the
-server is not ready when that starts, then at most once a minute.
+(on S3 that costs a request): use it for a load balancer. It gives its answer again for a second and runs
+one check at a time, so many callers cost one check, and a balancer that polls every second (as the
+cluster's Caddy does) costs one storage request a second per server: poll less often if requests on your
+storage are billed. It logs why the server is not ready when that starts, then at most once a minute.
 
 ## TLS and the proxy in front
 
@@ -238,7 +262,8 @@ to start while it is set**, naming `UPLOAD_MEMORY`. With the defaults, sixteen S
 | `OSWX_COLLAB_MAX_LARGE_BODIES` | `16` | request bodies over 1 MiB (document creation, up to 8 MB) read at once; one more: 503 |
 | `OSWX_COLLAB_MAX_EXPORTS` | `2` | organisation exports running at once, and account exports at once apart from them; one more: 429. An account runs one export at a time. A client that reads an export more slowly than `MIN_UPLOAD_RATE` on average loses it, and so does one that pauses for longer than the time it has in hand against that rate: at most `UPLOAD_RATE_GRACE` (30 s by default) and never more than 60 s; 60 s when `MIN_UPLOAD_RATE=0`. An export takes at most 30 minutes |
 | `OSWX_COLLAB_SIGN_IN_ALARM` | `300` | failed sign-ins in ten minutes, over all accounts and all servers, 1 to 1000000, at which the alarm turns on and the limit per network (N1) drops from 100 to 20 failures in ten minutes; it turns off when the count falls below. `oswx_collab_sign_in_alarm` shows it |
-| `OSWX_COLLAB_SHUTDOWN_TIMEOUT` | `8` | seconds an orderly stop may take before the process ends anyway |
+| `OSWX_COLLAB_SHUTDOWN_TIMEOUT` | `8` | seconds an orderly stop may take before the process ends anyway (counted from the end of the drain grace) |
+| `OSWX_COLLAB_DRAIN_GRACE` | `5` | seconds a server of a cluster (with a cluster secret) goes on serving after it is told to stop, as `draining`, with `/api/ready` at 503 and no new document opened, before its documents are handed to the other servers; 0 to 300 |
 | `OSWX_COLLAB_METRICS_TOKEN` | | the bearer token `GET /metrics` asks for: 16 to 256 printable ASCII characters, no spaces; empty: no `/metrics` (404) |
 | `OSWX_COLLAB_CLUSTER_SECRET` | | the secret every server of a cluster shares: 32 to 256 characters, set on each of them; PostgreSQL only (an error with SQLite); never logged; it also keys the hashes of the sign-in limits, so changing it resets their counts and known networks. Empty: one server. See [Several servers](#several-servers) |
 | `OSWX_COLLAB_NODE_ADDRESS` | | how the other servers reach this one: `http://host[:port]` or `https://host[:port]`, at most 512 characters, nothing after the port; required when the secret is set |
@@ -311,7 +336,7 @@ content; a panic is logged with where it happened, never its message.
 | `OSWX_COLLAB_LOCK_GRACE` | `60` | seconds: a disconnected client keeps its locks this long |
 | `OSWX_COLLAB_ROOM_IDLE` | `120` | seconds: an open document nobody is connected to is unloaded (snapshot written) |
 | `OSWX_COLLAB_SWEEP_INTERVAL` | `5` | seconds between sweeps of open documents (lock expiry, expired sessions) |
-| `OSWX_COLLAB_ACCESS_RECHECK` | `30` | seconds between checks of open connections against sessions and roles |
+| `OSWX_COLLAB_ACCESS_RECHECK` | `30` | seconds between checks of open connections against sessions and roles, on every server; with several servers it is also the backstop for a revocation the bus lost |
 
 ## Email
 
@@ -495,6 +520,17 @@ start the Rust server with a new database.
 anything; run it under systemd, Docker or `nohup`, not in a terminal you close). It stops accepting
 connections, lets requests in their handlers finish for up to half of `SHUTDOWN_TIMEOUT`, closes every open
 document with its snapshot written, writes out the journal and ends; told a second time, it ends at once.
+A server of a cluster first drains for `OSWX_COLLAB_DRAIN_GRACE` seconds (5 unless set; `SHUTDOWN_TIMEOUT` counts
+from the end of it), and then hands each document over (snapshot, lease released) before it sends its
+clients elsewhere; `docker stop`'s 10 s are not enough for both then, so raise `stop_grace_period` to at
+least the grace plus `SHUTDOWN_TIMEOUT` plus 2 s (15 s by default).
+
+While it drains, `GET /api/ready` answers 503 `this server is stopping` at once. **The load balancer must
+health-check `/api/ready`** (not `/api/health`, which stays 200) and take a server out of rotation on a 503;
+the grace is the time it needs to notice. A balancer that does not check sends clients to a server that
+closes them 4410, which they answer by reconnecting, so nothing is lost but they are moved twice.
+A server without a cluster secret **does not drain**: it stops as described first, closes its clients
+1001 and has no grace.
 Nothing acknowledged is lost by a hard stop either: every acknowledged change is in the database first.
 
 On **Windows** the same happens on Ctrl-C and Ctrl-Break, but when the console window is closed, the user
@@ -508,10 +544,41 @@ One server per SQLite database: a second server started on it is refused ("anoth
 database"). A server that crashed only delays the next start, by at most `OSWX_COLLAB_NODE_DEAD_AFTER` + 1 s.
 
 Several servers on one PostgreSQL database need `OSWX_COLLAB_CLUSTER_SECRET` and `OSWX_COLLAB_NODE_ADDRESS`
-on each, the same `OSWX_COLLAB_NODE_DEAD_AFTER`, and clocks within 1 s of each other. This is **not ready
-yet**: PgBus (a bus between servers that crosses processes), draining and crash takeover arrive in the next
-release. Until then one server's revocations (a session that ends, a role that changes) reach the others only
-through their 30 s backstops.
+on each, the same `OSWX_COLLAB_NODE_DEAD_AFTER`, and clocks within 1 s of each other. There is one
+cluster per database, and never one on SQLite. The database URL of every server must be a direct
+connection, or a session-pooled one: `LISTEN` does not work through a transaction pooler such as
+PgBouncer's, and the bus would then silently do nothing, leaving only the 30 s recheck. A cluster you
+can start from is
+`deploy/docker-compose.rust-cluster.yml` (see [Docker Compose](#docker-compose)).
+
+The servers talk to each other over **PgBus**: PostgreSQL's `LISTEN` and `NOTIFY`, on the channel
+`oswx_bus` of the database they share (each server holds two more connections for it, one to listen and
+one to send, besides the heartbeat's). It carries what one server tells the others: a session or role that
+ended (so the connections close at once), who is online in a document, and what a room tells its clients. It delivers a
+message **at most once**: a message is not sent if it is over 7,000 bytes, and one that is lost (a dropped
+connection, a listener that fell behind) is not repeated. Nothing depends on one message arriving: a
+server that notices a gap checks all its sessions and open connections against the database at once, and
+every server does it every `OSWX_COLLAB_ACCESS_RECHECK` seconds (30 by default) anyway, so a lost
+revocation takes effect within that time at worst. The recheck runs on every server, with or without a
+cluster.
+
+- **A server that dies** is taken over: after `OSWX_COLLAB_NODE_DEAD_AFTER` seconds without a heartbeat the
+  next server a client reaches takes the document from its last snapshot and the journal, and the client
+  resends what was not acknowledged. Clients are back within `dead_after` + 2 s (7 s by default; about 5 s
+  was measured with the cluster file on a Raspberry Pi), with nothing acknowledged lost. A client relayed
+  through a server to the dead holder is closed 4410 as soon as the holder is no longer in the live set,
+  and reconnects.
+- **A server that lost its place** (its heartbeat failed for `dead_after` less 2 s on a cluster, so another
+  server may hold its documents) closes its documents 4410, opens nothing and answers `/api/ready` 503
+  `this server lost its place` until a heartbeat succeeds. On a database that takes one server (SQLite, or
+  PostgreSQL without a cluster secret) a slow heartbeat does not do this: only a row that lapsed does,
+  because no other server could have taken the documents.
+- **A document whose journal fails** (the database could not say whether a change was stored) opens again
+  after 100 ms, then 200 ms and so on up to 5 s while it keeps failing, and the delay is forgotten after
+  60 s; the clients get 4410 and a document that fails does not hold the others up.
+- **Limits are per server**: `max_connections`, `max_connections_per_address` and
+  `max_connections_per_user` count each server's own connections, so an account may hold the per-user
+  limit on every server. (The sign-in, reset and OAuth limits are shared: they live in the database.)
 
 A client may reach any server (a load balancer needs no stickiness). When the document is open on another
 server, the one the client reached **relays** its WebSocket to the holder, and forwards a document restore
@@ -559,8 +626,20 @@ no limit. When an extension refuses something the answer is 402; when it does no
 
 - **One node holds a document.** An open document lives in the memory of one server process, which orders
   and stores its changes. Run one process per database: a second server on a SQLite database, or on a
-  PostgreSQL database without the cluster settings, is refused at start (see
-  [Several servers](#several-servers); several machines are a later version).
+  PostgreSQL database without the cluster settings, is refused at start. With the cluster settings
+  several servers share a PostgreSQL database (see [Several servers](#several-servers)): each document is
+  still held by one of them, and the others carry its clients to it. Do not put one cluster's servers on
+  SQLite, and do not run two clusters on one database (they would share the bus channel).
+- **A bus message is at most 7,000 bytes.** A message over it is not sent and the other servers never
+  hear it (PostgreSQL's own limit is 8,000). Only a `notify`, a frame for the clients of a document, could
+  get there (its frame is sent encoded, so a frame over about 5,000 bytes is not carried), and the one
+  frame that can be long, `reference.update`, is split into messages that fit. The messages that keep
+  access right (revocations) are small, and the recheck backstops them.
+- **A relay can be closed once for nothing.** A relay to a server that has only just registered again
+  (its row lapsed, or it restarted, and it came back) can be closed 4410 once; the client's reconnect
+  heals it.
+- **A holder that stays alive but stops serving one document** (its heartbeat goes on while one room is
+  stuck) is not detected, and nothing moves that document to another server. Restart that server.
 - **Locks are in memory.** A restart releases them; edits are never lost, because every accepted change
   is in the database before it is acknowledged.
 - **Deleted documents stay in the database** (marked deleted) with their snapshots; deleted projects and
