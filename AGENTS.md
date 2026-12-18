@@ -51,8 +51,8 @@ client speaks protocol 2, and is changed only for fixes to that line.
     `blobs/s3.rs` (files), `migrations/{sqlite,postgres}/` (the schema, embedded in the binary).
   - `serve.rs` (the serving loop: time limits, connection limits, stopping), `config.rs` (settings),
     `metrics.rs`, `admin.rs` (`migrate`, `db-status`, `create-admin`, `disable-account`, `enable-account`),
-    `ext.rs` (`Extensions`: what a paid edition plugs in; every hook takes a `Context` and a refusing hook
-    refuses with `Refusal`), `error.rs` (`ApiError`), `clock.rs`.
+    `ext.rs` (`Extensions`: what a paid edition plugs in; the refusing and notifying hooks take a
+    `Context`, and a refusing hook refuses with `Refusal`), `error.rs` (`ApiError`), `clock.rs`.
   - `ext_db.rs` (an extension's SQL access to its own tables, on both databases), `jobs.rs` (named jobs
     that run once per cluster under a lease fenced by epoch; only `JobLease::fence` writes are exclusive),
     `accounts.rs` (disabling and enabling an account, shared by the route and the commands),
@@ -86,7 +86,7 @@ client speaks protocol 2, and is changed only for fixes to that line.
    place. If you add or change an operation, `writes()`, `removed()` and `apply()` must agree about
    everything it touches, or conflicts go undetected.
 4. **Never trust a field a client sent.** Messages are rebuilt from known fields by `wire.rs`, operations
-   by `op.rs`, REST bodies through `ApiJson`/`ApiPath`/`ApiQuery`; every field has a type and a size limit,
+   by `op.rs`, REST bodies through `ApiJson`/`ApiPath`/`ApiQuery`/`ApiForm`; every field has a type and a size limit,
    and NaN, infinity, binary data and the zero character are refused. A new field needs both, and a hostile
    test beside the friendly one.
 5. **Ids are bound to the user.** The server knows a connection as `<user id>.<client id>`, and new ids

@@ -9,15 +9,16 @@ protocol or the database; the change is listed here).
 ### Added
 - Seams for editions with extensions (an extension is a separate program that calls `oswx_serverd::run`;
   the open server is unchanged without one):
-  - Every hook of `Extensions` takes a `Context` (account, session hash, address, `User-Agent`,
-    `x-oswx-client`, request id; `cli` for a command line action). Every answer carries `x-request-id`
+  - The refusing and notifying hooks of `Extensions` (`may_add_member`, `member_added`, `member_removed`,
+    `before_org_delete`, `quota`, `on_event`) take a `Context` (account, session hash, address, `User-Agent`,
+    `x-oswx-client`, request id; `cli` for a command line action). Every answer but a panic's 500 carries `x-request-id`
     (32 lower-case hex characters, made per request; the request's own is ignored). A client may send
     `x-oswx-client` (`openswx/0.9`).
   - A refusal can answer its own status (400 to 499) with `detail` `{code, message, url?}` instead of 402 and
     a string (`Refusal`); the object may gain keys later. `GET /api/me` and `GET /api/server` may carry keys
     an extension adds (the server's own keys win in `/api/me`; the extension's win in `/api/server`).
   - Routes in groups with their own body limit (up to 64 MiB) and time limit (1 to 600 s); `ext_db`, SQL
-    access to an extension's own tables (inside the server's transaction too); migrations with a scope
+    access to an extension's own tables (its own transactions and reads); migrations with a scope
     (`Migration { id, scope, sql }`); `Everywhere::ext` and `on_bus` / `on_bus_gap` for messages between
     nodes (at most once, 64 handled at once per node, payloads not authenticated: a nudge, never proof);
     `AppState::jobs().run_once`, named jobs that run on one node of a cluster at a time (only writes made
@@ -26,6 +27,11 @@ protocol or the database; the change is listed here).
     feature of `oswx-server` (a real server per test).
   - An extension route that must look like a 404 needs a fallback of its own: the server's 405 for a wrong
     method is outside an extension's layers.
+- For an edition's own sign-in (the operator console): `routes::auth::check_password` (the checks and limits of
+  `POST /api/auth/login`, without starting a session), `sessions::issue` (starts a session with a label and a
+  lifetime) and `sessions::end` (ends one on every node, closing its documents 4401), and `ApiForm`, a
+  form-encoded request body read with the same bounds as `ApiJson` (415 for another content type, 422
+  `the form could not be read` when it does not parse or is not UTF-8, 422 for the zero character).
 - `GET /api/admin/users?email=` and `PUT /api/admin/users/{user_id}/disabled` (server admins): find an
   account, disable or enable it. A disabled account cannot sign in, its sessions end and its open documents
   close 4401. The commands `openswx-collab-server disable-account <email>` and `enable-account <email>` do
@@ -107,7 +113,8 @@ protocol or the database; the change is listed here).
 - With a cluster secret the start-up check of open files counts the second socket of each relayed client.
 
 ### Changed
-- **For extension authors (breaking):** `Extensions` hooks take a `&Context` first; refusals are `Refusal`
+- **For extension authors (breaking):** the refusing and notifying hooks (`may_add_member`, `member_added`, `member_removed`,
+  `before_org_delete`, `quota`, `on_event`) take a `&Context` first; refusals are `Refusal`
   (made from a string it is the old 402); `routes` returns `Vec<ExtRoutes>`; `migrations` returns
   `Vec<Migration>`, not `(id, sql)` pairs, and both dialects must list the same ids and scopes
   (`check_migrations`). A hook that times out or panics before a change is still 409.

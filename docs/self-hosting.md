@@ -45,8 +45,8 @@ openswx-collab-server --help              # every setting, with its default
 `OSWX_COLLAB_ACCESS_RECHECK` (30 s by default), or at once through `PUT /api/admin/users/{id}/disabled`.
 `enable-account` lets it sign in again; the sessions it had stay ended. Both leave an account that is already
 as asked alone and say so. `disable-account` is refused for the last active server admin (exit 1). An edition
-with extensions may add commands of its own beside these (see "Seat limits and other extensions"); a name a
-built-in command has is not available to it.
+with extensions may add commands of its own beside these (see "Seat limits and other extensions"); a command named like a
+built-in one (or like another added one) makes the program panic when it starts, naming the command.
 
 `create-admin` and `reset-password` take the password from `OSWX_COLLAB_PASSWORD`, or ask for it twice on
 the terminal.
@@ -641,20 +641,20 @@ refuses something the answer is 402, or another 4xx with a code (see "Refusals b
 
 What an extension author should know, as the open server keeps it:
 
-- **Hooks are told who acts.** Every hook takes a `Context`: the account, the hash of the session (never
+- **Hooks are told who acts.** The refusing and notifying hooks (`may_add_member`, `member_added`,
+  `member_removed`, `before_org_delete`, `quota`, `on_event`) take a `Context`: the account, the hash of the session (never
   the token), the address, the `User-Agent` (at most 256 characters), the `x-oswx-client` header and the
   request's id. A command line action has the client `cli`. A hook is bounded by `hook_timeout` (5 s): one
   that times out or panics is a refusal (409) when it is asked before the change, and is logged and ignored
   when it is told after it.
 - **Routes** come in groups (`ExtRoutes`), each with its own body limit (up to 64 MiB) and time limit
-  (1 s to 600 s). They may not set a fallback or repeat a route the server has. A request with a method a route does not
-  have gets the server's own 405, which runs outside an extension's layers (a guard, a header). A route
+  (1 s to 600 s). They may not set a fallback or repeat a route the server has. A request with a method
+  a route does not have gets the server's own 405, which runs outside an extension's layers (a guard, a header). A route
   that must look like a 404 to those not meant to see it (a hidden console, say) needs a fallback of its
   own for the other methods, or the 405 shows that the path exists.
 - **Tables.** `AppState::ext_db(scope)` gives SQL access to the extension's own tables on both databases
-  (`$1, $2, ...` placeholders), and a hook that runs inside the server's transaction can write there too, so
-  its rows commit or roll back with the change. Migrations are `Migration { id, scope, sql }`, the same ids
-  and scopes for SQLite and PostgreSQL, applied after the server's own; the scope (`directory`, `region` or
+  (`$1, $2, ...` placeholders): reads, and transactions of its own (`ExtDb::begin`). Migrations are
+  `Migration { id, scope, sql }`, the same ids and scopes for SQLite and PostgreSQL, applied after the server's own; the scope (`directory`, `region` or
   `both`) says where the tables belong once regions exist, and today every scope is the one database. A
   released migration is never edited.
 - **The bus.** `Everywhere::ext(topic, payload)` tells the extension of every node, itself included. A topic

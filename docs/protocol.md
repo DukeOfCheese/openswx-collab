@@ -52,7 +52,7 @@ in `detail`; they say so below). Times are float seconds since the epoch; ids ar
 | `GET /api/documents/{id}/used-in` | part or assembly: the assemblies that use it directly |
 | `WS /api/documents/{id}/ws` | live editing (below) |
 
-Headers. Every answer carries `x-request-id`: 32 lower-case hex characters, made by the server for each
+Headers. Every answer but a panic's 500 carries `x-request-id`: 32 lower-case hex characters, made by the server for each
 request (an `x-request-id` the request came with is ignored). Quote it in a report; the server's extensions
 see it too. A client may say which program it is in `x-oswx-client` (`openswx/0.9`): 1 to 64 bytes of
 `A-Z a-z 0-9 . _ / -`, otherwise it is dropped. The server passes it, and the `User-Agent` (at most 256
