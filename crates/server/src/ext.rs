@@ -29,7 +29,7 @@
 //!   and ignored: the request has already happened. (The Python server called the member hooks inside
 //!   its transaction so they could write to it; an extension here keeps its own state.)
 //!
-//! Every hook is told who acts and from where, in a [`Context`] (the request's account, session,
+//! The refusing and notifying hooks are told who acts and from where, in a [`Context`] (the request's account, session,
 //! address, user agent and client, and its request id); a command line action has
 //! [`Context::cli`].
 

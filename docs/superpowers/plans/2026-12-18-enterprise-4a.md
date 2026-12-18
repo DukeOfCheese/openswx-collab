@@ -72,7 +72,9 @@ hmac 0.13 / sha2 0.11, maud, toml; Python 3 (the PostgreSQL test runners).
     idle `1_800 s`, absolute `28_800 s`, step-up `900 s`, `last_seen` written at most every `60 s`; body
     limit `16 * 1024`; session label `console`; CSP `default-src 'self'; frame-ancestors 'none';
     form-action 'self'; base-uri 'none'; object-src 'none'`, `X-Frame-Options: DENY`,
-    `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`.
+    `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `Cache-Control: no-store`.
+    (`same-origin`, not `no-referrer`: browsers send `Origin: null` on a same-origin form POST under
+    `no-referrer`, which the console's origin check would refuse.)
   - ee migrations (`(id, scope)`): `0001_licence` (directory), `0002_console_sessions` (directory).
 - Build environment for every implementer: public `CARGO_TARGET_DIR=C:/Users/sjsev/Documents/GitHub/openswx-collab/.claude/worktrees/4a/target`,
   ee `CARGO_TARGET_DIR=C:/Users/sjsev/Documents/GitHub/openswx-collab-ee/.claude/worktrees/4a/target`;
