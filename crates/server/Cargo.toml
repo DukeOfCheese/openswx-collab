@@ -9,6 +9,21 @@ publish = false
 [lib]
 name = "oswx_server"
 
+[features]
+# The test harness (`oswx_server::testing`) for the tests of an extension crate: a real server per
+# test. Never enabled in a release build.
+testing = [
+    "dep:rcgen",
+    "dep:s3s",
+    "dep:s3s-fs",
+    "dep:tempfile",
+    "dep:tokio-rustls",
+    "dep:tracing-subscriber",
+    "dep:zip",
+    "reqwest/stream",
+    "tokio/test-util",
+]
+
 [dependencies]
 anyhow.workspace = true
 async-compression.workspace = true
@@ -49,6 +64,14 @@ url.workspace = true
 webpki-roots.workspace = true
 uuid.workspace = true
 zstd.workspace = true
+# Only with the `testing` feature (the harness):
+rcgen = { workspace = true, optional = true }
+s3s = { workspace = true, optional = true }
+s3s-fs = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
 
 [dev-dependencies]
 rcgen.workspace = true
