@@ -24,6 +24,7 @@
 //! made for the request; the request's own header of that name is ignored. A handler that tells
 //! an extension who acts takes [`RequestMeta`] and makes a [`crate::ext::Context`] with it.
 
+pub mod admin_users;
 pub mod assemblies;
 pub mod auth;
 pub mod blobs;
@@ -90,6 +91,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(history::router())
         .merge(lifecycle::router())
         .merge(assemblies::router())
+        .merge(admin_users::router())
         .merge(crate::ws::router());
 
     // Routes with their own body limit, each wrapped in `with_body_limit`: document creation

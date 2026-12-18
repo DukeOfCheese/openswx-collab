@@ -33,7 +33,12 @@ fn slashes(path: &Path) -> String {
 /// The program with `args`, with no setting but a database and a storage folder in `dir`, and
 /// then `env`.
 fn program(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
-    let mut command = Command::new(BIN);
+    program_of(BIN.as_ref(), dir, args, env)
+}
+
+/// [`program`] for the executable `bin`.
+fn program_of(bin: &Path, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(bin);
     command.args(args).current_dir(dir).stdin(Stdio::null());
     // Whatever the machine running the tests has set is not this test's business.
     for (name, _) in std::env::vars_os() {
@@ -68,9 +73,15 @@ struct Ran {
 /// it). Answers its exit code and what it wrote.
 #[track_caller]
 fn run(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Ran {
+    run_of(BIN.as_ref(), dir, args, env)
+}
+
+/// [`run`] for the executable `bin`.
+#[track_caller]
+fn run_of(bin: &Path, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Ran {
     let scratch = TempDir::new().unwrap();
     let (out, err) = (scratch.path().join("out"), scratch.path().join("err"));
-    let mut child = program(dir, args, env)
+    let mut child = program_of(bin, dir, args, env)
         .stdout(std::fs::File::create(&out).unwrap())
         .stderr(std::fs::File::create(&err).unwrap())
         .spawn()
@@ -184,6 +195,129 @@ fn help_names_the_commands_and_the_settings_and_version_the_version() {
         assert_eq!(ran.code, Some(2), "{args:?}");
         assert!(ran.err.contains("--help"), "{}", ran.err);
     }
+}
+
+#[tokio::test]
+async fn disable_and_enable_account_commands() {
+    let dir = TempDir::new().unwrap();
+    let with = [("OSWX_COLLAB_PASSWORD", PASSWORD)];
+    ok(dir.path(), &["create-admin", "ada@example.com"], &with);
+    ok(dir.path(), &["create-admin", "bob@example.com"], &with);
+    let disabled = |email: &'static str| {
+        let settings = settings(dir.path());
+        async move {
+            let db = Db::connect(&settings).await.unwrap();
+            let user = db.store().user_by_email(email).await.unwrap().unwrap();
+            db.close().await;
+            user.disabled
+        }
+    };
+    assert_eq!(
+        ok(dir.path(), &["disable-account", "Bob@Example.com"], &[]),
+        "account bob@example.com disabled; its sessions ended (open documents close within 30 s)"
+    );
+    assert!(disabled("bob@example.com").await);
+    assert!(!disabled("ada@example.com").await);
+    assert_eq!(
+        ok(dir.path(), &["disable-account", "bob@example.com"], &[]),
+        "account bob@example.com is already disabled"
+    );
+    // Ada is now the only admin that is not disabled.
+    let ran = run(dir.path(), &["disable-account", "ada@example.com"], &[]);
+    assert_eq!((ran.code, ran.out.as_str()), (Some(1), ""), "{}", ran.err);
+    assert_eq!(ran.err, "error: the last server admin cannot be disabled");
+    assert!(!disabled("ada@example.com").await);
+    assert_eq!(
+        ok(dir.path(), &["enable-account", "bob@example.com"], &[]),
+        "account bob@example.com enabled"
+    );
+    assert!(!disabled("bob@example.com").await);
+    for command in ["disable-account", "enable-account"] {
+        let ran = run(dir.path(), &[command, "nobody@example.com"], &[]);
+        assert_eq!(ran.code, Some(1), "{}", ran.err);
+        assert_eq!(
+            ran.err,
+            "error: no account with the address nobody@example.com"
+        );
+        let ran = run(dir.path(), &[command], &[]);
+        assert_eq!(ran.code, Some(2), "a missing address is a usage error");
+    }
+}
+
+/// The program of `examples/ext_commands.rs` (the server with a command `hello`, or one named by
+/// `OSWX_TEST_COMMAND`), built if the test run did not.
+fn example() -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let target = exe.parent().and_then(Path::parent).unwrap().to_owned();
+    let path = target
+        .join("examples")
+        .join(format!("ext_commands{}", std::env::consts::EXE_SUFFIX));
+    if !path.is_file() {
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+        let built = Command::new(cargo)
+            .args([
+                "build",
+                "-j",
+                "2",
+                "-p",
+                "oswx-serverd",
+                "--example",
+                "ext_commands",
+            ])
+            .status()
+            .unwrap();
+        assert!(built.success(), "the example is built");
+    }
+    path
+}
+
+#[test]
+fn an_extension_command_runs_beside_the_built_ins() {
+    let dir = TempDir::new().unwrap();
+    let bin = example();
+    let said = |args: &[&str]| {
+        let ran = run_of(&bin, dir.path(), args, &[]);
+        assert_eq!(ran.code, Some(0), "{args:?}: {}", ran.err);
+        ran.out
+    };
+    assert_eq!(said(&["hello"]), "hello, world");
+    assert_eq!(said(&["hello", "Ada"]), "hello, Ada");
+    // (`hello` opened the database, as `CommandEnv::open` does: the built-ins see it.)
+    let status = said(&["db-status"]);
+    assert!(status.starts_with("database at "), "{status}");
+    let help = said(&["--help"]);
+    for word in [
+        "hello",
+        "migrate",
+        "db-status",
+        "create-admin",
+        "disable-account",
+    ] {
+        assert!(help.contains(word), "--help does not name {word}");
+    }
+    // The built-ins still refuse what they refused.
+    let ran = run_of(&bin, dir.path(), &["no-such-command"], &[]);
+    assert_eq!(ran.code, Some(2), "{}", ran.err);
+}
+
+#[test]
+fn an_extension_command_named_like_a_built_in_panics() {
+    let dir = TempDir::new().unwrap();
+    let bin = example();
+    for name in ["migrate", "serve", "disable-account"] {
+        let ran = run_of(
+            &bin,
+            dir.path(),
+            &["db-status"],
+            &[("OSWX_TEST_COMMAND", name)],
+        );
+        assert_eq!(ran.code, Some(101), "{name}: {}", ran.err);
+        assert!(ran.err.contains(name), "{}", ran.err);
+        assert_eq!(ran.out, "");
+    }
+    // Before anything ran: no database was made.
+    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]
