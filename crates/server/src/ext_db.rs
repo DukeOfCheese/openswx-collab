@@ -9,10 +9,12 @@
 //! Two ways in:
 //!
 //! - [`ExtDb::begin`] opens a transaction of the extension's own (on SQLite the one writer, with
-//!   the same re-entrancy guard as the server's: a task that already holds a transaction must use
-//!   a savepoint instead);
+//!   the same re-entrancy guard as the server's: a task that already holds a transaction and asks
+//!   for another is refused; it passes the one it holds on, see [`crate::store::Tx::ext`]);
 //! - [`crate::store::Tx::ext`] is the server's own transaction as an [`ExtConn`], so that an
-//!   extension's rows commit or roll back with the server's change (a hook that runs inside it).
+//!   extension's rows commit or roll back with the server's change (a job's fenced write, say; no
+//!   hook of the server runs inside a transaction of its own). The extension's connection has no
+//!   savepoint of its own.
 //!
 //! [`ExtDb::fetch_all`] and [`ExtDb::fetch_optional`] read without a transaction.
 
@@ -220,7 +222,11 @@ impl ExtDb {
 
     /// [`ExtConn::fetch_optional`] on a reader, outside any transaction.
     pub async fn fetch_optional(&self, sql: &str, args: &[Value]) -> Result<Option<Row>> {
-        Ok(self.fetch_all(sql, args).await?.into_iter().next())
+        check_all(args)?;
+        match &self.backend {
+            Backend::Sqlite(s) => sqlite::fetch_optional(&mut *s.reader().await?, sql, args).await,
+            Backend::Postgres(s) => pg::fetch_optional(&mut *s.reader().await?, sql, args).await,
+        }
     }
 }
 
@@ -267,6 +273,17 @@ mod sqlite {
         check_all(args)?;
         let rows = bind(sqlx::query(text(sql)), args).fetch_all(c).await?;
         rows.iter().map(decode).collect()
+    }
+
+    /// The first row only: the rest are not read.
+    pub async fn fetch_optional(
+        c: &mut SqliteConnection,
+        sql: &str,
+        args: &[Value],
+    ) -> Result<Option<Row>> {
+        check_all(args)?;
+        let row = bind(sqlx::query(text(sql)), args).fetch_optional(c).await?;
+        row.as_ref().map(decode).transpose()
     }
 
     fn decode(row: &sqlx::sqlite::SqliteRow) -> Result<Row> {
@@ -326,6 +343,17 @@ mod pg {
         check_all(args)?;
         let rows = bind(sqlx::query(text(sql)), args).fetch_all(c).await?;
         rows.iter().map(decode).collect()
+    }
+
+    /// The first row only: the rest are not read.
+    pub async fn fetch_optional(
+        c: &mut PgConnection,
+        sql: &str,
+        args: &[Value],
+    ) -> Result<Option<Row>> {
+        check_all(args)?;
+        let row = bind(sqlx::query(text(sql)), args).fetch_optional(c).await?;
+        row.as_ref().map(decode).transpose()
     }
 
     fn decode(row: &sqlx::postgres::PgRow) -> Result<Row> {
@@ -392,10 +420,7 @@ macro_rules! ext_conn {
             }
 
             async fn fetch_optional(&mut self, sql: &str, args: &[Value]) -> Result<Option<Row>> {
-                Ok($module::fetch_all(self.conn(), sql, args)
-                    .await?
-                    .into_iter()
-                    .next())
+                $module::fetch_optional(self.conn(), sql, args).await
             }
         }
 

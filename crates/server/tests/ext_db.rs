@@ -146,6 +146,30 @@ async fn an_extension_writes_and_reads_its_own_table() {
     assert!(row.int("id").is_err());
 }
 
+/// `fetch_optional` stops at the first row: a second row that cannot be computed is never asked
+/// for (`fetch_all` over the same query fails).
+#[tokio::test]
+async fn fetch_optional_reads_only_the_first_row() {
+    let (server, _) = server().await;
+    let db = server.state.ext_db(Scope::Both);
+    let sql = match db.dialect() {
+        Dialect::Sqlite => "SELECT 1 AS n UNION ALL SELECT abs(-9223372036854775807 - 1)",
+        Dialect::Postgres => {
+            "SELECT 1::bigint AS n UNION ALL SELECT 9223372036854775807::bigint + 1"
+        }
+    };
+    assert!(
+        db.fetch_all(sql, &[]).await.is_err(),
+        "the second row fails"
+    );
+    let row = db.fetch_optional(sql, &[]).await.unwrap().unwrap();
+    assert_eq!(row.int("n").unwrap(), 1);
+    let mut tx = db.begin().await.unwrap();
+    let row = tx.fetch_optional(sql, &[]).await.unwrap().unwrap();
+    assert_eq!(row.int("n").unwrap(), 1);
+    tx.rollback().await.unwrap();
+}
+
 #[tokio::test]
 async fn values_round_trip_on_both_databases() {
     let (server, _) = server().await;
