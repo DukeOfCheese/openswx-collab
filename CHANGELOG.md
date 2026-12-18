@@ -82,6 +82,9 @@ protocol or the database; the change is listed here).
   gone for up to a second.
 - A server that registers again as it starts to drain no longer leaves its row saying `live`: the drain's
   write of `draining` waits for a registration that is writing the row, and none writes `live` after it.
+- `docs/protocol.md` says that the pieces of a long `reference.update` stand alone (the bus is at most once:
+  a lost piece is made good by the client's periodic `GET .../references`), and the test that the pieces
+  fit the bus now uses the longest ids it takes, as wide as they are in its JSON text.
 
 ### Changed
 - A server that lost its place in the cluster (its heartbeat failed) now closes its clients and refuses new

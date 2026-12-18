@@ -43,7 +43,7 @@ pub const RECONNECT_PAUSE: Duration = Duration::from_secs(1);
 /// The version of the text of a message.
 const VERSION: u64 = 1;
 /// The longest an id (a user, a document, a node) is, in bytes.
-const ID_MAX: usize = 64;
+pub(crate) const ID_MAX: usize = 64;
 /// The longest a close reason is, in bytes (a close frame carries 123).
 const REASON_MAX: usize = 123;
 /// The longest a colour is, in bytes.

@@ -606,7 +606,10 @@ Editing a part or a subassembly never changes an assembly. When one gets a new n
 an assembly that uses an older state of it receives `reference.update {document, components}` (nothing
 more: not everyone in the assembly may be allowed to know about the document). The server may send
 several `reference.update` messages for one new version, each with some of the components: take each as
-adding its components to the ones that have an update available, never as the whole list. And `GET .../references`
+adding its components to the ones that have an update available, never as the whole list. Each message
+stands alone, and the server's bus between its nodes carries a message at most once, so one of several
+can be lost while the others arrive; the check a client makes from time to time with `GET .../references`
+makes it good (and is what finds an update announced while the client was away). And `GET .../references`
 reports `update_available`, `latest_version`, `newer_edits` and `changes_since_pinned` per component, and
 the document's `kind` (`part` or `assembly`) for each one the caller can open (a document the caller
 cannot open, or that does not exist, is `{"id", "accessible": false}`, with no `kind`). Only direct
