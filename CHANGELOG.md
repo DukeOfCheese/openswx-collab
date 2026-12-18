@@ -77,6 +77,9 @@ protocol or the database; the change is listed here).
 - A relayed connection clears its take-over at the connection limit once the holder has welcomed it, and the
   relay pings a holder only when it has sent nothing for 2 s.
 - With a cluster secret the start-up check of open files counts the second socket of each relayed client.
+- A server forgets that another server left the cluster after a minute (it kept the last 1,024 for ever), and
+  a relay to a holder that has come back is no longer closed 4410 because the holder was still marked as
+  gone for up to a second.
 
 ### Changed
 - A server that lost its place in the cluster (its heartbeat failed) now closes its clients and refuses new

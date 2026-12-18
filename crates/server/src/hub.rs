@@ -1285,10 +1285,15 @@ async fn load(state: &AppState, doc: &str) -> Result<RoomInit, OpenError> {
     .map_err(|e| match e.downcast::<lease::NoDocument>() {
         Ok(_) => OpenError::NoDocument,
         Err(other) => match other.downcast::<lease::HeldElsewhere>() {
-            Ok(held) => OpenError::HeldElsewhere {
-                node_id: held.node_id,
-                address: held.address,
-            },
+            Ok(held) => {
+                // (Read from the database just now: alive, whatever the board's last refresh of
+                // the live set said of a node that has come back since.)
+                state.online_board.seen_alive(&held.node_id);
+                OpenError::HeldElsewhere {
+                    node_id: held.node_id,
+                    address: held.address,
+                }
+            }
             Err(other) => OpenError::Failed(other),
         },
     })?;

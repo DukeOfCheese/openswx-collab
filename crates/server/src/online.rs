@@ -121,18 +121,28 @@ pub struct OnlineBoard {
     retracted: AtomicBool,
 }
 
-/// How many nodes [`OnlineBoard::has_left`] remembers.
+/// How many nodes [`OnlineBoard::has_left`] remembers (a backstop: see [`LEFT_KEEP`]).
 const LEFT_MAX: usize = 1_024;
+
+/// How long (seconds) a node that left the live set is remembered as having left: twice
+/// [`ONLINE_REFRESH`], as long as the lists it published could still be shown. Every relay to it
+/// looks once a second ([`crate::relay::RELAY_CLOSED_CHECK`]) and is gone within moments, and a
+/// document it held is taken over by whoever opens it once its row has lapsed, so nothing
+/// relays to it again; a node that stays away longer than this is not in the way of anything.
+/// (The nodes table cannot say which nodes the cluster has forgotten: it is cleaned only when a node
+/// starts, and a row that lapsed or stopped is still there.)
+const LEFT_KEEP: f64 = 2.0 * ONLINE_REFRESH.as_secs_f64();
 
 #[derive(Debug, Default)]
 struct Inner {
     entries: HashMap<Id, Entry>,
     live: HashSet<String>,
     /// The nodes that were in the live set at one refresh and are not at a later one (a node that
-    /// is back in it is taken out again). A node never seen alive is not here: a holder that only
-    /// just started may not be in the set yet. At most [`LEFT_MAX`], the oldest dropped first (a
+    /// is back in it is taken out again), with the time it was first missed, which is how long it
+    /// stays here ([`LEFT_KEEP`]). A node never seen alive is not here: a holder that only just
+    /// started may not be in the set yet. At most [`LEFT_MAX`], the oldest dropped first (a
     /// cluster that keeps replacing its nodes would otherwise grow this for ever).
-    left: VecDeque<String>,
+    left: VecDeque<(String, f64)>,
     /// Since when each node that has lists is not in the live set.
     missing: HashMap<String, f64>,
 }
@@ -217,10 +227,12 @@ impl OnlineBoard {
         });
         inner.missing = missing;
         let gone: Vec<String> = inner.live.difference(&nodes).cloned().collect();
-        inner.left.retain(|n| !nodes.contains(n));
+        inner
+            .left
+            .retain(|(n, since)| !nodes.contains(n) && now - since < LEFT_KEEP);
         for n in gone {
-            if !inner.left.contains(&n) {
-                inner.left.push_back(n);
+            if !inner.left.iter().any(|(l, _)| *l == n) {
+                inner.left.push_back((n, now));
             }
         }
         while inner.left.len() > LEFT_MAX {
@@ -231,9 +243,17 @@ impl OnlineBoard {
 
     /// Whether `node` was alive at one refresh of the live set ([`OnlineBoard::set_live`]) and is
     /// not at the latest: its row lapsed (or it stopped). A node never seen alive is not said to
-    /// have left, and neither is any before the first refresh.
+    /// have left, and neither is any before the first refresh; and one that left more than
+    /// [`LEFT_KEEP`] seconds before the latest refresh is forgotten.
     pub fn has_left(&self, node: &str) -> bool {
-        self.lock().left.iter().any(|n| n == node)
+        self.lock().left.iter().any(|(n, _)| n == node)
+    }
+
+    /// Says that `node` was just found alive in the database (a lease read found it holding a
+    /// document), without waiting for the next refresh of the live set: it is not one that has
+    /// left, so that a relay to it that starts now is not given up on.
+    pub fn seen_alive(&self, node: &str) {
+        self.lock().left.retain(|(n, _)| n != node);
     }
 
     /// Waits (at most `wait`) until the publisher has taken back every list it published, which
@@ -407,10 +427,50 @@ mod tests {
     }
 
     #[test]
+    fn a_node_that_is_found_alive_has_not_left() {
+        let board = OnlineBoard::default();
+        board.set_live(live(&["n1", "n2"]), 100.0);
+        board.set_live(live(&["n2"]), 101.0);
+        assert!(board.has_left("n1"));
+        board.seen_alive("n1");
+        assert!(!board.has_left("n1"), "no waiting for the next refresh");
+        board.seen_alive("n3");
+        assert!(!board.has_left("n3"), "a node never seen alive is no different");
+        assert!(!board.has_left("n2"));
+    }
+
+    #[test]
+    fn a_node_that_left_is_remembered_for_a_while_and_then_forgotten() {
+        let board = OnlineBoard::default();
+        board.set_live(live(&["n1", "n2"]), 100.0);
+        board.set_live(live(&["n2"]), 101.0);
+        board.set_live(live(&["n2"]), 101.0 + LEFT_KEEP - 0.5);
+        assert!(board.has_left("n1"), "still known just inside the bound");
+        board.set_live(live(&["n2"]), 101.0 + LEFT_KEEP + 0.5);
+        assert!(!board.has_left("n1"), "forgotten just after it");
+    }
+
+    #[test]
+    fn a_node_that_left_long_ago_is_forgotten() {
+        let board = OnlineBoard::default();
+        board.set_live(live(&["n1", "n2"]), 100.0);
+        board.set_live(live(&["n2"]), 101.0);
+        assert!(board.has_left("n1"));
+        // (Long after: the cluster has forgotten n1 too, and nothing relays to it any more.)
+        board.set_live(live(&["n2"]), 101.0 + 3_600.0);
+        assert!(!board.has_left("n1"), "forgotten an hour later");
+        assert_eq!(board.lock().left.len(), 0, "and not kept");
+        // (A node that left a moment ago is still known to have.)
+        board.set_live(live(&[]), 101.0 + 3_601.0);
+        assert!(board.has_left("n2"));
+    }
+
+    #[test]
     fn the_nodes_remembered_as_left_are_capped_and_the_oldest_go_first() {
         let board = OnlineBoard::default();
+        // (All within one instant, so that only the cap forgets.)
         for n in 0..LEFT_MAX + 10 {
-            board.set_live(live(&[&format!("n{n}")]), n as f64);
+            board.set_live(live(&[&format!("n{n}")]), 0.0);
         }
         // (The last node is still alive; the ones before it left, the first nine are forgotten.)
         assert_eq!(board.lock().left.len(), LEFT_MAX);

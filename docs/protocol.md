@@ -507,7 +507,9 @@ the session and role again. Nothing in a client changes. What a client can notic
   cannot be read (too large, malformed) closes with 1002; through the relay that includes a frame just over the limit, which a direct connection closes with 1009.
 - A holder that cannot be reached within 5 s, sends no `welcome` within the `hello` timeout, goes silent
   for 8 s after it (the server pings it when nothing has come from it for 2 s; a holder whose queue for the
-  document is full stops answering pings, so a relayed client may be closed after 8 s where a direct one would wait), or drops the connection without a close frame, or is no longer alive (its heartbeat lapsed), ends
+  document is full stops answering pings, so a relayed client may be closed after 8 s where a direct one
+  would wait), or drops the connection without a close frame, or is no longer alive (its heartbeat
+  lapsed), ends
   the connection with **4410** and the reason `the document is open on another server; reconnect`. Reconnect
   at once: the next connection lands on whichever server holds the document by then.
 - A server that is stopping hands its documents over: for the drain grace it serves what it holds and
