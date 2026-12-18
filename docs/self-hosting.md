@@ -428,7 +428,7 @@ For someone reading the server's logs or a user's report:
 - **500 `server error`**: something unexpected; the log has the cause (a database refusing a duplicate a
   route did not expect, a storage error). Report it.
 - **402**, or another 4xx with a `code`: an extension (seat limits, a paid plan) refused; the message says why.
-  Every answer carries an `x-request-id`, which an extension's log also has: ask for it with a report.
+  Every answer but a panic's 500 carries an `x-request-id`, which an extension's log also has: ask for it with a report.
 - **429**: a sign-in or OAuth limit (the next paragraph), uploads or exports at once: an account's or organisation's
   uploads at once; one export at a time per account, and `MAX_EXPORTS` organisation exports and as many
   account exports per server. Password reset requests over their limit (5 an hour) still
@@ -669,7 +669,8 @@ What an extension author should know, as the open server keeps it:
   The job holds its lease on one node at a time, under an epoch that rises when the holder changes, and a
   node takes it only from one that is not alive or has let it go. Only what the job writes through
   `JobLease::fence` in a transaction is exclusive: a job that must not act twice does its database writes
-  that way. Anything else it does (mail, files, bus messages) is **at least once**, because two runs can
+  that way (open the server's transaction with `state.store.begin()`, call `fence` on it, write through
+  `tx.ext()`, then commit; a transaction from `ExtDb::begin` cannot be fenced). Anything else it does (mail, files, bus messages) is **at least once**, because two runs can
   overlap in a failure. How soon another node takes over depends on the servers' clocks agreeing: keep
   them within the allowance under "Several servers" (1 s). A draining or stopping node hands its jobs
   over at once; one that lost its place ends its run.

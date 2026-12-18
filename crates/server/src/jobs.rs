@@ -6,7 +6,10 @@
 //! that node is not alive or has released it (as [`crate::lease::acquire`] judges a room's holder),
 //! and the epoch rises every time the holder changes. A job that writes passes the [`JobLease`] it
 //! was given to [`JobLease::fence`] inside its transaction: the row is locked, and a node whose
-//! lease moved on gets [`LostJobLease`] and writes nothing.
+//! lease moved on gets [`LostJobLease`] and writes nothing. The one working path is the server's
+//! own transaction: `state.store.begin()`, then [`JobLease::fence`] on it, then the writes through
+//! `tx.ext()` (an [`crate::ext_db::ExtConn`]), then `tx.commit()`. A transaction of
+//! [`crate::ext_db::ExtDb::begin`] cannot be fenced: it is not a [`Tx`].
 //!
 //! A node that is draining or out of place claims nothing. Beginning a drain ends the node's jobs and
 //! releases their leases ([`crate::state::AppState::begin_drain`]), so another node takes them at

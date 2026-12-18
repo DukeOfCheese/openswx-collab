@@ -496,26 +496,27 @@ impl AppState {
         // (The jobs are handed over: another node takes them at its next tick, rather than after
         // the drain, which may be long.)
         self.job_set.stop().await;
-        match tokio::time::timeout(
-            DRAIN_ROW_WAIT,
-            crate::jobs::release_all(self.store.as_ref(), &self.node_id),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("the node's job leases could not be released: {e:#}"),
-            Err(_) => tracing::warn!("the node's job leases could not be released in time"),
-        }
-        match tokio::time::timeout(
-            DRAIN_ROW_WAIT,
-            self.cluster
-                .write_draining(self.store.as_ref(), &self.node_id),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("the node's row could not be marked draining: {e:#}"),
-            Err(_) => tracing::warn!("the node's row could not be marked draining in time"),
+        // One deadline for both writes, so the accept loop is held for `DRAIN_ROW_WAIT` at most.
+        let both = tokio::time::timeout(DRAIN_ROW_WAIT, async {
+            tokio::join!(
+                crate::jobs::release_all(self.store.as_ref(), &self.node_id),
+                self.cluster
+                    .write_draining(self.store.as_ref(), &self.node_id),
+            )
+        })
+        .await;
+        match both {
+            Ok((released, drained)) => {
+                if let Err(e) = released {
+                    tracing::warn!("the node's job leases could not be released: {e:#}");
+                }
+                if let Err(e) = drained {
+                    tracing::warn!("the node's row could not be marked draining: {e:#}");
+                }
+            }
+            Err(_) => tracing::warn!(
+                "the node's job leases could not be released, or its row marked draining, in time"
+            ),
         }
         true
     }

@@ -67,6 +67,35 @@ async fn check_password_counts_like_the_login_route() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_password_counts_an_ipv6_client_by_its_network() {
+    let server = TestServer::start().await;
+    server.register("ada@example.com").await;
+    // The whole address, as `RequestMeta::address` has it: rotating the low 64 bits must not give
+    // each attempt a counter of its own.
+    for k in 0..10 {
+        let address = format!("2001:db8:1:2:{k:x}:{k:x}:{k:x}:{k:x}");
+        let err = check_password(&server.state, &address, "ada@example.com", WRONG)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ApiError::WrongCredentials), "{k}: {err:?}");
+    }
+    let err = check_password(
+        &server.state,
+        "2001:db8:1:2:ffff:ffff:ffff:ffff",
+        "ada@example.com",
+        WRONG,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS, "{err:?}");
+    // The cut form (what `login` passes) is the same client.
+    let err = check_password(&server.state, "2001:db8:1:2::", "ada@example.com", WRONG)
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS, "{err:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn check_password_refuses_a_disabled_account_like_a_wrong_password() {
     let server = TestServer::start_with(|s| s.open_registration = true).await;
     server.register("ada@example.com").await;

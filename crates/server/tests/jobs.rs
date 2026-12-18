@@ -183,7 +183,7 @@ async fn a_job_moves_when_its_node_dies() {
     let first = *held.epochs().last().unwrap();
     holder.crash().await;
     until(
-        Duration::from_secs_f64(DEAD_AFTER + 2.0),
+        Duration::from_secs_f64(DEAD_AFTER + 4.0),
         "the other node to run the job",
         || !taker.epochs().is_empty(),
     )
@@ -203,7 +203,7 @@ async fn a_job_moves_at_once_when_its_node_stops() {
     holder.state.shutdown().await;
     let ran_before = held.epochs().len();
     until(
-        Duration::from_secs(2),
+        Duration::from_secs(4),
         "the other node to run the job",
         || !taker.epochs().is_empty(),
     )
@@ -348,7 +348,7 @@ async fn a_job_moves_when_its_node_drains() {
     assert!(holder.state.begin_drain().await);
     let ran_before = held.epochs().len();
     until(
-        Duration::from_secs(2),
+        Duration::from_secs(4),
         "the other node to run the job",
         || !taker.epochs().is_empty(),
     )

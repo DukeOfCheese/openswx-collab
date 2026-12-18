@@ -254,6 +254,25 @@ async fn a_refusal_out_of_bounds_is_clamped() {
 // ------------------------------------------------------------------ the context
 
 #[tokio::test]
+async fn a_hook_sees_the_whole_ipv6_address_not_its_network() {
+    let probe = Probe::default();
+    let server = server_with(&probe).await;
+    let (token, org, _) = an_org(&server).await;
+    let (status, _, body) = create_project(
+        &server,
+        &token,
+        &org,
+        &[("x-forwarded-for", "2001:db8:1:2:3:4:5:6".parse().unwrap())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        probe.last_quota().address.as_deref(),
+        Some("2001:db8:1:2:3:4:5:6")
+    );
+}
+
+#[tokio::test]
 async fn hooks_see_who_acts_and_from_where() {
     let probe = Probe::default();
     let server = server_with(&probe).await;
