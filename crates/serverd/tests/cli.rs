@@ -245,14 +245,12 @@ async fn disable_and_enable_account_commands() {
 }
 
 /// The program of `examples/ext_commands.rs` (the server with a command `hello`, or one named by
-/// `OSWX_TEST_COMMAND`), built if the test run did not.
+/// `OSWX_TEST_COMMAND`), built if the test run did not. Its path is the one cargo reports: where
+/// cargo puts a test and an example depends on its version and settings (a `build-dir` apart from
+/// the target folder, for one), so neither is found from the other.
 fn example() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let target = exe.parent().and_then(Path::parent).unwrap().to_owned();
-    let path = target
-        .join("examples")
-        .join(format!("ext_commands{}", std::env::consts::EXE_SUFFIX));
-    if !path.is_file() {
+    static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
         let built = Command::new(cargo)
             .args([
@@ -263,12 +261,20 @@ fn example() -> PathBuf {
                 "oswx-serverd",
                 "--example",
                 "ext_commands",
+                "--message-format=json",
             ])
-            .status()
+            .stderr(Stdio::inherit())
+            .output()
             .unwrap();
-        assert!(built.success(), "the example is built");
-    }
-    path
+        assert!(built.status.success(), "the example is built");
+        String::from_utf8_lossy(&built.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "ext_commands")
+            .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+            .expect("cargo names the example's program")
+    })
+    .clone()
 }
 
 #[test]
