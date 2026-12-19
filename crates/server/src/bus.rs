@@ -26,6 +26,51 @@ use crate::store::Id;
 pub const MUST_CAPACITY: usize = 4_096;
 /// What a bus holds, per subscriber, of the soft messages while the subscriber is slow.
 pub const SOFT_CAPACITY: usize = 1_024;
+/// The longest the topic of an extension message is, in bytes (`[a-z0-9_.-]`, at least one).
+pub const EXT_TOPIC_MAX: usize = 64;
+/// The longest the payload of an extension message is, in bytes of its JSON text.
+pub const EXT_PAYLOAD_MAX: usize = 4_096;
+
+/// Why an extension message was not sent. The text names what is wrong, never the content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum BusRefused {
+    #[error("the topic must be 1 to {EXT_TOPIC_MAX} bytes of a-z, 0-9, `_`, `.` and `-`")]
+    Topic,
+    #[error("the payload must be at most {EXT_PAYLOAD_MAX} bytes of JSON text")]
+    PayloadSize,
+    #[error("the payload must not hold the zero character in a string or a key")]
+    PayloadZero,
+}
+
+/// Whether an extension message is within the bounds of the bus (the sender checks it before it
+/// does anything, and a receiver checks what came over the wire).
+pub fn check_ext(topic: &str, payload: &serde_json::Value) -> Result<(), BusRefused> {
+    if topic.is_empty()
+        || topic.len() > EXT_TOPIC_MAX
+        || !topic
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+    {
+        return Err(BusRefused::Topic);
+    }
+    if payload.to_string().len() > EXT_PAYLOAD_MAX {
+        return Err(BusRefused::PayloadSize);
+    }
+    if has_zero(payload) {
+        return Err(BusRefused::PayloadZero);
+    }
+    Ok(())
+}
+
+fn has_zero(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => s.contains('\0'),
+        Value::Array(a) => a.iter().any(has_zero),
+        Value::Object(o) => o.iter().any(|(k, v)| k.contains('\0') || has_zero(v)),
+        _ => false,
+    }
+}
 
 /// An effect for the other nodes to apply.
 #[derive(Clone)]
@@ -55,6 +100,12 @@ pub enum BusMsg {
         doc: Id,
         people: Vec<crate::hub::Online>,
         count: u32,
+    },
+    /// A message for the extension on every other node ([`crate::ext::Extensions::on_bus`]).
+    /// Bounded by [`check_ext`].
+    Ext {
+        topic: String,
+        payload: serde_json::Value,
     },
 }
 
@@ -107,6 +158,12 @@ impl fmt::Debug for BusMsg {
                 .debug_struct("Online")
                 .field("doc", doc)
                 .field("count", count)
+                .finish(),
+            // (The payload is the extension's: only how long.)
+            Self::Ext { topic, payload } => f
+                .debug_struct("Ext")
+                .field("topic", topic)
+                .field("payload_len", &payload.to_string().len())
                 .finish(),
         }
     }
@@ -272,6 +329,34 @@ mod tests {
         bus.report_gap();
         sub.gaps.changed().await.unwrap();
         assert_eq!(*sub.gaps.borrow_and_update(), 1);
+    }
+
+    #[test]
+    fn an_ext_message_is_checked_and_must_arrive() {
+        use serde_json::json;
+        assert!(check_ext("licence", &json!({"v": 1})).is_ok());
+        assert_eq!(check_ext("Licence", &json!(1)), Err(BusRefused::Topic));
+        assert_eq!(check_ext("", &json!(1)), Err(BusRefused::Topic));
+        assert_eq!(
+            check_ext(&"a".repeat(65), &json!(1)),
+            Err(BusRefused::Topic)
+        );
+        assert_eq!(
+            check_ext("a", &json!("x".repeat(4_095))),
+            Err(BusRefused::PayloadSize)
+        );
+        assert!(check_ext("a", &json!("x".repeat(4_094))).is_ok());
+        assert_eq!(
+            check_ext("a", &json!({"k": ["a\0"]})),
+            Err(BusRefused::PayloadZero)
+        );
+        let msg = BusMsg::Ext {
+            topic: "licence".into(),
+            payload: json!({"s": "SECRETPAYLOAD"}),
+        };
+        assert!(!msg.is_soft());
+        let printed = format!("{msg:?}");
+        assert!(printed.contains("licence") && !printed.contains("SECRETPAYLOAD"));
     }
 
     #[test]

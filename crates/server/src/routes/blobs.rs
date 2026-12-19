@@ -51,6 +51,7 @@ use crate::blobs::{
 };
 use crate::error::{ApiError, ApiJson, ApiPath};
 use crate::ext::{Quota, check_quota};
+use crate::routes::RequestMeta;
 use crate::routes::{DRAIN_AT_MOST, DRAIN_TIMEOUT};
 use crate::security::ProjectRole;
 use crate::state::AppState;
@@ -140,10 +141,12 @@ struct OverLimit;
 async fn upload(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath((project_id, sha)): ApiPath<(String, String)>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<StatusCode, ApiError> {
+    let ctx = meta.context(Some(&user));
     let (project, _) = require_project(
         state.store.as_ref(),
         &user.id,
@@ -166,7 +169,8 @@ async fn upload(
     let size = declared(&headers).unwrap_or(limit).min(limit);
     // A blob not stored yet is new storage for the organisation: its plan is asked first.
     if !stored
-        && let Err(refusal) = check_quota(&state.ext, &project.org_id, Quota::BlobBytes(size)).await
+        && let Err(refusal) =
+            check_quota(&state.ext, &ctx, &project.org_id, Quota::BlobBytes(size)).await
     {
         unread(&headers, body).await;
         return Err(refusal);

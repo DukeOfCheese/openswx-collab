@@ -20,6 +20,7 @@ use crate::access::{
 };
 use crate::error::{ApiError, ApiJson, ApiPath};
 use crate::ext::{Event, Quota, check_quota, emit};
+use crate::routes::RequestMeta;
 use crate::routes::orgs::clean_name;
 use crate::security::{OrgRole, ProjectRole};
 use crate::state::AppState;
@@ -66,12 +67,14 @@ async fn list_projects(
 async fn create_project(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath(org_id): ApiPath<String>,
     ApiJson(body): ApiJson<NameIn>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let ctx = meta.context(Some(&user));
     let name = clean_name(&body.name)?;
     require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Member).await?;
-    check_quota(&state.ext, &org_id, Quota::Projects).await?;
+    check_quota(&state.ext, &ctx, &org_id, Quota::Projects).await?;
     let project = Project {
         id: new_id(),
         org_id: org_id.clone(),
@@ -95,11 +98,9 @@ async fn create_project(
     };
     let ext = state.ext.clone();
     state
-        .commit_then(
-            (tx, turn),
-            |_| async {},
-            async move { emit(&ext, event).await },
-        )
+        .commit_then((tx, turn), |_| async {}, async move {
+            emit(&ext, &ctx, event).await
+        })
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -110,9 +111,11 @@ async fn create_project(
 async fn rename_project(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath(project_id): ApiPath<String>,
     ApiJson(body): ApiJson<NameIn>,
 ) -> Result<Json<Value>, ApiError> {
+    let ctx = meta.context(Some(&user));
     let name = clean_name(&body.name)?;
     let (project, _) = require_project(
         state.store.as_ref(),
@@ -132,11 +135,9 @@ async fn rename_project(
     };
     let ext = state.ext.clone();
     state
-        .commit_then(
-            (tx, turn),
-            |_| async {},
-            async move { emit(&ext, event).await },
-        )
+        .commit_then((tx, turn), |_| async {}, async move {
+            emit(&ext, &ctx, event).await
+        })
         .await?;
     Ok(Json(
         json!({"id": project.id, "name": name, "org_id": project.org_id}),
@@ -150,8 +151,10 @@ async fn rename_project(
 async fn delete_project(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath(project_id): ApiPath<String>,
 ) -> Result<StatusCode, ApiError> {
+    let ctx = meta.context(Some(&user));
     let (project, _) = require_project(
         state.store.as_ref(),
         &user.id,
@@ -197,7 +200,7 @@ async fn delete_project(
                         .await;
                 }
             },
-            async move { emit(&ext, event).await },
+            async move { emit(&ext, &ctx, event).await },
         )
         .await;
     // (Also after a commit that reported an error: the purger goes by what is marked.)
@@ -239,9 +242,11 @@ struct RoleIn {
 async fn set_member(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath((project_id, user_id)): ApiPath<(String, String)>,
     ApiJson(body): ApiJson<RoleIn>,
 ) -> Result<Json<Value>, ApiError> {
+    let ctx = meta.context(Some(&user));
     let role: ProjectRole = body
         .role
         .parse()
@@ -287,7 +292,7 @@ async fn set_member(
             |_| async move {
                 revoker.everywhere().drop_user(&member, &org).await;
             },
-            async move { emit(&ext, event).await },
+            async move { emit(&ext, &ctx, event).await },
         )
         .await?;
     Ok(Json(json!({"user_id": user_id, "role": role.as_str()})))
@@ -297,8 +302,10 @@ async fn set_member(
 async fn remove_member(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath((project_id, user_id)): ApiPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
+    let ctx = meta.context(Some(&user));
     let (project, _) = require_project(
         state.store.as_ref(),
         &user.id,
@@ -326,7 +333,7 @@ async fn remove_member(
             |_| async move {
                 revoker.everywhere().drop_user(&user_id, &org).await;
             },
-            async move { emit(&ext, event).await },
+            async move { emit(&ext, &ctx, event).await },
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)

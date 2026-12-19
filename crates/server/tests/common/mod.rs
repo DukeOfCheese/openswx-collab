@@ -33,12 +33,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use oswx_server::blobs::{Blobs, LocalBlobs, S3Blobs};
+use oswx_server::ext::{Extensions, NoExtensions};
 use oswx_server::hub::Hub;
 use oswx_server::journal::{self, JournalWriter};
 use oswx_server::mail::MemoryMailer;
 use oswx_server::pgbus::PgBus;
 use oswx_server::sessions::Sessions;
-use oswx_server::store::postgres::PgConfig;
 use oswx_server::store::{
     AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
     Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef, NewChange, NodeRow,
@@ -370,22 +370,13 @@ pub async fn history_matches(server: &TestServer, asm: &str) {
 
 /// Opens the database the settings name. This is the one place that decides what a test runs
 /// against: SQLite at `settings.database_url`, or the PostgreSQL schema it names.
-async fn open_store(settings: &Settings) -> TestDb {
-    match settings.database().expect("a database URL") {
-        oswx_server::config::Database::Sqlite(_) => TestDb::Sqlite(
-            SqliteStore::open(&settings.database_url, settings.auto_migrate)
-                .await
-                .expect("the test database opens"),
-        ),
-        oswx_server::config::Database::Postgres(_) => TestDb::Postgres(
-            PgStore::open(
-                &settings.database_url,
-                settings.auto_migrate,
-                PgConfig::from_settings(settings),
-            )
-            .await
-            .expect("the test database opens"),
-        ),
+async fn open_store(settings: &Settings, ext: &dyn Extensions) -> TestDb {
+    match oswx_server::admin::Db::open(settings, ext)
+        .await
+        .expect("the test database opens")
+    {
+        oswx_server::admin::Db::Sqlite(db) => TestDb::Sqlite(db),
+        oswx_server::admin::Db::Postgres(db) => TestDb::Postgres(db),
     }
 }
 
@@ -506,12 +497,19 @@ impl TestServer {
         settings: impl FnOnce(&mut Settings),
         state: impl FnOnce(&mut AppState),
     ) -> Self {
-        Self::start_inner(settings, state, new_journal).await
+        Self::start_inner(Arc::new(NoExtensions), settings, state, new_journal).await
+    }
+
+    /// Starts with the extension `ext`: the database is opened with its migrations
+    /// (`Db::open(&settings, ext)`) and `state.ext` is `ext`; `restart` and `second_node` keep it.
+    pub async fn start_ext(ext: Arc<dyn Extensions>, settings: impl FnOnce(&mut Settings)) -> Self {
+        Self::start_inner(ext, settings, |_| {}, new_journal).await
     }
 
     /// [`TestServer::start_custom`], with the journal (when the test put in a store of its own) made
     /// by `journal` on that store.
     async fn start_inner(
+        ext: Arc<dyn Extensions>,
         settings: impl FnOnce(&mut Settings),
         state: impl FnOnce(&mut AppState),
         journal: impl FnOnce(&Arc<dyn Store>) -> JournalWriter,
@@ -527,12 +525,13 @@ impl TestServer {
             None
         };
         settings(&mut s);
-        let db = open_store(&s).await;
+        let db = open_store(&s, ext.as_ref()).await;
         let (blobs, storage) = open_blobs(&s, dir.path()).await;
         let plain: Arc<dyn Store> = db.store();
         let mut app_state = AppState::new(s, plain.clone(), blobs);
         let providers = Arc::new(FakeProviders::default());
         app_state.oauth = providers.clone();
+        app_state.ext = ext;
         state(&mut app_state);
         if !std::ptr::addr_eq(Arc::as_ptr(&app_state.store), Arc::as_ptr(&plain)) {
             // The test put in a store of its own: the journal writes through it too.
@@ -570,6 +569,7 @@ impl TestServer {
     ) -> (Self, Arc<FlakyStore>) {
         let mut handle = None;
         let mut server = Self::start_inner(
+            Arc::new(NoExtensions),
             settings,
             |s| {
                 let flaky = Arc::new(FlakyStore::new(s.store.clone()));
@@ -625,7 +625,9 @@ impl TestServer {
             oswx_server::purge::RETRY,
         );
         state.org_queue = oswx_server::org_queue::OrgQueue::default();
-        let db = open_store(&state.settings).await;
+        // (Its own jobs: the first's stay with the first.)
+        state.job_set = Arc::default();
+        let db = open_store(&state.settings, state.ext.as_ref()).await;
         let reopened: Arc<dyn Store> = db.store();
         match &self.store_kind {
             StoreKind::Plain => state.store = reopened,
@@ -673,13 +675,34 @@ impl TestServer {
         settings: impl FnOnce(&mut Settings),
         state_fn: impl FnOnce(&mut AppState),
     ) -> TestServer {
+        self.second_node_with(self.state.ext.clone(), settings, state_fn)
+            .await
+    }
+
+    /// [`TestServer::second_node`] with an extension instance of its own (as a second process has:
+    /// memory of its own), whose migrations the database has had too.
+    pub async fn second_node_ext(
+        &self,
+        ext: Arc<dyn Extensions>,
+        settings: impl FnOnce(&mut Settings),
+    ) -> TestServer {
+        self.second_node_with(ext, settings, |_| {}).await
+    }
+
+    async fn second_node_with(
+        &self,
+        ext: Arc<dyn Extensions>,
+        settings: impl FnOnce(&mut Settings),
+        state_fn: impl FnOnce(&mut AppState),
+    ) -> TestServer {
         let mut s = (*self.state.settings).clone();
         if self.own_port {
             s.node_address = OWN_PORT.to_owned();
         }
         settings(&mut s);
-        let db = open_store(&s).await;
+        let db = open_store(&s, ext.as_ref()).await;
         let mut state = self.state.clone();
+        state.ext = ext;
         state.store = db.store();
         state.journal = new_journal(&state.store);
         state.node_id = oswx_server::store::new_id();
@@ -694,6 +717,8 @@ impl TestServer {
             oswx_server::purge::RETRY,
         );
         state.org_queue = oswx_server::org_queue::OrgQueue::default();
+        // (Its own jobs: the first's stay with the first.)
+        state.job_set = Arc::default();
         state.after_commits = Arc::default();
         state.http = Arc::default();
         state.mail = Arc::new(oswx_server::mail::MailSends::new(s.max_mail_sends));
@@ -747,19 +772,36 @@ impl TestServer {
     /// channel ([`test_channel`]), as two machines would; on SQLite the two share one `LocalBus`.
     /// Returns once both buses listen and both nodes' rows are live.
     pub async fn start_cluster(settings: impl FnOnce(&mut Settings)) -> (TestServer, TestServer) {
+        let (first, second, _) =
+            Self::start_cluster_ext(Arc::new(NoExtensions), Arc::new(NoExtensions), settings).await;
+        (first, second)
+    }
+
+    /// [`TestServer::start_cluster`] with an extension instance for each node (as two processes
+    /// have: memory of their own). Also returns the nodes' [`PgBus`]es, the first's first (none on
+    /// SQLite), for a test that breaks one's connection.
+    pub async fn start_cluster_ext(
+        first_ext: Arc<dyn Extensions>,
+        second_ext: Arc<dyn Extensions>,
+        settings: impl FnOnce(&mut Settings),
+    ) -> (TestServer, TestServer, Vec<Arc<PgBus>>) {
         let mut settings = Some(settings);
         let mut buses = Vec::new();
-        let first = Self::start_custom(
+        let first = Self::start_inner(
+            first_ext,
             |s| {
                 clustered(s);
                 (settings.take().expect("called once"))(s);
             },
             |state| buses.extend(pg_bus_for(state)),
+            new_journal,
         )
         .await;
         // (The settings of the first are the second's: `second_node` starts from them.)
         let second = first
-            .second_node_custom(clustered, |state| buses.extend(pg_bus_for(state)))
+            .second_node_with(second_ext, clustered, |state| {
+                buses.extend(pg_bus_for(state))
+            })
             .await;
         for bus in &buses {
             bus.listening(oswx_server::pgbus::LISTEN_WAIT)
@@ -786,7 +828,7 @@ impl TestServer {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        (first, second)
+        (first, second, buses)
     }
 
     async fn serve(
@@ -1815,6 +1857,17 @@ impl Store for FlakyStore {
         self.inner().schema_status().await
     }
 
+    fn ext_db(&self) -> oswx_server::ext_db::ExtDb {
+        self.inner().ext_db()
+    }
+
+    async fn job_lease(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<Option<oswx_server::store::JobLeaseRow>> {
+        self.inner().job_lease(name).await
+    }
+
     async fn begin(&self) -> anyhow::Result<Box<dyn Tx>> {
         self.before_begin();
         Ok(self.flaky(self.inner().begin().await?))
@@ -2483,6 +2536,29 @@ impl Tx for FlakyTx<'_> {
 
     async fn set_user_admin(&mut self, id: &str, admin: bool) -> anyhow::Result<()> {
         self.inner.set_user_admin(id, admin).await
+    }
+
+    fn ext(&mut self) -> &mut dyn oswx_server::ext_db::ExtConn {
+        self.inner.ext()
+    }
+
+    async fn insert_job_lease(&mut self, name: &str) -> anyhow::Result<bool> {
+        self.inner.insert_job_lease(name).await
+    }
+
+    async fn lock_job_lease(
+        &mut self,
+        name: &str,
+    ) -> anyhow::Result<Option<oswx_server::store::JobLeaseRow>> {
+        self.inner.lock_job_lease(name).await
+    }
+
+    async fn set_job_lease(&mut self, row: &oswx_server::store::JobLeaseRow) -> anyhow::Result<()> {
+        self.inner.set_job_lease(row).await
+    }
+
+    async fn release_job_leases(&mut self, node_id: &str) -> anyhow::Result<()> {
+        self.inner.release_job_leases(node_id).await
     }
 
     async fn insert_session(&mut self, session: &Session) -> anyhow::Result<()> {

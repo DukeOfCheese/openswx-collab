@@ -38,11 +38,13 @@ async fn text_405() -> (StatusCode, [(&'static str, &'static str); 3], &'static 
 struct Pages;
 
 impl Extensions for Pages {
-    fn routes(&self, state: AppState) -> Router {
-        Router::new()
-            .route("/api/test/html", get(html_error))
-            .route("/api/test/text405", get(text_405))
-            .with_state(state)
+    fn routes(&self, state: AppState) -> Vec<oswx_server::ext::ExtRoutes> {
+        vec![oswx_server::ext::ExtRoutes::new(
+            Router::new()
+                .route("/api/test/html", get(html_error))
+                .route("/api/test/text405", get(text_405))
+                .with_state(state),
+        )]
     }
 }
 

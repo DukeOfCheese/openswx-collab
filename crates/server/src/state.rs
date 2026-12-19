@@ -71,6 +71,9 @@ pub struct AppState {
     pub ready_cache: Duration,
     /// The sign-in, reset and OAuth-start limits, counted in the database ([`crate::limits`]).
     pub limits: Arc<crate::limits::Limits>,
+    /// The background jobs this node runs when it holds their leases ([`crate::jobs`]); ended by
+    /// [`AppState::shutdown`], which then releases the leases.
+    pub job_set: Arc<crate::jobs::JobSet>,
 }
 
 /// What the revoking steps of [`AppState::commit_then`] know of the commit.
@@ -238,6 +241,7 @@ impl AppState {
             org_queue: OrgQueue::default(),
             ready_cache: crate::routes::meta::READY_CACHE,
             limits,
+            job_set: Arc::default(),
         }
     }
 
@@ -253,6 +257,12 @@ impl AppState {
     /// up by dropping it.
     pub async fn org_turn(&self, org: &str) -> Result<OrgTurn, ApiError> {
         self.org_queue.turn(org).await
+    }
+
+    /// The extension's access to the database for `scope`. (In 4a every scope is the one
+    /// database.)
+    pub fn ext_db(&self, scope: crate::ext::Scope) -> crate::ext_db::ExtDb {
+        self.store.ext_db().with_scope(scope)
     }
 
     /// Tells the purger that something was marked deleted (or that the server has just started).
@@ -483,16 +493,30 @@ impl AppState {
         }
         self.cluster.set_draining();
         self.hub.begin_drain();
-        match tokio::time::timeout(
-            DRAIN_ROW_WAIT,
-            self.cluster
-                .write_draining(self.store.as_ref(), &self.node_id),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("the node's row could not be marked draining: {e:#}"),
-            Err(_) => tracing::warn!("the node's row could not be marked draining in time"),
+        // (The jobs are handed over: another node takes them at its next tick, rather than after
+        // the drain, which may be long.)
+        self.job_set.stop().await;
+        // One deadline for both writes, so the accept loop is held for `DRAIN_ROW_WAIT` at most.
+        let both = tokio::time::timeout(DRAIN_ROW_WAIT, async {
+            tokio::join!(
+                crate::jobs::release_all(self.store.as_ref(), &self.node_id),
+                self.cluster
+                    .write_draining(self.store.as_ref(), &self.node_id),
+            )
+        })
+        .await;
+        match both {
+            Ok((released, drained)) => {
+                if let Err(e) = released {
+                    tracing::warn!("the node's job leases could not be released: {e:#}");
+                }
+                if let Err(e) = drained {
+                    tracing::warn!("the node's row could not be marked draining: {e:#}");
+                }
+            }
+            Err(_) => tracing::warn!(
+                "the node's job leases could not be released, or its row marked draining, in time"
+            ),
         }
         true
     }
@@ -506,6 +530,8 @@ impl AppState {
     ) {
         self.purger.signal_stop();
         self.limits.stop();
+        // (No job starts a run from here on; the leases are released with the node's last writes.)
+        self.job_set.stop().await;
         // (So that no step after a commit waits for a mail server while the journal waits.)
         self.mail.stop_waiting();
         self.hub.shutdown().await;
@@ -533,6 +559,17 @@ impl AppState {
             );
         }
         self.journal.close().await;
+        // (A job another node may take at once: bounded like the next write.)
+        match tokio::time::timeout(
+            stop_wait,
+            crate::jobs::release_all(self.store.as_ref(), &self.node_id),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("the node's job leases could not be released: {e:#}"),
+            Err(_) => tracing::warn!("the node's job leases could not be released in time"),
+        }
         // (Last of the writes, and bounded: a stuck database must not use up the stop's time.)
         // (A STOPPED that is skipped costs the others only `dead_after` seconds of waiting.)
         match tokio::time::timeout(stop_wait, self.store.set_node_state(&self.node_id, STOPPED))
@@ -570,5 +607,12 @@ pub fn app(state: AppState) -> axum::Router {
     crate::cluster::start_node(&state);
     crate::online::start_publisher(&state);
     crate::limits::start(&state);
+    // Last, so that the extension finds a complete node. (Its panic is logged and never stops
+    // the server.)
+    let ext = state.ext.clone();
+    let started = state.clone();
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ext.start(started))).is_err() {
+        tracing::error!("an extension hook panicked: start");
+    }
     crate::routes::router(state)
 }

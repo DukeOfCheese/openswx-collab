@@ -15,7 +15,10 @@
 //!   ([`Quota::Projects`]), before a document is created ([`Quota::Documents`]), and before a blob
 //!   that is not stored yet is uploaded ([`Quota::BlobBytes`], with its declared size, or the
 //!   largest a blob may be when it declares none); [`check_org_delete`]
-//!   ([`Extensions::before_org_delete`]) before an organisation is deleted. A refusal answers 402 with the hook's message (or a default one). A hook that times
+//!   ([`Extensions::before_org_delete`]) before an organisation is deleted. A refusal is a
+//!   [`Refusal`]: made from a string it answers 402 with that text (or a default one); made with
+//!   [`Refusal::new`] it answers its own status (400 to 499), a code, a message and perhaps a
+//!   link, all bounded (see [`Refusal`]). A hook that times
 //!   out or panics counts as a refusal and answers 409 "try again" (logged as an error with the
 //!   organisation's id). Because the answer is given before the transaction, the transaction checks
 //!   that what was approved still holds (e.g. the member count has not grown) and otherwise answers
@@ -25,13 +28,21 @@
 //!   [`notify_member_removed`] and [`emit`] ([`Extensions::on_event`]). A timeout or panic is logged
 //!   and ignored: the request has already happened. (The Python server called the member hooks inside
 //!   its transaction so they could write to it; an extension here keeps its own state.)
+//!
+//! The refusing and notifying hooks are told who acts and from where, in a [`Context`] (the request's account, session,
+//! address, user agent and client, and its request id); a command line action has
+//! [`Context::cli`].
 
+use std::fmt;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use serde::Serialize;
+use axum::http::StatusCode;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -208,6 +219,15 @@ pub enum Event {
     AccountDeleted { user: Id },
     /// An account's owner began downloading what the server holds about them.
     AccountExported { user: Id },
+    /// An account was disabled (it cannot sign in, and its sessions ended); `by` is the operator,
+    /// `None` from the command line.
+    AccountDisabled { user: Id, by: Option<Id> },
+    /// A disabled account was enabled again.
+    AccountEnabled { user: Id, by: Option<Id> },
+    /// An account was made a server administrator.
+    ServerAdminGranted { user: Id, by: Option<Id> },
+    /// An operator set an account's password (its sessions ended).
+    PasswordSetByOperator { user: Id },
     /// An organisation was deleted with everything in it.
     OrgDeleted { org: Id, by: Id },
     /// An owner began downloading an organisation's export (which may not have been read to its
@@ -222,9 +242,36 @@ pub enum Dialect {
     Postgres,
 }
 
-/// One step of an extension's schema ([`Extensions::migrations`]): `(id, sql)`. The id names the
-/// step and never changes (`"0001_seats"`); the same step has the same id in both dialects.
-pub type Migration = (&'static str, &'static str);
+/// Where a migration's tables live: in the directory (the one database that holds accounts,
+/// organisations and everything shared), in a region's database (documents), or in both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Scope {
+    Directory,
+    Region,
+    Both,
+}
+
+impl Scope {
+    /// The scope as one word (`"directory"`, `"region"`, `"both"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Directory => "directory",
+            Self::Region => "region",
+            Self::Both => "both",
+        }
+    }
+}
+
+/// One step of an extension's schema ([`Extensions::migrations`]). The id names the step and
+/// never changes (`"0001_seats"`); the same step has the same id and the same scope in both
+/// dialects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Migration {
+    pub id: &'static str,
+    pub scope: Scope,
+    pub sql: &'static str,
+}
 
 /// Why an extension's migrations cannot be used ([`check_migrations`]).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -254,6 +301,16 @@ pub enum MigrationsError {
     /// Two migrations have one id.
     #[error("the extension has two migrations called {id:?}")]
     Repeated { id: &'static str },
+    /// The dialects give one step different scopes.
+    #[error(
+        "the extension's migration {id:?} has the scope {sqlite:?} for SQLite and {postgres:?} \
+         for PostgreSQL; both dialects must give a step the same scope"
+    )]
+    Scopes {
+        id: &'static str,
+        sqlite: Scope,
+        postgres: Scope,
+    },
 }
 
 /// Checks the rule of [`Extensions::migrations`] as far as it can be seen without a database:
@@ -273,30 +330,252 @@ pub fn check_migrations(ext: &dyn Extensions) -> Result<(), MigrationsError> {
         });
     }
     for (dialect, list) in [(Dialect::Sqlite, &sqlite), (Dialect::Postgres, &postgres)] {
-        for (place, (id, sql)) in list.iter().enumerate() {
+        for (place, migration) in list.iter().enumerate() {
             let version = place + 1;
-            if id.trim().is_empty() {
+            if migration.id.trim().is_empty() {
                 return Err(MigrationsError::NoId { dialect, version });
             }
-            if sql.trim().is_empty() {
+            if migration.sql.trim().is_empty() {
                 return Err(MigrationsError::Empty { dialect, version });
             }
         }
     }
     let mut seen = std::collections::HashSet::new();
-    for (place, ((ours, _), (theirs, _))) in sqlite.iter().zip(&postgres).enumerate() {
-        if ours != theirs {
+    for (place, (ours, theirs)) in sqlite.iter().zip(&postgres).enumerate() {
+        if ours.id != theirs.id {
             return Err(MigrationsError::Ids {
                 version: place + 1,
-                sqlite: ours,
-                postgres: theirs,
+                sqlite: ours.id,
+                postgres: theirs.id,
             });
         }
-        if !seen.insert(*ours) {
-            return Err(MigrationsError::Repeated { id: ours });
+        if ours.scope != theirs.scope {
+            return Err(MigrationsError::Scopes {
+                id: ours.id,
+                sqlite: ours.scope,
+                postgres: theirs.scope,
+            });
+        }
+        if !seen.insert(ours.id) {
+            return Err(MigrationsError::Repeated { id: ours.id });
         }
     }
     Ok(())
+}
+
+/// The longest `User-Agent` a [`Context`] carries, in characters.
+pub const USER_AGENT_MAX: usize = 256;
+/// The longest `x-oswx-client` a [`Context`] carries, in bytes.
+pub const CLIENT_MAX: usize = 64;
+/// The largest body limit a group of an extension's routes may ask for.
+pub const EXT_BODY_LIMIT_MAX: usize = 64 << 20;
+/// The shortest and longest time limit of a group of an extension's routes.
+pub const EXT_TIMEOUT_MIN: Duration = Duration::from_secs(1);
+pub const EXT_TIMEOUT_MAX: Duration = Duration::from_secs(600);
+/// The longest message of a [`Refusal`], in characters (a longer one is cut).
+pub const REFUSAL_MESSAGE_MAX: usize = 500;
+/// The longest link of a [`Refusal`], in bytes (a longer one is left out).
+pub const REFUSAL_URL_MAX: usize = 2_048;
+
+/// Who acts and from where, for every hook. What the server could read of the request is here
+/// bounded and never trusted further than that; a field the request did not give is `None`.
+#[derive(Clone, Default, Serialize)]
+pub struct Context {
+    /// The account that acts (the one registering or signing in, for those requests).
+    pub actor: Option<Id>,
+    /// The hash of the session's token (never the token): which session acted.
+    pub session_hash: Option<String>,
+    /// The client's address, as [`crate::client_addr`] reads it.
+    pub address: Option<String>,
+    /// The `User-Agent`, at most [`USER_AGENT_MAX`] characters.
+    pub user_agent: Option<String>,
+    /// The `x-oswx-client` header (at most [`CLIENT_MAX`] bytes of `[A-Za-z0-9._/-]`), `"cli"` for
+    /// a command line action, `"console"` for the operator console.
+    pub client: Option<String>,
+    /// The request's id (also its answer's `x-request-id` header).
+    pub request_id: Option<String>,
+}
+
+impl Context {
+    /// The context of an action taken on the command line (no request, no session).
+    pub fn cli() -> Self {
+        Self {
+            client: Some("cli".to_owned()),
+            ..Self::default()
+        }
+    }
+
+    /// This context with `user` as the actor.
+    #[must_use]
+    pub fn with_actor(mut self, user: &str) -> Self {
+        self.actor = Some(user.to_owned());
+        self
+    }
+}
+
+impl fmt::Debug for Context {
+    /// The session, the address and the user agent are personal or secret: never printed.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = |o: &Option<String>| o.as_ref().map(|_| "<redacted>");
+        f.debug_struct("Context")
+            .field("actor", &self.actor)
+            .field("session_hash", &redacted(&self.session_hash))
+            .field("address", &redacted(&self.address))
+            .field("user_agent", &redacted(&self.user_agent))
+            .field("client", &self.client)
+            .field("request_id", &self.request_id)
+            .finish()
+    }
+}
+
+/// Why an extension refuses a request. Made from a string it is the old plain refusal: 402 with
+/// the text as the `detail`. Made with [`Refusal::new`] it answers its own status with `detail`
+/// `{"code", "message", "url"?}`, and is kept within bounds whatever the extension gave: a status
+/// outside 400 to 499 answers 402; a code that is not `^[a-z][a-z0-9_]{0,63}$` is `refused`; a
+/// message is cut to [`REFUSAL_MESSAGE_MAX`] characters; a link over [`REFUSAL_URL_MAX`] bytes, or
+/// not `http://` or `https://`, is left out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub status: StatusCode,
+    pub code: String,
+    pub message: String,
+    pub url: Option<String>,
+    plain: bool,
+}
+
+impl Refusal {
+    pub fn new(status: StatusCode, code: &str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.to_owned(),
+            message: message.into(),
+            url: None,
+            plain: false,
+        }
+        .clamped()
+    }
+
+    /// Where the person can go about this (a sign-in page, a billing page).
+    #[must_use]
+    pub fn with_url(mut self, url: impl Into<String>) -> Self {
+        self.url = Some(url.into());
+        self.clamped()
+    }
+
+    /// Whether this is the old plain refusal (from a string).
+    pub(crate) fn is_plain(&self) -> bool {
+        self.plain
+    }
+
+    /// The same, held to the bounds above (fields are public, so this is applied again when the
+    /// refusal is answered).
+    #[must_use]
+    pub fn clamped(mut self) -> Self {
+        if !self.status.is_client_error() {
+            self.status = StatusCode::PAYMENT_REQUIRED;
+        }
+        if !valid_code(&self.code) {
+            self.code = "refused".to_owned();
+        }
+        if self.message.chars().count() > REFUSAL_MESSAGE_MAX {
+            self.message = self.message.chars().take(REFUSAL_MESSAGE_MAX).collect();
+        }
+        if self.url.as_deref().is_some_and(|u| !valid_url(u)) {
+            self.url = None;
+        }
+        self
+    }
+}
+
+fn valid_code(code: &str) -> bool {
+    let mut chars = code.chars();
+    code.len() <= 64
+        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn valid_url(url: &str) -> bool {
+    url.len() <= REFUSAL_URL_MAX
+        && (url.starts_with("http://") || url.starts_with("https://"))
+        && !url.bytes().any(|b| b <= b' ' || b == 0x7f)
+}
+
+impl From<String> for Refusal {
+    fn from(message: String) -> Self {
+        Self {
+            status: StatusCode::PAYMENT_REQUIRED,
+            code: "refused".to_owned(),
+            message,
+            url: None,
+            plain: true,
+        }
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+/// A group of an extension's routes ([`Extensions::routes`]) with its own limits.
+pub struct ExtRoutes {
+    pub router: axum::Router,
+    /// The largest request body, in bytes (at most [`EXT_BODY_LIMIT_MAX`]).
+    pub body_limit: usize,
+    /// The time to answer in, from [`EXT_TIMEOUT_MIN`] to [`EXT_TIMEOUT_MAX`]; `None`: the
+    /// server's `request_timeout`.
+    pub timeout: Option<Duration>,
+}
+
+impl ExtRoutes {
+    /// The routes with the default body limit ([`crate::routes::DEFAULT_BODY_LIMIT`]) and time
+    /// limit.
+    pub fn new(router: axum::Router) -> Self {
+        Self {
+            router,
+            body_limit: crate::routes::DEFAULT_BODY_LIMIT,
+            timeout: None,
+        }
+    }
+
+    /// Takes bodies up to `bytes`. Panics over [`EXT_BODY_LIMIT_MAX`]: that is a mistake in the
+    /// extension, found when the server starts.
+    #[must_use]
+    pub fn body_limit(mut self, bytes: usize) -> Self {
+        self.body_limit = bytes;
+        self.checked()
+    }
+
+    /// Answers within `d` (held to [`EXT_TIMEOUT_MIN`] to [`EXT_TIMEOUT_MAX`]).
+    #[must_use]
+    pub fn timeout(mut self, d: Duration) -> Self {
+        self.timeout = Some(d);
+        self.checked()
+    }
+
+    /// The group, with its limits held to their bounds: a body limit over the largest panics, a
+    /// time limit outside its range is moved to the nearest end.
+    #[must_use]
+    pub(crate) fn checked(mut self) -> Self {
+        assert!(
+            self.body_limit <= EXT_BODY_LIMIT_MAX,
+            "an extension's routes ask for a body limit over {EXT_BODY_LIMIT_MAX} bytes"
+        );
+        self.timeout = self
+            .timeout
+            .map(|d| d.clamp(EXT_TIMEOUT_MIN, EXT_TIMEOUT_MAX));
+        self
+    }
+}
+
+/// What the server knows of the account `GET /api/me` answers for, for [`Extensions::me_info`].
+#[derive(Debug, Clone, Copy)]
+pub struct MeView<'a> {
+    pub user: &'a Id,
+    pub is_server_admin: bool,
+    /// Whether the account owns an organisation.
+    pub owns_an_org: bool,
 }
 
 /// What an organisation is about to have one more of ([`Extensions::quota`]).
@@ -322,59 +601,84 @@ pub trait Extensions: Send + Sync + 'static {
 
     /// May this organisation take one more member? `current_members` is how many it has now.
     /// Asked (before the transaction) when an invite is made and when one is accepted by someone not
-    /// yet a member; `Err(reason)` refuses with 402 and the reason (or "this organisation has no
-    /// free seats" if it is empty).
-    async fn may_add_member(&self, _org: &Id, _current_members: usize) -> Result<(), String> {
+    /// yet a member; `Err(reason)` refuses (a string: 402 and the reason, or "this organisation has
+    /// no free seats" if it is empty).
+    async fn may_add_member(
+        &self,
+        _ctx: &Context,
+        _org: &Id,
+        _current_members: usize,
+    ) -> Result<(), Refusal> {
         Ok(())
     }
 
     /// Someone joined the organisation (after the commit).
-    async fn member_added(&self, _org: &Id, _user: &Id) {}
+    async fn member_added(&self, _ctx: &Context, _org: &Id, _user: &Id) {}
 
     /// Someone left the organisation or was removed (after the commit, once their open documents
     /// are closed).
-    async fn member_removed(&self, _org: &Id, _user: &Id) {}
+    async fn member_removed(&self, _ctx: &Context, _org: &Id, _user: &Id) {}
 
-    /// Asked before an organisation is deleted (before the transaction); `Err(reason)` refuses with
-    /// 402 (it still has a paid subscription, say).
-    async fn before_org_delete(&self, _org: &Id) -> Result<(), String> {
+    /// Asked before an organisation is deleted (before the transaction); `Err(reason)` refuses
+    /// (it still has a paid subscription, say).
+    async fn before_org_delete(&self, _ctx: &Context, _org: &Id) -> Result<(), Refusal> {
         Ok(())
     }
 
-    /// Extra routes, merged into the app with the default 1 MiB body limit. They must not set a
-    /// fallback, and must not repeat a route the server has.
-    fn routes(&self, _state: AppState) -> axum::Router {
-        axum::Router::new()
+    /// Extra routes, in groups that each have their own body limit and time limit
+    /// ([`ExtRoutes`]), merged into the app. They must not set a fallback, and must not repeat a
+    /// route the server has.
+    fn routes(&self, _state: AppState) -> Vec<ExtRoutes> {
+        Vec::new()
     }
 
-    /// SQL migrations for the extension's own tables, as `(id, sql)` pairs ([`Migration`]) with
-    /// the SQL in the words of the database `dialect`, applied in order after the server's own.
-    /// They must never touch the server's tables.
+    /// SQL migrations for the extension's own tables ([`Migration`]: an id, a scope and the SQL in
+    /// the words of the database `dialect`), applied in order after the server's own. They must
+    /// never touch the server's tables.
     ///
     /// **The same steps, in the same order, for both dialects**: migration *n* is one step of
-    /// the extension's schema, written twice under one id (`("0002_audit", "CREATE TABLE ...")`
-    /// in each list). The database records which steps it has had by their place in the list,
-    /// so a step that one database does not need is still there for it, as a statement that
-    /// changes nothing (`SELECT 1`). A released migration is never edited or removed; a new one
-    /// goes at the end. [`check_migrations`] checks what can be checked of this without a
-    /// database (the server does, before it connects; call it from a test of the extension too).
+    /// the extension's schema, written twice under one id and one scope. The database records
+    /// which steps it has had by their place in the list, so a step that one database does not
+    /// need is still there for it, as a statement that changes nothing (`SELECT 1`). A released
+    /// migration is never edited or removed; a new one goes at the end. [`check_migrations`]
+    /// checks what can be checked of this without a database (the server does, before it
+    /// connects; call it from a test of the extension too).
     fn migrations(&self, _dialect: Dialect) -> Vec<Migration> {
         Vec::new()
     }
 
     /// Something happened (an audit sink). Called after the change is committed, last.
-    async fn on_event(&self, _event: &Event) {}
+    async fn on_event(&self, _ctx: &Context, _event: &Event) {}
 
     /// May this organisation have one more of `what`? Asked before the transaction; `Err(reason)`
-    /// refuses with 402.
-    async fn quota(&self, _org: &Id, _what: Quota) -> Result<(), String> {
+    /// refuses.
+    async fn quota(&self, _ctx: &Context, _org: &Id, _what: Quota) -> Result<(), Refusal> {
         Ok(())
     }
 
     /// Merged into `GET /api/server`; its keys win over the server's own (e.g. `edition`).
-    fn server_info(&self) -> serde_json::Value {
+    /// Synchronous and without I/O; a panic is caught and answers nothing.
+    fn server_info(&self) -> Value {
         serde_json::json!({})
     }
+
+    /// Merged into `GET /api/me` where the server has no key of its own (the server's keys win).
+    /// Synchronous and without I/O; a panic is caught and answers nothing.
+    fn me_info(&self, _me: &MeView<'_>) -> Value {
+        serde_json::json!({})
+    }
+
+    /// A message another node (or this one) published for the extension on the bus
+    /// ([`crate::bus`]); at most once. At most [`crate::everywhere::EXT_AT_ONCE`] are handled at
+    /// once per node; beyond that a message is dropped and [`Extensions::on_bus_gap`] follows.
+    async fn on_bus(&self, _topic: &str, _payload: &Value) {}
+
+    /// The node may have missed bus messages: drop what is cached from them. (The extension must
+    /// still poll as its own backstop.)
+    async fn on_bus_gap(&self) {}
+
+    /// The server has started (its state is complete); an extension begins its own tasks here.
+    fn start(&self, _state: AppState) {}
 }
 
 /// No extensions: the open-source server.
@@ -426,8 +730,8 @@ where
     }
 }
 
-/// A refusing hook's answer as a client sees it: 402 with the reason (or `default` for an empty
-/// one); 409 [`HOOK_FAILED`] when it timed out or panicked.
+/// A refusing hook's answer as a client sees it: the refusal, held to its bounds (an empty
+/// message becomes `default`); 409 [`HOOK_FAILED`] when it timed out or panicked.
 async fn ask<F, Fut>(
     ext: &Arc<dyn Extensions>,
     hook: &'static str,
@@ -437,15 +741,17 @@ async fn ask<F, Fut>(
 ) -> Result<(), ApiError>
 where
     F: FnOnce(Arc<dyn Extensions>) -> Fut,
-    Fut: Future<Output = Result<(), String>> + Send + 'static,
+    Fut: Future<Output = Result<(), Refusal>> + Send + 'static,
 {
     match run(ext, hook, org, call).await {
         Outcome::Answered(Ok(())) => Ok(()),
-        Outcome::Answered(Err(why)) => Err(ApiError::PaymentRequired(if why.is_empty() {
-            default.to_owned()
-        } else {
-            why
-        })),
+        Outcome::Answered(Err(refusal)) => {
+            let mut refusal = refusal.clamped();
+            if refusal.message.is_empty() {
+                default.clone_into(&mut refusal.message);
+            }
+            Err(ApiError::Refused(refusal))
+        }
         Outcome::Failed => Err(ApiError::Conflict(HOOK_FAILED.to_owned())),
     }
 }
@@ -454,71 +760,117 @@ where
 /// if so, [`Extensions::quota`] for [`Quota::Members`]. Call before the transaction.
 pub async fn check_seat(
     ext: &Arc<dyn Extensions>,
+    ctx: &Context,
     org: &Id,
     current_members: u64,
 ) -> Result<(), ApiError> {
     let n = usize::try_from(current_members).unwrap_or(usize::MAX);
-    let org_id = org.clone();
+    let (org_id, c) = (org.clone(), ctx.clone());
     ask(
         ext,
         "may_add_member",
         org,
         "this organisation has no free seats",
-        move |e| async move { e.may_add_member(&org_id, n).await },
+        move |e| async move { e.may_add_member(&c, &org_id, n).await },
     )
     .await?;
-    check_quota(ext, org, Quota::Members).await
+    check_quota(ext, ctx, org, Quota::Members).await
 }
 
 /// [`Extensions::quota`]: may `org` have one more of `what`? Call before the transaction.
-pub async fn check_quota(ext: &Arc<dyn Extensions>, org: &Id, what: Quota) -> Result<(), ApiError> {
-    let org_id = org.clone();
+pub async fn check_quota(
+    ext: &Arc<dyn Extensions>,
+    ctx: &Context,
+    org: &Id,
+    what: Quota,
+) -> Result<(), ApiError> {
+    let (org_id, c) = (org.clone(), ctx.clone());
     ask(
         ext,
         "quota",
         org,
         "this organisation has reached a limit of its plan",
-        move |e| async move { e.quota(&org_id, what).await },
+        move |e| async move { e.quota(&c, &org_id, what).await },
     )
     .await
 }
 
 /// [`Extensions::before_org_delete`]: may `org` be deleted? Call before the transaction.
-pub async fn check_org_delete(ext: &Arc<dyn Extensions>, org: &Id) -> Result<(), ApiError> {
-    let org_id = org.clone();
+pub async fn check_org_delete(
+    ext: &Arc<dyn Extensions>,
+    ctx: &Context,
+    org: &Id,
+) -> Result<(), ApiError> {
+    let (org_id, c) = (org.clone(), ctx.clone());
     ask(
         ext,
         "before_org_delete",
         org,
         "this organisation cannot be deleted now",
-        move |e| async move { e.before_org_delete(&org_id).await },
+        move |e| async move { e.before_org_delete(&c, &org_id).await },
     )
     .await
 }
 
 /// [`Extensions::member_added`], after the commit.
-pub async fn notify_member_added(ext: &Arc<dyn Extensions>, org: &Id, user: &Id) {
-    let (org_id, user) = (org.clone(), user.clone());
+pub async fn notify_member_added(ext: &Arc<dyn Extensions>, ctx: &Context, org: &Id, user: &Id) {
+    let (org_id, user, c) = (org.clone(), user.clone(), ctx.clone());
     run(ext, "member_added", org, move |e| async move {
-        e.member_added(&org_id, &user).await;
+        e.member_added(&c, &org_id, &user).await;
     })
     .await;
 }
 
 /// [`Extensions::member_removed`], after the commit and after the hub has closed the member's
 /// open documents.
-pub async fn notify_member_removed(ext: &Arc<dyn Extensions>, org: &Id, user: &Id) {
-    let (org_id, user) = (org.clone(), user.clone());
+pub async fn notify_member_removed(ext: &Arc<dyn Extensions>, ctx: &Context, org: &Id, user: &Id) {
+    let (org_id, user, c) = (org.clone(), user.clone(), ctx.clone());
     run(ext, "member_removed", org, move |e| async move {
-        e.member_removed(&org_id, &user).await;
+        e.member_removed(&c, &org_id, &user).await;
     })
     .await;
 }
 
 /// [`Extensions::on_event`], after the commit, last.
-pub async fn emit(ext: &Arc<dyn Extensions>, event: Event) {
+pub async fn emit(ext: &Arc<dyn Extensions>, ctx: &Context, event: Event) {
+    let c = ctx.clone();
     run(ext, "on_event", "", move |e| async move {
-        e.on_event(&event).await;
+        e.on_event(&c, &event).await;
+    })
+    .await;
+}
+
+/// [`Extensions::me_info`]: what the extension adds to `GET /api/me`. A panic is logged (its
+/// kind only) and answers `{}`.
+pub fn me_info(ext: &Arc<dyn Extensions>, me: &MeView<'_>) -> Value {
+    caught("me_info", || ext.me_info(me))
+}
+
+/// [`Extensions::server_info`]: what the extension adds to `GET /api/server`. A panic is logged
+/// and answers `{}`.
+pub fn server_info(ext: &Arc<dyn Extensions>) -> Value {
+    caught("server_info", || ext.server_info())
+}
+
+fn caught(hook: &'static str, call: impl FnOnce() -> Value) -> Value {
+    std::panic::catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|_| {
+        tracing::error!(hook, "an extension hook panicked");
+        serde_json::json!({})
+    })
+}
+
+/// [`Extensions::on_bus`], for a message that arrived on the bus.
+pub async fn deliver_bus(ext: &Arc<dyn Extensions>, topic: String, payload: Value) {
+    run(ext, "on_bus", "", move |e| async move {
+        e.on_bus(&topic, &payload).await;
+    })
+    .await;
+}
+
+/// [`Extensions::on_bus_gap`], when the node may have missed bus messages.
+pub async fn deliver_bus_gap(ext: &Arc<dyn Extensions>) {
+    run(ext, "on_bus_gap", "", |e| async move {
+        e.on_bus_gap().await;
     })
     .await;
 }
@@ -526,6 +878,15 @@ pub async fn emit(ext: &Arc<dyn Extensions>, event: Event) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A migration of the scope `both`.
+    fn m(id: &'static str, sql: &'static str) -> Migration {
+        Migration {
+            id,
+            scope: Scope::Both,
+            sql,
+        }
+    }
 
     #[test]
     fn events_carry_ids_and_a_type() {
@@ -547,9 +908,13 @@ mod tests {
     async fn no_extensions_allows_everything() {
         let ext = NoExtensions;
         let org: Id = "o".into();
-        assert_eq!(ext.may_add_member(&org, 1_000_000).await, Ok(()));
-        assert_eq!(ext.quota(&org, Quota::BlobBytes(u64::MAX)).await, Ok(()));
-        assert_eq!(ext.before_org_delete(&org).await, Ok(()));
+        let ctx = Context::default();
+        assert_eq!(ext.may_add_member(&ctx, &org, 1_000_000).await, Ok(()));
+        assert_eq!(
+            ext.quota(&ctx, &org, Quota::BlobBytes(u64::MAX)).await,
+            Ok(())
+        );
+        assert_eq!(ext.before_org_delete(&ctx, &org).await, Ok(()));
         assert!(ext.migrations(Dialect::Sqlite).is_empty());
         assert!(ext.migrations(Dialect::Postgres).is_empty());
         assert_eq!(check_migrations(&ext), Ok(()));
@@ -564,19 +929,24 @@ mod tests {
             Duration::from_millis(50)
         }
 
-        async fn may_add_member(&self, _org: &Id, _n: usize) -> Result<(), String> {
+        async fn may_add_member(
+            &self,
+            _ctx: &Context,
+            _org: &Id,
+            _n: usize,
+        ) -> Result<(), Refusal> {
             std::future::pending().await
         }
 
-        async fn quota(&self, _org: &Id, _what: Quota) -> Result<(), String> {
+        async fn quota(&self, _ctx: &Context, _org: &Id, _what: Quota) -> Result<(), Refusal> {
             panic!("a broken quota hook")
         }
 
-        async fn member_added(&self, _org: &Id, _user: &Id) {
+        async fn member_added(&self, _ctx: &Context, _org: &Id, _user: &Id) {
             panic!("a broken notification")
         }
 
-        async fn on_event(&self, _event: &Event) {
+        async fn on_event(&self, _ctx: &Context, _event: &Event) {
             std::future::pending().await
         }
     }
@@ -596,16 +966,16 @@ mod tests {
     #[test]
     fn both_dialects_must_have_the_same_steps_and_none_empty() {
         let ok = Migrating(
-            vec![("a", "CREATE TABLE a (x BLOB)"), ("a_index", "SELECT 1")],
+            vec![m("a", "CREATE TABLE a (x BLOB)"), m("a_index", "SELECT 1")],
             vec![
-                ("a", "CREATE TABLE a (x BYTEA)"),
-                ("a_index", "CREATE INDEX i ON a (x)"),
+                m("a", "CREATE TABLE a (x BYTEA)"),
+                m("a_index", "CREATE INDEX i ON a (x)"),
             ],
         );
         assert_eq!(check_migrations(&ok), Ok(()));
         let one_more = Migrating(
-            vec![("a", "SELECT 1")],
-            vec![("a", "SELECT 1"), ("b", "SELECT 2")],
+            vec![m("a", "SELECT 1")],
+            vec![m("a", "SELECT 1"), m("b", "SELECT 2")],
         );
         assert_eq!(
             check_migrations(&one_more),
@@ -615,15 +985,15 @@ mod tests {
             })
         );
         assert_eq!(
-            check_migrations(&Migrating(vec![], vec![("a", "SELECT 1")])),
+            check_migrations(&Migrating(vec![], vec![m("a", "SELECT 1")])),
             Err(MigrationsError::Counts {
                 sqlite: 0,
                 postgres: 1
             })
         );
         let empty = Migrating(
-            vec![("a", "SELECT 1"), ("b", "SELECT 1")],
-            vec![("a", "SELECT 1"), ("b", " \n ")],
+            vec![m("a", "SELECT 1"), m("b", "SELECT 1")],
+            vec![m("a", "SELECT 1"), m("b", " \n ")],
         );
         assert_eq!(
             check_migrations(&empty),
@@ -638,8 +1008,8 @@ mod tests {
     fn a_step_has_an_id_given_once_and_the_same_in_both_dialects() {
         // The same number of migrations, but different steps at one place.
         let crossed = Migrating(
-            vec![("seats", "SELECT 1"), ("audit", "SELECT 2")],
-            vec![("audit", "SELECT 2"), ("seats", "SELECT 1")],
+            vec![m("seats", "SELECT 1"), m("audit", "SELECT 2")],
+            vec![m("audit", "SELECT 2"), m("seats", "SELECT 1")],
         );
         assert_eq!(
             check_migrations(&crossed),
@@ -650,22 +1020,22 @@ mod tests {
             })
         );
         let renamed = Migrating(
-            vec![("seats", "SELECT 1"), ("audit", "SELECT 2")],
-            vec![("seats", "SELECT 1"), ("audit_log", "SELECT 2")],
+            vec![m("seats", "SELECT 1"), m("audit", "SELECT 2")],
+            vec![m("seats", "SELECT 1"), m("audit_log", "SELECT 2")],
         );
         assert!(matches!(
             check_migrations(&renamed),
             Err(MigrationsError::Ids { version: 2, .. })
         ));
         let twice = Migrating(
-            vec![("seats", "SELECT 1"), ("seats", "SELECT 2")],
-            vec![("seats", "SELECT 1"), ("seats", "SELECT 2")],
+            vec![m("seats", "SELECT 1"), m("seats", "SELECT 2")],
+            vec![m("seats", "SELECT 1"), m("seats", "SELECT 2")],
         );
         assert_eq!(
             check_migrations(&twice),
             Err(MigrationsError::Repeated { id: "seats" })
         );
-        let nameless = Migrating(vec![(" ", "SELECT 1")], vec![(" ", "SELECT 1")]);
+        let nameless = Migrating(vec![m(" ", "SELECT 1")], vec![m(" ", "SELECT 1")]);
         assert_eq!(
             check_migrations(&nameless),
             Err(MigrationsError::NoId {
@@ -680,12 +1050,21 @@ mod tests {
         let ext: Arc<dyn Extensions> = Arc::new(Broken);
         let org: Id = "o".into();
         let started = std::time::Instant::now();
-        let e = check_seat(&ext, &org, 1).await.unwrap_err();
+        let e = check_seat(&ext, &Context::default(), &org, 1)
+            .await
+            .unwrap_err();
         assert_eq!((e.status().as_u16(), e.detail()), (409, HOOK_FAILED));
-        let e = check_quota(&ext, &org, Quota::Projects).await.unwrap_err();
+        let e = check_quota(&ext, &Context::default(), &org, Quota::Projects)
+            .await
+            .unwrap_err();
         assert_eq!((e.status().as_u16(), e.detail()), (409, HOOK_FAILED));
-        notify_member_added(&ext, &org, &"u".to_owned()).await;
-        emit(&ext, Event::SignedIn { user: "u".into() }).await;
+        notify_member_added(&ext, &Context::default(), &org, &"u".to_owned()).await;
+        emit(
+            &ext,
+            &Context::default(),
+            Event::SignedIn { user: "u".into() },
+        )
+        .await;
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
@@ -693,11 +1072,16 @@ mod tests {
 
     #[async_trait]
     impl Extensions for Refuses {
-        async fn may_add_member(&self, _org: &Id, _n: usize) -> Result<(), String> {
-            Err(String::new())
+        async fn may_add_member(
+            &self,
+            _ctx: &Context,
+            _org: &Id,
+            _n: usize,
+        ) -> Result<(), Refusal> {
+            Err(String::new().into())
         }
 
-        async fn quota(&self, _org: &Id, _what: Quota) -> Result<(), String> {
+        async fn quota(&self, _ctx: &Context, _org: &Id, _what: Quota) -> Result<(), Refusal> {
             Err("no more".into())
         }
     }
@@ -706,14 +1090,150 @@ mod tests {
     async fn a_refusal_is_402_with_the_reason_or_a_default() {
         let ext: Arc<dyn Extensions> = Arc::new(Refuses);
         let org: Id = "o".into();
-        let e = check_seat(&ext, &org, 1).await.unwrap_err();
+        let e = check_seat(&ext, &Context::default(), &org, 1)
+            .await
+            .unwrap_err();
         assert_eq!(
             (e.status().as_u16(), e.detail()),
             (402, "this organisation has no free seats")
         );
-        let e = check_quota(&ext, &org, Quota::Projects).await.unwrap_err();
+        let e = check_quota(&ext, &Context::default(), &org, Quota::Projects)
+            .await
+            .unwrap_err();
         assert_eq!((e.status().as_u16(), e.detail()), (402, "no more"));
         let ext: Arc<dyn Extensions> = Arc::new(NoExtensions);
-        assert!(check_org_delete(&ext, &org).await.is_ok());
+        assert!(
+            check_org_delete(&ext, &Context::default(), &org)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn scopes_must_match_across_dialects() {
+        let one = |scope| {
+            vec![Migration {
+                id: "0001_x",
+                scope,
+                sql: "SELECT 1",
+            }]
+        };
+        assert_eq!(
+            check_migrations(&Migrating(one(Scope::Directory), one(Scope::Directory))),
+            Ok(())
+        );
+        assert_eq!(
+            check_migrations(&Migrating(one(Scope::Directory), one(Scope::Region))),
+            Err(MigrationsError::Scopes {
+                id: "0001_x",
+                sqlite: Scope::Directory,
+                postgres: Scope::Region
+            })
+        );
+        assert_eq!(Scope::Both.as_str(), "both");
+        assert_eq!(
+            serde_json::to_string(&Scope::Directory).unwrap(),
+            "\"directory\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Scope>("\"region\"").unwrap(),
+            Scope::Region
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "body limit")]
+    fn an_extension_route_group_over_the_limit_is_refused() {
+        let _ = ExtRoutes::new(axum::Router::new()).body_limit(65 << 20);
+    }
+
+    #[test]
+    fn a_route_group_takes_the_largest_limit_and_holds_its_timeout_in_range() {
+        let group = ExtRoutes::new(axum::Router::new())
+            .body_limit(EXT_BODY_LIMIT_MAX)
+            .timeout(Duration::from_millis(1));
+        assert_eq!(group.body_limit, 64 << 20);
+        assert_eq!(group.timeout, Some(EXT_TIMEOUT_MIN));
+        let group = ExtRoutes::new(axum::Router::new()).timeout(Duration::from_secs(9_999));
+        assert_eq!(group.timeout, Some(EXT_TIMEOUT_MAX));
+        assert_eq!(ExtRoutes::new(axum::Router::new()).timeout, None);
+    }
+
+    #[test]
+    fn context_debug_redacts_the_session() {
+        let ctx = Context {
+            actor: Some("ada".into()),
+            session_hash: Some("0123abcdsecrethash".into()),
+            address: Some("203.0.113.7".into()),
+            user_agent: Some("a-browser/1.0".into()),
+            client: Some("openswx/0.9".into()),
+            request_id: Some("req1".into()),
+        };
+        let shown = format!("{ctx:?}");
+        for secret in ["0123abcdsecrethash", "203.0.113.7", "a-browser"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        assert!(shown.contains("<redacted>"));
+        assert!(shown.contains("ada") && shown.contains("openswx/0.9") && shown.contains("req1"));
+        // (The serialised form, for an audit row, is whole.)
+        assert_eq!(
+            serde_json::to_value(&ctx).unwrap()["address"],
+            "203.0.113.7"
+        );
+        // Nothing to hide, nothing shown.
+        assert!(!format!("{:?}", Context::default()).contains("redacted"));
+        assert_eq!(Context::cli().client.as_deref(), Some("cli"));
+        assert_eq!(Context::cli().with_actor("u").actor.as_deref(), Some("u"));
+    }
+
+    #[test]
+    fn a_refusal_is_held_to_its_bounds() {
+        let r = Refusal::new(StatusCode::OK, "Bad", "m").with_url("javascript:1");
+        assert_eq!(
+            (r.status, r.code.as_str(), r.url.clone()),
+            (StatusCode::PAYMENT_REQUIRED, "refused", None)
+        );
+        let r = Refusal::new(StatusCode::GONE, "gone_for_good", "m").with_url("https://a.example");
+        assert_eq!(
+            (r.status, r.code.as_str(), r.url.as_deref()),
+            (StatusCode::GONE, "gone_for_good", Some("https://a.example"))
+        );
+        // Fields are public: what is set after the fact is held to the bounds when answered.
+        let mut r = Refusal::new(StatusCode::FORBIDDEN, "ok", "m");
+        r.status = StatusCode::BAD_GATEWAY;
+        r.message = "x".repeat(900);
+        r.url = Some("file:///etc/passwd".into());
+        let r = r.clamped();
+        assert_eq!(r.status, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(r.message.len(), REFUSAL_MESSAGE_MAX);
+        assert_eq!(r.url, None);
+        assert!(Refusal::from("no").is_plain());
+        assert!(!Refusal::new(StatusCode::FORBIDDEN, "a", "no").is_plain());
+    }
+
+    /// Panics in `me_info`, and in `server_info`.
+    struct Panics;
+
+    impl Extensions for Panics {
+        fn me_info(&self, _me: &MeView<'_>) -> Value {
+            panic!("a broken me_info")
+        }
+
+        fn server_info(&self) -> Value {
+            panic!("a broken server_info")
+        }
+    }
+
+    #[test]
+    fn a_panicking_info_hook_answers_nothing() {
+        let ext: Arc<dyn Extensions> = Arc::new(Panics);
+        let user: Id = "u".into();
+        let me = MeView {
+            user: &user,
+            is_server_admin: false,
+            owns_an_org: false,
+        };
+        assert_eq!(me_info(&ext, &me), serde_json::json!({}));
+        assert_eq!(server_info(&ext), serde_json::json!({}));
     }
 }

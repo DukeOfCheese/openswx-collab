@@ -28,6 +28,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy -p oswx-server --features testing --all-targets --locked -j 2 -- -D warnings
       - run: cargo test --workspace --locked --no-fail-fast
 
   wheels:

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use common::{PgSchema, TestServer, on_postgres};
 use oswx_server::admin::{self, Db};
 use oswx_server::ext::{
-    Dialect, Extensions, Migration, MigrationsError, NoExtensions, check_migrations,
+    Dialect, Extensions, Migration, MigrationsError, NoExtensions, Scope, check_migrations,
 };
 use oswx_server::security::verify_password;
 use oswx_server::store::{ExtensionSchema, SchemaError, Session, new_id};
@@ -20,7 +20,26 @@ use tempfile::TempDir;
 /// `list` as migrations named for their place: `one`, `two`, ...
 fn by_place(list: &[&'static str]) -> Vec<Migration> {
     const IDS: [&str; 4] = ["one", "two", "three", "four"];
-    IDS.iter().copied().zip(list.iter().copied()).collect()
+    IDS.iter()
+        .copied()
+        .zip(list.iter().copied())
+        .map(|(id, sql)| Migration {
+            id,
+            scope: Scope::Both,
+            sql,
+        })
+        .collect()
+}
+
+/// `(id, sql)` pairs as migrations of the scope `both`.
+fn both(list: &[(&'static str, &'static str)]) -> Vec<Migration> {
+    list.iter()
+        .map(|&(id, sql)| Migration {
+            id,
+            scope: Scope::Both,
+            sql,
+        })
+        .collect()
 }
 
 /// An extension that brings these migrations.
@@ -45,13 +64,16 @@ impl Extensions for PerDialect {
 }
 
 /// An extension whose migrations are exactly these, in both dialects.
-struct Named(Vec<Migration>, Vec<Migration>);
+struct Named(
+    Vec<(&'static str, &'static str)>,
+    Vec<(&'static str, &'static str)>,
+);
 
 impl Extensions for Named {
     fn migrations(&self, dialect: Dialect) -> Vec<Migration> {
         match dialect {
-            Dialect::Sqlite => self.0.clone(),
-            Dialect::Postgres => self.1.clone(),
+            Dialect::Sqlite => both(&self.0),
+            Dialect::Postgres => both(&self.1),
         }
     }
 }
@@ -108,7 +130,7 @@ impl Place {
         if self.schema.is_some() {
             let said = said.unwrap();
             assert!(
-                said.starts_with("database at none (an empty database); this server needs 4"),
+                said.starts_with("database at none (an empty database); this server needs 5"),
                 "{said}"
             );
             let ours = ext.migrations(Dialect::Postgres).len();
@@ -218,7 +240,7 @@ async fn an_empty_database_gets_the_servers_schema_and_then_the_extensions() {
             admin::db_status(&place.settings(auto_migrate), &ext)
                 .await
                 .unwrap(),
-            "database at 4; this server needs 4; extension migrations at 2, this server needs 2"
+            "database at 5; this server needs 5; extension migrations at 2, this server needs 2"
         );
     }
 }
@@ -232,14 +254,14 @@ async fn an_older_database_gets_them_from_migrate_or_at_start_when_that_is_allow
         admin::db_status(&place.settings(true), &NoExtensions)
             .await
             .unwrap(),
-        "database at 4; this server needs 4"
+        "database at 5; this server needs 5"
     );
     let ext = Ext(vec![FIRST, SECOND]);
     assert_eq!(
         admin::db_status(&place.settings(false), &ext)
             .await
             .unwrap(),
-        "database at 4; this server needs 4; extension migrations at 0, this server needs 2"
+        "database at 5; this server needs 5; extension migrations at 0, this server needs 2"
     );
     // A server that may not upgrade by itself does not start, and says what to do.
     let refused = schema_error(start(&place, false, &ext).await);
@@ -260,13 +282,13 @@ async fn an_older_database_gets_them_from_migrate_or_at_start_when_that_is_allow
     // `migrate` applies them whatever the setting says.
     assert_eq!(
         admin::migrate(&place.settings(false), &ext).await.unwrap(),
-        "schema 4: up to date; extension migrations 0 -> 2"
+        "schema 5: up to date; extension migrations 0 -> 2"
     );
     assert_eq!(place.recorded().await, vec![1, 2]);
     start(&place, false, &ext).await.unwrap();
     assert_eq!(
         admin::migrate(&place.settings(false), &ext).await.unwrap(),
-        "schema 4: up to date; extension migrations 2: up to date"
+        "schema 5: up to date; extension migrations 2: up to date"
     );
 
     // A later version of the extension brings a third: only that one is applied (the first two
@@ -294,7 +316,7 @@ async fn migrate_builds_an_empty_database_with_both() {
     place.nothing_yet(&ext).await;
     assert_eq!(
         admin::migrate(&place.settings(false), &ext).await.unwrap(),
-        "schema none -> 4; extension migrations 0 -> 2"
+        "schema none -> 5; extension migrations 0 -> 2"
     );
     assert_eq!(place.recorded().await, vec![1, 2]);
     // Without an extension nothing is said of extensions.
@@ -304,13 +326,13 @@ async fn migrate_builds_an_empty_database_with_both() {
         admin::migrate(&plain.settings(false), &NoExtensions)
             .await
             .unwrap(),
-        "schema none -> 4"
+        "schema none -> 5"
     );
     assert_eq!(
         admin::migrate(&plain.settings(false), &NoExtensions)
             .await
             .unwrap(),
-        "schema 4: up to date"
+        "schema 5: up to date"
     );
 }
 
@@ -401,7 +423,7 @@ async fn a_database_an_extension_cannot_stand_on_is_refused() {
         admin::db_status(&place.settings(false), &NoExtensions)
             .await
             .unwrap(),
-        "database at 4; this server needs 4; extension migrations at 2, this server needs 0"
+        "database at 5; this server needs 5; extension migrations at 2, this server needs 0"
     );
 
     // A record with a gap, or one somebody wrote by hand.
@@ -511,7 +533,7 @@ const PASSWORD: &str = "a long enough password";
 async fn create_admin_makes_the_account_or_takes_an_existing_one_over() {
     let place = Place::new().await;
     let settings = place.settings(true);
-    let none = NoExtensions;
+    let none: Arc<dyn Extensions> = Arc::new(NoExtensions);
     // On a database that does not exist yet: it is built.
     let said = admin::create_admin(&settings, &none, " Ada@Example.COM ", None, PASSWORD)
         .await
@@ -625,7 +647,7 @@ async fn reset_password_sets_it_and_ends_the_sessions_of_an_account_that_exists(
     let server = TestServer::start().await;
     let (token, id) = server.register("ada@example.com").await;
     let settings = (*server.state.settings).clone();
-    let none = NoExtensions;
+    let none: Arc<dyn Extensions> = Arc::new(NoExtensions);
 
     let unknown = admin::reset_password(&settings, &none, "nobody@example.com", PASSWORD)
         .await
@@ -679,7 +701,7 @@ async fn reset_password_sets_it_and_ends_the_sessions_of_an_account_that_exists(
 async fn the_account_commands_refuse_what_is_not_an_address_or_a_password() {
     let place = Place::new().await;
     let settings = place.settings(true);
-    let none = NoExtensions;
+    let none: Arc<dyn Extensions> = Arc::new(NoExtensions);
     let long = "x".repeat(201);
     for email in [
         "",
@@ -727,7 +749,7 @@ async fn the_account_commands_refuse_what_is_not_an_address_or_a_password() {
     assert_eq!(said.to_string(), "the name must be at most 200 characters");
     // Nothing was made by any of that (not even the database, for a bad address or password).
     let db = Db::connect(&settings).await.unwrap();
-    assert_eq!(db.status(&none).await.unwrap().0.current, None);
+    assert_eq!(db.status(none.as_ref()).await.unwrap().0.current, None);
     db.close().await;
 }
 
@@ -853,4 +875,148 @@ async fn an_extension_whose_dialects_have_different_steps_is_refused_before_anyt
     );
     start(&place, true, &named).await.unwrap();
     assert_eq!(place.recorded().await, vec![1, 2]);
+}
+
+// ------------------------------------------------------------------ events and disabling
+
+/// An extension that keeps what it is told.
+#[derive(Default)]
+struct Seen(std::sync::Mutex<Vec<(oswx_server::ext::Context, oswx_server::ext::Event)>>);
+
+#[async_trait::async_trait]
+impl Extensions for Seen {
+    async fn on_event(&self, ctx: &oswx_server::ext::Context, event: &oswx_server::ext::Event) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((ctx.clone(), event.clone()));
+    }
+}
+
+#[tokio::test]
+async fn cli_commands_emit_events() {
+    use oswx_server::ext::Event;
+    let place = Place::new().await;
+    let settings = place.settings(true);
+    let seen = Arc::new(Seen::default());
+    let ext: Arc<dyn Extensions> = seen.clone();
+    let events = || seen.0.lock().unwrap().clone();
+
+    admin::create_admin(&settings, &ext, "ada@example.com", None, PASSWORD)
+        .await
+        .unwrap();
+    let db = Db::connect(&settings).await.unwrap();
+    let ada = db
+        .store()
+        .user_by_email("ada@example.com")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    // A second admin, so that the first may be disabled.
+    admin::create_admin(&settings, &ext, "bob@example.com", None, PASSWORD)
+        .await
+        .unwrap();
+    let bob = db
+        .store()
+        .user_by_email("bob@example.com")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    db.close().await;
+    admin::reset_password(&settings, &ext, "ada@example.com", PASSWORD)
+        .await
+        .unwrap();
+    let said = admin::disable_account(&settings, &ext, "ada@example.com")
+        .await
+        .unwrap();
+    assert_eq!(
+        said,
+        "account ada@example.com disabled; its sessions ended (open documents close within 30 s)"
+    );
+    // Already as asked: no event.
+    admin::disable_account(&settings, &ext, "ada@example.com")
+        .await
+        .unwrap();
+    let said = admin::enable_account(&settings, &ext, "ada@example.com")
+        .await
+        .unwrap();
+    assert_eq!(said, "account ada@example.com enabled");
+
+    let got = events();
+    let kinds: Vec<Event> = got.iter().map(|(_, e)| e.clone()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            Event::ServerAdminGranted {
+                user: ada.clone(),
+                by: None
+            },
+            Event::PasswordSetByOperator { user: ada.clone() },
+            Event::ServerAdminGranted {
+                user: bob.clone(),
+                by: None
+            },
+            Event::PasswordSetByOperator { user: bob },
+            Event::PasswordSetByOperator { user: ada.clone() },
+            Event::AccountDisabled {
+                user: ada.clone(),
+                by: None
+            },
+            Event::AccountEnabled {
+                user: ada,
+                by: None
+            },
+        ]
+    );
+    for (ctx, _) in &got {
+        assert_eq!(ctx.client.as_deref(), Some("cli"));
+        assert_eq!(ctx.actor, None);
+    }
+    // Making an existing admin one again grants nothing new.
+    admin::create_admin(&settings, &ext, "bob@example.com", None, PASSWORD)
+        .await
+        .unwrap();
+    assert_eq!(events().len(), got.len() + 1);
+}
+
+#[tokio::test]
+async fn cli_disable_refuses_the_last_admin() {
+    let place = Place::new().await;
+    let settings = place.settings(true);
+    let seen = Arc::new(Seen::default());
+    let ext: Arc<dyn Extensions> = seen.clone();
+    admin::create_admin(&settings, &ext, "ada@example.com", None, PASSWORD)
+        .await
+        .unwrap();
+    let before = seen.0.lock().unwrap().len();
+    let refused = admin::disable_account(&settings, &ext, "ada@example.com")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "the last server admin cannot be disabled"
+    );
+    let unknown = admin::disable_account(&settings, &ext, "nobody@example.com")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        unknown.to_string(),
+        "no account with the address nobody@example.com"
+    );
+    let bad = admin::enable_account(&settings, &ext, "not an address")
+        .await
+        .unwrap_err();
+    assert_eq!(bad.to_string(), "not an email address");
+    assert_eq!(seen.0.lock().unwrap().len(), before, "nothing was emitted");
+    let db = Db::connect(&settings).await.unwrap();
+    let ada = db
+        .store()
+        .user_by_email("ada@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    db.close().await;
+    assert!(!ada.disabled);
 }

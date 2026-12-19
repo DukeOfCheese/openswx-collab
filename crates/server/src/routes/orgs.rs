@@ -32,8 +32,11 @@ use serde_json::{Value, json};
 
 use crate::access::{CurrentUser, parse_role, recheck_org, require_org};
 use crate::error::{ApiError, ApiJson, ApiPath};
-use crate::ext::{Event, Extensions, check_seat, emit, notify_member_added, notify_member_removed};
+use crate::ext::{
+    Context, Event, Extensions, check_seat, emit, notify_member_added, notify_member_removed,
+};
 use crate::mail::{Mailed, invite_text, send_after_commit};
+use crate::routes::RequestMeta;
 use crate::security::{OrgRole, ProjectRole, RateLimit, clean_email, new_token, token_hash};
 use crate::state::AppState;
 use crate::store::{Id, Invite, Org, OrgMember, ProjectMember, Tx, User, new_id};
@@ -178,8 +181,10 @@ async fn list_orgs(
 async fn create_org(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiJson(body): ApiJson<NameIn>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let ctx = meta.context(Some(&user));
     let name = clean_name(&body.name)?;
     let me = load_user(&state, &user).await?;
     if !(me.is_server_admin || state.settings.open_registration) {
@@ -211,7 +216,11 @@ async fn create_org(
     };
     let ext = state.ext.clone();
     state
-        .commit_then(tx, |_| async {}, async move { emit(&ext, event).await })
+        .commit_then(
+            tx,
+            |_| async {},
+            async move { emit(&ext, &ctx, event).await },
+        )
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -222,9 +231,11 @@ async fn create_org(
 async fn rename_org(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath(org_id): ApiPath<String>,
     ApiJson(body): ApiJson<NameIn>,
 ) -> Result<Json<Value>, ApiError> {
+    let ctx = meta.context(Some(&user));
     let name = clean_name(&body.name)?;
     require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Owner).await?;
     let turn = state.org_turn(&org_id).await?;
@@ -237,11 +248,9 @@ async fn rename_org(
     };
     let ext = state.ext.clone();
     state
-        .commit_then(
-            (tx, turn),
-            |_| async {},
-            async move { emit(&ext, event).await },
-        )
+        .commit_then((tx, turn), |_| async {}, async move {
+            emit(&ext, &ctx, event).await
+        })
         .await?;
     Ok(Json(json!({"id": org_id, "name": name})))
 }
@@ -275,9 +284,11 @@ struct RoleIn {
 async fn set_member_role(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath((org_id, user_id)): ApiPath<(String, String)>,
     ApiJson(body): ApiJson<RoleIn>,
 ) -> Result<Json<Value>, ApiError> {
+    let ctx = meta.context(Some(&user));
     let role: OrgRole = body
         .role
         .parse()
@@ -314,7 +325,7 @@ async fn set_member_role(
             |_| async move {
                 revoker.everywhere().drop_user(&member, &org_id).await;
             },
-            async move { emit(&ext, event).await },
+            async move { emit(&ext, &ctx, event).await },
         )
         .await?;
     Ok(Json(json!({"user_id": user_id, "role": role.as_str()})))
@@ -325,8 +336,10 @@ async fn set_member_role(
 async fn remove_member(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath((org_id, user_id)): ApiPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
+    let ctx = meta.context(Some(&user));
     require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Member).await?;
     let turn = state.org_turn(&org_id).await?;
     let mut tx = state.store.begin().await?;
@@ -362,8 +375,8 @@ async fn remove_member(
                 revoker.everywhere().drop_user(&member, &org).await;
             },
             async move {
-                notify_member_removed(&ext, &org_id, &user_id).await;
-                emit(&ext, event).await;
+                notify_member_removed(&ext, &ctx, &org_id, &user_id).await;
+                emit(&ext, &ctx, event).await;
             },
         )
         .await?;
@@ -439,9 +452,11 @@ async fn create_invite(
     State(state): State<AppState>,
     Extension(limits): Extension<Arc<InviteLimits>>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath(org_id): ApiPath<String>,
     ApiJson(body): ApiJson<InviteIn>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let ctx = meta.context(Some(&user));
     let role: OrgRole = match body.role.parse() {
         Ok(role @ (OrgRole::Admin | OrgRole::Member)) => role,
         _ => {
@@ -503,6 +518,7 @@ async fn create_invite(
     }
     check_seat(
         &state.ext,
+        &ctx,
         &org_id,
         state.store.org_member_count(&org_id).await?,
     )
@@ -571,7 +587,7 @@ async fn create_invite(
                 // the answer.
                 emailed = send_after_commit(&after, to, subject, text).await == Mailed::Sent;
             }
-            emit(&after.ext, event).await;
+            emit(&after.ext, &ctx, event).await;
             emailed
         })
         .await?;
@@ -603,8 +619,10 @@ async fn list_invites(
 async fn revoke_invite(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath((org_id, invite_id)): ApiPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
+    let ctx = meta.context(Some(&user));
     require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Admin).await?;
     let turn = state.org_turn(&org_id).await?;
     let mut tx = state.store.begin().await?;
@@ -619,11 +637,9 @@ async fn revoke_invite(
     };
     let ext = state.ext.clone();
     state
-        .commit_then(
-            (tx, turn),
-            |_| async {},
-            async move { emit(&ext, event).await },
-        )
+        .commit_then((tx, turn), |_| async {}, async move {
+            emit(&ext, &ctx, event).await
+        })
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -683,18 +699,20 @@ pub(crate) struct Approval {
 /// invite.
 pub(crate) async fn approve_invite(
     state: &AppState,
+    ctx: &Context,
     token: Option<&str>,
     email: &str,
     user: Option<&str>,
     now: f64,
 ) -> Result<Option<Approval>, ApiError> {
     let hash = token.filter(|t| !t.is_empty()).map(token_hash);
-    approve_invite_by_hash(state, hash.as_deref(), email, user, now).await
+    approve_invite_by_hash(state, ctx, hash.as_deref(), email, user, now).await
 }
 
 /// [`approve_invite`] for the hash of the token.
 pub(crate) async fn approve_invite_by_hash(
     state: &AppState,
+    ctx: &Context,
     hash: Option<&str>,
     email: &str,
     user: Option<&str>,
@@ -722,7 +740,7 @@ pub(crate) async fn approve_invite_by_hash(
         None
     } else {
         let n = state.store.org_member_count(&org.id).await?;
-        check_seat(&state.ext, &org.id, n).await?;
+        check_seat(&state.ext, ctx, &org.id, n).await?;
         Some(n)
     };
     Ok(Some(Approval {
@@ -755,11 +773,12 @@ impl Approval {
 impl Accepted {
     /// Tells the extensions: `member_added` and the events. Run after the commit
     /// ([`AppState::commit_then`]).
-    pub(crate) async fn announce(self, ext: Arc<dyn Extensions>) {
+    pub(crate) async fn announce(self, ext: Arc<dyn Extensions>, ctx: Context) {
         if self.joined {
-            notify_member_added(&ext, &self.org, &self.user).await;
+            notify_member_added(&ext, &ctx, &self.org, &self.user).await;
             emit(
                 &ext,
+                &ctx,
                 Event::MemberAdded {
                     org: self.org.clone(),
                     user: self.user.clone(),
@@ -770,6 +789,7 @@ impl Accepted {
         }
         emit(
             &ext,
+            &ctx,
             Event::InviteAccepted {
                 org: self.org,
                 invite: self.invite,
@@ -870,8 +890,10 @@ struct AcceptIn {
 async fn accept(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiJson(body): ApiJson<AcceptIn>,
 ) -> Result<Json<Value>, ApiError> {
+    let ctx = meta.context(Some(&user));
     if body.token.chars().count() > TOKEN_MAX {
         return Err(ApiError::Unprocessable(format!(
             "token must be at most {TOKEN_MAX} characters"
@@ -879,8 +901,15 @@ async fn accept(
     }
     let me = load_user(&state, &user).await?;
     let now = state.clock.now();
-    let Some(approval) =
-        approve_invite(&state, Some(&body.token), &me.email, Some(&me.id), now).await?
+    let Some(approval) = approve_invite(
+        &state,
+        &ctx,
+        Some(&body.token),
+        &me.email,
+        Some(&me.id),
+        now,
+    )
+    .await?
     else {
         return Err(ApiError::NotFound(INVITE_INVALID));
     };
@@ -898,7 +927,7 @@ async fn accept(
         .commit_then(
             (tx, turn),
             |_| async {},
-            accepted.announce(state.ext.clone()),
+            accepted.announce(state.ext.clone(), ctx),
         )
         .await?;
     Ok(Json(answer))

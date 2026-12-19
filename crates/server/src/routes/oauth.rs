@@ -92,8 +92,10 @@ use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
 use crate::ext::{Event, emit};
 use crate::limits::{self, Check};
 use crate::oauth::{Identity, OAuthError, Provider};
+use crate::routes::RequestMeta;
 use crate::routes::auth::{
-    CHECKED_PASSWORD_MAX, EMAIL_MAX, NAME_MAX, TOKEN_MAX, confirm, max_len, me_out, start_session,
+    CHECKED_PASSWORD_MAX, EMAIL_MAX, NAME_MAX, TOKEN_MAX, confirm, full_lifetime, max_len, me_out,
+    start_session,
 };
 use crate::routes::meta::{Registration, registration_for};
 use crate::routes::orgs::{
@@ -494,6 +496,7 @@ struct CallbackQuery {
 /// used, expired or another provider's. Otherwise always a 302 to the app's loopback address.
 async fn callback(
     State(state): State<AppState>,
+    meta: RequestMeta,
     ApiPath(name): ApiPath<String>,
     ApiQuery(query): ApiQuery<CallbackQuery>,
 ) -> Result<Response, ApiError> {
@@ -545,6 +548,7 @@ async fn callback(
                     None => {
                         sign_in_code(
                             &state,
+                            &meta,
                             provider,
                             &identity,
                             sign_in.invite.as_deref(),
@@ -666,13 +670,24 @@ enum Attempt {
 /// documentation) and answers a code for `exchange`.
 async fn sign_in_code(
     state: &AppState,
+    meta: &RequestMeta,
     provider: Provider,
     identity: &Identity,
     invite_hash: Option<&str>,
     challenge: &str,
 ) -> Result<Back, ApiError> {
     for attempt in 1..=SEAT_ATTEMPTS {
-        match sign_in_once(state, provider, identity, invite_hash, challenge, attempt).await {
+        match sign_in_once(
+            state,
+            meta,
+            provider,
+            identity,
+            invite_hash,
+            challenge,
+            attempt,
+        )
+        .await
+        {
             Ok(Attempt::Done(back)) => return Ok(back),
             Ok(Attempt::Again) => {}
             // Another sign-in made the same account, or attached the same identity, at the same
@@ -692,6 +707,7 @@ async fn sign_in_code(
 
 async fn sign_in_once(
     state: &AppState,
+    meta: &RequestMeta,
     provider: Provider,
     identity: &Identity,
     invite_hash: Option<&str>,
@@ -700,6 +716,8 @@ async fn sign_in_once(
 ) -> Result<Attempt, ApiError> {
     let now = state.clock.now();
     let email = verified_email(identity);
+    // (The account that signs in is the actor once it is known; the seat check asks as nobody.)
+    let ctx = meta.context(None);
     let done = |code: &'static str| Ok(Attempt::Done(Back::error(code)));
 
     // Before the transaction: the seat hook, when this sign-in would create an account with an
@@ -713,9 +731,11 @@ async fn sign_in_once(
                 .is_none()
                 && state.store.user_by_email(email).await?.is_none() =>
         {
-            match approve_invite_by_hash(state, invite_hash, email, None, now).await {
+            match approve_invite_by_hash(state, &ctx, invite_hash, email, None, now).await {
                 Ok(approval) => approval,
-                Err(ApiError::PaymentRequired(_) | ApiError::Conflict(_)) => {
+                Err(
+                    ApiError::PaymentRequired(_) | ApiError::Refused(_) | ApiError::Conflict(_),
+                ) => {
                     return done("not_allowed");
                 }
                 Err(e) => return Err(e),
@@ -791,6 +811,7 @@ async fn sign_in_once(
     );
     let first = created.as_ref().is_some_and(|(first, _)| *first);
     let made = created.is_some();
+    let ctx = ctx.with_actor(&user.id);
     state
         .commit_then((tx, turn), |_| async {}, async move {
             if let Some((_, accepted)) = created {
@@ -798,9 +819,9 @@ async fn sign_in_once(
                     user: user_id.clone(),
                     provider: name.clone(),
                 };
-                emit(&ext, registered).await;
+                emit(&ext, &ctx, registered).await;
                 if let Some(accepted) = accepted {
-                    accepted.announce(ext.clone()).await;
+                    accepted.announce(ext.clone(), ctx.clone()).await;
                 }
             }
             if attached {
@@ -808,7 +829,7 @@ async fn sign_in_once(
                     user: user_id,
                     provider: name,
                 };
-                emit(&ext, linked).await;
+                emit(&ext, &ctx, linked).await;
             }
         })
         .await?;
@@ -894,7 +915,12 @@ async fn create_account(
             Err(ApiError::Conflict(_)) if attempt < SEAT_ATTEMPTS => {
                 return Ok(Err(Attempt::Again));
             }
-            Err(ApiError::Conflict(_) | ApiError::NotFound(_) | ApiError::PaymentRequired(_)) => {
+            Err(
+                ApiError::Conflict(_)
+                | ApiError::NotFound(_)
+                | ApiError::PaymentRequired(_)
+                | ApiError::Refused(_),
+            ) => {
                 return stop("not_allowed");
             }
             Err(e) => return Err(e),
@@ -937,6 +963,7 @@ struct ExchangeIn {
 async fn exchange(
     State(state): State<AppState>,
     ClientAddr(ip): ClientAddr,
+    meta: RequestMeta,
     ApiJson(body): ApiJson<ExchangeIn>,
 ) -> Result<Json<Value>, ApiError> {
     let now = state.clock.now();
@@ -957,7 +984,7 @@ async fn exchange(
         // A code from adding a provider never signs anyone in.
         return used_up(&state, tx, ApiError::BadRequest(LINK_CODE.into())).await;
     }
-    exchange_for_session(state, tx, code, &body.label, &ip, now).await
+    exchange_for_session(state, &meta, tx, code, &body.label, &ip, now).await
 }
 
 /// The session of a sign-in through a provider. Like a password sign-in it lifts the account's
@@ -968,6 +995,7 @@ async fn exchange(
 /// is not exchanged) lifts anything.
 async fn exchange_for_session(
     state: AppState,
+    meta: &RequestMeta,
     mut tx: Box<dyn Tx>,
     code: LoginCode,
     label: &str,
@@ -979,7 +1007,15 @@ async fn exchange_for_session(
         _ => return used_up(&state, tx, ApiError::Forbidden(DISABLED)).await,
     };
     tx.delete_expired_user_sessions(&user.id, now).await?;
-    let token = start_session(&mut *tx, &state.settings, &user.id, label, now).await?;
+    let token = start_session(
+        &mut *tx,
+        &state.settings,
+        &user.id,
+        label,
+        now,
+        full_lifetime(&state.settings),
+    )
+    .await?;
     tx.clear_failed_sign_ins(&user.id).await?;
     let network = network_of(ip);
     if !network.is_empty() {
@@ -998,8 +1034,11 @@ async fn exchange_for_session(
             user: user.id.clone(),
         },
     );
+    let ctx = meta.context(None).with_actor(&user.id);
     state
-        .commit_then(tx, |_| async {}, async move { emit(&ext, signed_in).await })
+        .commit_then(tx, |_| async {}, async move {
+            emit(&ext, &ctx, signed_in).await
+        })
         .await?;
     // The session exists: what follows is housekeeping and never changes the answer.
     let cleared = state
@@ -1032,6 +1071,7 @@ struct LinkFinishIn {
 async fn link_finish(
     State(state): State<AppState>,
     current: CurrentUser,
+    meta: RequestMeta,
     ApiJson(body): ApiJson<LinkFinishIn>,
 ) -> Result<Json<Value>, ApiError> {
     let now = state.clock.now();
@@ -1092,10 +1132,11 @@ async fn link_finish(
             provider: provider.clone(),
         },
     );
+    let ctx = meta.context(Some(&current));
     state
         .commit_then(tx, |_| async {}, async move {
             if new {
-                emit(&ext, linked).await;
+                emit(&ext, &ctx, linked).await;
             }
         })
         .await?;
@@ -1135,6 +1176,7 @@ struct UnlinkIn {
 async fn unlink(
     State(state): State<AppState>,
     current: CurrentUser,
+    meta: RequestMeta,
     ApiPath(name): ApiPath<String>,
     ApiJson(body): ApiJson<UnlinkIn>,
 ) -> Result<StatusCode, ApiError> {
@@ -1172,8 +1214,13 @@ async fn unlink(
             provider: name,
         },
     );
+    let ctx = meta.context(Some(&current));
     state
-        .commit_then(tx, |_| async {}, async move { emit(&ext, unlinked).await })
+        .commit_then(
+            tx,
+            |_| async {},
+            async move { emit(&ext, &ctx, unlinked).await },
+        )
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

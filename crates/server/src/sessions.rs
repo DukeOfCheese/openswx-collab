@@ -19,8 +19,15 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use crate::error::ApiError;
+use crate::routes::auth::start_session;
+use crate::state::{AppState, Committed};
 use crate::store::{Id, Store};
+
+/// The longest session label kept; longer ones are cut, as the Python server does.
+pub const LABEL_MAX: usize = 200;
 
 /// How long a remembered session is trusted without asking the database, in seconds.
 pub const TRUST_SECS: f64 = 30.0;
@@ -177,6 +184,61 @@ impl Sessions {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// Starts a session for `user` in a transaction of its own and answers its token (only the hash is
+/// stored). It lasts `lifetime`, never longer than `session_days`; `label` is cut to [`LABEL_MAX`]
+/// characters, without the zero character. For a sign-in that is not `POST /api/auth/login` (the
+/// console's); the caller has already checked who `user` is.
+///
+/// # Errors
+///
+/// A database error (no session was made).
+pub async fn issue(
+    state: &AppState,
+    user: &str,
+    label: &str,
+    lifetime: Duration,
+) -> anyhow::Result<String> {
+    let now = state.clock.now();
+    let mut tx = state.store.begin().await?;
+    let token = start_session(&mut *tx, &state.settings, user, label, now, lifetime).await?;
+    tx.commit().await?;
+    Ok(token)
+}
+
+/// Ends the session with this token hash: deletes it and, once that is committed, forgets it on
+/// every node and closes its document connections (4401 `signed out`).
+///
+/// # Errors
+///
+/// A database error (the session may still exist).
+pub async fn end(state: &AppState, token_hash: &str) -> anyhow::Result<()> {
+    let mut tx = state.store.begin().await?;
+    tx.delete_session(token_hash).await?;
+    let (revoker, hash) = (state.clone(), token_hash.to_owned());
+    state
+        .commit_then(
+            tx,
+            move |committed: Committed| async move {
+                revoker.everywhere().forget_token(&hash).await;
+                // An uncertain commit tells the connections to reconnect and find out.
+                let (code, reason) = match committed {
+                    Committed::Yes => (crate::room::close::SIGN_IN, "signed out"),
+                    Committed::Uncertain => committed.session_close(),
+                };
+                revoker
+                    .everywhere()
+                    .drop_session_with(&hash, code, reason)
+                    .await;
+            },
+            async {},
+        )
+        .await
+        .map_err(|e| match e {
+            ApiError::Internal(e) => e,
+            other => anyhow::anyhow!("the session could not be ended: {}", other.kind()),
+        })
 }
 
 /// Frees space for one more entry: first every entry too old to be trusted anyway, then, if that was
