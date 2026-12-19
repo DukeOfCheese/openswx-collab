@@ -484,3 +484,74 @@ async fn a_sender_that_lost_its_connection_sends_again() {
     .await
     .expect("the sender made its connection again");
 }
+
+#[tokio::test]
+async fn a_forged_ext_message_is_dropped() {
+    if !common::on_postgres() {
+        return;
+    }
+    let schema = PgSchema::create().await;
+    let channel = test_channel(&schema.url);
+    let bus = started(&schema.url, &channel).await;
+    let mut sub = bus.subscribe();
+    let mut conn = raw(&schema.url).await;
+    let ext = |topic: &str, payload: &str| {
+        format!(r#"{{"v":1,"from":"x","k":"ext","topic":"{topic}","payload":{payload}}}"#)
+    };
+    let forged = [
+        // A topic over 64 bytes, in upper case, with a character outside the set, empty.
+        ext(&"a".repeat(65), "{}"),
+        ext("Licence", "{}"),
+        ext("li cence", "{}"),
+        ext("", "{}"),
+        // A payload over 4,096 bytes (the whole message is still under what the bus carries).
+        ext("licence", &format!(r#""{}""#, "p".repeat(4_100))),
+        // A zero character in a string, and in a key.
+        ext("licence", r#""a\u0000b""#),
+        ext("licence", r#"{"k\u0000":1}"#),
+        ext("licence", r#"{"a":["ok","b\u0000"]}"#),
+        // Nested deeper than the parser reads.
+        ext(
+            "licence",
+            &format!("{}{}", "[".repeat(200), "]".repeat(200)),
+        ),
+        // A topic that is not text, and one that is missing.
+        r#"{"v":1,"from":"x","k":"ext","topic":7,"payload":{}}"#.to_owned(),
+        r#"{"v":1,"from":"x","k":"ext","payload":{}}"#.to_owned(),
+        // A payload that is missing.
+        r#"{"v":1,"from":"x","k":"ext","topic":"licence"}"#.to_owned(),
+    ];
+    for payload in &forged {
+        notify(&mut conn, &channel, payload).await;
+    }
+    notify(&mut conn, &channel, &ext("licence", r#"{"v":2}"#)).await;
+    let got = next_must(&mut sub).await;
+    assert_eq!(got.from, "x");
+    let BusMsg::Ext { topic, payload } = got.msg else {
+        panic!("{:?}", got.msg);
+    };
+    assert_eq!(topic, "licence");
+    assert_eq!(payload, serde_json::json!({"v": 2}));
+    silent_must(&mut sub, Duration::from_millis(300)).await;
+}
+
+#[test]
+fn an_ext_message_round_trips_and_prints_no_payload() {
+    let envelope = Envelope {
+        from: "n".into(),
+        msg: BusMsg::Ext {
+            topic: "licence".into(),
+            payload: serde_json::json!({"secret": "PAYLOADSECRET"}),
+        },
+    };
+    let text = oswx_server::pgbus::encode(&envelope).unwrap();
+    let back = oswx_server::pgbus::decode(&text).unwrap().unwrap();
+    assert!(matches!(
+        back.msg,
+        BusMsg::Ext { ref topic, ref payload }
+            if topic == "licence" && payload == &serde_json::json!({"secret": "PAYLOADSECRET"})
+    ));
+    let printed = format!("{envelope:?}");
+    assert!(printed.contains("licence"), "{printed}");
+    assert!(!printed.contains("PAYLOADSECRET"), "{printed}");
+}

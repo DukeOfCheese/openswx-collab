@@ -3,6 +3,7 @@
 //! publishes it on the bus ([`crate::bus`]); [`listener`] applies on this node what the other
 //! nodes publish.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -10,8 +11,9 @@ use bytes::Bytes;
 use tokio::sync::Semaphore;
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::bus::{BusMsg, Envelope};
+use crate::bus::{BusMsg, BusRefused, Envelope};
 use crate::clock::Clock;
+use crate::ext::{self, Extensions};
 use crate::hub::Hub;
 use crate::online::OnlineBoard;
 use crate::sessions::Sessions;
@@ -134,6 +136,22 @@ impl Everywhere<'_> {
         .await;
     }
 
+    /// Tells the extension on this node and on every other node ([`Extensions::on_bus`]). A topic
+    /// or payload out of bounds ([`crate::bus::check_ext`]) is refused before anything happens;
+    /// otherwise this node's extension is told in a task of its own (not awaited), then the
+    /// message is published.
+    pub async fn ext(&self, topic: &str, payload: serde_json::Value) -> Result<(), BusRefused> {
+        crate::bus::check_ext(topic, &payload)?;
+        let (extension, t, p) = (self.state.ext.clone(), topic.to_owned(), payload.clone());
+        tokio::spawn(async move { ext::deliver_bus(&extension, t, p).await });
+        self.publish(BusMsg::Ext {
+            topic: topic.to_owned(),
+            payload,
+        })
+        .await;
+        Ok(())
+    }
+
     /// Tells the other nodes who is online in a document this node holds (an empty list: nobody
     /// any more). There is no effect here: this node reads its own rooms.
     pub async fn online(&self, doc: &Id, people: Vec<crate::hub::Online>, count: u32) {
@@ -146,6 +164,10 @@ impl Everywhere<'_> {
     }
 }
 
+/// How many extension messages are handed to the extension at once on one node; the rest are
+/// dropped with a warning and the extension is told of a gap ([`Extensions::on_bus_gap`]).
+pub const EXT_AT_ONCE: usize = 64;
+
 /// What a node knows to apply what another sent: the effects' targets, and the clock that dates
 /// the lists.
 struct Listener {
@@ -157,6 +179,11 @@ struct Listener {
     clock: Clock,
     /// Bounds the `DropUser`s applied at once.
     drop_users: Arc<Semaphore>,
+    ext: Arc<dyn Extensions>,
+    /// Bounds the extension messages handed over at once.
+    ext_slots: Arc<Semaphore>,
+    /// Whether a gap told to the extension for a dropped message is still on its way.
+    ext_gap_pending: Arc<AtomicBool>,
 }
 
 /// What [`recover`] needs, and nothing else: the listener holds this rather than the whole state.
@@ -166,6 +193,7 @@ struct Recovery {
     sessions: Sessions,
     store: Arc<dyn Store>,
     clock: Clock,
+    ext: Arc<dyn Extensions>,
 }
 
 impl Recovery {
@@ -175,11 +203,15 @@ impl Recovery {
             sessions: state.sessions.clone(),
             store: state.store.clone(),
             clock: state.clock.clone(),
+            ext: state.ext.clone(),
         }
     }
 
     async fn run(&self) {
         self.sessions.forget_all();
+        // (In a task of its own: a slow extension does not hold up the recovery.)
+        let ext = self.ext.clone();
+        tokio::spawn(async move { ext::deliver_bus_gap(&ext).await });
         // (A recheck already running does not stand in for this one: the hub gives a call made
         // meanwhile a round of its own.)
         let closed = self
@@ -296,6 +328,26 @@ async fn apply(l: &Listener, from: &str, msg: BusMsg) {
             l.online
                 .put(from, &doc, people, count as usize, l.clock.now());
         }
+        // (In a task of its own: the loop never waits for an extension.)
+        BusMsg::Ext { topic, payload } => {
+            let Ok(permit) = Arc::clone(&l.ext_slots).try_acquire_owned() else {
+                tracing::warn!("the extension is too slow: a bus message was dropped");
+                // (Told as a gap, at most one at a time: a flood does not spawn one per message.)
+                if !l.ext_gap_pending.swap(true, Ordering::SeqCst) {
+                    let (extension, pending) = (l.ext.clone(), l.ext_gap_pending.clone());
+                    tokio::spawn(async move {
+                        pending.store(false, Ordering::SeqCst);
+                        ext::deliver_bus_gap(&extension).await;
+                    });
+                }
+                return;
+            };
+            let extension = l.ext.clone();
+            tokio::spawn(async move {
+                ext::deliver_bus(&extension, topic, payload).await;
+                drop(permit);
+            });
+        }
     }
 }
 
@@ -317,6 +369,9 @@ pub(crate) fn listener(state: &AppState) -> impl Future<Output = ()> + Send + 's
         online: state.online_board.clone(),
         clock: state.cluster.timing().clock.clone(),
         drop_users: Arc::new(Semaphore::new(DROP_USER_AT_ONCE)),
+        ext: state.ext.clone(),
+        ext_slots: Arc::new(Semaphore::new(EXT_AT_ONCE)),
+        ext_gap_pending: Arc::default(),
     };
     let recoverer = Recoverer {
         recovery: Recovery::of(state),

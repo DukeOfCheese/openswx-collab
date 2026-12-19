@@ -165,7 +165,9 @@ async fn server(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
         "email": state.mailer.configured(),
         "edition": "core",
     });
-    if let (Some(info), Value::Object(extra)) = (info.as_object_mut(), state.ext.server_info()) {
+    if let (Some(info), Value::Object(extra)) =
+        (info.as_object_mut(), crate::ext::server_info(&state.ext))
+    {
         info.extend(extra);
     }
     Ok(Json(info))

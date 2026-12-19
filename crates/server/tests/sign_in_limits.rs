@@ -4,12 +4,13 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
 use oswx_server::Clock;
 use oswx_server::admin;
-use oswx_server::ext::NoExtensions;
+use oswx_server::ext::{Extensions, NoExtensions};
 use oswx_server::mail::MemoryMailer;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -369,7 +370,7 @@ async fn c1_at_100_refuses_an_unknown_network_until_a_reset() {
     let settings = (*server.state.settings).clone();
     admin::reset_password(
         &settings,
-        &NoExtensions,
+        &(Arc::new(NoExtensions) as Arc<dyn Extensions>),
         "ada@example.com",
         "an operator's one",
     )
@@ -665,7 +666,7 @@ async fn the_operators_reset_deletes_the_l2_count_of_the_address() {
     let settings = (*server.state.settings).clone();
     admin::reset_password(
         &settings,
-        &NoExtensions,
+        &(Arc::new(NoExtensions) as Arc<dyn Extensions>),
         "ada@example.com",
         "an operator's one",
     )

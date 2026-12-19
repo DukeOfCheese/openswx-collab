@@ -283,6 +283,11 @@ pub struct ExtensionSchema {
     pub known: usize,
 }
 
+/// The SQL of each of an extension's migrations, in order.
+pub(crate) fn sqls(migrations: &[crate::ext::Migration]) -> Vec<&'static str> {
+    migrations.iter().map(|m| m.sql).collect()
+}
+
 impl ExtensionSchema {
     /// How many this binary carries that the database has not had.
     pub fn pending(&self) -> usize {
@@ -807,6 +812,17 @@ pub struct NodeRow {
     pub dead_after: f64,
 }
 
+/// One background job's lease (`job_leases`): which node runs it, fenced by `epoch`. `node_id` is
+/// empty when nobody holds it. `expires_at` is informational: whether a holder may be replaced is
+/// judged from its row in `nodes` ([`crate::lease::holder_is_alive`]), never from it.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct JobLeaseRow {
+    pub name: String,
+    pub node_id: String,
+    pub epoch: i64,
+    pub expires_at: f64,
+}
+
 /// One of an account's organisations, as its own export lists it ([`Store::user_memberships`]).
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct Membership {
@@ -836,6 +852,12 @@ pub trait Store: Send + Sync + 'static {
 
     /// Which migrations the database has had, against the ones this binary carries.
     async fn schema_status(&self) -> anyhow::Result<SchemaStatus>;
+
+    /// The extension's access to this database ([`crate::ext_db`]).
+    fn ext_db(&self) -> crate::ext_db::ExtDb;
+
+    /// A background job's lease row (`None`: no row).
+    async fn job_lease(&self, name: &str) -> anyhow::Result<Option<JobLeaseRow>>;
 
     /// Opens a write transaction (on SQLite it waits while another one is open); see the module
     /// documentation.
@@ -1609,6 +1631,23 @@ pub trait Tx: Send {
 
     /// [`Store::room_lease`], seeing this transaction's writes.
     async fn room_lease(&mut self, document_id: &str) -> anyhow::Result<Option<RoomLease>>;
+
+    /// This transaction as the extension's connection: its statements run in the transaction, and
+    /// commit or roll back with it.
+    fn ext(&mut self) -> &mut dyn crate::ext_db::ExtConn;
+
+    /// Adds a job's lease row, held by nobody (`node_id ''`, epoch 0); `false` (nothing written)
+    /// when it has one.
+    async fn insert_job_lease(&mut self, name: &str) -> anyhow::Result<bool>;
+
+    /// Locks a job's lease row until the transaction ends and answers it (`None`: no row).
+    async fn lock_job_lease(&mut self, name: &str) -> anyhow::Result<Option<JobLeaseRow>>;
+
+    /// Writes a job's lease row (the holder, the epoch, the expiry).
+    async fn set_job_lease(&mut self, row: &JobLeaseRow) -> anyhow::Result<()>;
+
+    /// Frees every job lease `node_id` holds (`node_id ''`; epochs stay).
+    async fn release_job_leases(&mut self, node_id: &str) -> anyhow::Result<()>;
 
     /// A node's row.
     async fn node(&mut self, node_id: &str) -> anyhow::Result<Option<NodeRow>>;

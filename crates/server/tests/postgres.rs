@@ -32,8 +32,8 @@ macro_rules! needs_postgres {
 }
 
 const CURRENT: SchemaStatus = SchemaStatus {
-    current: Some(4),
-    latest: 4,
+    current: Some(5),
+    latest: 5,
     pending: vec![],
     unknown: vec![],
 };
@@ -199,8 +199,8 @@ async fn connect_then_migrate_builds_the_schema() {
         store.schema_status().await.unwrap(),
         SchemaStatus {
             current: None,
-            latest: 4,
-            pending: vec![1, 2, 3, 4],
+            latest: 5,
+            pending: vec![1, 2, 3, 4, 5],
             unknown: vec![],
         }
     );
@@ -231,12 +231,12 @@ fn copy_migrations(to: &Path) {
     }
 }
 
-/// Migrations of a "newer binary": the real ones plus `0005_extra.sql`.
+/// Migrations of a "newer binary": the real ones plus `0006_extra.sql`.
 async fn newer_migrator(dir: &TempDir) -> &'static Migrator {
     let to = dir.path().join("migrations");
     copy_migrations(&to);
     std::fs::write(
-        to.join("0005_extra.sql"),
+        to.join("0006_extra.sql"),
         "CREATE TABLE extra (id BIGINT);\n",
     )
     .unwrap();
@@ -255,23 +255,23 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         schema_error(refused),
         SchemaError::Outdated {
-            current: Some(4),
-            latest: 5
+            current: Some(5),
+            latest: 6
         }
     );
     let store = PgStore::open_with_migrations(&schema.url, true, pools(2), newer)
         .await
         .unwrap();
-    assert_eq!(store.schema_status().await.unwrap().current, Some(5));
+    assert_eq!(store.schema_status().await.unwrap().current, Some(6));
     assert_eq!(scalar::<i64>(&store, "SELECT COUNT(*) FROM extra").await, 0);
     store.close().await;
 
-    // Now this binary (which knows only 0001 to 0004) meets a database written by the newer one.
+    // Now this binary (which knows only 0001 to 0005) meets a database written by the newer one.
     assert_eq!(
         schema_error(PgStore::open(&schema.url, true, pools(2)).await),
         SchemaError::Newer {
-            unknown: vec![5],
-            latest: 4
+            unknown: vec![6],
+            latest: 5
         }
     );
 }

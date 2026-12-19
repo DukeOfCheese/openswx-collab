@@ -575,7 +575,12 @@ struct NoDocuments;
 
 #[async_trait]
 impl Extensions for NoDocuments {
-    async fn quota(&self, _org: &Id, what: Quota) -> Result<(), String> {
+    async fn quota(
+        &self,
+        _ctx: &oswx_server::ext::Context,
+        _org: &Id,
+        what: Quota,
+    ) -> Result<(), oswx_server::ext::Refusal> {
         match what {
             Quota::Documents => Err("this plan has no documents".into()),
             _ => Ok(()),
@@ -806,7 +811,7 @@ struct Recorder(std::sync::Mutex<Vec<Value>>);
 
 #[async_trait]
 impl Extensions for Recorder {
-    async fn on_event(&self, event: &oswx_server::ext::Event) {
+    async fn on_event(&self, _ctx: &oswx_server::ext::Context, event: &oswx_server::ext::Event) {
         self.0
             .lock()
             .unwrap()

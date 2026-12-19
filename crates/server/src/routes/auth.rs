@@ -19,6 +19,8 @@
 //! `OSWX_COLLAB_TRUSTED_PROXIES` or a node of the cluster is taken at its word (see
 //! [`crate::client_addr`]); an IPv6 client is counted by its /64.
 
+use std::time::Duration;
+
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
@@ -30,9 +32,10 @@ use crate::access::CurrentUser;
 use crate::client_addr::{ClientAddr, network_of};
 use crate::config::Settings;
 use crate::error::{ApiError, ApiJson};
-use crate::ext::{Event, emit};
+use crate::ext::{Event, MeView, emit};
 use crate::limits::{self, Check, Verdict};
 use crate::mail::{Mailed, reset_text, send_after_commit};
+use crate::routes::RequestMeta;
 use crate::routes::meta::{Registration, registration_for};
 use crate::routes::orgs::{accept_invite, approve_invite, find_invite};
 use crate::routes::reset_page::reset_page;
@@ -40,6 +43,7 @@ use crate::security::{
     check_password_len, clean_email, hash_password, new_token, token_hash, verify_dummy,
     verify_password,
 };
+use crate::sessions::LABEL_MAX;
 use crate::state::{AppState, Committed};
 use crate::store::{PasswordReset, Session, Tx, User, new_id};
 
@@ -47,8 +51,6 @@ use crate::store::{PasswordReset, Session, Tx, User, new_id};
 pub(crate) const EMAIL_MAX: usize = 320;
 /// The longest account name (the column's size).
 pub(crate) const NAME_MAX: usize = 200;
-/// The longest session label kept; longer ones are cut, as the Python server does.
-const LABEL_MAX: usize = 200;
 /// The longest invite, reset token or login code accepted (real ones are 43 characters).
 pub(crate) const TOKEN_MAX: usize = 256;
 /// The longest password accepted where one is only checked, never set (sign-in, the current
@@ -93,20 +95,28 @@ pub fn me_out(u: &User) -> Value {
     json!({"id": u.id, "email": u.email, "name": u.name, "is_server_admin": u.is_server_admin})
 }
 
-/// Starts a session for `user_id` and answers its token (only the hash is stored). Does not commit.
+/// How long a session lasts when nothing asks for less: `session_days`.
+pub(crate) fn full_lifetime(settings: &Settings) -> Duration {
+    Duration::from_secs(u64::from(settings.session_days) * 86400)
+}
+
+/// Starts a session for `user_id` and answers its token (only the hash is stored). It lasts
+/// `lifetime`, never longer than `session_days`. Does not commit.
 pub(crate) async fn start_session(
     tx: &mut dyn Tx,
     settings: &Settings,
     user_id: &str,
     label: &str,
     now: f64,
+    lifetime: Duration,
 ) -> anyhow::Result<String> {
+    let cap = f64::from(settings.session_days) * 86400.0;
     let token = new_token();
     tx.insert_session(&Session {
         token_hash: token_hash(&token),
         user_id: user_id.to_owned(),
         created_at: now,
-        expires_at: now + f64::from(settings.session_days) * 86400.0,
+        expires_at: now + lifetime.as_secs_f64().min(cap),
         label: label
             .chars()
             .filter(|c| *c != '\0')
@@ -135,6 +145,7 @@ struct RegisterIn {
 /// 402; [`accept_invite`]: 404 `this invite has just been used` or 409 "try again" on a race).
 async fn register(
     State(state): State<AppState>,
+    meta: RequestMeta,
     ApiJson(body): ApiJson<RegisterIn>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     max_len("email", &body.email, EMAIL_MAX)?;
@@ -152,7 +163,9 @@ async fn register(
     let password_hash = hash_password(&body.password).await;
     let now = state.clock.now();
     // The seat hook is asked before the transaction (never while it holds the writer).
-    let approval = approve_invite(&state, body.invite.as_deref(), &email, None, now).await?;
+    let user_id = new_id();
+    let ctx = meta.context(None).with_actor(&user_id);
+    let approval = approve_invite(&state, &ctx, body.invite.as_deref(), &email, None, now).await?;
 
     // (Joining an organisation changes it: this request takes its turn, as any other does.)
     let turn = match &approval {
@@ -175,7 +188,7 @@ async fn register(
     };
     let first = mode == Registration::FirstUser;
     let user = User {
-        id: new_id(),
+        id: user_id,
         email,
         name,
         password_hash: Some(password_hash),
@@ -200,16 +213,24 @@ async fn register(
         }
         None => None,
     };
-    let token = start_session(&mut *tx, &state.settings, &user.id, "", now).await?;
+    let token = start_session(
+        &mut *tx,
+        &state.settings,
+        &user.id,
+        "",
+        now,
+        full_lifetime(&state.settings),
+    )
+    .await?;
     let registered = Event::Registered {
         user: user.id.clone(),
     };
     let ext = state.ext.clone();
     state
         .commit_then((tx, turn), |_| async {}, async move {
-            emit(&ext, registered).await;
+            emit(&ext, &ctx, registered).await;
             if let Some(accepted) = accepted {
-                accepted.announce(ext).await;
+                accepted.announce(ext, ctx).await;
             }
         })
         .await?;
@@ -230,14 +251,74 @@ struct LoginIn {
     label: String,
 }
 
-async fn login(
-    State(state): State<AppState>,
-    ClientAddr(ip): ClientAddr,
-    ApiJson(body): ApiJson<LoginIn>,
-) -> Result<Json<Value>, ApiError> {
-    max_len("email", &body.email, EMAIL_MAX)?;
-    max_len("password", &body.password, CHECKED_PASSWORD_MAX)?;
-    let email = clean_email(&body.email).unwrap_or_default();
+/// What a successful [`check`] leaves for the sign-in that follows it.
+struct SignInTrail {
+    network: String,
+    network_key: String,
+    login_key: String,
+    email_key: String,
+    counted: limits::Counted,
+}
+
+impl SignInTrail {
+    /// What a successful sign-in writes, in the transaction that makes it: the account's failure
+    /// count (C1) is cleared and the network is remembered as one it signs in from.
+    async fn record_in(&self, tx: &mut dyn Tx, user: &str, now: f64) -> anyhow::Result<()> {
+        tx.clear_failed_sign_ins(user).await?;
+        if !self.network.is_empty() {
+            tx.remember_sign_in_network(
+                user,
+                &self.network_key,
+                now,
+                limits::KNOWN_NETWORKS_MAX,
+                now - limits::KNOWN_NETWORK_FOR,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// After the sign-in is committed: this attempt's counts are forgotten (N1 counts the
+    /// failures of every account, so only this attempt's count is taken back). Never fails the
+    /// sign-in.
+    async fn forget_counts(&self, state: &AppState) {
+        let cleared = state
+            .limits
+            .forget_after_sign_in(
+                &*state.store,
+                &self.login_key,
+                &self.email_key,
+                &self.counted,
+            )
+            .await;
+        if let Err(e) = cleared {
+            tracing::warn!("the sign-in counts could not be cleared after a sign-in: {e:#}");
+        }
+    }
+}
+
+/// Checks an email address and password for a sign-in from client `address` (as
+/// [`ClientAddr`] gives it: an IPv6 address cut to its /64): the sizes, the limits (the attempt is
+/// counted before the password is checked), the network check and the password itself, with one
+/// scrypt run for every refusal, so the timing does not tell them apart. Does not start a session
+/// or clear any count: that is for the caller, which is why `POST /api/auth/login` and
+/// [`check_password`] share what comes before it.
+///
+/// # Errors
+///
+/// [`ApiError::WrongCredentials`] for an unknown address, a wrong password, an account with no
+/// password and a disabled or deleted account alike; 429 when a limit refuses; 422 for a field too
+/// long; a database error.
+async fn check(
+    state: &AppState,
+    address: &str,
+    email: &str,
+    password: &str,
+) -> Result<(User, SignInTrail), ApiError> {
+    let ip = address;
+    max_len("email", email, EMAIL_MAX)?;
+    max_len("password", password, CHECKED_PASSWORD_MAX)?;
+    let email = clean_email(email).unwrap_or_default();
     let now = state.clock.now();
     let user = if email.is_empty() {
         None
@@ -245,7 +326,7 @@ async fn login(
         state.store.user_by_email(&email).await?
     };
     // What the limits keep is hashed: an address, a client or a network is never stored.
-    let network = network_of(&ip);
+    let network = network_of(ip);
     let network_key = state.limits.key(&[&network]);
     let active = user.as_ref().filter(|u| u.active());
     // A network the account has signed in from lately is the owner's (an address-less request
@@ -262,7 +343,7 @@ async fn login(
             .await?
             && active.is_some()
     };
-    let login_key = state.limits.key(&[&email, &ip]);
+    let login_key = state.limits.key(&[&email, ip]);
     let email_key = state.limits.key(&[&email]);
     let mut checks = vec![Check::new(limits::L1, login_key.clone()).capped(true)];
     if !email.is_empty() {
@@ -290,8 +371,8 @@ async fn login(
         Some(User {
             password_hash: Some(hash),
             ..
-        }) => verify_password(&body.password, hash).await,
-        _ => verify_dummy(&body.password).await,
+        }) => verify_password(password, hash).await,
+        _ => verify_dummy(password).await,
     };
     // Checked again here rather than trusting that `verify_dummy` is always false.
     let Some(user) = user.filter(|u| accepted && u.active()) else {
@@ -305,48 +386,99 @@ async fn login(
         }
         return Err(ApiError::WrongCredentials);
     };
+    let trail = SignInTrail {
+        network,
+        network_key,
+        login_key,
+        email_key,
+        counted,
+    };
+    Ok((user, trail))
+}
+
+/// Everything sign-in does before it starts a session: the sizes, the limits (shared with
+/// `POST /api/auth/login`, so a failure here counts there and the other way round), the network
+/// check, one scrypt run for every refusal. `address` is the client's, in any form (the whole
+/// address of [`RequestMeta::address`] or the cut one of [`ClientAddr`]; `""` when it is not
+/// known): it is counted as [`ClientAddr`] counts it, an IPv6 address by its /64.
+/// The caller starts the session ([`crate::sessions::issue`]).
+///
+/// A success puts the counts right as `login` does (this attempt's counts taken back, C1
+/// cleared, the network remembered), so a second sign-in path does not run into the limits.
+///
+/// # Errors
+///
+/// [`ApiError::WrongCredentials`] (an unknown address, a wrong password, no password, a disabled
+/// or deleted account), 429 from a limit, 422 for a field too long, or a database error.
+pub async fn check_password(
+    state: &AppState,
+    address: &str,
+    email: &str,
+    password: &str,
+) -> Result<User, ApiError> {
+    // Cutting an address twice changes nothing, so the cut form `login` passes counts alike.
+    let counted = match address.parse::<std::net::IpAddr>() {
+        Ok(ip) => crate::serve::counted_as(ip).to_string(),
+        Err(_) => address.to_owned(),
+    };
+    let (user, trail) = check(state, &counted, email, password).await?;
+    // As `login` does once the sign-in is made: this client's counts are taken back (a success is
+    // not an attempt that counts), and C1 and the known network are put right.
+    let now = state.clock.now();
+    let mut tx = state.store.begin().await?;
+    trail.record_in(&mut *tx, &user.id, now).await?;
+    tx.commit().await?;
+    trail.forget_counts(state).await;
+    Ok(user)
+}
+
+async fn login(
+    State(state): State<AppState>,
+    ClientAddr(ip): ClientAddr,
+    meta: RequestMeta,
+    ApiJson(body): ApiJson<LoginIn>,
+) -> Result<Json<Value>, ApiError> {
+    let (user, trail) = check(&state, &ip, &body.email, &body.password).await?;
+    let now = state.clock.now();
     let mut tx = state.store.begin().await?;
     tx.delete_expired_user_sessions(&user.id, now).await?;
-    let token = start_session(&mut *tx, &state.settings, &user.id, &body.label, now).await?;
-    tx.clear_failed_sign_ins(&user.id).await?;
-    if !network.is_empty() {
-        tx.remember_sign_in_network(
-            &user.id,
-            &network_key,
-            now,
-            limits::KNOWN_NETWORKS_MAX,
-            now - limits::KNOWN_NETWORK_FOR,
-        )
-        .await?;
-    }
+    let token = start_session(
+        &mut *tx,
+        &state.settings,
+        &user.id,
+        &body.label,
+        now,
+        full_lifetime(&state.settings),
+    )
+    .await?;
+    trail.record_in(&mut *tx, &user.id, now).await?;
     let signed_in = Event::SignedIn {
         user: user.id.clone(),
     };
     let ext = state.ext.clone();
+    let ctx = meta.context(None).with_actor(&user.id);
     state
-        .commit_then(tx, |_| async {}, async move { emit(&ext, signed_in).await })
+        .commit_then(tx, |_| async {}, async move {
+            emit(&ext, &ctx, signed_in).await
+        })
         .await?;
-    // The session exists: what follows is housekeeping and never changes the answer. The
-    // sign-in counts of this client and address are forgotten (N1 counts the failures of every
-    // account, so only this attempt's count is taken back).
-    let store = &*state.store;
-    let cleared = state
-        .limits
-        .forget_after_sign_in(store, &login_key, &email_key, &counted)
-        .await;
-    if let Err(e) = cleared {
-        tracing::warn!("the sign-in counts could not be cleared after a sign-in: {e:#}");
-    }
+    // The session exists: what follows is housekeeping and never changes the answer.
+    trail.forget_counts(&state).await;
     Ok(Json(json!({"token": token, "user": me_out(&user)})))
 }
 
 /// Ends the session of the token presented (only that one), and closes the document connections
 /// made with it.
-async fn logout(State(state): State<AppState>, user: CurrentUser) -> Result<StatusCode, ApiError> {
+async fn logout(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    meta: RequestMeta,
+) -> Result<StatusCode, ApiError> {
     let mut tx = state.store.begin().await?;
     tx.delete_session(&user.token_hash).await?;
     let (revoker, hash) = (state.clone(), user.token_hash.clone());
     let ext = state.ext.clone();
+    let ctx = meta.context(Some(&user));
     state
         .commit_then(
             tx,
@@ -358,7 +490,7 @@ async fn logout(State(state): State<AppState>, user: CurrentUser) -> Result<Stat
                     .drop_session_with(&hash, code, reason)
                     .await;
             },
-            async move { emit(&ext, Event::SignedOut { user: user.id }).await },
+            async move { emit(&ext, &ctx, Event::SignedOut { user: user.id }).await },
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -376,7 +508,29 @@ async fn load(state: &AppState, user: &CurrentUser) -> Result<User, ApiError> {
 }
 
 async fn me(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
-    Ok(Json(me_out(&load(&state, &user).await?)))
+    let account = load(&state, &user).await?;
+    let owns_an_org = state
+        .store
+        .orgs_of_user(&account.id)
+        .await?
+        .iter()
+        .any(|org| org.role == "owner");
+    let extra = crate::ext::me_info(
+        &state.ext,
+        &MeView {
+            user: &account.id,
+            is_server_admin: account.is_server_admin,
+            owns_an_org,
+        },
+    );
+    let mut out = me_out(&account);
+    // The extension adds keys; the server's own are never replaced.
+    if let (Some(out), Value::Object(extra)) = (out.as_object_mut(), extra) {
+        for (key, value) in extra {
+            out.entry(key).or_insert(value);
+        }
+    }
+    Ok(Json(out))
 }
 
 #[derive(Debug, Deserialize)]
@@ -420,6 +574,7 @@ pub(crate) async fn confirm(
 async fn update_me(
     State(state): State<AppState>,
     current: CurrentUser,
+    meta: RequestMeta,
     ApiJson(body): ApiJson<MeIn>,
 ) -> Result<Json<Value>, ApiError> {
     let name = match &body.name {
@@ -469,6 +624,7 @@ async fn update_me(
     let changed = password_hash.is_some();
     let (revoker, ext) = (state.clone(), state.ext.clone());
     let (revoked, announced) = (user.id.clone(), user.id.clone());
+    let ctx = meta.context(Some(&current));
     state
         .commit_then(
             tx,
@@ -484,7 +640,7 @@ async fn update_me(
             },
             async move {
                 if changed {
-                    emit(&ext, Event::PasswordChanged { user: announced }).await;
+                    emit(&ext, &ctx, Event::PasswordChanged { user: announced }).await;
                 }
             },
         )
@@ -509,6 +665,7 @@ struct ResetIn {
 async fn request_reset(
     State(state): State<AppState>,
     ClientAddr(ip): ClientAddr,
+    meta: RequestMeta,
     ApiJson(body): ApiJson<ResetIn>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     if !state.mailer.configured() {
@@ -584,7 +741,7 @@ async fn request_reset(
                 }
             }
             let requested = Event::PasswordResetRequested { user: user.id };
-            emit(&after.ext, requested).await;
+            emit(&after.ext, &meta.context(None), requested).await;
         })
         .await?;
     Ok(answer)
@@ -626,6 +783,7 @@ struct ResetConfirmIn {
 async fn confirm_reset(
     State(state): State<AppState>,
     ClientAddr(ip): ClientAddr,
+    meta: RequestMeta,
     ApiJson(body): ApiJson<ResetConfirmIn>,
 ) -> Result<Json<Value>, ApiError> {
     max_len("token", &body.token, TOKEN_MAX)?;
@@ -668,6 +826,7 @@ async fn confirm_reset(
     // (Stored as `clean_email` gives it, as sign-in keys it.)
     let signed_in_as = clean_email(&user.email).unwrap_or_else(|_| user.email.clone());
     let ext = state.ext.clone();
+    let ctx = meta.context(None).with_actor(&user.id);
     state
         .commit_then(
             tx,
@@ -688,7 +847,7 @@ async fn confirm_reset(
             async move {
                 tracing::info!(user = %user.id, "password set through a reset link");
                 let completed = Event::PasswordResetCompleted { user: user.id };
-                emit(&ext, completed).await;
+                emit(&ext, &ctx, completed).await;
             },
         )
         .await?;

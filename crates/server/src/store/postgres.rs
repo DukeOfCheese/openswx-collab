@@ -67,8 +67,8 @@ use sqlx::{Acquire, ConnectOptions, Connection, Postgres, Transaction};
 
 use super::{
     AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
-    ExtensionSchema, Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef,
-    NewChange, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow,
+    ExtensionSchema, Folder, HistoryRow, Id, Invite, JobLeaseRow, LoginCode, Member, Membership,
+    NestedRef, NewChange, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow,
     PasswordReset, PinnedComponent, Project, ProjectMember, ProjectWithRole, RoomLease,
     SchemaError, SchemaStatus, Session, SnapshotRow, Store, Tx, UndoTarget, User, Version,
     VersionWithAuthor, sql,
@@ -219,7 +219,7 @@ impl PgStore {
         url: &str,
         auto_migrate: bool,
         config: PgConfig,
-        extension: &[&str],
+        extension: &[crate::ext::Migration],
     ) -> Result<Self> {
         let store = Self::connect(url, config).await?;
         store.bring_up_to_date(auto_migrate, extension).await?;
@@ -363,7 +363,7 @@ impl PgStore {
     /// Applies the extension migrations the database has not had, in one transaction on a
     /// connection of its own. The record is locked for the transaction, so that two servers
     /// started at once apply them once: the second waits, and then finds them applied.
-    async fn run_extension_migrations(&self, extension: &[&str]) -> Result<()> {
+    async fn run_extension_migrations(&self, extension: &[crate::ext::Migration]) -> Result<()> {
         let mut conn = self.unhurried().await?;
         let ran = async {
             let mut tx = sqlx::Connection::begin(&mut conn).await?;
@@ -411,6 +411,11 @@ impl PgStore {
     /// A connection for reads (each statement sees what was committed when it started).
     pub async fn reader(&self) -> Result<PoolConnection<Postgres>> {
         Ok(metrics::acquiring(DbPool::Reads, self.reads.acquire()).await?)
+    }
+
+    /// This database as the extension's ([`crate::ext_db::ExtDb`]).
+    pub(crate) fn ext_backend(&self) -> crate::ext_db::Backend {
+        crate::ext_db::Backend::Postgres(self.clone())
     }
 
     /// Closes every connection.

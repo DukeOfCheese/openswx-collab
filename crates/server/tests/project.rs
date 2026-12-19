@@ -508,7 +508,12 @@ struct NoProjects;
 
 #[async_trait]
 impl Extensions for NoProjects {
-    async fn quota(&self, _org: &Id, what: Quota) -> Result<(), String> {
+    async fn quota(
+        &self,
+        _ctx: &oswx_server::ext::Context,
+        _org: &Id,
+        what: Quota,
+    ) -> Result<(), oswx_server::ext::Refusal> {
         match what {
             Quota::Projects => Err("this plan has one project".into()),
             _ => Ok(()),
@@ -554,7 +559,12 @@ struct RemovesTheCaller(Arc<dyn Store>, std::sync::Mutex<Option<(Id, Id)>>);
 
 #[async_trait]
 impl Extensions for RemovesTheCaller {
-    async fn quota(&self, _org: &Id, _what: Quota) -> Result<(), String> {
+    async fn quota(
+        &self,
+        _ctx: &oswx_server::ext::Context,
+        _org: &Id,
+        _what: Quota,
+    ) -> Result<(), oswx_server::ext::Refusal> {
         let target = self.1.lock().unwrap().clone();
         if let Some((org, user)) = target {
             let mut tx = self.0.begin().await.unwrap();

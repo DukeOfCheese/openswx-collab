@@ -26,7 +26,11 @@ macro_rules! store_impl {
             /// of them are applied to a database that was empty; the ones an older database has
             /// not had, only when `auto_migrate` is true
             /// ([`SchemaError::ExtensionOutdated`] otherwise).
-            async fn bring_up_to_date(&self, auto_migrate: bool, extension: &[&str]) -> Result<()> {
+            async fn bring_up_to_date(
+                &self,
+                auto_migrate: bool,
+                extension: &[crate::ext::Migration],
+            ) -> Result<()> {
                 self.check_unchanged().await?;
                 let status = self.schema_status().await?;
                 let was_empty = status.current.is_none();
@@ -60,9 +64,12 @@ macro_rules! store_impl {
             /// non-empty `extension` carries ([`SchemaError::ExtensionNewer`]). A binary with
             /// no extension (the open-source server) takes a database that has had some: their
             /// tables are none of its business.
-            pub async fn extension_schema(&self, extension: &[&str]) -> Result<ExtensionSchema> {
+            pub async fn extension_schema(
+                &self,
+                extension: &[crate::ext::Migration],
+            ) -> Result<ExtensionSchema> {
                 let applied = q::extension_migrations(&mut *self.reader().await?).await?;
-                let schema = ExtensionSchema::compare(&applied, extension)?;
+                let schema = ExtensionSchema::compare(&applied, &$crate::store::sqls(extension))?;
                 if schema.unknown() > 0 && !extension.is_empty() {
                     bail!(SchemaError::ExtensionNewer {
                         applied: schema.applied,
@@ -75,7 +82,10 @@ macro_rules! store_impl {
             /// Applies the `extension` migrations the database has not had, in order and in one
             /// transaction (all of them or none), after [`Self::migrate`] has put the server's
             /// own schema in place; answers the status afterwards.
-            pub async fn migrate_extension(&self, extension: &[&str]) -> Result<ExtensionSchema> {
+            pub async fn migrate_extension(
+                &self,
+                extension: &[crate::ext::Migration],
+            ) -> Result<ExtensionSchema> {
                 if self.extension_schema(extension).await?.pending() > 0 {
                     self.refuse_nested()?;
                     self.run_extension_migrations(extension)
@@ -146,6 +156,14 @@ macro_rules! store_impl {
                     .map(|m| m.version)
                     .collect();
                 Ok(SchemaStatus::compare(&applied, &known))
+            }
+
+            fn ext_db(&self) -> $crate::ext_db::ExtDb {
+                $crate::ext_db::ExtDb::new(self.ext_backend())
+            }
+
+            async fn job_lease(&self, name: &str) -> Result<Option<JobLeaseRow>> {
+                q::job_lease(&mut *self.reader().await?, name).await
             }
 
             async fn begin(&self) -> Result<Box<dyn Tx>> {
@@ -1131,6 +1149,26 @@ macro_rules! store_impl {
                 q::node(self.conn(), node_id).await
             }
 
+            fn ext(&mut self) -> &mut dyn $crate::ext_db::ExtConn {
+                self
+            }
+
+            async fn insert_job_lease(&mut self, name: &str) -> Result<bool> {
+                q::insert_job_lease(self.conn(), name).await
+            }
+
+            async fn lock_job_lease(&mut self, name: &str) -> Result<Option<JobLeaseRow>> {
+                q::lock_job_lease(self.conn(), name).await
+            }
+
+            async fn set_job_lease(&mut self, row: &JobLeaseRow) -> Result<()> {
+                q::set_job_lease(self.conn(), row).await
+            }
+
+            async fn release_job_leases(&mut self, node_id: &str) -> Result<()> {
+                q::release_job_leases(self.conn(), node_id).await
+            }
+
             async fn lock_room_lease(&mut self, document_id: &str) -> Result<Option<i64>> {
                 q::lock_room_lease(self.conn(), document_id).await
             }
@@ -1358,17 +1396,19 @@ macro_rules! store_impl {
             /// server may have applied them meanwhile) and records each.
             pub async fn apply_extension_migrations(
                 c: &mut $Conn,
-                extension: &[&str],
+                extension: &[crate::ext::Migration],
             ) -> Result<()> {
                 let applied = extension_migrations(&mut *c).await?;
-                let had = ExtensionSchema::compare(&applied, extension)?.applied;
+                let sqls = $crate::store::sqls(extension);
+                let had = ExtensionSchema::compare(&applied, &sqls)?.applied;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0.0, |d| d.as_secs_f64());
-                for (place, migration) in extension.iter().enumerate().skip(had) {
+                for (place, step) in extension.iter().enumerate().skip(had) {
                     let version = i64::try_from(place + 1)?;
+                    let migration = step.sql;
                     // (Its text is never put in the error: only which one it was.)
-                    sqlx::raw_sql(sqlx::AssertSqlSafe((*migration).to_owned()))
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(migration.to_owned()))
                         .execute(&mut *c)
                         .await
                         .with_context(|| format!("extension migration {version} failed"))?;
@@ -1376,6 +1416,7 @@ macro_rules! store_impl {
                         .bind(version)
                         .bind(ExtensionSchema::checksum(migration))
                         .bind(now)
+                        .bind(step.scope.as_str())
                         .execute(&mut *c)
                         .await?;
                 }
@@ -2861,6 +2902,51 @@ macro_rules! store_impl {
                     .execute(c)
                     .await?;
                 Ok(done.rows_affected())
+            }
+
+            pub async fn job_lease(c: &mut $Conn, name: &str) -> Result<Option<JobLeaseRow>> {
+                Ok(sqlx::query_as(sql::JOB_LEASE)
+                    .bind(name)
+                    .fetch_optional(c)
+                    .await?)
+            }
+
+            pub async fn insert_job_lease(c: &mut $Conn, name: &str) -> Result<bool> {
+                let done = sqlx::query(sql::INSERT_JOB_LEASE)
+                    .bind(name)
+                    .bind("")
+                    .bind(0_i64)
+                    .bind(0.0_f64)
+                    .execute(c)
+                    .await?;
+                Ok(done.rows_affected() == 1)
+            }
+
+            pub async fn lock_job_lease(c: &mut $Conn, name: &str) -> Result<Option<JobLeaseRow>> {
+                Ok(sqlx::query_as(sql::$dialect::LOCK_JOB_LEASE)
+                    .bind(name)
+                    .fetch_optional(c)
+                    .await?)
+            }
+
+            pub async fn set_job_lease(c: &mut $Conn, row: &JobLeaseRow) -> Result<()> {
+                sqlx::query(sql::SET_JOB_LEASE)
+                    .bind(&row.name)
+                    .bind(&row.node_id)
+                    .bind(row.epoch)
+                    .bind(row.expires_at)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn release_job_leases(c: &mut $Conn, node_id: &str) -> Result<()> {
+                sqlx::query(sql::RELEASE_JOB_LEASES)
+                    .bind(node_id)
+                    .bind("")
+                    .execute(c)
+                    .await?;
+                Ok(())
             }
 
             pub async fn node(c: &mut $Conn, node_id: &str) -> Result<Option<NodeRow>> {

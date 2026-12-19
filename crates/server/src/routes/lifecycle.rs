@@ -71,7 +71,8 @@ use crate::blobs::{blob_key, is_sha256};
 use crate::content::{blob_refs, json_from_plain, ops_blob_refs};
 use crate::error::{ApiError, ApiJson, ApiPath, detail_response};
 use crate::export::{Archive, ExportKind, Pipe, close_entry, download};
-use crate::ext::{Event, check_org_delete, emit, notify_member_removed};
+use crate::ext::{Context, Event, check_org_delete, emit, notify_member_removed};
+use crate::routes::RequestMeta;
 use crate::routes::auth::{CHECKED_PASSWORD_MAX, confirm, max_len};
 use crate::routes::history::{history_entry_of, rows_within, stored_ops};
 use crate::routes::orgs::{NAME_MAX, load_user};
@@ -126,8 +127,10 @@ struct ConfirmIn {
 async fn delete_account(
     State(state): State<AppState>,
     current: CurrentUser,
+    meta: RequestMeta,
     ApiJson(body): ApiJson<ConfirmIn>,
 ) -> Result<StatusCode, ApiError> {
+    let ctx = meta.context(Some(&current));
     if let Some(password) = &body.current_password {
         max_len("current_password", password, CHECKED_PASSWORD_MAX)?;
     }
@@ -190,16 +193,16 @@ async fn delete_account(
             },
             async move {
                 for org in orgs {
-                    notify_member_removed(&ext, &org, &user).await;
+                    notify_member_removed(&ext, &ctx, &org, &user).await;
                     let left = Event::MemberRemoved {
                         org,
                         user: user.clone(),
                         by: user.clone(),
                     };
-                    emit(&ext, left).await;
+                    emit(&ext, &ctx, left).await;
                 }
                 tracing::info!(user = %user, "account deleted");
-                emit(&ext, Event::AccountDeleted { user }).await;
+                emit(&ext, &ctx, Event::AccountDeleted { user }).await;
             },
         )
         .await?;
@@ -212,12 +215,14 @@ async fn delete_account(
 async fn export_account(
     State(state): State<AppState>,
     current: CurrentUser,
+    meta: RequestMeta,
 ) -> Result<Response, ApiError> {
+    let ctx = meta.context(Some(&current));
     let me = load_user(&state, &current).await?;
     let place = state.exports.place(&me.id, ExportKind::Account)?;
     let (writer, id) = (state.clone(), me.id.clone());
     let body = download(&state.exports, place, "account", id, move |pipe| {
-        write_account_export(writer, me, pipe)
+        write_account_export(writer, ctx, me, pipe)
     });
     Ok((
         [
@@ -229,9 +234,15 @@ async fn export_account(
         .into_response())
 }
 
-async fn write_account_export(state: AppState, me: User, mut out: Pipe) -> anyhow::Result<()> {
+async fn write_account_export(
+    state: AppState,
+    ctx: Context,
+    me: User,
+    mut out: Pipe,
+) -> anyhow::Result<()> {
     emit(
         &state.ext,
+        &ctx,
         Event::AccountExported {
             user: me.id.clone(),
         },
@@ -347,9 +358,11 @@ struct DeleteOrgIn {
 async fn delete_org(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath(org_id): ApiPath<String>,
     ApiJson(body): ApiJson<DeleteOrgIn>,
 ) -> Result<StatusCode, ApiError> {
+    let ctx = meta.context(Some(&user));
     if let Some(password) = &body.current_password {
         max_len("current_password", password, CHECKED_PASSWORD_MAX)?;
     }
@@ -373,7 +386,7 @@ async fn delete_org(
         return Err(ApiError::Unprocessable(TYPE_THE_NAME.into()));
     }
     // Asked before the transaction (never while it holds the writer).
-    check_org_delete(&state.ext, &org.id).await?;
+    check_org_delete(&state.ext, &ctx, &org.id).await?;
 
     let turn = state.org_turn(&org.id).await?;
     let mut tx = state.store.begin().await?;
@@ -404,11 +417,11 @@ async fn delete_org(
             },
             async move {
                 for member in &members {
-                    notify_member_removed(&after.ext, &org_id, member).await;
+                    notify_member_removed(&after.ext, &ctx, &org_id, member).await;
                 }
                 tracing::info!(org = %org_id, "organisation deleted");
                 let deleted = Event::OrgDeleted { org: org_id, by };
-                emit(&after.ext, deleted).await;
+                emit(&after.ext, &ctx, deleted).await;
             },
         )
         .await;
@@ -422,8 +435,10 @@ async fn delete_org(
 async fn export_org(
     State(state): State<AppState>,
     user: CurrentUser,
+    meta: RequestMeta,
     ApiPath(org_id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
+    let ctx = meta.context(Some(&user));
     require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Owner).await?;
     let org = state
         .store
@@ -434,7 +449,7 @@ async fn export_org(
     let disposition = HeaderValue::from_str(&content_disposition(&org.name))?;
     let (writer, id, by) = (state.clone(), org.id.clone(), user.id);
     let body = download(&state.exports, place, "organisation", id, move |pipe| {
-        write_org_export(writer, org, by, pipe)
+        write_org_export(writer, ctx, org, by, pipe)
     });
     Ok((
         [
@@ -485,12 +500,18 @@ fn content_disposition(org_name: &str) -> String {
     format!("attachment; filename*=utf-8''{quoted}")
 }
 
-async fn write_org_export(state: AppState, org: Org, by: Id, pipe: Pipe) -> anyhow::Result<()> {
+async fn write_org_export(
+    state: AppState,
+    ctx: Context,
+    org: Org,
+    by: Id,
+    pipe: Pipe,
+) -> anyhow::Result<()> {
     let exported = Event::OrgExported {
         org: org.id.clone(),
         by,
     };
-    emit(&state.ext, exported).await;
+    emit(&state.ext, &ctx, exported).await;
     let store = state.store.as_ref();
     let now = state.clock.now();
     let mut archive = Archive::new(pipe, now);

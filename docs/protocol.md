@@ -13,17 +13,19 @@ with 4426, and `GET /api/server` says `"protocol": 2`.
 
 ## REST (JSON, `Authorization: Bearer <token>`)
 
-Every error answers `{"detail": "<message>"}` (a few 409s carry an object in `detail`; they say so below).
-Times are float seconds since the epoch; ids are 32 lower-case hex characters.
+Every error answers `{"detail": "<message>"}` (a few 409s, and the refusals of an extension, carry an object
+in `detail`; they say so below). Times are float seconds since the epoch; ids are 32 lower-case hex characters.
 
 | | |
 |---|---|
 | `GET /api/health` | `{"ok": true}` while the process serves; a few connections are kept for it alone when the server is full |
 | `GET /api/ready` | 200 `{"ok": true}` when the database and the storage answer and the journal writer runs, else 503 `{"ok": false}` |
-| `GET /api/server` | `{name, version, protocol, registration, oauth, email, edition}`: registration mode (`first_user`, `invite`, `open`), sign-in providers, whether it can send email, protocol version (2); an extension may add fields |
+| `GET /api/server` | `{name, version, protocol, registration, oauth, email, edition}`: registration mode (`first_user`, `invite`, `open`), sign-in providers, whether it can send email, protocol version (2); an extension may add fields, and its keys win over these (`edition` is `core` without one) |
 | `GET /metrics` | Prometheus text, only with `Authorization: Bearer <OSWX_COLLAB_METRICS_TOKEN>` (401 without it); 404 when no token is set |
 | `POST /api/auth/register` `{email, password, name, invite?}` | → `{token, user}` |
-| `POST /api/auth/login` `{email, password}` · `POST /api/auth/logout` · `GET/PATCH /api/me` | |
+| `POST /api/auth/login` `{email, password}` · `POST /api/auth/logout` · `GET/PATCH /api/me` | `GET /api/me` may carry keys an extension adds (a client ignores keys it does not know); the server's own keys are never replaced by them |
+| `GET /api/admin/users?email=<email>` | server admins: `{id, email, name, is_server_admin, disabled}` of the account with that address; 404 `no such account`, 422 `not an email address` |
+| `PUT /api/admin/users/{user_id}/disabled` `{disabled: bool}` | server admins: disable or enable an account → `{id, disabled}`. A disabled account cannot sign in, its sessions end and its open documents close 4401. Asking for what already is is not an error. 404 `no such account`; 409 `you cannot disable your own account` or `the last server admin cannot be disabled`. Both admin routes answer 403 `needs a server admin` to anyone else |
 | `DELETE /api/me` `{current_password?}` | delete your account (password, or a sign-in from the last 10 minutes); refused (409) while you are an organisation's only owner or the server's last admin |
 | `GET /api/me/export` | everything the server holds about you, as JSON |
 | `POST /api/auth/password-reset` `{email}` | emails a link to `/reset-password/<token>` (a page that sets the password); 202 for any well-formed request (whether or not there is such an account, and when the request was limited), 501 when the server cannot send email |
@@ -50,6 +52,12 @@ Times are float seconds since the epoch; ids are 32 lower-case hex characters.
 | `GET /api/documents/{id}/used-in` | part or assembly: the assemblies that use it directly |
 | `WS /api/documents/{id}/ws` | live editing (below) |
 
+Headers. Every answer but a panic's 500 carries `x-request-id`: 32 lower-case hex characters, made by the server for each
+request (an `x-request-id` the request came with is ignored). Quote it in a report; the server's extensions
+see it too. A client may say which program it is in `x-oswx-client` (`openswx/0.9`): 1 to 64 bytes of
+`A-Z a-z 0-9 . _ / -`, otherwise it is dropped. The server passes it, and the `User-Agent` (at most 256
+characters, control characters removed), to its extensions as information, never as proof of anything.
+
 Browser sign-in: the app makes up a random `code_verifier` (43+ characters), sends its SHA-256 in lower-case
 hex as `code_challenge`, and sends the verifier itself with the code. Errors it can get back on the loopback
 address: `invite_required`, `account_exists_use_password` (an account with that address exists and nobody
@@ -67,7 +75,7 @@ admins own every project. **A project you are not in answers 404**, exactly like
 |---|---|
 | 400 | the request is wrong; for a blob upload also: the bytes do not match the hash, the upload stalled (no byte for 60 s), it was slower than the minimum rate (`the upload was too slow and was given up on`), or it ran past its time limit (`the upload took too long and was given up on`). Nothing was stored |
 | 401 | sign in first, or a wrong address or password |
-| 402 | an extension refused (a seat limit, a plan's quota); `detail` says why. Show it; trying again will not help |
+| 402 | an extension refused (a seat limit, a plan's quota); `detail` says why. Show it; trying again will not help. See "Refusals by an extension" below: the status may be another 4xx and `detail` an object |
 | 403 | you are in the organisation or project but your role is too low |
 | 404 | not there, or not yours to see (the same answer) |
 | 409 | a conflict the message names (a name taken, the last owner leaving, a part still used by assemblies). Also **`another request changed the same thing at the same moment; try again`**: the database put this request behind another one (or waited 5 s for its lock) and nothing was written; send it again. And 409 `the server could not check this with its extensions in time; try again` when an extension did not answer within 5 s |
@@ -77,6 +85,24 @@ admins own every project. **A project you are not in answers 404**, exactly like
 | 500 | the server failed; logged on the server. Rare; something unexpected, such as a database refusing a duplicate the route did not foresee |
 | 503 | the server could not get to the request; **nothing was done**, send it again later. `the server is busy; try again` (no database connection came free, the organisation already has 64 requests queued or one waited 10 s for its turn, a statement ran out of time), `the request took too long; try again` (no answer within the request time limit, 60 s), a blob upload that found no room in the server's upload memory, or too many large bodies being read at once |
 | 504 | `{"detail": {"code": "outcome_unknown", "message": "the restore may have been done; reload the document"}}`: the request was passed on to another server (a restore of a document it holds) that may have done it, and no answer came back in time. **It may have been done**: reload before trying again |
+
+#### Refusals by an extension
+
+An extension (a paid edition; the open server has none) may refuse a request before it is carried out: when
+an invite is made or accepted, when a project, a document or a blob is created, and when an organisation is
+deleted. Nothing was done. The refusal is one of two shapes:
+
+- 402 `{"detail": "<message>"}`: the plain refusal.
+- A status from 400 to 499 and `{"detail": {"code": "<code>", "message": "<message>", "url": "<link>"}}`.
+  `code` is `^[a-z][a-z0-9_]{0,63}$` (`refused` when the extension gave another), `message` is at most 500
+  characters, `url` is left out unless it is `http://` or `https://` and at most 2,048 bytes. A status
+  outside 400 to 499 is answered 402.
+
+Show `message`, and `url` as a link when there is one. A client must read `detail` as a string or as an
+object, and ignore keys it does not know: later versions may add keys to the object (a second link, say).
+Which codes exist is the extension's to say; `refused` is the only one the open server names. A hook that
+does not answer within its time limit (5 s unless the extension sets another) or panics is 409 `the server
+could not check this with its extensions in time; try again`.
 
 Requests that change an organisation's data run one at a time for that organisation, in the order they
 arrive.
