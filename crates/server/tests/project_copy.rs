@@ -1434,11 +1434,11 @@ async fn a_pin_cannot_be_stripped_by_an_undo_or_by_any_other_write() {
     let (bob, asm, _secret, open, content) = bob_copies_with_a_dropped_pin(&server, &world).await;
     let mut live = Live::connect(&server, &asm, &bob).await;
     let invalid = |outcome: Outcome, what: &str| {
-        assert!(
-            matches!(outcome, Outcome::Rejected { .. }),
-            "{what}: {outcome:?}"
-        );
-        assert_eq!(outcome.code(), RejectCode::Invalid, "{what}");
+        let Outcome::Rejected { code, message, .. } = &outcome else {
+            panic!("{what}: {outcome:?}");
+        };
+        assert_eq!(*code, RejectCode::Invalid, "{what}");
+        assert!(message.contains("needs ref"), "{what}: {message}");
     };
     let unset_ref = |id: &str| Op::Unset {
         path: path(&["components", id, "ref"]),
