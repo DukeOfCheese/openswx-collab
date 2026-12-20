@@ -373,7 +373,7 @@ pub struct Access {
 }
 
 impl Access {
-    /// What `user` can open in `org` (two reads at most).
+    /// What `user` can open in `org` (three reads at most: the membership, its project rows, the organisation's libraries).
     pub async fn of(store: &dyn Store, user: &str, org: &str) -> anyhow::Result<Access> {
         let mut access = Access {
             org: org.to_owned(),
@@ -390,6 +390,15 @@ impl Access {
                     .into_iter()
                     .map(|p| p.id)
                     .collect();
+                // Libraries visible to the organisation count as opened, as `role_in_project` says.
+                access.projects.extend(
+                    store
+                        .org_libraries(org)
+                        .await?
+                        .into_iter()
+                        .filter(|p| crate::access::org_view(p, Some(OrgRole::Member)).is_some())
+                        .map(|p| p.id),
+                );
             }
         }
         Ok(access)

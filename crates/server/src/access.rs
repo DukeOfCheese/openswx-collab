@@ -19,7 +19,7 @@ use axum::http::request::Parts;
 use crate::error::ApiError;
 use crate::security::{OrgRole, ProjectRole, token_hash};
 use crate::state::AppState;
-use crate::store::{Document, Id, Project, ProjectWithRole, Store, Tx};
+use crate::store::{Document, Id, Project, ProjectKind, ProjectWithRole, Store, Tx};
 
 /// The signed-in account. Rejects with 401 `sign in first` when the token is missing, malformed or
 /// unknown, its session has expired, or its account is disabled or deleted.
@@ -167,9 +167,22 @@ pub async fn recheck_org(
     decide_org(role, need)
 }
 
+/// What being a member of the project's organisation gives, with no role row: `viewer` for a
+/// member (`org_role`) of the organisation of a library that is visible to the organisation
+/// (`org_visible`); otherwise nothing. A plain project is reached through its role rows only, and
+/// `org_visible` says nothing about it.
+pub fn org_view(project: &Project, org_role: Option<OrgRole>) -> Option<ProjectRole> {
+    if org_role.is_some() && project.org_visible && project.kind == ProjectKind::Library.as_str() {
+        Some(ProjectRole::Viewer)
+    } else {
+        None
+    }
+}
+
 /// The account's role in `project`: owner for an organisation owner or admin; otherwise the role
-/// it was given in the project, or `None`. Someone not in the project's organisation has none,
-/// whatever their role row says.
+/// it was given in the project; otherwise what its membership of the organisation gives
+/// ([`org_view`]); or `None`. Someone not in the project's organisation has none, whatever their
+/// role row says.
 pub async fn role_in_project(
     store: &dyn Store,
     user: &str,
@@ -183,7 +196,7 @@ pub async fn role_in_project(
     }
     match store.project_member(&project.id, user).await? {
         Some(m) => Ok(Some(parse_role(&m.role)?)),
-        None => Ok(None),
+        None => Ok(org_view(project, Some(org))),
     }
 }
 
@@ -254,10 +267,13 @@ pub async fn recheck_project(
     if let Some(p) = &found
         && let Some(m) = tx.org_member(&p.org_id, user).await?
     {
-        if parse_role::<OrgRole>(&m.role)? >= OrgRole::Admin {
+        let org_role = parse_role::<OrgRole>(&m.role)?;
+        if org_role >= OrgRole::Admin {
             role = Some(ProjectRole::Owner);
         } else if let Some(pm) = tx.project_member(&p.id, user).await? {
             role = Some(parse_role(&pm.role)?);
+        } else {
+            role = org_view(p, Some(org_role));
         }
     }
     decide_project(found, role, need)
@@ -319,7 +335,10 @@ pub async fn recheck_document(
 }
 
 /// The projects of an organisation the account can see, with its role in each, by name: all of
-/// them as owner for an organisation admin or owner (`org_role`), otherwise those it has a role in.
+/// them as owner for an organisation admin or owner (`org_role`), otherwise those it has a role in
+/// and the libraries of the organisation visible to it ([`org_view`]) it has no role in, as
+/// `viewer`. Rows come first in the merge (a role row wins over the organisation's view); the result
+/// is ordered by `(name, id)` in byte order, with no repeats.
 pub async fn visible_projects(
     store: &dyn Store,
     user: &str,
@@ -341,10 +360,27 @@ pub async fn visible_projects(
             })
             .collect());
     }
-    let rows = store.member_projects(org, user).await?;
+    let mut rows = store.member_projects(org, user).await?;
     for row in &rows {
         parse_role::<ProjectRole>(&row.role)?;
     }
+    let have: std::collections::HashSet<Id> = rows.iter().map(|r| r.id.clone()).collect();
+    for lib in store.org_libraries(org).await? {
+        if have.contains(&lib.id) {
+            continue;
+        }
+        if let Some(role) = org_view(&lib, Some(org_role)) {
+            rows.push(ProjectWithRole {
+                id: lib.id,
+                name: lib.name,
+                org_id: lib.org_id,
+                role: role.as_str().to_owned(),
+                kind: lib.kind,
+                org_visible: lib.org_visible,
+            });
+        }
+    }
+    rows.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
     Ok(rows)
 }
 
