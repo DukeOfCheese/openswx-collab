@@ -299,6 +299,10 @@ macro_rules! store_impl {
                 q::documents_in_project(&mut *self.reader().await?, project_id).await
             }
 
+            async fn project_sizes(&self, project_id: &str) -> Result<(i64, i64)> {
+                q::project_sizes(&mut *self.reader().await?, project_id).await
+            }
+
             async fn latest_snapshot(&self, document_id: &str) -> Result<Option<SnapshotRow>> {
                 q::latest_snapshot(&mut *self.reader().await?, document_id).await
             }
@@ -2164,6 +2168,13 @@ macro_rules! store_impl {
                 Ok(sqlx::query_as(sql::DOCUMENTS_IN_PROJECT)
                     .bind(project_id)
                     .fetch_all(c)
+                    .await?)
+            }
+
+            pub async fn project_sizes(c: &mut $Conn, project_id: &str) -> Result<(i64, i64)> {
+                Ok(sqlx::query_as(sql::PROJECT_SIZES)
+                    .bind(project_id)
+                    .fetch_one(c)
                     .await?)
             }
 

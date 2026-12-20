@@ -9,9 +9,15 @@
 //!   shares them by hash: nothing is duplicated, and deleting the source never removes them.
 //! - **Pins.** A component's `ref` `{document, seq}` that names a source document at exactly the
 //!   seq that was copied becomes `{document: <its copy>, seq: 0}` ([`repin`]); every other pin
-//!   (an older state, a document of another project, a deleted document) is left as it was. Each
-//!   document is copied as it was when it was read, not all at one instant; that rule keeps every
-//!   pin right anyway. No assembly walk is made: the trees are the source's, renamed one to one.
+//!   (an older state, a document of another project, a deleted document) is left as it was, with
+//!   one exception: a pin whose part is a document of a project the caller cannot open (not the
+//!   source's, which the caller opens) is dropped, i.e. the component keeps everything but its
+//!   `ref` ([`without_refs`]), which openswx shows as "Not available" and which has no
+//!   `assembly_refs` row, so the copy does not tie that project down; those are counted as
+//!   `pins_dropped`. Pins left into the source's project, deleted documents included, are counted
+//!   as `pins_to_source`. Each document is copied as it was when it was read, not all at one
+//!   instant; that rule keeps every pin right anyway. No assembly walk is made: the trees are the
+//!   source's, renamed one to one.
 //! - **Atomicity.** Everything that can fail (reading, re-pinning, encoding, writing the snapshot
 //!   files) happens here, before the route's one transaction; a failure removes the files
 //!   written so far ([`forget`]).
@@ -25,11 +31,11 @@ use std::sync::{Arc, Mutex};
 use futures_util::StreamExt as _;
 use oswx_core::{Index, Seq, Value};
 
-use crate::assemblies;
+use crate::assemblies::{self, Access};
 use crate::error::ApiError;
 use crate::snapshot::{self, load_head_doc, snapshot_key};
 use crate::state::AppState;
-use crate::store::{AssemblyRefRow, Document, Folder, Id, SnapshotRow, new_id};
+use crate::store::{AssemblyRefRow, Document, Folder, Id, PartRow, SnapshotRow, new_id};
 
 /// The most live documents a copy takes.
 pub const MAX_COPY_DOCUMENTS: usize = 1000;
@@ -121,13 +127,11 @@ pub struct IdMap {
 
 /// The document with every component whose `ref` is exactly `(d, s)` for `d -> (d', s)` in `map`
 /// rewritten to `{document: d', seq: 0}` (the ref's other keys, such as `version`, kept; so is
-/// everything else of the component). Answers the new document and how many refs into `source`
-/// (the ids of the source's documents) it left as they were.
-pub fn repin(doc: &Value, map: &HashMap<Id, (Id, Seq)>, source: &HashSet<Id>) -> (Value, usize) {
+/// everything else of the component).
+pub fn repin(doc: &Value, map: &HashMap<Id, (Id, Seq)>) -> Value {
     let (Value::Map(top), Some(Value::Keyed(components))) = (doc, doc.at(&["components"])) else {
-        return (doc.clone(), 0);
+        return doc.clone();
     };
-    let mut left = 0;
     let mut out = components.clone();
     for (id, _, component) in components.iter() {
         let Value::Map(c) = component else { continue };
@@ -137,24 +141,19 @@ pub fn repin(doc: &Value, map: &HashMap<Id, (Id, Seq)>, source: &HashSet<Id>) ->
         let (Some(Value::Str(d)), Some(Value::Int(s))) = (r.get("document"), r.get("seq")) else {
             continue;
         };
-        match map.get(&**d) {
-            Some((copy, seq)) if u64::try_from(*s).is_ok_and(|s| s == *seq) => {
-                let r = r
-                    .update("document".into(), Value::Str(copy.as_str().into()))
-                    .update("seq".into(), Value::Int(0));
-                let c = c.update("ref".into(), Value::Map(r));
-                if let Some(next) = out.updated(id, Value::Map(c)) {
-                    out = next;
-                }
+        if let Some((copy, seq)) = map.get(&**d)
+            && u64::try_from(*s).is_ok_and(|s| s == *seq)
+        {
+            let r = r
+                .update("document".into(), Value::Str(copy.as_str().into()))
+                .update("seq".into(), Value::Int(0));
+            let c = c.update("ref".into(), Value::Map(r));
+            if let Some(next) = out.updated(id, Value::Map(c)) {
+                out = next;
             }
-            _ if source.contains(&**d) => left += 1,
-            _ => {}
         }
     }
-    (
-        Value::Map(top.update("components".into(), Value::Keyed(out))),
-        left,
-    )
+    Value::Map(top.update("components".into(), Value::Keyed(out)))
 }
 
 /// What [`prepare`] made: the rows the route inserts, and the files already written.
@@ -171,8 +170,11 @@ pub struct Prepared {
     pub sources: Vec<Id>,
     /// Documents outside the copy that a pin kept names, in ascending id order.
     pub outside: Vec<Id>,
-    /// How many refs into the source were kept (so the copy uses it).
+    /// How many pins into the source's project were kept, deleted documents included (so the
+    /// copy uses it: the project's deletion counts them too).
     pub pins_to_source: usize,
+    /// How many pins were dropped because their part is in a project the caller cannot open.
+    pub pins_dropped: usize,
     /// The storage keys of the snapshots written.
     pub keys: Vec<String>,
 }
@@ -314,6 +316,7 @@ pub async fn prepare(
     state: &AppState,
     project: &str,
     by: &Id,
+    from: Source<'_>,
     folders: Vec<Folder>,
     docs: Vec<Document>,
     keys: &Keys,
@@ -322,10 +325,21 @@ pub async fn prepare(
         bytes: AtomicU64::new(0),
         keys: keys.clone(),
     };
-    let mut prepared = read_and_write(state, project, by, folders, docs, &budget).await?;
+    let mut prepared = read_and_write(state, project, by, from, folders, docs, &budget).await?;
     prepared.keys = lock(keys).clone();
     Ok(prepared)
 }
+
+/// The project being copied: its organisation and id.
+#[derive(Debug, Clone, Copy)]
+pub struct Source<'a> {
+    pub org: &'a str,
+    pub project: &'a str,
+}
+
+/// A copied assembly, re-pinned: its row, content, and (component, part) of each pin outside the
+/// copy.
+type Repinned = (Document, Value, Vec<(Arc<str>, Id)>);
 
 /// What reading one document came to.
 enum Read {
@@ -338,6 +352,7 @@ async fn read_and_write(
     state: &AppState,
     project: &str,
     by: &Id,
+    from: Source<'_>,
     folders: Vec<Folder>,
     docs: Vec<Document>,
     budget: &Budget,
@@ -348,7 +363,6 @@ async fn read_and_write(
         folder_ids.insert(f.id.clone(), new_id());
     }
     let new_ids: HashMap<Id, Id> = docs.iter().map(|d| (d.id.clone(), new_id())).collect();
-    let source: HashSet<Id> = docs.iter().map(|d| d.id.clone()).collect();
 
     let folders = parents_first(folders)?
         .into_iter()
@@ -441,40 +455,113 @@ async fn read_and_write(
     let mut sources: Vec<Id> = documents.keys().cloned().collect();
     sources.sort();
     let map = Arc::new(documents);
-    let source = Arc::new(source);
-    let mut refs = Vec::new();
-    let mut left_pins = 0;
-    let mut outside = BTreeSet::new();
-    let (map_ref, source_ref) = (&map, &source);
+    let map_ref = &map;
+
+    // First every assembly is re-pinned (CPU work, off the task) and its pins listed.
+    let mut pending: Vec<Repinned> = Vec::new();
     let mut repinned = futures_util::stream::iter(waiting)
+        .map(|(copy, content)| async move {
+            let map = map_ref.clone();
+            tokio::task::spawn_blocking(move || {
+                let content = repin(&content, &map);
+                let copies: HashSet<&str> = map.values().map(|(id, _)| id.as_str()).collect();
+                let pinned = assemblies::pins(&content)
+                    .into_iter()
+                    .filter(|(_, p)| !copies.contains(&*p.part))
+                    .map(|(id, p)| (id, p.part.to_string()))
+                    .collect();
+                (copy, content, pinned)
+            })
+            .await
+        })
+        .buffer_unordered(READ_AT_ONCE);
+    while let Some(done) = repinned.next().await {
+        pending.push(done?);
+    }
+    drop(repinned);
+
+    // Then the parts they still pin outside the copy are looked up in one batch: a pin into the
+    // source's project is counted; a pin into a project the caller cannot open is dropped.
+    let outside_ids: Vec<Id> = pending
+        .iter()
+        .flat_map(|(_, _, pinned)| pinned.iter().map(|(_, part)| part.clone()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let found: HashMap<Id, PartRow> = if outside_ids.is_empty() {
+        HashMap::new()
+    } else {
+        state
+            .store
+            .parts_by_ids(&outside_ids)
+            .await?
+            .into_iter()
+            .map(|p| (p.id.clone(), p))
+            .collect()
+    };
+    let access = if found.values().any(|p| p.project_id != from.project) {
+        Some(Access::of(state.store.as_ref(), by, from.org).await?)
+    } else {
+        None
+    };
+    let unopenable = |part: &Id| {
+        found.get(part).is_some_and(|p| {
+            p.project_id != from.project
+                && access
+                    .as_ref()
+                    .is_some_and(|a| !a.opens(&p.org_id, &p.project_id))
+        })
+    };
+
+    let mut staged: Vec<(Document, Value)> = Vec::with_capacity(pending.len());
+    let mut refs: Vec<(Id, Vec<AssemblyRefRow>)> = Vec::new();
+    let mut to_source = 0;
+    let mut dropped = 0;
+    let mut outside = BTreeSet::new();
+    for (copy, content, pinned) in pending {
+        let mut cut: HashSet<Arc<str>> = HashSet::new();
+        for (component, part) in &pinned {
+            if unopenable(part) {
+                cut.insert(component.clone());
+            } else if found
+                .get(part)
+                .is_some_and(|p| p.project_id == from.project)
+            {
+                to_source += 1;
+            }
+        }
+        let content = if cut.is_empty() {
+            content
+        } else {
+            dropped += cut.len();
+            without_refs(&content, &cut)
+        };
+        let rows: Vec<AssemblyRefRow> = assemblies::rows(&content)
+            .into_iter()
+            .map(|r| AssemblyRefRow {
+                assembly_id: copy.id.clone(),
+                component_id: r.component_id,
+                part_id: r.part_id,
+                seq: i64::try_from(r.seq).unwrap_or(i64::MAX),
+            })
+            .collect();
+        outside.extend(
+            pinned
+                .into_iter()
+                .filter(|(component, _)| !cut.contains(component))
+                .map(|(_, part)| part),
+        );
+        if !rows.is_empty() {
+            refs.push((copy.id.clone(), rows));
+        }
+        staged.push((copy, content));
+    }
+
+    // Last the assemblies are encoded and written.
+    let mut written = futures_util::stream::iter(staged)
         .take_while(|_| std::future::ready(!failed.load(Ordering::SeqCst)))
         .map(|(copy, content)| async move {
-            let result = async {
-                let (map, source, asm) = (map_ref.clone(), source_ref.clone(), copy.id.clone());
-                let (content, left, rows, pinned) = tokio::task::spawn_blocking(move || {
-                    let (content, left) = repin(&content, &map, &source);
-                    let copies: HashSet<&Id> = map.values().map(|(id, _)| id).collect();
-                    let outside: Vec<Id> = assemblies::pins(&content)
-                        .values()
-                        .map(|p| p.part.to_string())
-                        .filter(|p| !copies.contains(p))
-                        .collect();
-                    let rows: Vec<AssemblyRefRow> = assemblies::rows(&content)
-                        .into_iter()
-                        .map(|r| AssemblyRefRow {
-                            assembly_id: asm.clone(),
-                            component_id: r.component_id,
-                            part_id: r.part_id,
-                            seq: i64::try_from(r.seq).unwrap_or(i64::MAX),
-                        })
-                        .collect();
-                    (content, left, rows, outside)
-                })
-                .await?;
-                let (document, row) = write_snapshot(state, budget, copy, content).await?;
-                Ok::<_, ApiError>((document, row, left, rows, pinned))
-            }
-            .await;
+            let result = write_snapshot(state, budget, copy, content).await;
             if result.is_err() {
                 failed.store(true, Ordering::SeqCst);
             }
@@ -482,22 +569,15 @@ async fn read_and_write(
         })
         .buffer_unordered(READ_AT_ONCE);
     let mut failure: Option<ApiError> = None;
-    while let Some(done) = repinned.next().await {
-        let (document, row, left, rows, pinned) = match done {
-            Ok(done) => done,
+    while let Some(done) = written.next().await {
+        match done {
+            Ok(pair) => out.push(pair),
             Err(err) => {
                 failure.get_or_insert(err);
-                continue;
             }
-        };
-        left_pins += left;
-        outside.extend(pinned);
-        if !rows.is_empty() {
-            refs.push((document.id.clone(), rows));
         }
-        out.push((document, row));
     }
-    drop(repinned);
+    drop(written);
     if let Some(err) = failure {
         return Err(err);
     }
@@ -507,9 +587,29 @@ async fn read_and_write(
         sources,
         refs,
         outside: outside.into_iter().collect(),
-        pins_to_source: left_pins,
+        pins_to_source: to_source,
+        pins_dropped: dropped,
         keys: Vec::new(),
     })
+}
+
+/// The document with the `ref` removed from each of the components `ids`: a component with no
+/// pin is one openswx shows as "Not available" (it never fetches a part for it), and the server
+/// holds no row for it. Everything else is kept.
+pub fn without_refs(doc: &Value, ids: &HashSet<Arc<str>>) -> Value {
+    let (Value::Map(top), Some(Value::Keyed(components))) = (doc, doc.at(&["components"])) else {
+        return doc.clone();
+    };
+    let mut out = components.clone();
+    for id in ids {
+        let Some(Value::Map(c)) = components.get(id) else {
+            continue;
+        };
+        if let Some(next) = out.updated(id, Value::Map(c.without("ref"))) {
+            out = next;
+        }
+    }
+    Value::Map(top.update("components".into(), Value::Keyed(out)))
 }
 
 /// Best-effort removal of written snapshots (an orphan file is harmless).
@@ -627,10 +727,8 @@ mod tests {
         )
     }
 
-    fn ids() -> (HashMap<Id, (Id, Seq)>, HashSet<Id>) {
-        let map = HashMap::from([("P".to_owned(), ("P2".to_owned(), 3))]);
-        let source = HashSet::from(["P".to_owned()]);
-        (map, source)
+    fn ids() -> HashMap<Id, (Id, Seq)> {
+        HashMap::from([("P".to_owned(), ("P2".to_owned(), 3))])
     }
 
     fn ref_of(doc: &Value, component: &str) -> (String, i64, Option<String>) {
@@ -649,28 +747,25 @@ mod tests {
 
     #[test]
     fn repin_maps_only_the_copied_state() {
-        let (map, source) = ids();
+        let map = ids();
         let doc = assembly(vec![
             component("c1", "P", 3),
             component("c2", "P", 1),
             component("c3", "X", 5),
         ]);
-        let (out, left) = repin(&doc, &map, &source);
+        let out = repin(&doc, &map);
         assert_eq!(ref_of(&out, "c1"), ("P2".into(), 0, Some("v1".into())));
         assert_eq!(ref_of(&out, "c2"), ("P".into(), 1, Some("v1".into())));
         assert_eq!(ref_of(&out, "c3"), ("X".into(), 5, Some("v1".into())));
-        assert_eq!(left, 1, "only P@1 is a pin kept into the source");
         let part = json(serde_json::json!({"features": []}));
-        let (same, left) = repin(&part, &map, &source);
-        assert_eq!(same, part);
-        assert_eq!(left, 0);
+        assert_eq!(repin(&part, &map), part);
     }
 
     #[test]
     fn repin_keeps_everything_but_the_ref() {
-        let (map, source) = ids();
+        let map = ids();
         let doc = assembly(vec![component("c1", "P", 3), component("c2", "X", 2)]);
-        let (out, _) = repin(&doc, &map, &source);
+        let out = repin(&doc, &map);
         for key in ["id", "name", "x", "fixed"] {
             assert_eq!(
                 out.at(&["components", "c1", key]),

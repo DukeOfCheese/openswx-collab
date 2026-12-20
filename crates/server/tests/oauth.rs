@@ -1856,11 +1856,18 @@ async fn exchange_from(server: &TestServer, back: &Back, from: &str) -> (StatusC
 }
 
 /// A server with Google, and `ada` (a password account whose address Google vouches for).
+///
+/// The clock stands still: a window is ten buckets and attempts either side of a bucket boundary
+/// (every 60 s) write different `rate_counts` rows, so on the real clock the row counts these
+/// tests read would depend on when they ran.
 async fn ada_with_a_password() -> (TestServer, Id) {
-    let server = TestServer::start_with(|s| {
-        google(s);
-        s.open_registration = true;
-    })
+    let server = TestServer::start_custom(
+        |s| {
+            google(s);
+            s.open_registration = true;
+        },
+        |state| state.clock = Clock::manual(T0),
+    )
     .await;
     server.providers.person("ada", "ada@example.com");
     let (_, id) = server.register("ada@example.com").await;

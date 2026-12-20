@@ -44,14 +44,15 @@ client speaks protocol 2, and is changed only for fixes to that line.
     document, fenced by epoch), `hub.rs` (open rooms; drops connections whose access ended), `ws.rs` (the
     WebSocket handshake), `snapshot.rs`, `record.rs`.
   - `routes/`: REST (accounts, organisations, projects, folders, documents, blobs, history, assemblies,
-    leaving). `access.rs` (roles; `org_view` is the library rule: a member of the organisation views a visible
-    library as viewer with no row, applied in `role_in_project`, `recheck_project` (an inline copy, keep both),
-    `visible_projects` and `assemblies::Access::of`), `security.rs`, `sessions.rs`, `oauth.rs`, `mail.rs`:
-    accounts and roles.
+    leaving, and `project_copy.rs`, the route of `POST /api/projects/{id}/copy`).
+  - Next to it in `src/` (not in `routes/`): `access.rs` (roles; `org_view` is the library rule: a member of
+    the organisation views a visible library as viewer with no row, applied in `role_in_project`,
+    `recheck_project` (an inline copy, keep both), `visible_projects` and `assemblies::Access::of`),
+    `security.rs`, `sessions.rs`, `oauth.rs`, `mail.rs`: accounts and roles.
     `org_queue.rs` (writes one at a time per organisation), `purge.rs` (deletion's second step),
-    `export.rs`, `uploads.rs`, `assemblies.rs`, `content.rs`, `project_copy.rs` (the route of
-    `POST /api/projects/{id}/copy`; `src/project_copy.rs` is the copy's pure parts and reading phase: copies a
-    project, durable heads, pins rewritten, blobs shared).
+    `export.rs`, `uploads.rs`, `assemblies.rs`, `content.rs`, `project_copy.rs` (the copy's pure parts and
+    reading phase: durable heads, pins rewritten (and those into projects the caller cannot open dropped),
+    blobs shared).
   - `store/` (the `Store` trait; `sqlite.rs`, `postgres.rs`, shared SQL in `sql.rs`), `blobs.rs` and
     `blobs/s3.rs` (files), `migrations/{sqlite,postgres}/` (the schema, embedded in the binary).
   - `serve.rs` (the serving loop: time limits, connection limits, stopping), `config.rs` (settings),
@@ -108,7 +109,8 @@ client speaks protocol 2, and is changed only for fixes to that line.
    anonymous.
 8. **Every table change comes with a migration**, written for SQLite and for PostgreSQL in
    `crates/server/migrations/`, in SQL both read alike (`$n` placeholders, no dialect functions) unless the
-   two files must differ. The tests compare the two schemas. Never edit a migration that has been
+   two files must differ. The tests compare the two schemas' columns, indexes and foreign keys; a CHECK or a trigger is not
+   seen by that comparison and has a test of its own (`schema_0007`). Never edit a migration that has been
    released; add a new one. Every public migration from `0005` starts with the line `-- scope: both`,
    `-- scope: directory` or `-- scope: region`, the same in both dialects (a test fails otherwise). An
    extension's migrations are `Migration { id, scope, sql }`, the same ids and scopes for both databases.

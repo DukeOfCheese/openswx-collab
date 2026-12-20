@@ -689,6 +689,10 @@ documents, history, blobs, members and quotas (a library counts as a project aga
     in_projects_you_cannot_open, copy_instead: true}` and nothing is changed (a `name` in the same request is
     not applied). `assemblies` names only what the caller can open; `in_projects_you_cannot_open` says whether
     there are others. `POST /api/projects/{id}/copy` (below) makes a project from it instead.
+  - Restores are not walked: a restore, revert or undo of an assembly may bring back a pin into a library that
+    has become a project since (as into a document deleted since), because such a change is not checked again.
+    Those components then fail to load for people who no longer open that project: openswx shows them as "Not
+    available".
 
 ### Copying a project
 
@@ -707,19 +711,34 @@ documents. It is useful for any project, and it is what to do with a used librar
 - **Pins.** A component of an assembly that is pinned to a source document at exactly the seq that was copied
   is pinned to that document's copy at seq 0 (its `version` label is kept). Every other pin is left as it was:
   an older state, a document of another project, a deleted document. So each state an assembly of the copy
-  names renders as it did in the source.
+  names renders as it did in the source. **One exception: a pin into a project the caller cannot open is
+  dropped.** If the pinned document belongs to a project (other than the source) in which the caller has no
+  role (and which is no visible library, and the caller is no organisation owner or admin), the component
+  stays in the copy with everything it had except its `ref`: a component with no pin, which openswx shows as
+  "Not available" and which has no `assembly_refs` row. So the copy holds no reference into that project, and
+  its owner can still delete it. Such a component is an ordinary one for editing: it can be moved, renamed,
+  written with the whole `components` list, removed, and put back by an undo or a revert, as long as it stays
+  without a pin. Nothing else may leave a component without a `ref`: a new component, or one that had a pin,
+  needs one (refused as `invalid`, "needs ref"), and giving the bare component a `ref` is a new pin like any
+  other (the usual checks). Access is read once for the whole copy, with the caller's roles at that
+  moment. A pin to a document that does not exist any more is kept.
 - **The answer** is 201 `{project: {id, name, org_id, role, kind, org_visible}, from, documents, folders,
-  pins_to_source}`. `pins_to_source` counts the pins kept into the source: when it is above 0 the copy uses
-  the source as the source's other users do.
+  pins_to_source, pins_dropped}`. `pins_to_source` counts the pins kept into the source's project, deleted
+  documents included (the deletion of a project counts those too): when it is above 0 the copy uses the
+  source as the source's other users do. `pins_dropped` counts the pins dropped as above; nothing else
+  about them is said, in the answer or in any error (the caller must not learn which projects there are).
 - **Order of checks and refusals.** The body (422); the source (404); a permit, at most 2 copies run on a
-  server at once and at most 1 for an organisation (429 `too many copies are running; try again in a moment`); the extensions' quotas for one
-  more project and for the copy's documents (402, or the refusal's own status); the caps, 1000 documents, 1000
-  folders and 512 MiB of encoded snapshots, checked before and while copying (422 `the project is too large to
-  copy (at most 1000 documents, 1000 folders and 512 MiB)`); a folder or document that went while it was being
-  copied (409 `the project changed while it was being copied; try again`). It is all or nothing: a refused or
+  server at once and at most 1 for an organisation (429 `too many copies are running; try again in a moment`);
+  the extensions' quota for one more project (402, or the refusal's own status); the caps, 1000 documents,
+  1000 folders and 512 MiB of encoded snapshots, checked on two counts before anything is read and again on
+  the rows listed and while copying (422 `the project is too large to copy (at most 1000 documents, 1000
+  folders and 512 MiB)`); the extensions' quota for the copy's documents (as for the first); a folder or
+  document that went while it was being copied (409 `the project changed while it was being copied; try
+  again`). It is all or nothing: a refused or
   dropped copy leaves no project and no stored snapshot. It runs under the normal request time limit.
 - **Editions.** A copy emits `ProjectCreated` then `ProjectCopied {org, project, from, documents, by}`, and asks
-  `quota` for `Quota::Projects` and then for `Quota::MoreDocuments(n)`, `n` the documents it will hold.
+  `quota` for `Quota::Projects` and then for `Quota::MoreDocuments(n)`, `n` the documents it will hold (never
+  more than 1000: a project over the caps is refused before the second is asked).
 
 ## Close codes
 

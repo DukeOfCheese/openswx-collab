@@ -460,6 +460,11 @@ pub const INSERT_FOLDER: &str = "INSERT INTO folders (id, project_id, parent_id,
 pub const FOLDER_BY_ID: &str =
     "SELECT id, project_id, parent_id, name, created_at FROM folders WHERE id = $1";
 
+/// [`super::Store::project_sizes`].
+pub const PROJECT_SIZES: &str = "SELECT \
+     (SELECT COUNT(*) FROM documents WHERE project_id = $1 AND deleted_at IS NULL), \
+     (SELECT COUNT(*) FROM folders WHERE project_id = $1)";
+
 /// [`super::Store::folders_in_project`], [`super::Tx::folders_in_project`].
 pub const FOLDERS_IN_PROJECT: &str = "SELECT id, project_id, parent_id, name, created_at \
      FROM folders WHERE project_id = $1 ORDER BY name, id";

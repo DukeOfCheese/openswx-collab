@@ -594,6 +594,11 @@ impl TestServer {
             .unwrap_or_else(|e| panic!("{statement}: {e}"));
     }
 
+    /// [`TestServer::sql`] that answers the database's refusal instead of panicking.
+    pub async fn try_sql(&self, statement: &str) -> anyhow::Result<()> {
+        self.db.execute(statement).await
+    }
+
     /// The one value a query of the test's own answers.
     pub async fn scalar<T>(&self, query: &str) -> T
     where
@@ -2040,6 +2045,10 @@ impl Store for FlakyStore {
 
     async fn folders_in_project(&self, project_id: &str) -> anyhow::Result<Vec<Folder>> {
         self.inner().folders_in_project(project_id).await
+    }
+
+    async fn project_sizes(&self, project_id: &str) -> anyhow::Result<(i64, i64)> {
+        self.inner().project_sizes(project_id).await
     }
 
     async fn changes_between(
