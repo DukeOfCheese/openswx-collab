@@ -121,7 +121,8 @@ async fn any_member_starts_a_project_and_owns_it() {
     let arm = body["id"].as_str().unwrap().to_owned();
     assert_eq!(
         body,
-        json!({"id": arm, "name": "Arm", "org_id": w.org, "role": "owner"})
+        json!({"id": arm, "name": "Arm", "org_id": w.org, "role": "owner",
+               "kind": "project", "org_visible": true})
     );
     let stored = server
         .state
@@ -215,7 +216,8 @@ async fn only_project_owners_rename_or_delete_a_project() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         body,
-        json!({"id": w.project, "name": "Rover II", "org_id": w.org})
+        json!({"id": w.project, "name": "Rover II", "org_id": w.org, "role": "owner",
+               "kind": "project", "org_visible": true})
     );
     assert_eq!(
         server
