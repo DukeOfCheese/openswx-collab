@@ -1,0 +1,462 @@
+//! Copying a project as a new one: the pure parts and the reading phase of
+//! `POST /api/projects/{project}/copy` ([`crate::routes::project_copy`]).
+//!
+//! - **What is copied.** The folders (the same tree, new ids) and every live document: its content
+//!   as the store holds it durably ([`load_head_doc`], never a room, so it is the same on every
+//!   node), written as one new snapshot at seq 0, epoch 0, with a fresh conflict index. History,
+//!   named versions, locks, presence and member rows are not copied.
+//! - **Blobs** are stored per organisation and the copy stays in the source's organisation, so it
+//!   shares them by hash: nothing is duplicated, and deleting the source never removes them.
+//! - **Pins.** A component's `ref` `{document, seq}` that names a source document at exactly the
+//!   seq that was copied becomes `{document: <its copy>, seq: 0}` ([`repin`]); every other pin
+//!   (an older state, a document of another project, a deleted document) is left as it was. Each
+//!   document is copied as it was when it was read, not all at one instant; that rule keeps every
+//!   pin right anyway. No assembly walk is made: the trees are the source's, renamed one to one.
+//! - **Atomicity.** Everything that can fail (reading, re-pinning, encoding, writing the snapshot
+//!   files) happens here, before the route's one transaction; a failure removes the files
+//!   written so far ([`forget`]).
+//! - **Bounds.** At most [`MAX_COPY_DOCUMENTS`] documents, [`MAX_COPY_FOLDERS`] folders and
+//!   [`MAX_COPY_BYTES`] of encoded snapshots; at most [`COPIES_AT_ONCE`] copies run on a server.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use anyhow::Context as _;
+use oswx_core::{Index, Seq, Value};
+
+use crate::assemblies;
+use crate::error::ApiError;
+use crate::snapshot::{self, load_head_doc, snapshot_key};
+use crate::state::AppState;
+use crate::store::{AssemblyRefRow, Document, Folder, Id, SnapshotRow, new_id};
+
+/// The most live documents a copy takes.
+pub const MAX_COPY_DOCUMENTS: usize = 1000;
+/// The most folders a copy takes.
+pub const MAX_COPY_FOLDERS: usize = 1000;
+/// The most encoded snapshot bytes a copy writes: 512 MiB.
+pub const MAX_COPY_BYTES: u64 = 512 << 20;
+/// How many copies run on a server at once.
+pub const COPIES_AT_ONCE: usize = 2;
+/// What a copy over a cap is told (422).
+pub const TOO_LARGE: &str =
+    "the project is too large to copy (at most 1000 documents, 1000 folders and 512 MiB)";
+/// What a copy asked for while [`COPIES_AT_ONCE`] run is told (429).
+pub const COPIES_BUSY: &str = "too many copies are running; try again in a moment";
+
+/// 422 [`TOO_LARGE`] when either count is over its cap.
+pub fn copy_fits(documents: usize, folders: usize) -> Result<(), ApiError> {
+    if documents > MAX_COPY_DOCUMENTS || folders > MAX_COPY_FOLDERS {
+        return Err(ApiError::Unprocessable(TOO_LARGE.into()));
+    }
+    Ok(())
+}
+
+/// Folders ordered so that a parent comes before its children (siblings keep their order); a
+/// parent that is not among them, or a cycle, is an error.
+pub fn parents_first(folders: Vec<Folder>) -> anyhow::Result<Vec<Folder>> {
+    let known: HashSet<&str> = folders.iter().map(|f| f.id.as_str()).collect();
+    let mut children: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut roots = Vec::new();
+    for (i, f) in folders.iter().enumerate() {
+        match f.parent_id.as_deref() {
+            None => roots.push(i),
+            Some(parent) if known.contains(parent) => {
+                children.entry(parent).or_default().push(i);
+            }
+            Some(_) => anyhow::bail!("a folder has a parent that is not in the project"),
+        }
+    }
+    let mut order = Vec::with_capacity(folders.len());
+    let mut queue: std::collections::VecDeque<usize> = roots.into();
+    while let Some(i) = queue.pop_front() {
+        order.push(i);
+        if let Some(kids) = children.get(folders[i].id.as_str()) {
+            queue.extend(kids.iter().copied());
+        }
+    }
+    anyhow::ensure!(order.len() == folders.len(), "the folders form a cycle");
+    let mut slots: Vec<Option<Folder>> = folders.into_iter().map(Some).collect();
+    Ok(order.into_iter().filter_map(|i| slots[i].take()).collect())
+}
+
+/// New ids for the copy: source id to new id, for folders and for documents (with the seq of the
+/// source document that was copied, once it is known).
+#[derive(Debug, Default)]
+pub struct IdMap {
+    pub folders: HashMap<Id, Id>,
+    pub documents: HashMap<Id, (Id, Seq)>,
+}
+
+/// The document with every component whose `ref` is exactly `(d, s)` for `d -> (d', s)` in `map`
+/// rewritten to `{document: d', seq: 0}` (the ref's other keys, such as `version`, kept; so is
+/// everything else of the component). Answers the new document and how many refs into `source`
+/// (the ids of the source's documents) it left as they were.
+pub fn repin(doc: &Value, map: &HashMap<Id, (Id, Seq)>, source: &HashSet<Id>) -> (Value, usize) {
+    let (Value::Map(top), Some(Value::Keyed(components))) = (doc, doc.at(&["components"])) else {
+        return (doc.clone(), 0);
+    };
+    let mut left = 0;
+    let mut out = components.clone();
+    for (id, _, component) in components.iter() {
+        let Value::Map(c) = component else { continue };
+        let Some(Value::Map(r)) = c.get("ref") else {
+            continue;
+        };
+        let (Some(Value::Str(d)), Some(Value::Int(s))) = (r.get("document"), r.get("seq")) else {
+            continue;
+        };
+        match map.get(&**d) {
+            Some((copy, seq)) if u64::try_from(*s).is_ok_and(|s| s == *seq) => {
+                let r = r
+                    .update("document".into(), Value::Str(copy.as_str().into()))
+                    .update("seq".into(), Value::Int(0));
+                let c = c.update("ref".into(), Value::Map(r));
+                if let Some(next) = out.updated(id, Value::Map(c)) {
+                    out = next;
+                }
+            }
+            _ if source.contains(&**d) => left += 1,
+            _ => {}
+        }
+    }
+    (
+        Value::Map(top.update("components".into(), Value::Keyed(out))),
+        left,
+    )
+}
+
+/// What [`prepare`] made: the rows the route inserts, and the files already written.
+#[derive(Debug)]
+pub struct Prepared {
+    /// The new folders, parents first.
+    pub folders: Vec<Folder>,
+    /// The new documents with their snapshot rows.
+    pub documents: Vec<(Document, SnapshotRow)>,
+    /// The `assembly_refs` rows of each new assembly.
+    pub refs: Vec<(Id, Vec<AssemblyRefRow>)>,
+    /// Documents outside the copy that a pin kept names, in ascending id order.
+    pub outside: Vec<Id>,
+    /// How many refs into the source were kept (so the copy uses it).
+    pub pins_to_source: usize,
+    /// The storage keys of the snapshots written.
+    pub keys: Vec<String>,
+}
+
+/// The reading phase. For each live document of `docs`: its durable head from the store (never a
+/// room), re-pinned and encoded, written to storage under its new key, counting bytes against
+/// [`MAX_COPY_BYTES`]. `folders` are the source's folders. The new rows belong to the project
+/// `project`, and the caller `by` made them. On any error, removes what was written.
+pub async fn prepare(
+    state: &AppState,
+    project: &str,
+    by: &Id,
+    folders: Vec<Folder>,
+    docs: Vec<Document>,
+) -> Result<Prepared, ApiError> {
+    let mut keys = Vec::new();
+    match read_and_write(state, project, by, folders, docs, &mut keys).await {
+        Ok(mut prepared) => {
+            prepared.keys = keys;
+            Ok(prepared)
+        }
+        Err(err) => {
+            forget(state, &keys).await;
+            Err(err)
+        }
+    }
+}
+
+/// [`prepare`] without the clean-up: the keys it wrote go to `keys` as it goes.
+async fn read_and_write(
+    state: &AppState,
+    project: &str,
+    by: &Id,
+    folders: Vec<Folder>,
+    docs: Vec<Document>,
+    keys: &mut Vec<String>,
+) -> Result<Prepared, ApiError> {
+    let now = state.clock.now();
+    let mut ids = IdMap::default();
+    for f in &folders {
+        ids.folders.insert(f.id.clone(), new_id());
+    }
+    let new_ids: HashMap<Id, Id> = docs.iter().map(|d| (d.id.clone(), new_id())).collect();
+    let source: HashSet<Id> = docs.iter().map(|d| d.id.clone()).collect();
+
+    let folders = parents_first(folders)?
+        .into_iter()
+        .map(|f| Folder {
+            id: ids.folders[&f.id].clone(),
+            project_id: project.to_owned(),
+            parent_id: f.parent_id.as_ref().map(|p| ids.folders[p].clone()),
+            name: f.name,
+            created_at: now,
+        })
+        .collect();
+
+    let mut bytes = 0u64;
+    let mut out: Vec<(Document, SnapshotRow)> = Vec::with_capacity(docs.len());
+    // Assemblies wait until every seq that was copied is known (their pins depend on them).
+    let mut waiting: Vec<(Document, Value)> = Vec::new();
+    let write = |document: Document,
+                 bytes_in: bytes::Bytes,
+                 bytes: &mut u64,
+                 keys: &mut Vec<String>|
+     -> Result<(Document, SnapshotRow, bytes::Bytes), ApiError> {
+        *bytes += bytes_in.len() as u64;
+        if *bytes > MAX_COPY_BYTES {
+            return Err(ApiError::Unprocessable(TOO_LARGE.into()));
+        }
+        let key = snapshot_key(&document.id, 0, 0);
+        keys.push(key.clone());
+        let row = SnapshotRow {
+            document_id: document.id.clone(),
+            epoch: 0,
+            seq: 0,
+            key,
+            size: i64::try_from(bytes_in.len()).map_err(anyhow::Error::from)?,
+            created_at: document.created_at,
+        };
+        Ok((document, row, bytes_in))
+    };
+    for d in docs {
+        let (content, _, seq) = load_head_doc(state.store.as_ref(), state.blobs.as_ref(), &d.id)
+            .await
+            .with_context(|| format!("could not read document {} to copy it", d.id))?;
+        let new = new_ids[&d.id].clone();
+        ids.documents.insert(d.id.clone(), (new.clone(), seq));
+        let copy = Document {
+            id: new,
+            project_id: project.to_owned(),
+            folder_id: match &d.folder_id {
+                None => None,
+                Some(f) => Some(
+                    ids.folders
+                        .get(f)
+                        .cloned()
+                        .context("a document is in a folder that is not in the project")?,
+                ),
+            },
+            name: d.name,
+            kind: d.kind,
+            format_version: d.format_version,
+            head_seq: 0,
+            created_by: by.clone(),
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+        };
+        if copy.kind == "assembly" {
+            waiting.push((copy, content));
+        } else {
+            let encoded = tokio::task::spawn_blocking(move || {
+                snapshot::encode(&content, &Index::default(), 0)
+            })
+            .await?;
+            let (document, row, encoded) = write(copy, encoded, &mut bytes, keys)?;
+            state.blobs.put(&row.key, encoded).await?;
+            out.push((document, row));
+        }
+    }
+
+    let map = Arc::new(ids.documents);
+    let source = Arc::new(source);
+    let mut refs = Vec::new();
+    let mut left_pins = 0;
+    let mut outside = BTreeSet::new();
+    for (copy, content) in waiting {
+        let (map, source, asm) = (map.clone(), source.clone(), copy.id.clone());
+        let (content, left, rows, pinned) = tokio::task::spawn_blocking(move || {
+            let (content, left) = repin(&content, &map, &source);
+            let copies: HashSet<&Id> = map.values().map(|(id, _)| id).collect();
+            let outside: Vec<Id> = assemblies::pins(&content)
+                .values()
+                .map(|p| p.part.to_string())
+                .filter(|p| !copies.contains(p))
+                .collect();
+            let rows: Vec<AssemblyRefRow> = assemblies::rows(&content)
+                .into_iter()
+                .map(|r| AssemblyRefRow {
+                    assembly_id: asm.clone(),
+                    component_id: r.component_id,
+                    part_id: r.part_id,
+                    seq: i64::try_from(r.seq).unwrap_or(i64::MAX),
+                })
+                .collect();
+            (content, left, rows, outside)
+        })
+        .await?;
+        left_pins += left;
+        outside.extend(pinned);
+        if !rows.is_empty() {
+            refs.push((copy.id.clone(), rows));
+        }
+        let encoded =
+            tokio::task::spawn_blocking(move || snapshot::encode(&content, &Index::default(), 0))
+                .await?;
+        let (document, row, encoded) = write(copy, encoded, &mut bytes, keys)?;
+        state.blobs.put(&row.key, encoded).await?;
+        out.push((document, row));
+    }
+    Ok(Prepared {
+        folders,
+        documents: out,
+        refs,
+        outside: outside.into_iter().collect(),
+        pins_to_source: left_pins,
+        keys: Vec::new(),
+    })
+}
+
+/// Best-effort removal of written snapshots (an orphan file is harmless).
+pub async fn forget(state: &AppState, keys: &[String]) {
+    for key in keys {
+        if let Err(e) = state.blobs.delete(key).await {
+            tracing::warn!("could not remove the unused snapshot {key}: {e:#}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oswx_core::Plain;
+
+    fn folder(id: &str, parent: Option<&str>) -> Folder {
+        Folder {
+            id: id.into(),
+            project_id: "p".into(),
+            parent_id: parent.map(Into::into),
+            name: id.into(),
+            created_at: 0.0,
+        }
+    }
+
+    #[test]
+    fn copy_fits_at_the_caps() {
+        assert!(copy_fits(1000, 1000).is_ok());
+        for (d, f) in [(1001, 0), (0, 1001)] {
+            match copy_fits(d, f) {
+                Err(ApiError::Unprocessable(m)) => assert_eq!(m, TOO_LARGE),
+                other => panic!("expected TOO_LARGE, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parents_first_orders_a_deep_tree() {
+        // f0 is the top; f(i) is in f(i-1). Given deepest first.
+        let mut chain: Vec<Folder> = (0..50)
+            .map(|i| {
+                let parent = (i > 0).then(|| format!("f{}", i - 1));
+                folder(&format!("f{i}"), parent.as_deref())
+            })
+            .collect();
+        chain.reverse();
+        let ordered = parents_first(chain).unwrap();
+        let names: Vec<_> = ordered.iter().map(|f| f.id.clone()).collect();
+        let expected: Vec<_> = (0..50).map(|i| format!("f{i}")).collect();
+        assert_eq!(names, expected);
+        let unknown = vec![folder("a", Some("ghost"))];
+        assert!(parents_first(unknown).is_err());
+        let cycle = vec![folder("a", Some("b")), folder("b", Some("a"))];
+        assert!(parents_first(cycle).is_err());
+    }
+
+    fn json(j: serde_json::Value) -> Value {
+        fn plain(j: &serde_json::Value) -> Plain {
+            match j {
+                serde_json::Value::Null => Plain::Nil,
+                serde_json::Value::Bool(b) => Plain::from(*b),
+                serde_json::Value::Number(n) => match n.as_i64() {
+                    Some(i) => Plain::from(i),
+                    None => Plain::from(n.as_f64().unwrap()),
+                },
+                serde_json::Value::String(s) => Plain::from(s.as_str()),
+                serde_json::Value::Array(a) => Plain::Array(a.iter().map(plain).collect()),
+                serde_json::Value::Object(o) => Plain::Map(
+                    o.iter()
+                        .map(|(k, v)| (Plain::from(k.as_str()), plain(v)))
+                        .collect(),
+                ),
+            }
+        }
+        Value::from_plain(&plain(&j)).unwrap()
+    }
+
+    fn component(id: &str, part: &str, seq: i64) -> serde_json::Value {
+        serde_json::json!({"id": id, "name": format!("C-{id}"), "x": [1, 2, 3], "fixed": false,
+            "ref": {"document": part, "seq": seq, "version": "v1"}})
+    }
+
+    fn assembly(components: Vec<serde_json::Value>) -> Value {
+        json(
+            serde_json::json!({"components": components, "mates": [{"id": "m1", "a": "c1"}],
+            "features": []}),
+        )
+    }
+
+    fn ids() -> (HashMap<Id, (Id, Seq)>, HashSet<Id>) {
+        let map = HashMap::from([("P".to_owned(), ("P2".to_owned(), 3))]);
+        let source = HashSet::from(["P".to_owned()]);
+        (map, source)
+    }
+
+    fn ref_of(doc: &Value, component: &str) -> (String, i64, Option<String>) {
+        let Some(Value::Map(r)) = doc.at(&["components", component, "ref"]) else {
+            panic!("no ref");
+        };
+        let (Some(Value::Str(d)), Some(Value::Int(s))) = (r.get("document"), r.get("seq")) else {
+            panic!("a malformed ref");
+        };
+        let version = match r.get("version") {
+            Some(Value::Str(v)) => Some(v.to_string()),
+            _ => None,
+        };
+        (d.to_string(), *s, version)
+    }
+
+    #[test]
+    fn repin_maps_only_the_copied_state() {
+        let (map, source) = ids();
+        let doc = assembly(vec![
+            component("c1", "P", 3),
+            component("c2", "P", 1),
+            component("c3", "X", 5),
+        ]);
+        let (out, left) = repin(&doc, &map, &source);
+        assert_eq!(ref_of(&out, "c1"), ("P2".into(), 0, Some("v1".into())));
+        assert_eq!(ref_of(&out, "c2"), ("P".into(), 1, Some("v1".into())));
+        assert_eq!(ref_of(&out, "c3"), ("X".into(), 5, Some("v1".into())));
+        assert_eq!(left, 1, "only P@1 is a pin kept into the source");
+        let part = json(serde_json::json!({"features": []}));
+        let (same, left) = repin(&part, &map, &source);
+        assert_eq!(same, part);
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn repin_keeps_everything_but_the_ref() {
+        let (map, source) = ids();
+        let doc = assembly(vec![component("c1", "P", 3), component("c2", "X", 2)]);
+        let (out, _) = repin(&doc, &map, &source);
+        for key in ["id", "name", "x", "fixed"] {
+            assert_eq!(
+                out.at(&["components", "c1", key]),
+                doc.at(&["components", "c1", key]),
+                "{key}"
+            );
+        }
+        assert_eq!(out.at(&["mates"]), doc.at(&["mates"]));
+        assert_eq!(out.at(&["features"]), doc.at(&["features"]));
+        assert_eq!(out.at(&["components", "c2"]), doc.at(&["components", "c2"]));
+        assert_eq!(
+            out.at(&["components"]).map(|c| match c {
+                Value::Keyed(k) => k.len(),
+                _ => 0,
+            }),
+            Some(2)
+        );
+    }
+}

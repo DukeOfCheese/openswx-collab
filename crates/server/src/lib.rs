@@ -35,6 +35,7 @@ pub mod oauth;
 pub mod online;
 pub mod org_queue;
 pub mod pgbus;
+pub mod project_copy;
 #[cfg(test)]
 mod protocol_doc;
 pub mod purge;

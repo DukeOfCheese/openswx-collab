@@ -1,0 +1,979 @@
+//! `POST /api/projects/{project}/copy`: a project (a used library, say) copied as a new one.
+//! On SQLite, or on PostgreSQL when the tests run against it.
+//!
+//! A library is made by SQL (`kind = 'library'`), as the route that does it is another task's.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use common::*;
+use oswx_server::ext::{Context, Event, Extensions, Quota, Refusal};
+use oswx_server::project_copy::{COPIES_AT_ONCE, COPIES_BUSY, TOO_LARGE};
+use oswx_server::store::{Document, Id};
+use reqwest::StatusCode;
+use serde_json::{Value as Json, json};
+use sha2::{Digest as _, Sha256};
+
+// ------------------------------------------------------------------ helpers
+
+async fn ok(server: &TestServer, token: &str, path: &str, body: Json) -> Json {
+    let (status, body) = server.post(path, Some(token), body).await;
+    assert_eq!(status, StatusCode::CREATED, "{path}: {body}");
+    body
+}
+
+/// A project of the world's organisation, by the admin.
+async fn project(server: &TestServer, world: &World, name: &str) -> Id {
+    let body = ok(
+        server,
+        &world.admin,
+        &format!("/api/orgs/{}/projects", world.org),
+        json!({"name": name}),
+    )
+    .await;
+    body["id"].as_str().unwrap().to_owned()
+}
+
+/// A library of the world's organisation (made a library by SQL).
+async fn library(server: &TestServer, world: &World, name: &str) -> Id {
+    let id = project(server, world, name).await;
+    server
+        .sql(&format!(
+            "UPDATE projects SET kind = 'library' WHERE id = '{id}'"
+        ))
+        .await;
+    id
+}
+
+async fn folder(
+    server: &TestServer,
+    world: &World,
+    project: &str,
+    name: &str,
+    parent: Option<&str>,
+) -> Id {
+    let body = ok(
+        server,
+        &world.admin,
+        &format!("/api/projects/{project}/folders"),
+        json!({"name": name, "parent_id": parent}),
+    )
+    .await;
+    body["id"].as_str().unwrap().to_owned()
+}
+
+async fn doc(
+    server: &TestServer,
+    world: &World,
+    project: &str,
+    name: &str,
+    kind: &str,
+    content: Json,
+    folder: Option<&str>,
+) -> Id {
+    let body = ok(
+        server,
+        &world.admin,
+        &format!("/api/projects/{project}/documents"),
+        json!({"name": name, "kind": kind, "content": content, "folder_id": folder}),
+    )
+    .await;
+    body["id"].as_str().unwrap().to_owned()
+}
+
+async fn part_in(server: &TestServer, world: &World, project: &str, name: &str) -> Id {
+    doc(server, world, project, name, "part", part(), None).await
+}
+
+async fn asm_in(
+    server: &TestServer,
+    world: &World,
+    project: &str,
+    name: &str,
+    components: Vec<Json>,
+) -> Id {
+    doc(
+        server,
+        world,
+        project,
+        name,
+        "assembly",
+        assembly(components, vec![]),
+        None,
+    )
+    .await
+}
+
+/// Changes the part's depth `times` times, live (its head is then `times` further).
+async fn edit(server: &TestServer, world: &World, part: &str, times: i64) {
+    let mut live = Live::connect(server, part, &world.admin).await;
+    for n in 0..times {
+        live.change(vec![set_depth(20 + n)], vec![], vec![])
+            .await
+            .seq();
+    }
+    live.close().await;
+}
+
+async fn content_of(server: &TestServer, token: &str, doc: &str) -> (i64, Json) {
+    let (status, body) = server
+        .get(&format!("/api/documents/{doc}/content"), Some(token))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    (body["seq"].as_i64().unwrap(), body["content"].clone())
+}
+
+async fn copy(server: &TestServer, token: &str, source: &str, body: Json) -> (StatusCode, Json) {
+    server
+        .post(&format!("/api/projects/{source}/copy"), Some(token), body)
+        .await
+}
+
+async fn copy_ok(server: &TestServer, world: &World, source: &str, name: &str) -> Json {
+    let (status, body) = copy(server, &world.admin, source, json!({"name": name})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body
+}
+
+async fn docs_of(server: &TestServer, token: &str, project: &str) -> Vec<Json> {
+    let (status, body) = server
+        .get(&format!("/api/projects/{project}/documents"), Some(token))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body.as_array().unwrap().clone()
+}
+
+async fn named(server: &TestServer, token: &str, project: &str, name: &str) -> Id {
+    docs_of(server, token, project)
+        .await
+        .iter()
+        .find(|d| d["name"] == name)
+        .unwrap_or_else(|| panic!("no document {name}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn folders_of(server: &TestServer, token: &str, project: &str) -> Vec<Json> {
+    let (status, body) = server
+        .get(&format!("/api/projects/{project}/folders"), Some(token))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body.as_array().unwrap().clone()
+}
+
+async fn count(server: &TestServer, query: &str) -> i64 {
+    server.scalar::<i64>(query).await
+}
+
+async fn projects_in(server: &TestServer, org: &str) -> i64 {
+    count(
+        server,
+        &format!("SELECT COUNT(*) FROM projects WHERE org_id = '{org}'"),
+    )
+    .await
+}
+
+/// The component of `content` with this id, as `(document, seq, version)` of its ref.
+fn pin(content: &Json, id: &str) -> (String, i64, Json) {
+    let c = content["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap_or_else(|| panic!("no component {id}"));
+    (
+        c["ref"]["document"].as_str().unwrap().to_owned(),
+        c["ref"]["seq"].as_i64().unwrap(),
+        c["ref"]["version"].clone(),
+    )
+}
+
+async fn references(server: &TestServer, token: &str, doc: &str) -> Json {
+    let (status, body) = server
+        .get(&format!("/api/documents/{doc}/references"), Some(token))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+async fn used_in(server: &TestServer, token: &str, doc: &str) -> Vec<(String, Vec<i64>)> {
+    let (status, body) = server
+        .get(&format!("/api/documents/{doc}/used-in"), Some(token))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut out: Vec<(String, Vec<i64>)> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| {
+            (
+                u["document"]["id"].as_str().unwrap().to_owned(),
+                u["components"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c["seq"].as_i64().unwrap())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+// ------------------------------------------------------------------ the copy
+
+#[tokio::test]
+async fn a_used_library_is_copied_and_stays_a_library() {
+    let (server, world) = world().await;
+    let lib = library(&server, &world, "Lib").await;
+    let f = folder(&server, &world, &lib, "F", None).await;
+    let g = folder(&server, &world, &lib, "G", Some(&f)).await;
+    let p = doc(&server, &world, &lib, "P", "part", part(), Some(&g)).await;
+    edit(&server, &world, &p, 3).await;
+    let a = doc(
+        &server,
+        &world,
+        &lib,
+        "A",
+        "assembly",
+        assembly(vec![component("c1", &p, 3, Some("v3"))], vec![]),
+        Some(&f),
+    )
+    .await;
+    // Assembly B in the world's project (Q) uses the library's P.
+    let b = asm_in(
+        &server,
+        &world,
+        &world.project,
+        "B",
+        vec![component("c1", &p, 3, None)],
+    )
+    .await;
+    let b_before = references(&server, &world.admin, &b).await;
+
+    let answer = copy_ok(&server, &world, &lib, "L work").await;
+    let new = answer["project"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        answer["project"],
+        json!({"id": new, "name": "L work", "org_id": world.org, "role": "owner",
+               "kind": "project", "org_visible": true})
+    );
+    assert_eq!(answer["from"], json!(lib));
+    assert_eq!(answer["documents"], 2);
+    assert_eq!(answer["folders"], 2);
+    assert_eq!(answer["pins_to_source"], 0);
+
+    // The library is as it was, and so are its users.
+    let kind = server
+        .scalar::<String>(&format!("SELECT kind FROM projects WHERE id = '{lib}'"))
+        .await;
+    assert_eq!(kind, "library");
+    assert_eq!(references(&server, &world.admin, &b).await, b_before);
+
+    // The folder tree: the same names and structure, new ids.
+    let folders = folders_of(&server, &world.admin, &new).await;
+    assert_eq!(folders.len(), 2);
+    let fc = folders.iter().find(|x| x["name"] == "F").unwrap();
+    let gc = folders.iter().find(|x| x["name"] == "G").unwrap();
+    assert!(fc["parent_id"].is_null());
+    assert_eq!(gc["parent_id"], fc["id"]);
+    assert_ne!(fc["id"], json!(f));
+    assert_ne!(gc["id"], json!(g));
+
+    // The documents: mapped folders, seq 0, the library's head content.
+    let docs = docs_of(&server, &world.admin, &new).await;
+    assert_eq!(docs.len(), 2);
+    let pc = docs.iter().find(|d| d["name"] == "P").unwrap();
+    let ac = docs.iter().find(|d| d["name"] == "A").unwrap();
+    assert_eq!(pc["folder_id"], gc["id"]);
+    assert_eq!(ac["folder_id"], fc["id"]);
+    for d in [pc, ac] {
+        assert_eq!(d["seq"], 0);
+        assert_eq!(d["project_id"], json!(new));
+    }
+    let pc_id = pc["id"].as_str().unwrap();
+    let (src_seq, src_content) = content_of(&server, &world.admin, &p).await;
+    assert_eq!(src_seq, 3);
+    let (seq, copied) = content_of(&server, &world.admin, pc_id).await;
+    assert_eq!(seq, 0);
+    assert_eq!(copied, src_content);
+    assert_ne!(pc_id, p);
+    assert_ne!(ac["id"], json!(a));
+
+    // No history, no versions.
+    for d in [pc_id, ac["id"].as_str().unwrap()] {
+        let changes = count(
+            &server,
+            &format!("SELECT COUNT(*) FROM changes WHERE document_id = '{d}'"),
+        )
+        .await;
+        assert_eq!(changes, 0);
+        let (status, versions) = server
+            .get(&format!("/api/documents/{d}/versions"), Some(&world.admin))
+            .await;
+        assert_eq!((status, versions), (StatusCode::OK, json!([])));
+    }
+}
+
+#[tokio::test]
+async fn assemblies_are_repinned_to_the_copies() {
+    let (server, world) = world().await;
+    let lib = library(&server, &world, "Lib").await;
+    let p = part_in(&server, &world, &lib, "P").await;
+    edit(&server, &world, &p, 2).await;
+    let s = asm_in(
+        &server,
+        &world,
+        &lib,
+        "S",
+        vec![component("c1", &p, 2, None)],
+    )
+    .await;
+    let x = part_in(&server, &world, &world.project, "X").await;
+    let a = asm_in(
+        &server,
+        &world,
+        &lib,
+        "A",
+        vec![
+            component("c1", &p, 2, Some("two")),
+            component("c2", &p, 1, Some("one")),
+            component("c3", &s, 0, None),
+            component("c4", &x, 0, None),
+        ],
+    )
+    .await;
+
+    let answer = copy_ok(&server, &world, &lib, "Copy").await;
+    let new = answer["project"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        answer["documents"], 3,
+        "P, S and A (X is in another project)"
+    );
+    assert_eq!(answer["pins_to_source"], 1);
+    let (p2, s2, a2) = (
+        named(&server, &world.admin, &new, "P").await,
+        named(&server, &world.admin, &new, "S").await,
+        named(&server, &world.admin, &new, "A").await,
+    );
+
+    let (_, a_content) = content_of(&server, &world.admin, &a2).await;
+    assert_eq!(pin(&a_content, "c1"), (p2.clone(), 0, json!("two")));
+    assert_eq!(pin(&a_content, "c2"), (p.clone(), 1, json!("one")));
+    assert_eq!(pin(&a_content, "c3"), (s2.clone(), 0, Json::Null));
+    assert_eq!(pin(&a_content, "c4"), (x.clone(), 0, Json::Null));
+    let (_, s_content) = content_of(&server, &world.admin, &s2).await;
+    assert_eq!(pin(&s_content, "c1"), (p2.clone(), 0, Json::Null));
+    // The other parts of the component are as they were.
+    let (_, a_source) = content_of(&server, &world.admin, &a).await;
+    for key in ["name", "x", "fixed"] {
+        assert_eq!(
+            a_content["components"][0][key],
+            a_source["components"][0][key]
+        );
+    }
+
+    // Every component answers, and the references table agrees.
+    assert_eq!(
+        references(&server, &world.admin, &a2)
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(
+        references(&server, &world.admin, &s2)
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    // Who uses what.
+    let sorted = |mut v: Vec<(String, Vec<i64>)>| {
+        v.sort();
+        v
+    };
+    assert_eq!(
+        used_in(&server, &world.admin, &p2).await,
+        sorted(vec![(a2.clone(), vec![0]), (s2.clone(), vec![0])])
+    );
+    // (The copy's assembly uses the library's part only through its pin at state 1.)
+    assert_eq!(
+        used_in(&server, &world.admin, &p).await,
+        sorted(vec![(a, vec![1, 2]), (s, vec![2]), (a2, vec![1])])
+    );
+}
+
+#[tokio::test]
+async fn a_copy_with_only_head_pins_does_not_use_the_library() {
+    let (server, world) = world().await;
+    let lib = library(&server, &world, "Lib").await;
+    let p = part_in(&server, &world, &lib, "P").await;
+    asm_in(
+        &server,
+        &world,
+        &lib,
+        "A",
+        vec![component("c1", &p, 0, None)],
+    )
+    .await;
+    let answer = copy_ok(&server, &world, &lib, "Copy").await;
+    assert_eq!(answer["pins_to_source"], 0);
+    let (status, body) = server
+        .delete(&format!("/api/projects/{lib}"), Some(&world.admin))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+#[tokio::test]
+async fn the_copy_survives_the_library_and_shares_its_blobs() {
+    let (server, world) = world().await;
+    let lib = library(&server, &world, "Lib").await;
+    let bytes = b"a picture".to_vec();
+    let sha = hex::encode(Sha256::digest(&bytes));
+    let put = reqwest::Client::new()
+        .put(server.url(&format!("/api/projects/{lib}/blobs/{sha}")))
+        .bearer_auth(&world.admin)
+        .body(bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert!(put.status().is_success(), "{}", put.status());
+    let mut content = part();
+    content["thumb"] = json!({"$blob": sha, "len": bytes.len()});
+    let p = doc(&server, &world, &lib, "P", "part", content.clone(), None).await;
+
+    let new = copy_ok(&server, &world, &lib, "Copy").await["project"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, body) = server
+        .delete(&format!("/api/projects/{lib}"), Some(&world.admin))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    server.purged().await;
+    assert_eq!(
+        count(
+            &server,
+            &format!("SELECT COUNT(*) FROM documents WHERE id = '{p}'")
+        )
+        .await,
+        0,
+        "the library's rows are gone"
+    );
+
+    let p2 = named(&server, &world.admin, &new, "P").await;
+    let (_, copied) = content_of(&server, &world.admin, &p2).await;
+    assert_eq!(copied["thumb"], content["thumb"]);
+    let got = reqwest::Client::new()
+        .get(server.url(&format!("/api/projects/{new}/blobs/{sha}")))
+        .bearer_auth(&world.admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(got.status(), StatusCode::OK);
+    assert_eq!(got.bytes().await.unwrap().as_ref(), bytes.as_slice());
+    // One object in the organisation's storage, not two.
+    let blobs = server
+        .stored_under(&format!("orgs/{}/blobs/", world.org))
+        .await;
+    assert_eq!(
+        blobs.iter().filter(|k| k.ends_with(&sha)).count(),
+        1,
+        "{blobs:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_copy_reads_the_durable_head_of_open_documents() {
+    let (server, world) = world().await;
+    let lib = library(&server, &world, "Lib").await;
+    let p = part_in(&server, &world, &lib, "P").await;
+    let mut live = Live::connect(&server, &p, &world.admin).await;
+    assert_eq!(
+        live.change(vec![set_depth(77)], vec![], vec![]).await.seq(),
+        1
+    );
+    // (Still open: the copy does not wait for it to close.)
+    let new = copy_ok(&server, &world, &lib, "Copy").await["project"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p2 = named(&server, &world.admin, &new, "P").await;
+    let (seq, copied) = content_of(&server, &world.admin, &p2).await;
+    assert_eq!(seq, 0);
+    assert_eq!(copied["features"][1]["params"]["depth"], 77);
+    live.close().await;
+}
+
+#[tokio::test]
+async fn the_copy_reads_a_document_held_by_another_node() {
+    if !on_postgres() {
+        return;
+    }
+    let (a, b) = TestServer::start_cluster(|_| {}).await;
+    let world = World::new(&a).await.unwrap();
+    let lib = library(&a, &world, "Lib").await;
+    let p = part_in(&a, &world, &lib, "P").await;
+    // Opened, and changed, on the second node.
+    let mut live = Live::connect(&b, &p, &world.admin).await;
+    assert_eq!(
+        live.change(vec![set_depth(55)], vec![], vec![]).await.seq(),
+        1
+    );
+    let new = copy_ok(&a, &world, &lib, "Copy").await["project"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let p2 = named(&a, &world.admin, &new, "P").await;
+    let (_, copied) = content_of(&a, &world.admin, &p2).await;
+    assert_eq!(copied["features"][1]["params"]["depth"], 55);
+    live.close().await;
+}
+
+#[tokio::test]
+async fn deleted_documents_versions_and_members_are_not_copied() {
+    let (server, world) = world().await;
+    let lib = library(&server, &world, "Lib").await;
+    let p = part_in(&server, &world, &lib, "P").await;
+    let gone = part_in(&server, &world, &lib, "Gone").await;
+    let (status, body) = server
+        .delete(&format!("/api/documents/{gone}"), Some(&world.admin))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    ok(
+        &server,
+        &world.admin,
+        &format!("/api/documents/{p}/versions"),
+        json!({"name": "v1"}),
+    )
+    .await;
+    let (_, dan) = world
+        .invite(&server, "dan@example.com", Some("Dan"), None, "member")
+        .await;
+    let (status, body) = server
+        .put(
+            &format!("/api/projects/{lib}/members/{dan}"),
+            Some(&world.admin),
+            json!({"role": "editor"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let answer = copy_ok(&server, &world, &lib, "Copy").await;
+    let new = answer["project"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(answer["documents"], 1);
+    let docs = docs_of(&server, &world.admin, &new).await;
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0]["name"], "P");
+    let p2 = docs[0]["id"].as_str().unwrap();
+    let (_, versions) = server
+        .get(&format!("/api/documents/{p2}/versions"), Some(&world.admin))
+        .await;
+    assert_eq!(versions, json!([]));
+    let (status, members) = server
+        .get(&format!("/api/projects/{new}/members"), Some(&world.admin))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let members = members.as_array().unwrap();
+    assert_eq!(members.len(), 1, "{members:?}");
+    assert_eq!(members[0]["id"], json!(world.admin_id));
+    assert_eq!(members[0]["role"], "owner");
+    // (The source's own members are as they were.)
+    let (_, source_members) = server
+        .get(&format!("/api/projects/{lib}/members"), Some(&world.admin))
+        .await;
+    assert_eq!(source_members.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn only_someone_who_opens_the_source_copies_it() {
+    let (server, world) = world().await;
+    // Eve owns another organisation (she joined by invite: the server is invite-only).
+    let (status, other) = server
+        .post(
+            "/api/orgs",
+            Some(&world.admin),
+            json!({"name": "Elsewhere"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{other}");
+    let other_org = other["id"].as_str().unwrap();
+    let (status, invite) = server
+        .post(
+            &format!("/api/orgs/{other_org}/invites"),
+            Some(&world.admin),
+            json!({"email": "eve@example.com", "role": "member", "projects": []}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{invite}");
+    let (eve, _) = server
+        .register_invited(
+            "eve@example.com",
+            Some("Eve"),
+            invite["token"].as_str().unwrap(),
+        )
+        .await;
+    let (bob, _) = world
+        .invite(&server, "bob@example.com", Some("Bob"), None, "member")
+        .await;
+    let (vic, _) = world
+        .invite(
+            &server,
+            "vic@example.com",
+            Some("Vic"),
+            Some("viewer"),
+            "member",
+        )
+        .await;
+    let hidden = library(&server, &world, "Hidden").await;
+    server
+        .sql(&format!(
+            "UPDATE projects SET org_visible = FALSE WHERE id = '{hidden}'"
+        ))
+        .await;
+    let before = projects_in(&server, &world.org).await;
+
+    // The same answer for a project nobody opens as for one that does not exist.
+    let (status, nothing) =
+        copy(&server, &world.admin, &"0".repeat(32), json!({"name": "X"})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(nothing["detail"], "no such project");
+    for (who, project) in [
+        (&eve, world.project.as_str()), // another organisation
+        (&bob, world.project.as_str()), // a member without a role row
+        (&bob, hidden.as_str()),        // a library hidden from the organisation
+    ] {
+        let (status, body) = copy(&server, who, project, json!({"name": "X"})).await;
+        assert_eq!((status, &body), (StatusCode::NOT_FOUND, &nothing));
+    }
+    assert_eq!(projects_in(&server, &world.org).await, before);
+
+    // A viewer row is enough; the copy is the caller's.
+    let (status, body) = copy(&server, &vic, &world.project, json!({"name": "Mine"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["project"]["role"], "owner");
+    let (status, members) = server
+        .get(
+            &format!(
+                "/api/projects/{}/members",
+                body["project"]["id"].as_str().unwrap()
+            ),
+            Some(&vic),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(members.as_array().unwrap().len(), 1);
+}
+
+/// Needs Task 2's access rule (an organisation's member opens a library that is visible to it).
+#[tokio::test]
+#[ignore = "needs the library access rule of Task 2"]
+async fn a_member_without_a_row_copies_a_visible_library() {
+    let (server, world) = world().await;
+    let (bob, _) = world
+        .invite(&server, "bob@example.com", Some("Bob"), None, "member")
+        .await;
+    let lib = library(&server, &world, "Lib").await;
+    part_in(&server, &world, &lib, "P").await;
+    let (status, body) = copy(&server, &bob, &lib, json!({"name": "Mine"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["project"]["role"], "owner");
+    assert_eq!(body["documents"], 1);
+}
+
+#[tokio::test]
+async fn a_hostile_copy_request_is_refused() {
+    let (server, world) = world().await;
+    let lib = library(&server, &world, "Lib").await;
+    part_in(&server, &world, &lib, "P").await;
+    let before = projects_in(&server, &world.org).await;
+    let keys = server.stored_under("docs/").await.len();
+    let zero = oswx_server::error::ZERO_CHARACTER;
+    let long = "x".repeat(1000);
+
+    let names = [
+        (json!(""), Some("name must not be empty")),
+        (json!(long), None),
+        (json!("a\u{0}"), Some(zero)),
+        (json!(7), None),
+        (Json::Null, None),
+    ];
+    for (name, message) in names {
+        let (status, body) = copy(&server, &world.admin, &lib, json!({"name": name})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}: {body}");
+        if let Some(message) = message {
+            assert_eq!(body["detail"], message);
+        }
+    }
+    let (status, body) = copy(&server, &world.admin, &lib, json!({})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    for kind in [
+        json!("Library"),
+        json!(""),
+        json!(long),
+        json!("library\u{0}"),
+        json!(7),
+        json!(["library"]),
+    ] {
+        let (status, body) = copy(
+            &server,
+            &world.admin,
+            &lib,
+            json!({"name": "X", "kind": kind}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{kind}: {body}");
+        assert_eq!(body["detail"], "kind must be \"project\" or \"library\"");
+    }
+
+    // The path.
+    let huge = "9".repeat(300);
+    let (status, _) = copy(&server, &world.admin, &huge, json!({"name": "X"})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = server
+        .post(
+            "/api/projects/%00/copy",
+            Some(&world.admin),
+            json!({"name": "X"}),
+        )
+        .await;
+    assert!(
+        status == StatusCode::NOT_FOUND || status == StatusCode::UNPROCESSABLE_ENTITY,
+        "{status} {body}"
+    );
+    let (status, _) = server
+        .post(
+            "/api/projects/../copy",
+            Some(&world.admin),
+            json!({"name": "X"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A body that is not JSON, or not an object.
+    let response = reqwest::Client::new()
+        .post(server.url(&format!("/api/projects/{lib}/copy")))
+        .bearer_auth(&world.admin)
+        .header("content-type", "application/json")
+        .body("not json")
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_client_error(), "{}", response.status());
+    let (status, body) = copy(&server, &world.admin, &lib, json!(["X"])).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    assert_eq!(projects_in(&server, &world.org).await, before);
+    assert_eq!(server.stored_under("docs/").await.len(), keys);
+
+    // Unknown fields are ignored; a null kind is a plain project.
+    let (status, body) = copy(
+        &server,
+        &world.admin,
+        &lib,
+        json!({"name": "Fine", "kind": null, "org": "elsewhere", "extra": [1]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["project"]["kind"], "project");
+    assert_eq!(body["project"]["org_id"], json!(world.org));
+    // A library may be asked for.
+    let body = ok(
+        &server,
+        &world.admin,
+        &format!("/api/projects/{lib}/copy"),
+        json!({"name": "Lib 2", "kind": "library"}),
+    )
+    .await;
+    assert_eq!(body["project"]["kind"], "library");
+}
+
+// ------------------------------------------------------------------ extensions
+
+#[derive(Default)]
+struct Seen {
+    refuse: bool,
+    quotas: Vec<Quota>,
+    events: Vec<Event>,
+}
+
+#[derive(Clone, Default)]
+struct Probe(Arc<Mutex<Seen>>);
+
+#[async_trait]
+impl Extensions for Probe {
+    async fn quota(&self, _ctx: &Context, _org: &Id, what: Quota) -> Result<(), Refusal> {
+        let mut seen = self.0.lock().unwrap();
+        seen.quotas.push(what);
+        if seen.refuse {
+            Err(Refusal::from("over the plan"))
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn on_event(&self, _ctx: &Context, event: &Event) {
+        self.0.lock().unwrap().events.push(event.clone());
+    }
+}
+
+async fn probed(probe: &Probe) -> (TestServer, World) {
+    let probe = probe.clone();
+    let server = TestServer::start_ext(Arc::new(probe), |_| {}).await;
+    let world = World::new(&server).await.unwrap();
+    (server, world)
+}
+
+#[tokio::test]
+async fn the_copy_asks_the_quotas_and_emits_two_events() {
+    let probe = Probe::default();
+    let (server, world) = probed(&probe).await;
+    let lib = library(&server, &world, "Lib").await;
+    part_in(&server, &world, &lib, "P").await;
+    asm_in(&server, &world, &lib, "A", vec![]).await;
+    {
+        let mut seen = probe.0.lock().unwrap();
+        seen.quotas.clear();
+        seen.events.clear();
+    }
+    let answer = copy_ok(&server, &world, &lib, "Copy").await;
+    let new = answer["project"]["id"].as_str().unwrap().to_owned();
+    {
+        let seen = probe.0.lock().unwrap();
+        assert_eq!(seen.quotas, [Quota::Projects, Quota::MoreDocuments(2)]);
+        assert_eq!(
+            seen.events,
+            [
+                Event::ProjectCreated {
+                    org: world.org.clone(),
+                    project: new.clone(),
+                    by: world.admin_id.clone()
+                },
+                Event::ProjectCopied {
+                    org: world.org.clone(),
+                    project: new,
+                    from: lib.clone(),
+                    documents: 2,
+                    by: world.admin_id.clone()
+                },
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&seen.events[1]).unwrap()["type"],
+            "project_copied"
+        );
+    }
+
+    // A refusal makes nothing.
+    probe.0.lock().unwrap().refuse = true;
+    let projects = projects_in(&server, &world.org).await;
+    let keys = server.stored_under("docs/").await.len();
+    let (status, body) = copy(&server, &world.admin, &lib, json!({"name": "No"})).await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
+    assert_eq!(projects_in(&server, &world.org).await, projects);
+    assert_eq!(server.stored_under("docs/").await.len(), keys);
+}
+
+// ------------------------------------------------------------------ failures
+
+#[tokio::test]
+async fn a_failed_copy_leaves_nothing() {
+    let (server, flaky) = TestServer::start_flaky(|_| {}).await;
+    let world = World::new(&server).await.unwrap();
+    let lib = library(&server, &world, "Lib").await;
+    part_in(&server, &world, &lib, "P").await;
+    part_in(&server, &world, &lib, "Q").await;
+    part_in(&server, &world, &lib, "R").await;
+    let projects = projects_in(&server, &world.org).await;
+    let keys = server.stored_under("docs/").await.len();
+
+    // The second document's insert fails: nothing stays.
+    flaky.fail_document_insert(2);
+    let (status, body) = copy(&server, &world.admin, &lib, json!({"name": "Copy"})).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    flaky.fail_document_insert(0);
+    assert_eq!(projects_in(&server, &world.org).await, projects);
+    assert_eq!(server.stored_under("docs/").await.len(), keys);
+
+    // A commit that fails for good: no project, and the snapshots are removed.
+    flaky.fail_commit(true);
+    let (status, body) = copy(&server, &world.admin, &lib, json!({"name": "Copy"})).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    flaky.fail_commit(false);
+    assert_eq!(projects_in(&server, &world.org).await, projects);
+    assert_eq!(server.stored_under("docs/").await.len(), keys);
+
+    // A commit that takes effect and then reports an error: the copy exists.
+    flaky.commit_then_fail(true);
+    let (status, body) = copy(&server, &world.admin, &lib, json!({"name": "Copy"})).await;
+    flaky.commit_then_fail(false);
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let new = body["project"]["id"].as_str().unwrap();
+    assert_eq!(projects_in(&server, &world.org).await, projects + 1);
+    assert_eq!(docs_of(&server, &world.admin, new).await.len(), 3);
+    assert_eq!(server.stored_under("docs/").await.len(), keys + 3);
+}
+
+#[tokio::test]
+async fn a_copy_too_large_is_refused() {
+    let (server, world) = world().await;
+    let lib = library(&server, &world, "Lib").await;
+    // 1,001 live documents, as rows only: no snapshot is read (or written) for the refusal.
+    let mut tx = server.state.store.begin().await.unwrap();
+    for n in 0..1001 {
+        tx.insert_document(&Document {
+            id: format!("{n:032x}"),
+            project_id: lib.clone(),
+            folder_id: None,
+            name: format!("D{n}"),
+            kind: "part".into(),
+            format_version: None,
+            head_seq: 0,
+            created_by: world.admin_id.clone(),
+            created_at: 1.0,
+            updated_at: 1.0,
+            deleted_at: None,
+        })
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let projects = projects_in(&server, &world.org).await;
+    let (status, body) = copy(&server, &world.admin, &lib, json!({"name": "Big"})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["detail"], TOO_LARGE);
+    assert_eq!(projects_in(&server, &world.org).await, projects);
+    assert!(server.stored_under("docs/").await.is_empty());
+}
+
+#[tokio::test]
+async fn the_third_copy_at_once_is_429() {
+    let (server, world) = world().await;
+    let lib = library(&server, &world, "Lib").await;
+    part_in(&server, &world, &lib, "P").await;
+    let permits: Vec<_> = (0..COPIES_AT_ONCE)
+        .map(|_| {
+            server
+                .state
+                .copies
+                .clone()
+                .try_acquire_owned()
+                .expect("a permit")
+        })
+        .collect();
+    let (status, body) = copy(&server, &world.admin, &lib, json!({"name": "Late"})).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["detail"], COPIES_BUSY);
+    drop(permits);
+    copy_ok(&server, &world, &lib, "On time").await;
+}

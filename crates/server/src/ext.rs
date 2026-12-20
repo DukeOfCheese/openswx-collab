@@ -113,6 +113,15 @@ pub enum Event {
     InviteRevoked { org: Id, invite: Id, by: Id },
     /// A project was created; its creator owns it.
     ProjectCreated { org: Id, project: Id, by: Id },
+    /// A project was copied as a new one (after its `ProjectCreated`); `documents` is how many
+    /// documents the copy holds.
+    ProjectCopied {
+        org: Id,
+        project: Id,
+        from: Id,
+        documents: u64,
+        by: Id,
+    },
     /// A project was renamed.
     ProjectRenamed { org: Id, project: Id, by: Id },
     /// A project was deleted with everything in it.
@@ -590,6 +599,8 @@ pub enum Quota {
     Documents,
     /// Stored blob bytes: this many more.
     BlobBytes(u64),
+    /// This many more documents at once (a project copy).
+    MoreDocuments(u64),
 }
 
 #[async_trait]
