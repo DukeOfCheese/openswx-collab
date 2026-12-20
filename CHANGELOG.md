@@ -7,6 +7,23 @@ protocol or the database; the change is listed here).
 ## Unreleased
 
 ### Added
+- Libraries: a project is a plain project or a library (`kind`), and a library is visible to the whole
+  organisation (`org_visible`, true by default; no route changes it). A member of the organisation with no
+  role row in a visible library opens it as a viewer, at no seat and no quota, over REST and the WebSocket;
+  a role row wins; a plain project is not affected. See "Libraries" in `docs/protocol.md`.
+  - `POST /api/orgs/{id}/projects` takes `kind` (`project` or `library`; anything else is 422), and
+    `PATCH /api/projects/{id}` takes `kind` as well as `name` (owners; with neither, 422 `nothing to
+    change`). Every answer showing a project now carries `kind` and `org_visible`, and `PATCH` answers the
+    project as it now is, with the caller's `role`.
+  - `GET /api/orgs/{id}/libraries`: the libraries the caller can open.
+  - A library counts as a project against `Quota::Projects`; changing a kind checks no quota.
+  - A library that becomes a project closes the connections of members who had it only through the
+    organisation (4403, on every node); members with a role row stay. A library whose parts assemblies in
+    other projects use cannot become a project: 409, with `copy_instead: true` in `detail`.
+  - A sixth migration, `0006_libraries`: `projects.kind` (default `project`) and `projects.org_visible`
+    (default true), so every existing project stays a plain, visible project.
+  - For editions: the new event `Event::ProjectKindChanged { org, project, kind, by }` (`project_kind_changed`),
+    announced after `ProjectRenamed` when a request does both.
 - Seams for editions with extensions (an extension is a separate program that calls `oswx_serverd::run`;
   the open server is unchanged without one):
   - The refusing and notifying hooks of `Extensions` (`may_add_member`, `member_added`, `member_removed`,
