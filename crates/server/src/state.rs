@@ -74,6 +74,8 @@ pub struct AppState {
     /// The background jobs this node runs when it holds their leases ([`crate::jobs`]); ended by
     /// [`AppState::shutdown`], which then releases the leases.
     pub job_set: Arc<crate::jobs::JobSet>,
+    /// How many project copies run at once ([`crate::project_copy::COPIES_AT_ONCE`] permits).
+    pub copies: Arc<tokio::sync::Semaphore>,
 }
 
 /// What the revoking steps of [`AppState::commit_then`] know of the commit.
@@ -242,6 +244,9 @@ impl AppState {
             ready_cache: crate::routes::meta::READY_CACHE,
             limits,
             job_set: Arc::default(),
+            copies: Arc::new(tokio::sync::Semaphore::new(
+                crate::project_copy::COPIES_AT_ONCE,
+            )),
         }
     }
 
