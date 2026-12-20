@@ -1776,4 +1776,12 @@ pub trait Tx: Send {
 
     /// The accounts that are members of an organisation, by id.
     async fn org_member_ids(&mut self, org_id: &str) -> anyhow::Result<Vec<Id>>;
+
+    /// The members of an organisation below admin who have no row in `project_id`: the ones who
+    /// can reach a library only by the organisation's rule, by id.
+    async fn org_view_only_ids(
+        &mut self,
+        org_id: &str,
+        project_id: &str,
+    ) -> anyhow::Result<Vec<Id>>;
 }

@@ -1011,4 +1011,69 @@ async fn a_copy_dropped_midway_removes_what_it_wrote() {
     server.state.after_commits.idle().await;
     assert_eq!(server.stored_under("docs/").await.len(), keys);
     assert_eq!(projects_in(&server, &world.org).await, projects);
+    // (the organisation's slot was released with the dropped request)
+    assert!(server.state.copying_orgs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_second_copy_in_one_organisation_is_429_while_another_organisation_copies() {
+    let (server, world) = world().await;
+    let lib = library(&server, &world, "Lib").await;
+    part_in(&server, &world, &lib, "P").await;
+    let other = ok(&server, &world.admin, "/api/orgs", json!({"name": "Other"})).await;
+    let other = other["id"].as_str().unwrap().to_owned();
+    let theirs = ok(
+        &server,
+        &world.admin,
+        &format!("/api/orgs/{other}/projects"),
+        json!({"name": "Theirs"}),
+    )
+    .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    part_in(&server, &world, &theirs, "Q").await;
+    // a copy of the first organisation is running (its slot is taken)
+    let slot = oswx_server::project_copy::OrgCopy::take(&server.state, &world.org).expect("a slot");
+    let (status, body) = copy(&server, &world.admin, &lib, json!({"name": "Late"})).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["detail"], COPIES_BUSY);
+    let (status, body) = copy(&server, &world.admin, &theirs, json!({"name": "Fine"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    drop(slot);
+    copy_ok(&server, &world, &lib, "On time").await;
+    // (a refused or finished copy leaves no slot behind)
+    assert!(server.state.copying_orgs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_document_deleted_while_it_is_being_copied_is_409_and_leaves_nothing() {
+    let (server, blobs) = TestServer::start_blobs(|_| {}).await;
+    let world = World::new(&server).await.unwrap();
+    let lib = library(&server, &world, "Lib").await;
+    part_in(&server, &world, &lib, "P").await;
+    let gone = part_in(&server, &world, &lib, "Gone").await;
+    let projects = projects_in(&server, &world.org).await;
+    let keys = server.stored_under("docs/").await.len();
+    blobs.put_delay(std::time::Duration::from_secs(1));
+    let (copied, deleted) = tokio::join!(
+        copy(&server, &world.admin, &lib, json!({"name": "Racing"})),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            server
+                .delete(&format!("/api/documents/{gone}"), Some(&world.admin))
+                .await
+        }
+    );
+    blobs.put_delay(std::time::Duration::ZERO);
+    assert_eq!(deleted.0, StatusCode::NO_CONTENT, "{}", deleted.1);
+    assert_eq!(copied.0, StatusCode::CONFLICT, "{}", copied.1);
+    assert_eq!(
+        copied.1["detail"],
+        "the project changed while it was being copied; try again"
+    );
+    server.state.after_commits.idle().await;
+    assert_eq!(projects_in(&server, &world.org).await, projects);
+    // (the deleted document's own snapshots may be purged meanwhile; the copy leaves none)
+    assert!(server.stored_under("docs/").await.len() <= keys);
 }

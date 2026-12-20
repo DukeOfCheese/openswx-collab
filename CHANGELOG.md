@@ -18,17 +18,18 @@ protocol or the database; the change is listed here).
   - `GET /api/orgs/{id}/libraries`: the libraries the caller can open.
   - A library counts as a project against `Quota::Projects`; changing a kind checks no quota.
   - A library that becomes a project closes the connections of members who had it only through the
-    organisation (4403, on every node); members with a role row stay. A library whose parts assemblies in
+    organisation (4403, on every node); members with a role row stay. (Done in the background, for the members with no row who are below admin, so a large organisation does not hold up the answer.) A library whose parts assemblies in
     other projects use cannot become a project: 409, with `copy_instead: true` in `detail` (copy it instead).
   - A sixth migration, `0006_libraries`: `projects.kind` (default `project`) and `projects.org_visible`
     (default true), so every existing project stays a plain, visible project.
   - For editions: the new event `Event::ProjectKindChanged { org, project, kind, by }` (`project_kind_changed`),
     announced after `ProjectRenamed` when a request does both.
+- The organisation and account exports list each project's `kind` and `org_visible`.
 - Copying a project: `POST /api/projects/{id}/copy` `{name, kind?}` makes a new project in the same
   organisation, owned by the caller, from the source's folders and live documents (current content only; no
   history, versions or members). Assembly pins to a copied document at the copied seq follow it to the
   copy; others are kept. Blobs are shared by hash. At most 1000 documents, 1000 folders and 512 MiB (422), 2
-  copies at once per server (429), 409 when the project changed during the copy. See "Copying a project" in
+  copies at once per server and 1 per organisation (429), 409 when the project changed or a document went during the copy. See "Copying a project" in
   `docs/protocol.md`.
   - For editions: `Quota::MoreDocuments(n)` is new, and a paid edition's `quota` must judge it (a copy asks
     it after `Quota::Projects`); `Event::ProjectCopied { org, project, from, documents, by }` follows

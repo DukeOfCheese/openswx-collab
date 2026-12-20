@@ -1267,6 +1267,14 @@ macro_rules! store_impl {
             async fn org_member_ids(&mut self, org_id: &str) -> Result<Vec<Id>> {
                 q::org_member_ids(self.conn(), org_id).await
             }
+
+            async fn org_view_only_ids(
+                &mut self,
+                org_id: &str,
+                project_id: &str,
+            ) -> Result<Vec<Id>> {
+                q::org_view_only_ids(self.conn(), org_id, project_id).await
+            }
         }
 
         /// One function per query; the trait methods call these with a reader or the transaction's
@@ -3276,6 +3284,18 @@ macro_rules! store_impl {
             pub async fn org_member_ids(c: &mut $Conn, org_id: &str) -> Result<Vec<Id>> {
                 Ok(sqlx::query_scalar(sql::ORG_MEMBER_IDS)
                     .bind(org_id)
+                    .fetch_all(c)
+                    .await?)
+            }
+
+            pub async fn org_view_only_ids(
+                c: &mut $Conn,
+                org_id: &str,
+                project_id: &str,
+            ) -> Result<Vec<Id>> {
+                Ok(sqlx::query_scalar(sql::ORG_VIEW_ONLY_IDS)
+                    .bind(org_id)
+                    .bind(project_id)
                     .fetch_all(c)
                     .await?)
             }

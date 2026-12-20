@@ -16,13 +16,12 @@
 //!   files) happens here, before the route's one transaction; a failure removes the files
 //!   written so far ([`forget`]).
 //! - **Bounds.** At most [`MAX_COPY_DOCUMENTS`] documents, [`MAX_COPY_FOLDERS`] folders and
-//!   [`MAX_COPY_BYTES`] of encoded snapshots; at most [`COPIES_AT_ONCE`] copies run on a server.
+//!   [`MAX_COPY_BYTES`] of encoded snapshots; at most [`COPIES_AT_ONCE`] copies run on a server, and one per organisation.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anyhow::Context as _;
 use futures_util::StreamExt as _;
 use oswx_core::{Index, Seq, Value};
 
@@ -40,6 +39,36 @@ pub const MAX_COPY_FOLDERS: usize = 1000;
 pub const MAX_COPY_BYTES: u64 = 512 << 20;
 /// How many copies run on a server at once.
 pub const COPIES_AT_ONCE: usize = 2;
+
+/// The one copy an organisation may run at a time, so that one tenant cannot hold every
+/// [`COPIES_AT_ONCE`] permit: released when dropped, on every path (an answer, an error, a
+/// dropped or cancelled request).
+#[derive(Debug)]
+pub struct OrgCopy {
+    orgs: Arc<std::sync::Mutex<HashSet<String>>>,
+    org: String,
+}
+
+impl OrgCopy {
+    /// The organisation's copy slot, or `None` while a copy of its own runs.
+    pub fn take(state: &AppState, org: &str) -> Option<Self> {
+        let mut orgs = state.copying_orgs.lock().unwrap_or_else(|e| e.into_inner());
+        orgs.insert(org.to_owned()).then(|| Self {
+            orgs: Arc::clone(&state.copying_orgs),
+            org: org.to_owned(),
+        })
+    }
+}
+
+impl Drop for OrgCopy {
+    fn drop(&mut self) {
+        self.orgs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.org);
+    }
+}
+
 /// What a copy over a cap is told (422).
 pub const TOO_LARGE: &str =
     "the project is too large to copy (at most 1000 documents, 1000 folders and 512 MiB)";
@@ -137,6 +166,9 @@ pub struct Prepared {
     pub documents: Vec<(Document, SnapshotRow)>,
     /// The `assembly_refs` rows of each new assembly.
     pub refs: Vec<(Id, Vec<AssemblyRefRow>)>,
+    /// The source's documents that were copied, in ascending id order: each must still be live
+    /// when the copy is inserted.
+    pub sources: Vec<Id>,
     /// Documents outside the copy that a pin kept names, in ascending id order.
     pub outside: Vec<Id>,
     /// How many refs into the source were kept (so the copy uses it).
@@ -345,7 +377,15 @@ async fn read_and_write(
                 let (content, _, seq) =
                     load_head_doc(state.store.as_ref(), state.blobs.as_ref(), &d.id)
                         .await
-                        .with_context(|| format!("could not read document {} to copy it", d.id))?;
+                        .map_err(|e| match e.downcast_ref::<snapshot::LoadError>() {
+                            // (gone, and its rows purged, since the listing)
+                            Some(snapshot::LoadError::NoDocument) => {
+                                ApiError::Conflict(CHANGED.into())
+                            }
+                            _ => ApiError::Internal(
+                                e.context(format!("could not read document {} to copy it", d.id)),
+                            ),
+                        })?;
                 let copy = Document {
                     id: new_ids[&d.id].clone(),
                     project_id: project.to_owned(),
@@ -398,6 +438,8 @@ async fn read_and_write(
         return Err(err);
     }
 
+    let mut sources: Vec<Id> = documents.keys().cloned().collect();
+    sources.sort();
     let map = Arc::new(documents);
     let source = Arc::new(source);
     let mut refs = Vec::new();
@@ -462,6 +504,7 @@ async fn read_and_write(
     Ok(Prepared {
         folders,
         documents: out,
+        sources,
         refs,
         outside: outside.into_iter().collect(),
         pins_to_source: left_pins,

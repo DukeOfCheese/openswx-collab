@@ -7,7 +7,8 @@
 //!
 //! What they may do: organisation roles are `owner > admin > member`, project roles
 //! `owner > editor > viewer`. Organisation owners and admins own every project of the organisation;
-//! everyone else has the role they were given in a project, or cannot see it at all. A server admin
+//! everyone else has the role they were given in a project, or views it as a member of the
+//! organisation if it is a visible library ([`org_view`]), or cannot see it at all. A server admin
 //! has no role anywhere by being one. Something you have no role in does not exist for you:
 //! [`require_org`] and [`require_project`] answer 404 with the same body as for a missing one, and
 //! 403 only when you can see it but your role is too low.

@@ -266,7 +266,7 @@ async fn write_account_export(
         .user_project_roles(&me.id)
         .await?
         .into_iter()
-        .map(|p| json!({"id": p.id, "name": p.name, "org_id": p.org_id, "role": p.role}))
+        .map(|p| json!({"id": p.id, "name": p.name, "org_id": p.org_id, "role": p.role, "kind": p.kind, "org_visible": p.org_visible}))
         .collect();
     // (Never the tokens' hashes.)
     let sessions: Vec<serde_json::Value> = store
@@ -525,7 +525,7 @@ async fn write_org_export(
     let projects = store.projects_in_org(&org.id).await?;
     let listed: Vec<serde_json::Value> = projects
         .iter()
-        .map(|p| json!({"id": p.id, "name": p.name}))
+        .map(|p| json!({"id": p.id, "name": p.name, "kind": p.kind, "org_visible": p.org_visible}))
         .collect();
     let about = pretty(&json!({
         "id": org.id, "name": org.name, "created_at": org.created_at, "members": members,

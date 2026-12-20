@@ -852,6 +852,11 @@ pub const ORG_DOCUMENT_IDS: &str = "SELECT d.id FROM documents d \
 pub const ORG_MEMBER_IDS: &str =
     "SELECT user_id FROM org_members WHERE org_id = $1 ORDER BY user_id";
 
+/// [`super::Tx::org_view_only_ids`].
+pub const ORG_VIEW_ONLY_IDS: &str = "SELECT m.user_id FROM org_members m WHERE m.org_id = $1 \
+     AND m.role = 'member' AND NOT EXISTS (SELECT 1 FROM project_members pm \
+     WHERE pm.project_id = $2 AND pm.user_id = m.user_id) ORDER BY m.user_id";
+
 /// [`super::Store::user_memberships`].
 pub const USER_MEMBERSHIPS: &str = "SELECT o.id, o.name, m.role, m.created_at AS since \
      FROM orgs o JOIN org_members m ON m.org_id = o.id WHERE m.user_id = $1 ORDER BY o.name, o.id";

@@ -546,3 +546,41 @@ async fn org_visible_is_not_a_field_a_client_can_set() {
         .unwrap();
     assert!(stored.org_visible);
 }
+
+#[tokio::test]
+async fn only_those_who_could_lose_it_are_revoked_when_a_library_becomes_a_project() {
+    let (server, w) = world().await;
+    let (_, carol) = w
+        .invite(&server, "carol@example.com", None, None, "member")
+        .await;
+    let (_, dan) = w
+        .invite(&server, "dan@example.com", None, Some("viewer"), "member")
+        .await;
+    let (_, eve) = w
+        .invite(&server, "eve@example.com", None, None, "admin")
+        .await;
+    let (s, body) = patch(&server, &w.project, &w.admin, json!({"kind": "library"})).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (s, body) = patch(&server, &w.project, &w.admin, json!({"kind": "project"})).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let wanted = format!("drop_user {carol} {}", w.org);
+    let mut recorded = Vec::new();
+    for _ in 0..40 {
+        recorded = server.state.hub.recorded();
+        if recorded.contains(&wanted) {
+            break;
+        }
+        pause(Duration::from_millis(50)).await;
+    }
+    assert!(recorded.contains(&wanted), "{recorded:?}");
+    pause(Duration::from_millis(200)).await;
+    let recorded = server.state.hub.recorded();
+    for who in [&dan, &eve, &w.admin_id] {
+        assert!(
+            !recorded
+                .iter()
+                .any(|c| c.starts_with(&format!("drop_user {who} "))),
+            "{who}: {recorded:?}"
+        );
+    }
+}

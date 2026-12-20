@@ -239,7 +239,7 @@ async fn update_project(
                 }
                 return Err(refusal);
             }
-            members = tx.org_member_ids(&project.org_id).await?;
+            members = tx.org_view_only_ids(&project.org_id, &project.id).await?;
         }
         tx.set_project_kind(&project.id, kind).await?;
         project.kind = kind.as_str().into();
@@ -257,9 +257,17 @@ async fn update_project(
             (tx, turn),
             |_| async move {
                 // Who could open it only as a member of the organisation: the hub closes the
-                // connections whose settled role changed, on every node.
-                for member in &members {
-                    revoker.everywhere().drop_user(member, &org).await;
+                // connections whose settled role changed, on every node. It runs in a task of
+                // its own, tracked for shutdown, so that the answer does not wait for a large
+                // organisation (the 30 s recheck is the backstop).
+                if !members.is_empty() {
+                    let running = revoker.after_commits.start();
+                    tokio::spawn(async move {
+                        let _running = running;
+                        for member in &members {
+                            revoker.everywhere().drop_user(member, &org).await;
+                        }
+                    });
                 }
             },
             async move {

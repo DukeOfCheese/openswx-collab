@@ -3168,6 +3168,14 @@ impl Tx for FlakyTx<'_> {
     async fn org_member_ids(&mut self, org_id: &str) -> anyhow::Result<Vec<Id>> {
         self.inner.org_member_ids(org_id).await
     }
+
+    async fn org_view_only_ids(
+        &mut self,
+        org_id: &str,
+        project_id: &str,
+    ) -> anyhow::Result<Vec<Id>> {
+        self.inner.org_view_only_ids(org_id, project_id).await
+    }
 }
 
 /// A server admin (Ada, `ada@example.com`, the first account) who owns an organisation, "Robotics",

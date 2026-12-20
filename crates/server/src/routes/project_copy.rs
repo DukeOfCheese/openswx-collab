@@ -29,7 +29,9 @@ use crate::access::{CurrentUser, recheck_org, recheck_project, require_project};
 use crate::error::{ApiError, ApiJson, ApiPath};
 use crate::ext::{Event, Quota, check_quota, emit};
 use crate::org_queue::OrgTurn;
-use crate::project_copy::{COPIES_BUSY, Prepared, WrittenGuard, copy_fits, forget, prepare};
+use crate::project_copy::{
+    CHANGED, COPIES_BUSY, OrgCopy, Prepared, WrittenGuard, copy_fits, forget, prepare,
+};
 use crate::routes::RequestMeta;
 use crate::routes::orgs::clean_name;
 use crate::routes::projects::{kind_in, project_out};
@@ -83,6 +85,8 @@ async fn copy_project(
         ProjectRole::Viewer,
     )
     .await?;
+    // (One copy at a time per organisation, then a permit of the server's few.)
+    let _slot = OrgCopy::take(&state, &source.org_id).ok_or(ApiError::Busy(COPIES_BUSY))?;
     let _permit = state
         .copies
         .clone()
@@ -225,10 +229,15 @@ async fn insert_all(
         tx.insert_document(document).await?;
         tx.insert_snapshot(snapshot).await?;
     }
-    // (In ascending id order, as `crate::assemblies` locks. A part that is gone stays pinned, as
-    // it is in the source.)
-    for id in &prepared.outside {
-        tx.lock_live_document(id).await?;
+    // (In ascending id order, as `crate::assemblies` locks. A source document deleted since the
+    // listing: 409. A part outside the copy that is gone stays pinned, as it is in the source.)
+    let mut locks: Vec<(&Id, bool)> = prepared.sources.iter().map(|id| (id, true)).collect();
+    locks.extend(prepared.outside.iter().map(|id| (id, false)));
+    locks.sort();
+    for (id, must_be_live) in locks {
+        if !tx.lock_live_document(id).await? && must_be_live {
+            return Err(ApiError::Conflict(CHANGED.into()));
+        }
     }
     for (assembly, rows) in &prepared.refs {
         tx.replace_assembly_refs(assembly, rows, 0).await?;

@@ -712,7 +712,7 @@ documents. It is useful for any project, and it is what to do with a used librar
   pins_to_source}`. `pins_to_source` counts the pins kept into the source: when it is above 0 the copy uses
   the source as the source's other users do.
 - **Order of checks and refusals.** The body (422); the source (404); a permit, at most 2 copies run on a
-  server at once (429 `too many copies are running; try again in a moment`); the extensions' quotas for one
+  server at once and at most 1 for an organisation (429 `too many copies are running; try again in a moment`); the extensions' quotas for one
   more project and for the copy's documents (402, or the refusal's own status); the caps, 1000 documents, 1000
   folders and 512 MiB of encoded snapshots, checked before and while copying (422 `the project is too large to
   copy (at most 1000 documents, 1000 folders and 512 MiB)`); a folder or document that went while it was being
