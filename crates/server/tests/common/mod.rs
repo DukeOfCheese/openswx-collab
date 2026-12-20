@@ -43,8 +43,8 @@ use oswx_server::store::{
     AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
     Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef, NewChange, NodeRow,
     OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow, PasswordReset, PgStore,
-    PinnedComponent, Project, ProjectMember, ProjectWithRole, RoomLease, SchemaStatus, Session,
-    SnapshotRow, SqliteStore, Store, Tx, UndoTarget, User, Version, VersionWithAuthor,
+    PinnedComponent, Project, ProjectKind, ProjectMember, ProjectWithRole, RoomLease, SchemaStatus,
+    Session, SnapshotRow, SqliteStore, Store, Tx, UndoTarget, User, Version, VersionWithAuthor,
 };
 use oswx_server::{AppState, Settings};
 use reqwest::StatusCode;
@@ -1982,6 +1982,10 @@ impl Store for FlakyStore {
         self.inner().projects_in_org(org_id).await
     }
 
+    async fn org_libraries(&self, org_id: &str) -> anyhow::Result<Vec<Project>> {
+        self.inner().org_libraries(org_id).await
+    }
+
     async fn member_projects(
         &self,
         org_id: &str,
@@ -2738,6 +2742,10 @@ impl Tx for FlakyTx<'_> {
 
     async fn insert_project(&mut self, project: &Project) -> anyhow::Result<()> {
         self.inner.insert_project(project).await
+    }
+
+    async fn set_project_kind(&mut self, id: &str, kind: ProjectKind) -> anyhow::Result<()> {
+        self.inner.set_project_kind(id, kind).await
     }
 
     async fn set_project_name(&mut self, id: &str, name: &str) -> anyhow::Result<()> {

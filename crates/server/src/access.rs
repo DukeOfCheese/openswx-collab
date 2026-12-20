@@ -336,6 +336,8 @@ pub async fn visible_projects(
                 name: p.name,
                 org_id: p.org_id,
                 role: ProjectRole::Owner.as_str().to_owned(),
+                kind: p.kind,
+                org_visible: p.org_visible,
             })
             .collect());
     }

@@ -24,7 +24,7 @@ use crate::routes::RequestMeta;
 use crate::routes::orgs::clean_name;
 use crate::security::{OrgRole, ProjectRole};
 use crate::state::AppState;
-use crate::store::{Project, ProjectMember, new_id};
+use crate::store::{Project, ProjectKind, ProjectMember, new_id};
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -80,6 +80,8 @@ async fn create_project(
         org_id: org_id.clone(),
         name,
         created_at: state.clock.now(),
+        kind: ProjectKind::Project.as_str().into(),
+        org_visible: true,
     };
     let turn = state.org_turn(&org_id).await?;
     let mut tx = state.store.begin().await?;

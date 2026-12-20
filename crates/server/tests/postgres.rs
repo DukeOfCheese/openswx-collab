@@ -117,6 +117,8 @@ async fn fill(store: &PgStore) -> Rows {
         org_id: org.clone(),
         name: "Project".into(),
         created_at: 3.0,
+        kind: "project".into(),
+        org_visible: true,
     })
     .await
     .unwrap();
@@ -895,6 +897,8 @@ async fn a_taken_key_is_told_apart_from_other_errors() {
             org_id: new_id(),
             name: "Nowhere".into(),
             created_at: 0.0,
+            kind: "project".into(),
+            org_visible: true,
         })
         .await
         .unwrap_err();
@@ -1172,6 +1176,8 @@ async fn names_are_ordered_by_their_bytes() {
             org_id: rows.org.clone(),
             name: name.into(),
             created_at: 0.0,
+            kind: "project".into(),
+            org_visible: true,
         })
         .await
         .unwrap();

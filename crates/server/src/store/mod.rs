@@ -529,6 +529,41 @@ pub struct Project {
     pub org_id: Id,
     pub name: String,
     pub created_at: f64,
+    /// `project` or `library` ([`ProjectKind`]).
+    pub kind: String,
+    /// Whether everyone in the organisation can open it (a library only; a plain project is
+    /// reached through its role rows whatever this says).
+    pub org_visible: bool,
+}
+
+/// What a project is (`projects.kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectKind {
+    Project,
+    Library,
+}
+
+impl ProjectKind {
+    /// The text stored in `projects.kind` and sent on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Library => "library",
+        }
+    }
+}
+
+impl std::str::FromStr for ProjectKind {
+    type Err = ();
+
+    /// Exactly `"project"` or `"library"`; nothing else (no other case, no spaces).
+    fn from_str(s: &str) -> Result<Self, ()> {
+        match s {
+            "project" => Ok(Self::Project),
+            "library" => Ok(Self::Library),
+            _ => Err(()),
+        }
+    }
 }
 
 /// Someone's role in a project (`project_members`).
@@ -547,6 +582,8 @@ pub struct ProjectWithRole {
     pub name: String,
     pub org_id: Id,
     pub role: String,
+    pub kind: String,
+    pub org_visible: bool,
 }
 
 /// A document (`documents`): a part or an assembly. Its content lives in snapshots and the journal.
@@ -940,6 +977,10 @@ pub trait Store: Send + Sync + 'static {
 
     /// Every project of an organisation, by name then id.
     async fn projects_in_org(&self, org_id: &str) -> anyhow::Result<Vec<Project>>;
+
+    /// The live libraries of an organisation (whether visible to the organisation or not), by name
+    /// then id.
+    async fn org_libraries(&self, org_id: &str) -> anyhow::Result<Vec<Project>>;
 
     /// The projects of an organisation an account has a role row in, with that role, by name then
     /// id.
@@ -1390,6 +1431,8 @@ pub trait Tx: Send {
     async fn insert_project(&mut self, project: &Project) -> anyhow::Result<()>;
 
     async fn set_project_name(&mut self, id: &str, name: &str) -> anyhow::Result<()>;
+    /// Makes a project a plain project or a library.
+    async fn set_project_kind(&mut self, id: &str, kind: ProjectKind) -> anyhow::Result<()>;
 
     /// [`Store::project_by_id`], seeing this transaction's writes.
     async fn project_by_id(&mut self, id: &str) -> anyhow::Result<Option<Project>>;

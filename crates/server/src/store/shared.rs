@@ -263,6 +263,10 @@ macro_rules! store_impl {
                 q::projects_in_org(&mut *self.reader().await?, org_id).await
             }
 
+            async fn org_libraries(&self, org_id: &str) -> Result<Vec<Project>> {
+                q::org_libraries(&mut *self.reader().await?, org_id).await
+            }
+
             async fn member_projects(
                 &self,
                 org_id: &str,
@@ -886,6 +890,10 @@ macro_rules! store_impl {
 
             async fn insert_project(&mut self, project: &Project) -> Result<()> {
                 q::insert_project(self.conn(), project).await
+            }
+
+            async fn set_project_kind(&mut self, id: &str, kind: ProjectKind) -> Result<()> {
+                q::set_project_kind(self.conn(), id, kind).await
             }
 
             async fn set_project_name(&mut self, id: &str, name: &str) -> Result<()> {
@@ -1839,6 +1847,21 @@ macro_rules! store_impl {
                     .bind(&p.org_id)
                     .bind(&p.name)
                     .bind(p.created_at)
+                    .bind(&p.kind)
+                    .bind(p.org_visible)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn set_project_kind(
+                c: &mut $Conn,
+                id: &str,
+                kind: ProjectKind,
+            ) -> Result<()> {
+                sqlx::query(sql::SET_PROJECT_KIND)
+                    .bind(id)
+                    .bind(kind.as_str())
                     .execute(c)
                     .await?;
                 Ok(())
@@ -1862,6 +1885,13 @@ macro_rules! store_impl {
 
             pub async fn projects_in_org(c: &mut $Conn, org_id: &str) -> Result<Vec<Project>> {
                 Ok(sqlx::query_as(sql::PROJECTS_IN_ORG)
+                    .bind(org_id)
+                    .fetch_all(c)
+                    .await?)
+            }
+
+            pub async fn org_libraries(c: &mut $Conn, org_id: &str) -> Result<Vec<Project>> {
+                Ok(sqlx::query_as(sql::ORG_LIBRARIES)
                     .bind(org_id)
                     .fetch_all(c)
                     .await?)
