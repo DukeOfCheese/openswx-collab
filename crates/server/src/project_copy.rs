@@ -344,6 +344,10 @@ pub struct Source<'a> {
     pub project: &'a str,
 }
 
+/// A copied assembly, re-pinned: its row, content, and (component, part) of each pin outside the
+/// copy.
+type Repinned = (Document, Value, Vec<(Arc<str>, Id)>);
+
 /// What reading one document came to.
 enum Read {
     Done(Document, SnapshotRow),
@@ -464,7 +468,7 @@ async fn read_and_write(
     let source_ref = &source;
 
     // First every assembly is re-pinned (CPU work, off the task) and its pins listed.
-    let mut pending: Vec<(Document, Value, Vec<(Arc<str>, Id)>)> = Vec::new();
+    let mut pending: Vec<Repinned> = Vec::new();
     let mut repinned = futures_util::stream::iter(waiting)
         .map(|(copy, content)| async move {
             let (map, source) = (map_ref.clone(), source_ref.clone());
