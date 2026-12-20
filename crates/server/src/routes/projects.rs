@@ -218,6 +218,11 @@ async fn update_project(
         && kind.as_str() != project.kind
     {
         if kind == ProjectKind::Project {
+            // The journal writes an assembly's references under locks on the parts' rows, so the
+            // library's documents are locked first: a reference in flight is then either seen by
+            // the check below, or written after this commit (and judged against a project).
+            let documents = tx.project_document_ids(&project.id).await?;
+            tx.lock_documents(&documents).await?;
             let users = tx.assemblies_using_project(&project.id).await?;
             if !users.is_empty() {
                 tx.rollback().await?;

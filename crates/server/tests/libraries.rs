@@ -514,3 +514,35 @@ async fn a_used_library_cannot_become_a_project() {
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(body["kind"], "project");
 }
+
+#[tokio::test]
+async fn org_visible_is_not_a_field_a_client_can_set() {
+    let (server, w) = world().await;
+    let (s, body) = new_project(
+        &server,
+        &w,
+        &w.admin,
+        json!({"name": "Lib", "kind": "library", "org_visible": false}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    assert_eq!(body["org_visible"], true);
+    let id = body["id"].as_str().unwrap().to_owned();
+    let (s, body) = patch(
+        &server,
+        &id,
+        &w.admin,
+        json!({"name": "Lib2", "org_visible": false}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["org_visible"], true);
+    let stored = server
+        .state
+        .store
+        .project_by_id(&id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.org_visible);
+}
