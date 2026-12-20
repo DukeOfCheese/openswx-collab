@@ -135,7 +135,7 @@ async fn copy_project(
     };
     // (Removes the snapshots written if this request is dropped before its commit.)
     let mut written = WrittenGuard::new(&state);
-    let prepared = prepare(
+    let prepared = match prepare(
         &state,
         &project.id,
         &user.id,
@@ -143,7 +143,14 @@ async fn copy_project(
         docs,
         &written.keys(),
     )
-    .await?;
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            written.forget_now().await;
+            return Err(err);
+        }
+    };
 
     let (tx, turn) = match insert_all(&state, &user.id, &source, &project, &prepared).await {
         Ok(ready) => ready,

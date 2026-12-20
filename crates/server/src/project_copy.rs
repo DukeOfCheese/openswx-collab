@@ -19,7 +19,7 @@
 //!   [`MAX_COPY_BYTES`] of encoded snapshots; at most [`COPIES_AT_ONCE`] copies run on a server.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
@@ -187,10 +187,14 @@ impl WrittenGuard {
     }
 
     /// Removes what was written now (awaited), and disarms.
+    ///
+    /// The list is cleared only once the files are gone, so a drop during the removal still
+    /// removes them all (through `Drop`).
     pub async fn forget_now(&mut self) {
-        self.armed = false;
-        let keys = std::mem::take(&mut *lock(&self.keys));
+        let keys = lock(&self.keys).clone();
         forget(&self.state, &keys).await;
+        lock(&self.keys).clear();
+        self.armed = false;
     }
 }
 
@@ -271,8 +275,9 @@ async fn write_snapshot(
 /// room), re-pinned and encoded, written to storage under its new key ([`READ_AT_ONCE`] at a
 /// time), counting bytes against [`MAX_COPY_BYTES`]. `folders` are the source's folders (a
 /// document in one that is not among them: 409 [`CHANGED`]). The new rows belong to the project
-/// `project`, and the caller `by` made them. The keys written go to `keys` as they are; on any
-/// error they are removed (a request dropped midway is the caller's [`WrittenGuard`]'s to clean up).
+/// `project`, and the caller `by` made them. The keys written go to `keys` as they are. On an
+/// error the writes still in flight are let finish first (so none lands after a removal); removing
+/// what was written is the caller's ([`WrittenGuard::forget_now`], or its `Drop`).
 pub async fn prepare(
     state: &AppState,
     project: &str,
@@ -285,17 +290,9 @@ pub async fn prepare(
         bytes: AtomicU64::new(0),
         keys: keys.clone(),
     };
-    match read_and_write(state, project, by, folders, docs, &budget).await {
-        Ok(mut prepared) => {
-            prepared.keys = lock(keys).clone();
-            Ok(prepared)
-        }
-        Err(err) => {
-            let written = std::mem::take(&mut *lock(keys));
-            forget(state, &written).await;
-            Err(err)
-        }
-    }
+    let mut prepared = read_and_write(state, project, by, folders, docs, &budget).await?;
+    prepared.keys = lock(keys).clone();
+    Ok(prepared)
 }
 
 /// What reading one document came to.
@@ -337,36 +334,54 @@ async fn read_and_write(
     // Assemblies wait until every seq that was copied is known (their pins depend on them).
     let mut waiting: Vec<(Document, Value)> = Vec::new();
     let (folder_ids, new_ids) = (&folder_ids, &new_ids);
+    // After the first error nothing new is started; what is in flight is drained.
+    let failed = AtomicBool::new(false);
+    let failed = &failed;
+    let mut failure: Option<ApiError> = None;
     let mut reads = futures_util::stream::iter(docs)
+        .take_while(|_| std::future::ready(!failed.load(Ordering::SeqCst)))
         .map(|d| async move {
-            let (content, _, seq) =
-                load_head_doc(state.store.as_ref(), state.blobs.as_ref(), &d.id)
-                    .await
-                    .with_context(|| format!("could not read document {} to copy it", d.id))?;
-            let copy = Document {
-                id: new_ids[&d.id].clone(),
-                project_id: project.to_owned(),
-                folder_id: folder_for(folder_ids, &d)?,
-                name: d.name,
-                kind: d.kind,
-                format_version: d.format_version,
-                head_seq: 0,
-                created_by: by.clone(),
-                created_at: now,
-                updated_at: now,
-                deleted_at: None,
-            };
-            let read = if copy.kind == "assembly" {
-                Read::Waiting(copy, content)
-            } else {
-                let (document, row) = write_snapshot(state, budget, copy, content).await?;
-                Read::Done(document, row)
-            };
-            Ok::<_, ApiError>((d.id, seq, read))
+            let result = async {
+                let (content, _, seq) =
+                    load_head_doc(state.store.as_ref(), state.blobs.as_ref(), &d.id)
+                        .await
+                        .with_context(|| format!("could not read document {} to copy it", d.id))?;
+                let copy = Document {
+                    id: new_ids[&d.id].clone(),
+                    project_id: project.to_owned(),
+                    folder_id: folder_for(folder_ids, &d)?,
+                    name: d.name,
+                    kind: d.kind,
+                    format_version: d.format_version,
+                    head_seq: 0,
+                    created_by: by.clone(),
+                    created_at: now,
+                    updated_at: now,
+                    deleted_at: None,
+                };
+                let read = if copy.kind == "assembly" {
+                    Read::Waiting(copy, content)
+                } else {
+                    let (document, row) = write_snapshot(state, budget, copy, content).await?;
+                    Read::Done(document, row)
+                };
+                Ok::<_, ApiError>((d.id, seq, read))
+            }
+            .await;
+            if result.is_err() {
+                failed.store(true, Ordering::SeqCst);
+            }
+            result
         })
         .buffer_unordered(READ_AT_ONCE);
     while let Some(read) = reads.next().await {
-        let (source_id, seq, read) = read?;
+        let (source_id, seq, read) = match read {
+            Ok(read) => read,
+            Err(err) => {
+                failure.get_or_insert(err);
+                continue;
+            }
+        };
         match read {
             Read::Done(document, row) => {
                 documents.insert(source_id, (document.id.clone(), seq));
@@ -379,6 +394,9 @@ async fn read_and_write(
         }
     }
     drop(reads);
+    if let Some(err) = failure {
+        return Err(err);
+    }
 
     let map = Arc::new(documents);
     let source = Arc::new(source);
@@ -387,40 +405,59 @@ async fn read_and_write(
     let mut outside = BTreeSet::new();
     let (map_ref, source_ref) = (&map, &source);
     let mut repinned = futures_util::stream::iter(waiting)
+        .take_while(|_| std::future::ready(!failed.load(Ordering::SeqCst)))
         .map(|(copy, content)| async move {
-            let (map, source, asm) = (map_ref.clone(), source_ref.clone(), copy.id.clone());
-            let (content, left, rows, pinned) = tokio::task::spawn_blocking(move || {
-                let (content, left) = repin(&content, &map, &source);
-                let copies: HashSet<&Id> = map.values().map(|(id, _)| id).collect();
-                let outside: Vec<Id> = assemblies::pins(&content)
-                    .values()
-                    .map(|p| p.part.to_string())
-                    .filter(|p| !copies.contains(p))
-                    .collect();
-                let rows: Vec<AssemblyRefRow> = assemblies::rows(&content)
-                    .into_iter()
-                    .map(|r| AssemblyRefRow {
-                        assembly_id: asm.clone(),
-                        component_id: r.component_id,
-                        part_id: r.part_id,
-                        seq: i64::try_from(r.seq).unwrap_or(i64::MAX),
-                    })
-                    .collect();
-                (content, left, rows, outside)
-            })
-            .await?;
-            let (document, row) = write_snapshot(state, budget, copy, content).await?;
-            Ok::<_, ApiError>((document, row, left, rows, pinned))
+            let result = async {
+                let (map, source, asm) = (map_ref.clone(), source_ref.clone(), copy.id.clone());
+                let (content, left, rows, pinned) = tokio::task::spawn_blocking(move || {
+                    let (content, left) = repin(&content, &map, &source);
+                    let copies: HashSet<&Id> = map.values().map(|(id, _)| id).collect();
+                    let outside: Vec<Id> = assemblies::pins(&content)
+                        .values()
+                        .map(|p| p.part.to_string())
+                        .filter(|p| !copies.contains(p))
+                        .collect();
+                    let rows: Vec<AssemblyRefRow> = assemblies::rows(&content)
+                        .into_iter()
+                        .map(|r| AssemblyRefRow {
+                            assembly_id: asm.clone(),
+                            component_id: r.component_id,
+                            part_id: r.part_id,
+                            seq: i64::try_from(r.seq).unwrap_or(i64::MAX),
+                        })
+                        .collect();
+                    (content, left, rows, outside)
+                })
+                .await?;
+                let (document, row) = write_snapshot(state, budget, copy, content).await?;
+                Ok::<_, ApiError>((document, row, left, rows, pinned))
+            }
+            .await;
+            if result.is_err() {
+                failed.store(true, Ordering::SeqCst);
+            }
+            result
         })
         .buffer_unordered(READ_AT_ONCE);
+    let mut failure: Option<ApiError> = None;
     while let Some(done) = repinned.next().await {
-        let (document, row, left, rows, pinned) = done?;
+        let (document, row, left, rows, pinned) = match done {
+            Ok(done) => done,
+            Err(err) => {
+                failure.get_or_insert(err);
+                continue;
+            }
+        };
         left_pins += left;
         outside.extend(pinned);
         if !rows.is_empty() {
             refs.push((document.id.clone(), rows));
         }
         out.push((document, row));
+    }
+    drop(repinned);
+    if let Some(err) = failure {
+        return Err(err);
     }
     Ok(Prepared {
         folders,
