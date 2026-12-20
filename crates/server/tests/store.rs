@@ -60,8 +60,8 @@ async fn applied(store: &SqliteStore) -> Vec<i64> {
 }
 
 const CURRENT: SchemaStatus = SchemaStatus {
-    current: Some(5),
-    latest: 5,
+    current: Some(6),
+    latest: 6,
     pending: Vec::new(),
     unknown: Vec::new(),
 };
@@ -102,7 +102,7 @@ async fn reopening_is_a_no_op_and_keeps_the_data() {
     for auto_migrate in [true, false] {
         let store = SqliteStore::open(&url, auto_migrate).await.unwrap();
         assert_eq!(store.schema_status().await.unwrap(), CURRENT);
-        assert_eq!(applied(&store).await, vec![1, 2, 3, 4, 5]);
+        assert_eq!(applied(&store).await, vec![1, 2, 3, 4, 5, 6]);
         assert_eq!(count(&store, "orgs").await, 1);
         store.close().await;
     }
@@ -127,12 +127,12 @@ fn copy_migrations(to: &Path) {
     }
 }
 
-/// Migrations of a "newer binary": the real ones plus `0006_extra.sql`.
+/// Migrations of a "newer binary": the real ones plus `0007_extra.sql`.
 async fn newer_migrator(dir: &TempDir) -> &'static Migrator {
     let to = dir.path().join("migrations");
     copy_migrations(&to);
     std::fs::write(
-        to.join("0006_extra.sql"),
+        to.join("0007_extra.sql"),
         "CREATE TABLE extra (id BIGINT);\n",
     )
     .unwrap();
@@ -151,8 +151,8 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         err,
         SchemaError::Outdated {
-            current: Some(5),
-            latest: 6
+            current: Some(6),
+            latest: 7
         }
     );
     assert!(err.to_string().contains("migrate"), "{err}");
@@ -163,8 +163,8 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         store.schema_status().await.unwrap(),
         SchemaStatus {
-            current: Some(6),
-            latest: 6,
+            current: Some(7),
+            latest: 7,
             pending: vec![],
             unknown: vec![],
         }
@@ -172,13 +172,13 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(count(&store, "extra").await, 0);
     store.close().await;
 
-    // Now this binary (which knows only 0001 to 0005) meets a database written by the newer one.
+    // Now this binary (which knows only 0001 to 0006) meets a database written by the newer one.
     let err = schema_error(SqliteStore::open(&url, true).await);
     assert_eq!(
         err,
         SchemaError::Newer {
-            unknown: vec![6],
-            latest: 5
+            unknown: vec![7],
+            latest: 6
         }
     );
     assert!(err.to_string().contains("newer version"), "{err}");
@@ -195,14 +195,14 @@ async fn connect_then_migrate_builds_the_schema() {
         store.schema_status().await.unwrap(),
         SchemaStatus {
             current: None,
-            latest: 5,
-            pending: vec![1, 2, 3, 4, 5],
+            latest: 6,
+            pending: vec![1, 2, 3, 4, 5, 6],
             unknown: vec![],
         }
     );
     assert_eq!(store.migrate().await.unwrap(), CURRENT);
     assert_eq!(store.migrate().await.unwrap(), CURRENT);
-    assert_eq!(applied(&store).await, vec![1, 2, 3, 4, 5]);
+    assert_eq!(applied(&store).await, vec![1, 2, 3, 4, 5, 6]);
 }
 
 #[tokio::test]
@@ -228,7 +228,7 @@ async fn a_migration_version_this_binary_does_not_know_is_refused() {
             err,
             SchemaError::Newer {
                 unknown: vec![9999],
-                latest: 5
+                latest: 6
             }
         );
     }
@@ -1468,6 +1468,8 @@ projects.org_id VARCHAR(32) NN
 projects.name VARCHAR(200) NN
 projects.created_at DOUBLE PRECISION NN
 projects.deleted_at DOUBLE PRECISION
+projects.kind VARCHAR(16) NN ='project'
+projects.org_visible BOOLEAN NN =TRUE
 rate_counts.kind VARCHAR(8) NN pk1
 rate_counts.key VARCHAR(64) NN pk2
 rate_counts.bucket BIGINT NN pk3
@@ -1544,6 +1546,7 @@ versions.created_at DOUBLE PRECISION NN";
         "project_members (user_id) ix_project_members_user_id",
         "project_members unique (project_id, user_id) pk",
         "projects (id) ix_projects_deleted",
+        "projects (org_id, kind) ix_projects_org_kind",
         "projects (org_id) ix_projects_org_id",
         "projects unique (id) pk",
         "rate_counts unique (kind, key, bucket) pk",

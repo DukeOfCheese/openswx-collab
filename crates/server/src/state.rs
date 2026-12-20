@@ -74,6 +74,10 @@ pub struct AppState {
     /// The background jobs this node runs when it holds their leases ([`crate::jobs`]); ended by
     /// [`AppState::shutdown`], which then releases the leases.
     pub job_set: Arc<crate::jobs::JobSet>,
+    /// How many project copies run at once ([`crate::project_copy::COPIES_AT_ONCE`] permits).
+    pub copies: Arc<tokio::sync::Semaphore>,
+    /// The organisations with a copy running: each has at most one ([`crate::project_copy::OrgCopy`]).
+    pub copying_orgs: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 /// What the revoking steps of [`AppState::commit_then`] know of the commit.
@@ -242,6 +246,10 @@ impl AppState {
             ready_cache: crate::routes::meta::READY_CACHE,
             limits,
             job_set: Arc::default(),
+            copies: Arc::new(tokio::sync::Semaphore::new(
+                crate::project_copy::COPIES_AT_ONCE,
+            )),
+            copying_orgs: Arc::default(),
         }
     }
 
@@ -302,6 +310,7 @@ impl AppState {
     /// | ends every session of an account (password changed or reset, account disabled or deleted, signed out everywhere) | `everywhere().forget_user`, then `everywhere().drop_account_with` |
     /// | ends one session (sign-out) | `everywhere().forget_token`, then `everywhere().drop_session_with` |
     /// | changes or removes a role in an organisation or one of its projects (member role, member removal, project member set or removed) | `everywhere().drop_user` for that user and organisation |
+    /// | turns a library into a project | `everywhere().drop_user`, in a task of its own, for each member who has no row in it and is below admin |
     /// | deletes a document, or a project or organisation with its documents | `everywhere().close_document` for each document |
     ///
     /// Files in storage that a commit orphans (an organisation's blobs and snapshots) are removed

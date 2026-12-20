@@ -44,9 +44,14 @@ client speaks protocol 2, and is changed only for fixes to that line.
     document, fenced by epoch), `hub.rs` (open rooms; drops connections whose access ended), `ws.rs` (the
     WebSocket handshake), `snapshot.rs`, `record.rs`.
   - `routes/`: REST (accounts, organisations, projects, folders, documents, blobs, history, assemblies,
-    leaving). `access.rs`, `security.rs`, `sessions.rs`, `oauth.rs`, `mail.rs`: accounts and roles.
+    leaving). `access.rs` (roles; `org_view` is the library rule: a member of the organisation views a visible
+    library as viewer with no row, applied in `role_in_project`, `recheck_project` (an inline copy, keep both),
+    `visible_projects` and `assemblies::Access::of`), `security.rs`, `sessions.rs`, `oauth.rs`, `mail.rs`:
+    accounts and roles.
     `org_queue.rs` (writes one at a time per organisation), `purge.rs` (deletion's second step),
-    `export.rs`, `uploads.rs`, `assemblies.rs`, `content.rs`.
+    `export.rs`, `uploads.rs`, `assemblies.rs`, `content.rs`, `project_copy.rs` (the route of
+    `POST /api/projects/{id}/copy`; `src/project_copy.rs` is the copy's pure parts and reading phase: copies a
+    project, durable heads, pins rewritten, blobs shared).
   - `store/` (the `Store` trait; `sqlite.rs`, `postgres.rs`, shared SQL in `sql.rs`), `blobs.rs` and
     `blobs/s3.rs` (files), `migrations/{sqlite,postgres}/` (the schema, embedded in the binary).
   - `serve.rs` (the serving loop: time limits, connection limits, stopping), `config.rs` (settings),

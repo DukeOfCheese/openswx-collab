@@ -263,6 +263,10 @@ macro_rules! store_impl {
                 q::projects_in_org(&mut *self.reader().await?, org_id).await
             }
 
+            async fn org_libraries(&self, org_id: &str) -> Result<Vec<Project>> {
+                q::org_libraries(&mut *self.reader().await?, org_id).await
+            }
+
             async fn member_projects(
                 &self,
                 org_id: &str,
@@ -888,6 +892,10 @@ macro_rules! store_impl {
                 q::insert_project(self.conn(), project).await
             }
 
+            async fn set_project_kind(&mut self, id: &str, kind: ProjectKind) -> Result<()> {
+                q::set_project_kind(self.conn(), id, kind).await
+            }
+
             async fn set_project_name(&mut self, id: &str, name: &str) -> Result<()> {
                 q::set_project_name(self.conn(), id, name).await
             }
@@ -1258,6 +1266,14 @@ macro_rules! store_impl {
 
             async fn org_member_ids(&mut self, org_id: &str) -> Result<Vec<Id>> {
                 q::org_member_ids(self.conn(), org_id).await
+            }
+
+            async fn org_view_only_ids(
+                &mut self,
+                org_id: &str,
+                project_id: &str,
+            ) -> Result<Vec<Id>> {
+                q::org_view_only_ids(self.conn(), org_id, project_id).await
             }
         }
 
@@ -1839,6 +1855,21 @@ macro_rules! store_impl {
                     .bind(&p.org_id)
                     .bind(&p.name)
                     .bind(p.created_at)
+                    .bind(&p.kind)
+                    .bind(p.org_visible)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn set_project_kind(
+                c: &mut $Conn,
+                id: &str,
+                kind: ProjectKind,
+            ) -> Result<()> {
+                sqlx::query(sql::SET_PROJECT_KIND)
+                    .bind(id)
+                    .bind(kind.as_str())
                     .execute(c)
                     .await?;
                 Ok(())
@@ -1862,6 +1893,13 @@ macro_rules! store_impl {
 
             pub async fn projects_in_org(c: &mut $Conn, org_id: &str) -> Result<Vec<Project>> {
                 Ok(sqlx::query_as(sql::PROJECTS_IN_ORG)
+                    .bind(org_id)
+                    .fetch_all(c)
+                    .await?)
+            }
+
+            pub async fn org_libraries(c: &mut $Conn, org_id: &str) -> Result<Vec<Project>> {
+                Ok(sqlx::query_as(sql::ORG_LIBRARIES)
                     .bind(org_id)
                     .fetch_all(c)
                     .await?)
@@ -3246,6 +3284,18 @@ macro_rules! store_impl {
             pub async fn org_member_ids(c: &mut $Conn, org_id: &str) -> Result<Vec<Id>> {
                 Ok(sqlx::query_scalar(sql::ORG_MEMBER_IDS)
                     .bind(org_id)
+                    .fetch_all(c)
+                    .await?)
+            }
+
+            pub async fn org_view_only_ids(
+                c: &mut $Conn,
+                org_id: &str,
+                project_id: &str,
+            ) -> Result<Vec<Id>> {
+                Ok(sqlx::query_scalar(sql::ORG_VIEW_ONLY_IDS)
+                    .bind(org_id)
+                    .bind(project_id)
                     .fetch_all(c)
                     .await?)
             }

@@ -348,14 +348,14 @@ fn migrate_and_db_status_say_where_the_schema_is() {
     assert!(!dir.path().join("not").exists());
     // (With upgrading at start turned off: `migrate` is the way to do it then.)
     let manual = [("OSWX_COLLAB_AUTO_MIGRATE", "0")];
-    assert_eq!(ok(dir.path(), &["migrate"], &manual), "schema none -> 5");
+    assert_eq!(ok(dir.path(), &["migrate"], &manual), "schema none -> 6");
     assert_eq!(
         ok(dir.path(), &["migrate"], &manual),
-        "schema 5: up to date"
+        "schema 6: up to date"
     );
     assert_eq!(
         ok(dir.path(), &["db-status"], &manual),
-        "database at 5; this server needs 5"
+        "database at 6; this server needs 6"
     );
     // A database of some other program: refused, with why, and nothing is changed.
     let other = TempDir::new().unwrap();

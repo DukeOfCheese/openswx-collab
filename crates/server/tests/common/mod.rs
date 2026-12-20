@@ -43,8 +43,8 @@ use oswx_server::store::{
     AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
     Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef, NewChange, NodeRow,
     OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow, PasswordReset, PgStore,
-    PinnedComponent, Project, ProjectMember, ProjectWithRole, RoomLease, SchemaStatus, Session,
-    SnapshotRow, SqliteStore, Store, Tx, UndoTarget, User, Version, VersionWithAuthor,
+    PinnedComponent, Project, ProjectKind, ProjectMember, ProjectWithRole, RoomLease, SchemaStatus,
+    Session, SnapshotRow, SqliteStore, Store, Tx, UndoTarget, User, Version, VersionWithAuthor,
 };
 use oswx_server::{AppState, Settings};
 use reqwest::StatusCode;
@@ -1425,6 +1425,7 @@ pub struct FlakyStore {
     fail_reverted_by: Arc<AtomicBool>,
     fail_head_writes: Arc<AtomicBool>,
     commit_then_fail: Arc<AtomicBool>,
+    fail_document_insert: Arc<AtomicUsize>,
     fail_document_reads: AtomicBool,
     project_read_delay: Mutex<Duration>,
     fail_project_reads: AtomicBool,
@@ -1515,6 +1516,7 @@ impl FlakyStore {
             fail_head_writes: Arc::new(AtomicBool::new(false)),
             project_read_delay: Mutex::new(Duration::ZERO),
             commit_then_fail: Arc::new(AtomicBool::new(false)),
+            fail_document_insert: Arc::new(AtomicUsize::new(0)),
             fail_document_reads: AtomicBool::new(false),
             fail_project_reads: AtomicBool::new(false),
             panic_on_begin: AtomicBool::new(false),
@@ -1751,6 +1753,7 @@ impl FlakyStore {
             fail_reverted_by: self.fail_reverted_by.clone(),
             fail_head_writes: self.fail_head_writes.clone(),
             commit_then_fail: self.commit_then_fail.clone(),
+            fail_document_insert: self.fail_document_insert.clone(),
             hang_commit: self.hang_commit.clone(),
             refuse_change: self.refuse_change.clone(),
             refuse_server_change: self.refuse_server_change.clone(),
@@ -1811,6 +1814,12 @@ impl FlakyStore {
     /// a connection lost during `COMMIT` can; or delegate again (`false`).
     pub fn commit_then_fail(&self, fail: bool) {
         self.commit_then_fail.store(fail, Ordering::SeqCst);
+    }
+
+    /// Makes the `nth` `insert_document` from now on (counting from 1, across transactions) fail;
+    /// 0 turns it off.
+    pub fn fail_document_insert(&self, nth: usize) {
+        self.fail_document_insert.store(nth, Ordering::SeqCst);
     }
 
     /// Makes [`Store::document_by_id`] fail (`true`) or delegate again (`false`).
@@ -1980,6 +1989,10 @@ impl Store for FlakyStore {
 
     async fn projects_in_org(&self, org_id: &str) -> anyhow::Result<Vec<Project>> {
         self.inner().projects_in_org(org_id).await
+    }
+
+    async fn org_libraries(&self, org_id: &str) -> anyhow::Result<Vec<Project>> {
+        self.inner().org_libraries(org_id).await
     }
 
     async fn member_projects(
@@ -2400,6 +2413,7 @@ pub struct FlakyTx<'a> {
     fail_reverted_by: Arc<AtomicBool>,
     fail_head_writes: Arc<AtomicBool>,
     commit_then_fail: Arc<AtomicBool>,
+    fail_document_insert: Arc<AtomicUsize>,
     hang_commit: Arc<AtomicBool>,
     refuse_change: Arc<Mutex<Option<String>>>,
     refuse_server_change: Arc<AtomicBool>,
@@ -2477,6 +2491,7 @@ impl Tx for FlakyTx<'_> {
             fail_reverted_by,
             fail_head_writes: self.fail_head_writes.clone(),
             commit_then_fail,
+            fail_document_insert: self.fail_document_insert.clone(),
             hang_commit,
             refuse_change,
             refuse_server_change: self.refuse_server_change.clone(),
@@ -2740,6 +2755,10 @@ impl Tx for FlakyTx<'_> {
         self.inner.insert_project(project).await
     }
 
+    async fn set_project_kind(&mut self, id: &str, kind: ProjectKind) -> anyhow::Result<()> {
+        self.inner.set_project_kind(id, kind).await
+    }
+
     async fn set_project_name(&mut self, id: &str, name: &str) -> anyhow::Result<()> {
         self.inner.set_project_name(id, name).await
     }
@@ -2824,6 +2843,11 @@ impl Tx for FlakyTx<'_> {
     }
 
     async fn insert_document(&mut self, document: &Document) -> anyhow::Result<()> {
+        if self.fail_document_insert.load(Ordering::SeqCst) > 0
+            && self.fail_document_insert.fetch_sub(1, Ordering::SeqCst) == 1
+        {
+            anyhow::bail!("the flaky store was told to fail a document insert");
+        }
         self.inner.insert_document(document).await
     }
 
@@ -3143,6 +3167,14 @@ impl Tx for FlakyTx<'_> {
 
     async fn org_member_ids(&mut self, org_id: &str) -> anyhow::Result<Vec<Id>> {
         self.inner.org_member_ids(org_id).await
+    }
+
+    async fn org_view_only_ids(
+        &mut self,
+        org_id: &str,
+        project_id: &str,
+    ) -> anyhow::Result<Vec<Id>> {
+        self.inner.org_view_only_ids(org_id, project_id).await
     }
 }
 

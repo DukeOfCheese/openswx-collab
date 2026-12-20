@@ -1450,6 +1450,8 @@ async fn the_organisation_queries_read_back_what_they_wrote() {
         org_id: o.repeat(32),
         name: format!("P{id}"),
         created_at: 3.0,
+        kind: "project".into(),
+        org_visible: true,
     };
     let (a, b) = ("a".repeat(32), "b".repeat(32));
     let mut tx: Box<dyn Tx> = store.begin().await.unwrap();

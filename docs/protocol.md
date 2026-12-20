@@ -39,7 +39,9 @@ in `detail`; they say so below). Times are float seconds since the epoch; ids ar
 | `DELETE /api/orgs/{id}` `{confirm_name, current_password?}` | owners: delete the organisation and everything in it |
 | `GET /api/orgs/{id}/export` | owners: a zip of every document (content, history, versions), the members and the blobs (`HEAD` is 405) |
 | `GET/POST /api/orgs/{id}/invites` · `DELETE …/invites/{id}` · `POST /api/invites/accept` `{token}` | an invite with an `email` is emailed when the server can (`send_email: false` to skip); the answer says `emailed` (see below). An organisation has at most 1,000 open (unused, unexpired) invites: one more is 409 |
-| `GET/POST /api/orgs/{id}/projects` · `PATCH/DELETE /api/projects/{id}` · `GET …/members` · `PUT/DELETE …/members/{user}` | |
+| `GET/POST /api/orgs/{id}/projects` · `PATCH/DELETE /api/projects/{id}` · `GET …/members` · `PUT/DELETE …/members/{user}` | a project is `{id, name, org_id, role, kind, org_visible}` (`role` is the caller's); see [Libraries](#libraries). `POST` takes `{name, kind?}` and `PATCH` `{name?, kind?}` (owners; `null` is not given; neither is 422 `nothing to change`) |
+| `GET /api/orgs/{id}/libraries` | the libraries of the organisation the caller can open, by name, each as above (404 `no such organisation` for a non-member); see [Libraries](#libraries) |
+| `POST /api/projects/{id}/copy` `{name, kind?}` | a project copied as a new one in the same organisation; see [Copying a project](#copying-a-project) |
 | `GET/POST /api/projects/{id}/folders` · `PATCH/DELETE /api/folders/{id}` | folders, nested at most 32 deep; `{name, parent_id?}`; deleting one moves what was in it to its parent, or with `?contents=delete` (project owners only) deletes the folder, the folders inside it and every document in them, all or nothing (open connections close 4404; 409 as for a single document when assemblies elsewhere use a part in it); any other `contents` value is 400 |
 | `POST /api/projects/{id}/blobs/missing` `[sha256…]` · `PUT/GET /api/projects/{id}/blobs/{sha256}` | large data, by the SHA-256 of its raw bytes; at most 2,000 hashes a call (400 beyond, 422 for one that is not a hash) |
 | `GET/POST /api/projects/{id}/documents` `?folder=<id>\|root` | create = turn collaboration on for a file (`{name, content, kind?, folder_id?}`, at most 8 MB); the list gives each document `online: [{name, colour}]` (who has it open now, one entry per person, in the order they joined, at most 8) and `online_count` (all of them) |
@@ -513,7 +515,7 @@ connections, for a `seq` beyond the head, or not newer than the last one process
 The server closes a connection when its access ends: 4401 when the session ends or the account is
 deleted or disabled (a password change closes that account's connections at once, and a session that
 expires while connected is closed by the document's next sweep), 4403 when the account's role in the
-project went or changed (reconnect to get the new one) or another client upgraded the document's format,
+project went or changed (reconnect to get the new one; this includes the end of the organisation's view of a library that became a project) or another client upgraded the document's format,
 4404 when the document, its project or its organisation was deleted. Sessions and roles are also checked
 against the database every 30 s.
 
@@ -648,6 +650,76 @@ part or subassembly that assemblies use cannot be deleted (409 with the list: `a
 subassembly; remove it from them first`); nor can a folder holding one (unless the assemblies using it are
 in the folder too and go with it), nor a project whose parts or subassemblies assemblies of other projects
 use.
+
+## Libraries
+
+A project has a `kind`: `project` (the default) or `library`, and `org_visible` (a boolean, `true` unless an
+operator set it otherwise; no route sets it, and a client's `org_visible` is ignored). Both appear in every
+answer that shows a project (`GET/POST /api/orgs/{id}/projects`, `PATCH /api/projects/{id}`,
+`GET /api/orgs/{id}/libraries`). The server treats a library as a project in everything else: its folders,
+documents, history, blobs, members and quotas (a library counts as a project against `Quota::Projects`).
+
+- **`kind` in a request** (`POST` and `PATCH`) is exactly `"project"` or `"library"`; `null` or absent is not
+  given. Any other value, of any type, is 422 `kind must be "project" or "library"` (checked before the
+  caller's access, as the rename's body is).
+- **The access rule.** A member of the organisation (any organisation role) who has no role row in a library
+  with `org_visible` opens it as `viewer`: its documents, content, history and `used-in`, over REST and the
+  WebSocket (`welcome.role` is `viewer`, `read_only` is true), at no seat and no quota, and without a row
+  being made. A role row wins over this view (a row of `editor` is an editor), and organisation owners and
+  admins own every project as before. The rule applies to a library only: a plain project is reached through
+  its role rows, whatever its `org_visible`. A library that is not `org_visible` is opened by those with a
+  row (and the owners and admins) only. Whoever cannot open a library gets the answers for a project that does
+  not exist (404 `no such project`, never 403). The rule is applied wherever access is decided: the role of an
+  account in a project, the check inside a write's transaction, the list of projects, the WebSocket join, the
+  periodic access check, and the parts and subassemblies an assembly may choose.
+- **`GET /api/orgs/{id}/libraries`** lists the libraries the caller can open (those with a row and, for
+  members, the visible ones), each with the caller's `role` (`viewer` for the organisation's view). A library
+  with a row is listed once, with the row's role. The same libraries are among the answer of
+  `GET /api/orgs/{id}/projects`, in the same order (by name, then id).
+- **`PATCH /api/projects/{id}` with `kind`** (project owners). It answers the project as it now is. A `kind`
+  equal to the current one changes nothing and announces nothing. With a `name` too, both are done or neither
+  (the rename is announced first).
+  - Project to library: nobody is disconnected.
+  - Library to project: members who could open it only through the organisation lose it. Their open
+    connections are closed 4403 `your access changed` on every server (never 4404), and what they ask next is
+    answered as for a project that does not exist. Members with a role row, and the organisation's owners and
+    admins, keep their access and their connections.
+  - Library to project is refused with 409 while assemblies in other projects use its parts or
+    subassemblies, as the deletion of such a project is: `detail` is `{message, assemblies: [{id, name}],
+    in_projects_you_cannot_open, copy_instead: true}` and nothing is changed (a `name` in the same request is
+    not applied). `assemblies` names only what the caller can open; `in_projects_you_cannot_open` says whether
+    there are others. `POST /api/projects/{id}/copy` (below) makes a project from it instead.
+
+### Copying a project
+
+`POST /api/projects/{project}/copy` with `{name, kind?}` makes a new project in the source's organisation
+(`kind` is `project`, the default, or `library`; `null` is not given) from the source's folders and live
+documents. It is useful for any project, and it is what to do with a used library the owner wants as a project
+(the 409 above says `copy_instead`).
+- **Who.** Whoever opens the source (viewer is enough, so a member with no row in a visible library may copy
+  it; for anyone else 404 `no such project`) and is a member of the organisation. The caller owns the copy and
+  is its only member: rows, history, named versions, locks and presence are not copied.
+- **What.** The same folder tree (new ids) and every live document, with its name, kind and format version, as
+  one new snapshot at seq 0 holding the content of the source's durable head (read from the store, so the same
+  on every node, whoever has the document open). Each document is copied as it was when it was read, not all
+  at one instant. Blobs stay where they are and are shared by hash, so nothing is stored twice and deleting
+  the source never removes them.
+- **Pins.** A component of an assembly that is pinned to a source document at exactly the seq that was copied
+  is pinned to that document's copy at seq 0 (its `version` label is kept). Every other pin is left as it was:
+  an older state, a document of another project, a deleted document. So each state an assembly of the copy
+  names renders as it did in the source.
+- **The answer** is 201 `{project: {id, name, org_id, role, kind, org_visible}, from, documents, folders,
+  pins_to_source}`. `pins_to_source` counts the pins kept into the source: when it is above 0 the copy uses
+  the source as the source's other users do.
+- **Order of checks and refusals.** The body (422); the source (404); a permit, at most 2 copies run on a
+  server at once and at most 1 for an organisation (429 `too many copies are running; try again in a moment`); the extensions' quotas for one
+  more project and for the copy's documents (402, or the refusal's own status); the caps, 1000 documents, 1000
+  folders and 512 MiB of encoded snapshots, checked before and while copying (422 `the project is too large to
+  copy (at most 1000 documents, 1000 folders and 512 MiB)`); a folder or document that went while it was being
+  copied (409 `the project changed while it was being copied; try again`). It is all or nothing: a refused or
+  dropped copy leaves no project and no stored snapshot. It runs under the normal request time limit.
+- **Editions.** A copy emits `ProjectCreated` then `ProjectCopied {org, project, from, documents, by}`, and asks
+  `quota` for `Quota::Projects` and then for `Quota::MoreDocuments(n)`, `n` the documents it will hold.
 
 ## Close codes
 

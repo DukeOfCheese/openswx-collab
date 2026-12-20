@@ -32,8 +32,8 @@ macro_rules! needs_postgres {
 }
 
 const CURRENT: SchemaStatus = SchemaStatus {
-    current: Some(5),
-    latest: 5,
+    current: Some(6),
+    latest: 6,
     pending: vec![],
     unknown: vec![],
 };
@@ -117,6 +117,8 @@ async fn fill(store: &PgStore) -> Rows {
         org_id: org.clone(),
         name: "Project".into(),
         created_at: 3.0,
+        kind: "project".into(),
+        org_visible: true,
     })
     .await
     .unwrap();
@@ -199,8 +201,8 @@ async fn connect_then_migrate_builds_the_schema() {
         store.schema_status().await.unwrap(),
         SchemaStatus {
             current: None,
-            latest: 5,
-            pending: vec![1, 2, 3, 4, 5],
+            latest: 6,
+            pending: vec![1, 2, 3, 4, 5, 6],
             unknown: vec![],
         }
     );
@@ -231,12 +233,12 @@ fn copy_migrations(to: &Path) {
     }
 }
 
-/// Migrations of a "newer binary": the real ones plus `0006_extra.sql`.
+/// Migrations of a "newer binary": the real ones plus `0007_extra.sql`.
 async fn newer_migrator(dir: &TempDir) -> &'static Migrator {
     let to = dir.path().join("migrations");
     copy_migrations(&to);
     std::fs::write(
-        to.join("0006_extra.sql"),
+        to.join("0007_extra.sql"),
         "CREATE TABLE extra (id BIGINT);\n",
     )
     .unwrap();
@@ -255,23 +257,23 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         schema_error(refused),
         SchemaError::Outdated {
-            current: Some(5),
-            latest: 6
+            current: Some(6),
+            latest: 7
         }
     );
     let store = PgStore::open_with_migrations(&schema.url, true, pools(2), newer)
         .await
         .unwrap();
-    assert_eq!(store.schema_status().await.unwrap().current, Some(6));
+    assert_eq!(store.schema_status().await.unwrap().current, Some(7));
     assert_eq!(scalar::<i64>(&store, "SELECT COUNT(*) FROM extra").await, 0);
     store.close().await;
 
-    // Now this binary (which knows only 0001 to 0005) meets a database written by the newer one.
+    // Now this binary (which knows only 0001 to 0006) meets a database written by the newer one.
     assert_eq!(
         schema_error(PgStore::open(&schema.url, true, pools(2)).await),
         SchemaError::Newer {
-            unknown: vec![6],
-            latest: 5
+            unknown: vec![7],
+            latest: 6
         }
     );
 }
@@ -313,7 +315,27 @@ async fn the_backfill_gives_every_existing_reference_a_row_from_zero() {
     let old = PgStore::open_with_migrations(&schema.url, true, pools(2), first)
         .await
         .unwrap();
+    // (`fill` writes the columns of 0006, which this schema lacks: give it them, then take them
+    // away again, as the first release had none.)
+    exec(
+        &old,
+        "ALTER TABLE projects ADD COLUMN kind VARCHAR(16) NOT NULL DEFAULT 'project'",
+    )
+    .await
+    .unwrap();
+    exec(
+        &old,
+        "ALTER TABLE projects ADD COLUMN org_visible BOOLEAN NOT NULL DEFAULT TRUE",
+    )
+    .await
+    .unwrap();
     let rows = fill(&old).await;
+    exec(&old, "ALTER TABLE projects DROP COLUMN kind")
+        .await
+        .unwrap();
+    exec(&old, "ALTER TABLE projects DROP COLUMN org_visible")
+        .await
+        .unwrap();
     let project: String = scalar(
         &old,
         &format!("SELECT project_id FROM documents WHERE id = '{}'", rows.doc),
@@ -895,6 +917,8 @@ async fn a_taken_key_is_told_apart_from_other_errors() {
             org_id: new_id(),
             name: "Nowhere".into(),
             created_at: 0.0,
+            kind: "project".into(),
+            org_visible: true,
         })
         .await
         .unwrap_err();
@@ -1172,6 +1196,8 @@ async fn names_are_ordered_by_their_bytes() {
             org_id: rows.org.clone(),
             name: name.into(),
             created_at: 0.0,
+            kind: "project".into(),
+            org_visible: true,
         })
         .await
         .unwrap();

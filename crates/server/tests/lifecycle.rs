@@ -930,7 +930,7 @@ async fn your_own_data_export() {
     assert!(data["organisations"][0]["since"].is_f64());
     assert_eq!(
         data["projects"],
-        json!([{"id": world.project, "name": "Rover", "org_id": world.org, "role": "editor"}])
+        json!([{"id": world.project, "name": "Rover", "org_id": world.org, "role": "editor", "kind": "project", "org_visible": true}])
     );
     // only what Bob did
     let changes = data["changes_you_made"].as_array().unwrap();
@@ -1124,7 +1124,7 @@ async fn an_organisation_export_has_everything_in_it() {
     );
     assert_eq!(
         org["projects"],
-        json!([{"id": world.project, "name": "Rover"}])
+        json!([{"id": world.project, "name": "Rover", "kind": "project", "org_visible": true}])
     );
     // as the Python server wrote it: indented by one space
     let raw = String::from_utf8(entry(&mut z, "organisation.json")).unwrap();

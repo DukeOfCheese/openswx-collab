@@ -260,21 +260,29 @@ pub const DELETE_INVITE: &str = "DELETE FROM invites WHERE org_id = $1 AND id = 
 // ------------------------------------------------------------------ projects
 
 /// [`super::Tx::insert_project`].
-pub const INSERT_PROJECT: &str =
-    "INSERT INTO projects (id, org_id, name, created_at, deleted_at) VALUES ($1, $2, $3, $4, NULL)";
+pub const INSERT_PROJECT: &str = "INSERT INTO projects (id, org_id, name, created_at, kind, org_visible, deleted_at) \
+     VALUES ($1, $2, $3, $4, $5, $6, NULL)";
+
+/// [`super::Tx::set_project_kind`].
+pub const SET_PROJECT_KIND: &str = "UPDATE projects SET kind = $2 WHERE id = $1";
 
 /// [`super::Tx::set_project_name`].
 pub const SET_PROJECT_NAME: &str = "UPDATE projects SET name = $2 WHERE id = $1";
 
 /// [`super::Store::project_by_id`], [`super::Tx::project_by_id`].
-pub const PROJECT_BY_ID: &str =
-    "SELECT id, org_id, name, created_at FROM projects WHERE id = $1 AND deleted_at IS NULL";
+pub const PROJECT_BY_ID: &str = "SELECT id, org_id, name, created_at, kind, org_visible FROM projects \
+     WHERE id = $1 AND deleted_at IS NULL";
 
 /// [`super::Store::projects_in_org`].
-pub const PROJECTS_IN_ORG: &str = "SELECT id, org_id, name, created_at FROM projects WHERE org_id = $1 AND deleted_at IS NULL ORDER BY name, id";
+pub const PROJECTS_IN_ORG: &str = "SELECT id, org_id, name, created_at, kind, org_visible \
+     FROM projects WHERE org_id = $1 AND deleted_at IS NULL ORDER BY name, id";
+
+/// [`super::Store::org_libraries`].
+pub const ORG_LIBRARIES: &str = "SELECT id, org_id, name, created_at, kind, org_visible \
+     FROM projects WHERE org_id = $1 AND kind = 'library' AND deleted_at IS NULL ORDER BY name, id";
 
 /// [`super::Store::member_projects`].
-pub const MEMBER_PROJECTS: &str = "SELECT p.id, p.name, p.org_id, pm.role FROM projects p \
+pub const MEMBER_PROJECTS: &str = "SELECT p.id, p.name, p.org_id, pm.role, p.kind, p.org_visible FROM projects p \
      JOIN project_members pm ON pm.project_id = p.id \
      WHERE p.org_id = $1 AND pm.user_id = $2 AND p.deleted_at IS NULL ORDER BY p.name, p.id";
 
@@ -844,12 +852,17 @@ pub const ORG_DOCUMENT_IDS: &str = "SELECT d.id FROM documents d \
 pub const ORG_MEMBER_IDS: &str =
     "SELECT user_id FROM org_members WHERE org_id = $1 ORDER BY user_id";
 
+/// [`super::Tx::org_view_only_ids`].
+pub const ORG_VIEW_ONLY_IDS: &str = "SELECT m.user_id FROM org_members m WHERE m.org_id = $1 \
+     AND m.role = 'member' AND NOT EXISTS (SELECT 1 FROM project_members pm \
+     WHERE pm.project_id = $2 AND pm.user_id = m.user_id) ORDER BY m.user_id";
+
 /// [`super::Store::user_memberships`].
 pub const USER_MEMBERSHIPS: &str = "SELECT o.id, o.name, m.role, m.created_at AS since \
      FROM orgs o JOIN org_members m ON m.org_id = o.id WHERE m.user_id = $1 ORDER BY o.name, o.id";
 
 /// [`super::Store::user_project_roles`].
-pub const USER_PROJECT_ROLES: &str = "SELECT p.id, p.name, p.org_id, pm.role FROM projects p \
+pub const USER_PROJECT_ROLES: &str = "SELECT p.id, p.name, p.org_id, pm.role, p.kind, p.org_visible FROM projects p \
      JOIN project_members pm ON pm.project_id = p.id \
      WHERE pm.user_id = $1 AND p.deleted_at IS NULL ORDER BY p.name, p.id";
 

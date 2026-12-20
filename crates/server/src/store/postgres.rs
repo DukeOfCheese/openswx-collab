@@ -69,9 +69,9 @@ use super::{
     AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
     ExtensionSchema, Folder, HistoryRow, Id, Invite, JobLeaseRow, LoginCode, Member, Membership,
     NestedRef, NewChange, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow,
-    PasswordReset, PinnedComponent, Project, ProjectMember, ProjectWithRole, RoomLease,
-    SchemaError, SchemaStatus, Session, SnapshotRow, Store, Tx, UndoTarget, User, Version,
-    VersionWithAuthor, sql,
+    PasswordReset, PinnedComponent, Project, ProjectKind, ProjectMember, ProjectWithRole,
+    RoomLease, SchemaError, SchemaStatus, Session, SnapshotRow, Store, Tx, UndoTarget, User,
+    Version, VersionWithAuthor, sql,
 };
 use crate::config::{Database, parse_database_url};
 use crate::metrics::{self, DbPool};
