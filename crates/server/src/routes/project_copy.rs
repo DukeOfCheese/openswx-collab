@@ -4,11 +4,13 @@
 //! given). The caller must open the source ([`require_project`] at viewer: whoever opens a project
 //! can already read every document's content) and be a member of its organisation; the copy goes
 //! into the same organisation and the caller owns it, alone. 201 answers `{"project": {id, name,
-//! org_id, role, kind, org_visible}, "from", "documents", "folders", "pins_to_source"}`.
+//! org_id, role, kind, org_visible}, "from", "documents", "folders", "pins_to_source",
+//! "pins_dropped"}`.
 //!
 //! The checks, in order: the body (422), the source (404 `no such project`, as for one that does
 //! not exist), a permit ([`COPIES_AT_ONCE`] copies run on a server; 429), the extensions' quota for
-//! one more project and then for as many more documents (402), the caps ([`copy_fits`], 422), then
+//! one more project (402), the caps on the counts ([`copy_fits`], 422), the quota for as many more
+//! documents (402; so never for more than the cap), the rows listed and the caps again, then
 //! [`prepare`] (the reading phase: each live document's durable head read from the store, never
 //! from a room, re-pinned, encoded and written to storage; 422 over the byte cap) and last one
 //! transaction that inserts everything. Nothing that can fail runs after the commit; a failure
@@ -30,7 +32,7 @@ use crate::error::{ApiError, ApiJson, ApiPath};
 use crate::ext::{Event, Quota, check_quota, emit};
 use crate::org_queue::OrgTurn;
 use crate::project_copy::{
-    CHANGED, COPIES_BUSY, OrgCopy, Prepared, WrittenGuard, copy_fits, forget, prepare,
+    CHANGED, COPIES_BUSY, OrgCopy, Prepared, Source, WrittenGuard, copy_fits, forget, prepare,
 };
 use crate::routes::RequestMeta;
 use crate::routes::orgs::clean_name;
@@ -93,19 +95,28 @@ async fn copy_project(
         .try_acquire_owned()
         .map_err(|_| ApiError::Busy(COPIES_BUSY))?;
 
-    // (Folders first: a folder that goes meanwhile is then found missing by its documents, 409,
-    // rather than a document naming a folder the listing never had.)
-    let folders = state.store.folders_in_project(&source.id).await?;
-    let docs = state.store.documents_in_project(&source.id).await?;
-    let (documents, folder_count) = (docs.len(), folders.len());
     check_quota(&state.ext, &ctx, &source.org_id, Quota::Projects).await?;
+    // (Two counts, before anything is listed or any hook is asked about the documents: a project
+    // far over the caps is refused having read none of its rows, and the hook is never asked for
+    // more than the cap.)
+    let (counted_docs, counted_folders) = state.store.project_sizes(&source.id).await?;
+    copy_fits(
+        usize::try_from(counted_docs).unwrap_or(usize::MAX),
+        usize::try_from(counted_folders).unwrap_or(usize::MAX),
+    )?;
     check_quota(
         &state.ext,
         &ctx,
         &source.org_id,
-        Quota::MoreDocuments(documents as u64),
+        Quota::MoreDocuments(u64::try_from(counted_docs).unwrap_or(u64::MAX)),
     )
     .await?;
+    // (Folders first: a folder that goes meanwhile is then found missing by its documents, 409,
+    // rather than a document naming a folder the listing never had. What was added since the
+    // count is checked against the caps again.)
+    let folders = state.store.folders_in_project(&source.id).await?;
+    let docs = state.store.documents_in_project(&source.id).await?;
+    let (documents, folder_count) = (docs.len(), folders.len());
     copy_fits(documents, folder_count)?;
 
     let project = Project {
@@ -122,6 +133,10 @@ async fn copy_project(
         &state,
         &project.id,
         &user.id,
+        Source {
+            org: &source.org_id,
+            project: &source.id,
+        },
         folders,
         docs,
         &written.keys(),
@@ -196,6 +211,7 @@ async fn copy_project(
             "documents": documents,
             "folders": folder_count,
             "pins_to_source": prepared.pins_to_source,
+            "pins_dropped": prepared.pins_dropped,
         })),
     ))
 }

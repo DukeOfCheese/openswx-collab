@@ -606,7 +606,8 @@ pub enum Quota {
     Documents,
     /// Stored blob bytes: this many more.
     BlobBytes(u64),
-    /// This many more documents at once (a project copy).
+    /// This many more documents at once (a project copy), at most the copy's cap of 1000. An
+    /// edition that limits documents must judge it: a `_ => Ok(())` arm lets a copy past the limit.
     MoreDocuments(u64),
 }
 

@@ -18,19 +18,32 @@ protocol or the database; the change is listed here).
   - `GET /api/orgs/{id}/libraries`: the libraries the caller can open.
   - A library counts as a project against `Quota::Projects`; changing a kind checks no quota.
   - A library that becomes a project closes the connections of members who had it only through the
-    organisation (4403, on every node); members with a role row stay. (Done in the background, for the members with no row who are below admin, so a large organisation does not hold up the answer.) A library whose parts assemblies in
-    other projects use cannot become a project: 409, with `copy_instead: true` in `detail` (copy it instead).
+    organisation (4403, on every node); members with a role row stay. This is done in the background,
+    for the members with no row who are below admin, so a large organisation does not hold up the answer.
+    A library whose parts assemblies in other projects use cannot become a project: 409, with
+    `copy_instead: true` in `detail` (copy it instead).
   - A sixth migration, `0006_libraries`: `projects.kind` (default `project`) and `projects.org_visible`
     (default true), so every existing project stays a plain, visible project.
+  - A seventh, `0007_project_kind_check`: `projects.kind` may only be `project` or `library` (a CHECK on
+    PostgreSQL; two triggers on SQLite, which cannot add a CHECK to an existing column).
   - For editions: the new event `Event::ProjectKindChanged { org, project, kind, by }` (`project_kind_changed`),
     announced after `ProjectRenamed` when a request does both.
 - The organisation and account exports list each project's `kind` and `org_visible`.
 - Copying a project: `POST /api/projects/{id}/copy` `{name, kind?}` makes a new project in the same
   organisation, owned by the caller, from the source's folders and live documents (current content only; no
   history, versions or members). Assembly pins to a copied document at the copied seq follow it to the
-  copy; others are kept. Blobs are shared by hash. At most 1000 documents, 1000 folders and 512 MiB (422), 2
-  copies at once per server and 1 per organisation (429), 409 when the project changed or a document went during the copy. See "Copying a project" in
-  `docs/protocol.md`.
+  copy; others are kept, except pins into a project the caller cannot open, which are dropped (below).
+  Blobs are shared by hash. At most 1000 documents, 1000 folders and 512 MiB (422), 2 copies at once per
+  server and 1 per organisation (429), 409 when the project changed or a document went during the copy.
+  See "Copying a project" in `docs/protocol.md`.
+  - A pin in a copied assembly whose part is a document of a project the caller cannot open (and not of the
+    source) is dropped: the component stays, without its `ref` (openswx shows it as "Not available"), and
+    the copy holds no reference into that project, so its owner can still delete it. The answer's new
+    `pins_dropped` counts them; the answer and every error say nothing else about that project.
+  - `pins_to_source` now also counts pins into the source's deleted documents, as the source's deletion does.
+  - The caps are checked on two counts (a new `Store::project_sizes`) before the rows are listed, and before
+    `Quota::MoreDocuments(n)` is asked, so `n` is at most 1000 and a project far over the caps is refused
+    without reading it (422 now comes before 402 for a project both over the caps and over a quota).
   - For editions: `Quota::MoreDocuments(n)` is new, and a paid edition's `quota` must judge it (a copy asks
     it after `Quota::Projects`); `Event::ProjectCopied { org, project, from, documents, by }` follows
     `ProjectCreated`.

@@ -373,7 +373,8 @@ pub struct Access {
 }
 
 impl Access {
-    /// What `user` can open in `org` (three reads at most: the membership, its project rows, the organisation's libraries).
+    /// What `user` can open in `org`: three reads at most (the membership, the user's project
+    /// rows, the organisation's libraries).
     pub async fn of(store: &dyn Store, user: &str, org: &str) -> anyhow::Result<Access> {
         let mut access = Access {
             org: org.to_owned(),
@@ -381,7 +382,8 @@ impl Access {
             projects: HashSet::new(),
         };
         if let Some(m) = store.org_member(org, user).await? {
-            if parse_role::<OrgRole>(&m.role)? >= OrgRole::Admin {
+            let role = parse_role::<OrgRole>(&m.role)?;
+            if role >= OrgRole::Admin {
                 access.all = true;
             } else {
                 access.projects = store
@@ -396,7 +398,7 @@ impl Access {
                         .org_libraries(org)
                         .await?
                         .into_iter()
-                        .filter(|p| crate::access::org_view(p, Some(OrgRole::Member)).is_some())
+                        .filter(|p| crate::access::org_view(p, Some(role)).is_some())
                         .map(|p| p.id),
                 );
             }

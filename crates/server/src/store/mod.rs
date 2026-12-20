@@ -1009,6 +1009,9 @@ pub trait Store: Send + Sync + 'static {
     /// A project's documents that are not deleted, by name then id.
     async fn documents_in_project(&self, project_id: &str) -> anyhow::Result<Vec<Document>>;
 
+    /// How many documents (not deleted) and folders a project has: two counts, no rows.
+    async fn project_sizes(&self, project_id: &str) -> anyhow::Result<(i64, i64)>;
+
     /// A document's newest snapshot (highest seq, then highest epoch).
     async fn latest_snapshot(&self, document_id: &str) -> anyhow::Result<Option<SnapshotRow>>;
 
