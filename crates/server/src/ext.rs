@@ -115,6 +115,13 @@ pub enum Event {
     ProjectCreated { org: Id, project: Id, by: Id },
     /// A project was renamed.
     ProjectRenamed { org: Id, project: Id, by: Id },
+    /// A project became a library or a library a project (`kind` is the new one).
+    ProjectKindChanged {
+        org: Id,
+        project: Id,
+        kind: &'static str,
+        by: Id,
+    },
     /// A project was deleted with everything in it.
     ProjectDeleted { org: Id, project: Id, by: Id },
     /// Someone was given a role in a project, or their role changed.

@@ -1,7 +1,8 @@
 //! Projects and who has a role in them.
 //!
-//! - `GET` / `POST /api/orgs/{org}/projects`
-//! - `PATCH` / `DELETE /api/projects/{project}`
+//! - `GET` / `POST /api/orgs/{org}/projects` (a project has a `kind`: `project` or `library`)
+//! - `GET /api/orgs/{org}/libraries`: the libraries the caller can open
+//! - `PATCH` / `DELETE /api/projects/{project}` (`PATCH` renames it and/or changes its kind)
 //! - `GET /api/projects/{project}/members`, `PUT` / `DELETE /api/projects/{project}/members/{user}`
 //!
 //! Any member of an organisation may start a project, and owns it. Organisation owners and admins
@@ -24,7 +25,7 @@ use crate::routes::RequestMeta;
 use crate::routes::orgs::clean_name;
 use crate::security::{OrgRole, ProjectRole};
 use crate::state::AppState;
-use crate::store::{Project, ProjectKind, ProjectMember, new_id};
+use crate::store::{Project, ProjectKind, ProjectMember, ProjectWithRole, new_id};
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -34,8 +35,9 @@ pub(crate) fn router() -> Router<AppState> {
         )
         .route(
             "/api/projects/{project_id}",
-            patch(rename_project).delete(delete_project),
+            patch(update_project).delete(delete_project),
         )
+        .route("/api/orgs/{org_id}/libraries", get(list_libraries))
         .route("/api/projects/{project_id}/members", get(list_members))
         .route(
             "/api/projects/{project_id}/members/{user_id}",
@@ -43,9 +45,51 @@ pub(crate) fn router() -> Router<AppState> {
         )
 }
 
+/// The body of `POST /api/orgs/{org}/projects`. `kind` is read as a JSON value, so that every
+/// way of getting it wrong gets the one message ([`kind_in`]).
 #[derive(Debug, Deserialize)]
-struct NameIn {
+struct NewProject {
     name: String,
+    #[serde(default)]
+    kind: Option<Value>,
+}
+
+/// The body of `PATCH /api/projects/{project}`; `null` means not given.
+#[derive(Debug, Deserialize)]
+struct ProjectChange {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    kind: Option<Value>,
+}
+
+/// What a request's `kind` says: `None` for no `kind` (or `null`), else exactly `"project"` or
+/// `"library"`. Anything else (another case, empty, long, a number, a list) is 422.
+pub(crate) fn kind_in(v: Option<Value>) -> Result<Option<ProjectKind>, ApiError> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => s.parse().map(Some).map_err(|()| bad_kind()),
+        Some(_) => Err(bad_kind()),
+    }
+}
+
+fn bad_kind() -> ApiError {
+    ApiError::Unprocessable("kind must be \"project\" or \"library\"".into())
+}
+
+/// A project as every answer shows it: `{id, name, org_id, role, kind, org_visible}`.
+pub(crate) fn project_out(p: &Project, role: ProjectRole) -> Value {
+    json!({
+        "id": p.id, "name": p.name, "org_id": p.org_id, "role": role.as_str(),
+        "kind": p.kind, "org_visible": p.org_visible,
+    })
+}
+
+fn with_role_out(p: ProjectWithRole) -> Value {
+    json!({
+        "id": p.id, "name": p.name, "org_id": p.org_id, "role": p.role,
+        "kind": p.kind, "org_visible": p.org_visible,
+    })
 }
 
 /// The projects of the organisation the caller can see, with their role in each, by name.
@@ -58,9 +102,25 @@ async fn list_projects(
     let projects: Vec<Value> = visible_projects(state.store.as_ref(), &user.id, &org_id, role)
         .await?
         .into_iter()
-        .map(|p| json!({"id": p.id, "name": p.name, "org_id": p.org_id, "role": p.role}))
+        .map(with_role_out)
         .collect();
     Ok(Json(Value::Array(projects)))
+}
+
+/// The libraries of the organisation the caller can open (as [`visible_projects`] decides), by name.
+async fn list_libraries(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    ApiPath(org_id): ApiPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let role = require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Member).await?;
+    let libraries: Vec<Value> = visible_projects(state.store.as_ref(), &user.id, &org_id, role)
+        .await?
+        .into_iter()
+        .filter(|p| p.kind == ProjectKind::Library.as_str())
+        .map(with_role_out)
+        .collect();
+    Ok(Json(Value::Array(libraries)))
 }
 
 /// Starts a project, owned by the caller (if the extensions' quota allows one more: 402 if not).
@@ -69,10 +129,11 @@ async fn create_project(
     user: CurrentUser,
     meta: RequestMeta,
     ApiPath(org_id): ApiPath<String>,
-    ApiJson(body): ApiJson<NameIn>,
+    ApiJson(body): ApiJson<NewProject>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let ctx = meta.context(Some(&user));
     let name = clean_name(&body.name)?;
+    let kind = kind_in(body.kind)?.unwrap_or(ProjectKind::Project);
     require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Member).await?;
     check_quota(&state.ext, &ctx, &org_id, Quota::Projects).await?;
     let project = Project {
@@ -80,7 +141,7 @@ async fn create_project(
         org_id: org_id.clone(),
         name,
         created_at: state.clock.now(),
-        kind: ProjectKind::Project.as_str().into(),
+        kind: kind.as_str().into(),
         org_visible: true,
     };
     let turn = state.org_turn(&org_id).await?;
@@ -106,19 +167,30 @@ async fn create_project(
         .await?;
     Ok((
         StatusCode::CREATED,
-        Json(json!({"id": project.id, "name": project.name, "org_id": org_id, "role": "owner"})),
+        Json(project_out(&project, ProjectRole::Owner)),
     ))
 }
 
-async fn rename_project(
+/// Renames a project and/or turns it into a library or back (owner). With neither: 422.
+///
+/// A kind equal to the current one writes nothing and announces nothing. A library that becomes a
+/// project is refused (409, with `copy_instead`) while assemblies in other projects use its parts;
+/// otherwise the members who could open it only through the organisation lose it (the hub closes
+/// their connections, 4403), and those with a role row of their own keep theirs. A project that
+/// becomes a library closes nothing. No quota is checked: a library counts as a project already.
+async fn update_project(
     State(state): State<AppState>,
     user: CurrentUser,
     meta: RequestMeta,
     ApiPath(project_id): ApiPath<String>,
-    ApiJson(body): ApiJson<NameIn>,
+    ApiJson(body): ApiJson<ProjectChange>,
 ) -> Result<Json<Value>, ApiError> {
     let ctx = meta.context(Some(&user));
-    let name = clean_name(&body.name)?;
+    let name = body.name.as_deref().map(clean_name).transpose()?;
+    let kind = kind_in(body.kind)?;
+    if name.is_none() && kind.is_none() {
+        return Err(ApiError::Unprocessable("nothing to change".into()));
+    }
     let (project, _) = require_project(
         state.store.as_ref(),
         &user.id,
@@ -128,22 +200,71 @@ async fn rename_project(
     .await?;
     let turn = state.org_turn(&project.org_id).await?;
     let mut tx = state.store.begin().await?;
-    recheck_project(&mut *tx, &user.id, &project.id, ProjectRole::Owner).await?;
-    tx.set_project_name(&project.id, &name).await?;
-    let event = Event::ProjectRenamed {
-        org: project.org_id.clone(),
-        project: project.id.clone(),
-        by: user.id,
-    };
-    let ext = state.ext.clone();
+    // The project as it is under the organisation's lock (its kind is read here).
+    let (mut project, role) =
+        recheck_project(&mut *tx, &user.id, &project.id, ProjectRole::Owner).await?;
+    let mut events = Vec::new();
+    if let Some(name) = name {
+        tx.set_project_name(&project.id, &name).await?;
+        project.name = name;
+        events.push(Event::ProjectRenamed {
+            org: project.org_id.clone(),
+            project: project.id.clone(),
+            by: user.id.clone(),
+        });
+    }
+    let mut members = Vec::new();
+    if let Some(kind) = kind
+        && kind.as_str() != project.kind
+    {
+        if kind == ProjectKind::Project {
+            let users = tx.assemblies_using_project(&project.id).await?;
+            if !users.is_empty() {
+                tx.rollback().await?;
+                let mut refusal = crate::routes::assemblies::in_use(
+                    &state,
+                    &user.id,
+                    &project.org_id,
+                    "assemblies in other projects use parts or subassemblies of this library",
+                    users,
+                )
+                .await?;
+                if let ApiError::ConflictWith(Value::Object(map)) = &mut refusal {
+                    map.insert("copy_instead".to_owned(), Value::Bool(true));
+                }
+                return Err(refusal);
+            }
+            members = tx.org_member_ids(&project.org_id).await?;
+        }
+        tx.set_project_kind(&project.id, kind).await?;
+        project.kind = kind.as_str().into();
+        events.push(Event::ProjectKindChanged {
+            org: project.org_id.clone(),
+            project: project.id.clone(),
+            kind: kind.as_str(),
+            by: user.id.clone(),
+        });
+    }
+    let answer = project_out(&project, role);
+    let (revoker, org, ext) = (state.clone(), project.org_id, state.ext.clone());
     state
-        .commit_then((tx, turn), |_| async {}, async move {
-            emit(&ext, &ctx, event).await
-        })
+        .commit_then(
+            (tx, turn),
+            |_| async move {
+                // Who could open it only as a member of the organisation: the hub closes the
+                // connections whose settled role changed, on every node.
+                for member in &members {
+                    revoker.everywhere().drop_user(member, &org).await;
+                }
+            },
+            async move {
+                for event in events {
+                    emit(&ext, &ctx, event).await;
+                }
+            },
+        )
         .await?;
-    Ok(Json(
-        json!({"id": project.id, "name": name, "org_id": project.org_id}),
-    ))
+    Ok(Json(answer))
 }
 
 /// Deletes a project and everything in it, and closes its open documents. The request marks it
