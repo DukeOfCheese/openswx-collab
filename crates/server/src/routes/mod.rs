@@ -35,6 +35,7 @@ pub mod lifecycle;
 pub mod meta;
 pub mod oauth;
 pub mod orgs;
+pub mod project_copy;
 pub mod projects;
 pub mod reset_page;
 
@@ -85,6 +86,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .merge(oauth::router())
         .merge(orgs::router())
         .merge(projects::router())
+        .merge(project_copy::router())
         .merge(blobs::router())
         .merge(documents::router())
         .merge(folders::router())
