@@ -264,7 +264,7 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     let store = PgStore::open_with_migrations(&schema.url, true, pools(2), newer)
         .await
         .unwrap();
-    assert_eq!(store.schema_status().await.unwrap().current, Some(7));
+    assert_eq!(store.schema_status().await.unwrap().current, Some(8));
     assert_eq!(scalar::<i64>(&store, "SELECT COUNT(*) FROM extra").await, 0);
     store.close().await;
 
