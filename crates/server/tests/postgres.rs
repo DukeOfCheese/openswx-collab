@@ -32,8 +32,8 @@ macro_rules! needs_postgres {
 }
 
 const CURRENT: SchemaStatus = SchemaStatus {
-    current: Some(6),
-    latest: 6,
+    current: Some(7),
+    latest: 7,
     pending: vec![],
     unknown: vec![],
 };
@@ -201,8 +201,8 @@ async fn connect_then_migrate_builds_the_schema() {
         store.schema_status().await.unwrap(),
         SchemaStatus {
             current: None,
-            latest: 6,
-            pending: vec![1, 2, 3, 4, 5, 6],
+            latest: 7,
+            pending: vec![1, 2, 3, 4, 5, 6, 7],
             unknown: vec![],
         }
     );
@@ -233,12 +233,12 @@ fn copy_migrations(to: &Path) {
     }
 }
 
-/// Migrations of a "newer binary": the real ones plus `0007_extra.sql`.
+/// Migrations of a "newer binary": the real ones plus `0008_extra.sql`.
 async fn newer_migrator(dir: &TempDir) -> &'static Migrator {
     let to = dir.path().join("migrations");
     copy_migrations(&to);
     std::fs::write(
-        to.join("0007_extra.sql"),
+        to.join("0008_extra.sql"),
         "CREATE TABLE extra (id BIGINT);\n",
     )
     .unwrap();
@@ -257,8 +257,8 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         schema_error(refused),
         SchemaError::Outdated {
-            current: Some(6),
-            latest: 7
+            current: Some(7),
+            latest: 8
         }
     );
     let store = PgStore::open_with_migrations(&schema.url, true, pools(2), newer)
@@ -268,12 +268,12 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(scalar::<i64>(&store, "SELECT COUNT(*) FROM extra").await, 0);
     store.close().await;
 
-    // Now this binary (which knows only 0001 to 0006) meets a database written by the newer one.
+    // Now this binary (which knows only 0001 to 0007) meets a database written by the newer one.
     assert_eq!(
         schema_error(PgStore::open(&schema.url, true, pools(2)).await),
         SchemaError::Newer {
-            unknown: vec![7],
-            latest: 6
+            unknown: vec![8],
+            latest: 7
         }
     );
 }
