@@ -977,3 +977,39 @@ async fn the_third_copy_at_once_is_429() {
     drop(permits);
     copy_ok(&server, &world, &lib, "On time").await;
 }
+
+#[tokio::test]
+async fn a_copy_dropped_midway_removes_what_it_wrote() {
+    // Puts take 600 ms and the request 1 s: the parts' files are written (together) by about
+    // 650 ms; the assembly's, which waits for them, is still being written when the time is up.
+    let (server, blobs) = TestServer::start_blobs(|s| s.request_timeout = 1.0).await;
+    let world = World::new(&server).await.unwrap();
+    let lib = library(&server, &world, "Lib").await;
+    let mut parts = Vec::new();
+    for name in ["P", "Q", "R"] {
+        parts.push(part_in(&server, &world, &lib, name).await);
+    }
+    asm_in(
+        &server,
+        &world,
+        &lib,
+        "A",
+        vec![component("c1", &parts[0], 0, None)],
+    )
+    .await;
+    let projects = projects_in(&server, &world.org).await;
+    let keys = server.stored_under("docs/").await.len();
+    let puts = blobs.puts();
+
+    blobs.put_delay(std::time::Duration::from_millis(600));
+    let (status, body) = copy(&server, &world.admin, &lib, json!({"name": "Slow"})).await;
+    blobs.put_delay(std::time::Duration::ZERO);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(
+        blobs.puts() >= puts + 4,
+        "the copy got as far as the assembly"
+    );
+    server.state.after_commits.idle().await;
+    assert_eq!(server.stored_under("docs/").await.len(), keys);
+    assert_eq!(projects_in(&server, &world.org).await, projects);
+}

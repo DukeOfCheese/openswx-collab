@@ -29,7 +29,7 @@ use crate::access::{CurrentUser, recheck_org, recheck_project, require_project};
 use crate::error::{ApiError, ApiJson, ApiPath};
 use crate::ext::{Event, Quota, check_quota, emit};
 use crate::org_queue::OrgTurn;
-use crate::project_copy::{COPIES_BUSY, Prepared, copy_fits, forget, prepare};
+use crate::project_copy::{COPIES_BUSY, Prepared, WrittenGuard, copy_fits, forget, prepare};
 use crate::routes::RequestMeta;
 use crate::routes::orgs::clean_name;
 use crate::security::{OrgRole, ProjectRole};
@@ -110,8 +110,10 @@ async fn copy_project(
         .try_acquire_owned()
         .map_err(|_| ApiError::Busy(COPIES_BUSY))?;
 
-    let docs = state.store.documents_in_project(&source.id).await?;
+    // (Folders first: a folder that goes meanwhile is then found missing by its documents, 409,
+    // rather than a document naming a folder the listing never had.)
     let folders = state.store.folders_in_project(&source.id).await?;
+    let docs = state.store.documents_in_project(&source.id).await?;
     let (documents, folder_count) = (docs.len(), folders.len());
     check_quota(&state.ext, &ctx, &source.org_id, Quota::Projects).await?;
     check_quota(
@@ -131,15 +133,27 @@ async fn copy_project(
         kind: kind.as_str().into(),
         org_visible: true,
     };
-    let prepared = prepare(&state, &project.id, &user.id, folders, docs).await?;
+    // (Removes the snapshots written if this request is dropped before its commit.)
+    let mut written = WrittenGuard::new(&state);
+    let prepared = prepare(
+        &state,
+        &project.id,
+        &user.id,
+        folders,
+        docs,
+        &written.keys(),
+    )
+    .await?;
 
     let (tx, turn) = match insert_all(&state, &user.id, &source, &project, &prepared).await {
         Ok(ready) => ready,
         Err(err) => {
-            forget(&state, &prepared.keys).await;
+            written.forget_now().await;
             return Err(err);
         }
     };
+    // From the commit on the rows may exist: their files must stay whatever happens to the request.
+    written.disarm();
     // (In this order: the project exists, then it is a copy.)
     let announce = {
         let (ext, org, by) = (state.ext.clone(), project.org_id.clone(), user.id.clone());

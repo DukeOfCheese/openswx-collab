@@ -19,9 +19,11 @@
 //!   [`MAX_COPY_BYTES`] of encoded snapshots; at most [`COPIES_AT_ONCE`] copies run on a server.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
+use futures_util::StreamExt as _;
 use oswx_core::{Index, Seq, Value};
 
 use crate::assemblies;
@@ -143,43 +145,178 @@ pub struct Prepared {
     pub keys: Vec<String>,
 }
 
+/// How many documents are read, encoded and written at once.
+pub const READ_AT_ONCE: usize = 8;
+/// What a copy is told when the source changed under it (409).
+pub const CHANGED: &str = "the project changed while it was being copied; try again";
+
+/// The storage keys of the snapshots a copy has written (shared with the tasks writing them).
+pub type Keys = Arc<Mutex<Vec<String>>>;
+
+/// Removes the snapshots written for a copy unless it was disarmed: also when the request is
+/// dropped (a time limit, a closed connection) before its commit, which no `?` would catch. Disarm
+/// it right before the commit is made: from then on the rows may exist, and their files must stay.
+pub struct WrittenGuard {
+    state: AppState,
+    keys: Keys,
+    armed: bool,
+}
+
+impl WrittenGuard {
+    pub fn new(state: &AppState) -> Self {
+        Self {
+            state: state.clone(),
+            keys: Keys::default(),
+            armed: true,
+        }
+    }
+
+    /// Where [`prepare`] records what it writes.
+    pub fn keys(&self) -> Keys {
+        self.keys.clone()
+    }
+
+    /// The keys written so far.
+    pub fn written(&self) -> Vec<String> {
+        lock(&self.keys).clone()
+    }
+
+    /// Nothing is removed any more.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Removes what was written now (awaited), and disarms.
+    pub async fn forget_now(&mut self) {
+        self.armed = false;
+        let keys = std::mem::take(&mut *lock(&self.keys));
+        forget(&self.state, &keys).await;
+    }
+}
+
+impl Drop for WrittenGuard {
+    fn drop(&mut self) {
+        let keys = std::mem::take(&mut *lock(&self.keys));
+        if !self.armed || keys.is_empty() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (state, running) = (self.state.clone(), self.state.after_commits.start());
+        runtime.spawn(async move {
+            let _running = running;
+            forget(&state, &keys).await;
+        });
+    }
+}
+
+fn lock(keys: &Keys) -> std::sync::MutexGuard<'_, Vec<String>> {
+    keys.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The bytes written so far, against [`MAX_COPY_BYTES`], and the keys.
+struct Budget {
+    bytes: AtomicU64,
+    keys: Keys,
+}
+
+/// The new folder for a document's folder (404-free: a folder the listing did not have means the
+/// project changed meanwhile, 409).
+fn folder_for(map: &HashMap<Id, Id>, d: &Document) -> Result<Option<Id>, ApiError> {
+    match &d.folder_id {
+        None => Ok(None),
+        Some(f) => map
+            .get(f)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| ApiError::Conflict(CHANGED.into())),
+    }
+}
+
+/// Encodes `content`, counts it against the cap (the key is recorded before the write, so a write
+/// cut short is cleaned up too) and writes it as the new document's one snapshot.
+async fn write_snapshot(
+    state: &AppState,
+    budget: &Budget,
+    document: Document,
+    content: Value,
+) -> Result<(Document, SnapshotRow), ApiError> {
+    let encoded =
+        tokio::task::spawn_blocking(move || snapshot::encode(&content, &Index::default(), 0))
+            .await?;
+    let total = budget
+        .bytes
+        .fetch_add(encoded.len() as u64, Ordering::SeqCst)
+        + encoded.len() as u64;
+    if total > MAX_COPY_BYTES {
+        return Err(ApiError::Unprocessable(TOO_LARGE.into()));
+    }
+    let key = snapshot_key(&document.id, 0, 0);
+    lock(&budget.keys).push(key.clone());
+    let row = SnapshotRow {
+        document_id: document.id.clone(),
+        epoch: 0,
+        seq: 0,
+        key: key.clone(),
+        size: i64::try_from(encoded.len()).map_err(anyhow::Error::from)?,
+        created_at: document.created_at,
+    };
+    state.blobs.put(&key, encoded).await?;
+    Ok((document, row))
+}
+
 /// The reading phase. For each live document of `docs`: its durable head from the store (never a
-/// room), re-pinned and encoded, written to storage under its new key, counting bytes against
-/// [`MAX_COPY_BYTES`]. `folders` are the source's folders. The new rows belong to the project
-/// `project`, and the caller `by` made them. On any error, removes what was written.
+/// room), re-pinned and encoded, written to storage under its new key ([`READ_AT_ONCE`] at a
+/// time), counting bytes against [`MAX_COPY_BYTES`]. `folders` are the source's folders (a
+/// document in one that is not among them: 409 [`CHANGED`]). The new rows belong to the project
+/// `project`, and the caller `by` made them. The keys written go to `keys` as they are; on any
+/// error they are removed (a request dropped midway is the caller's [`WrittenGuard`]'s to clean up).
 pub async fn prepare(
     state: &AppState,
     project: &str,
     by: &Id,
     folders: Vec<Folder>,
     docs: Vec<Document>,
+    keys: &Keys,
 ) -> Result<Prepared, ApiError> {
-    let mut keys = Vec::new();
-    match read_and_write(state, project, by, folders, docs, &mut keys).await {
+    let budget = Budget {
+        bytes: AtomicU64::new(0),
+        keys: keys.clone(),
+    };
+    match read_and_write(state, project, by, folders, docs, &budget).await {
         Ok(mut prepared) => {
-            prepared.keys = keys;
+            prepared.keys = lock(keys).clone();
             Ok(prepared)
         }
         Err(err) => {
-            forget(state, &keys).await;
+            let written = std::mem::take(&mut *lock(keys));
+            forget(state, &written).await;
             Err(err)
         }
     }
 }
 
-/// [`prepare`] without the clean-up: the keys it wrote go to `keys` as it goes.
+/// What reading one document came to.
+enum Read {
+    Done(Document, SnapshotRow),
+    /// An assembly, to be re-pinned once every copied seq is known.
+    Waiting(Document, Value),
+}
+
 async fn read_and_write(
     state: &AppState,
     project: &str,
     by: &Id,
     folders: Vec<Folder>,
     docs: Vec<Document>,
-    keys: &mut Vec<String>,
+    budget: &Budget,
 ) -> Result<Prepared, ApiError> {
     let now = state.clock.now();
-    let mut ids = IdMap::default();
+    let mut folder_ids: HashMap<Id, Id> = HashMap::new();
     for f in &folders {
-        ids.folders.insert(f.id.clone(), new_id());
+        folder_ids.insert(f.id.clone(), new_id());
     }
     let new_ids: HashMap<Id, Id> = docs.iter().map(|d| (d.id.clone(), new_id())).collect();
     let source: HashSet<Id> = docs.iter().map(|d| d.id.clone()).collect();
@@ -187,116 +324,102 @@ async fn read_and_write(
     let folders = parents_first(folders)?
         .into_iter()
         .map(|f| Folder {
-            id: ids.folders[&f.id].clone(),
+            id: folder_ids[&f.id].clone(),
             project_id: project.to_owned(),
-            parent_id: f.parent_id.as_ref().map(|p| ids.folders[p].clone()),
+            parent_id: f.parent_id.as_ref().map(|p| folder_ids[p].clone()),
             name: f.name,
             created_at: now,
         })
         .collect();
 
-    let mut bytes = 0u64;
+    let mut documents: HashMap<Id, (Id, Seq)> = HashMap::new();
     let mut out: Vec<(Document, SnapshotRow)> = Vec::with_capacity(docs.len());
     // Assemblies wait until every seq that was copied is known (their pins depend on them).
     let mut waiting: Vec<(Document, Value)> = Vec::new();
-    let write = |document: Document,
-                 bytes_in: bytes::Bytes,
-                 bytes: &mut u64,
-                 keys: &mut Vec<String>|
-     -> Result<(Document, SnapshotRow, bytes::Bytes), ApiError> {
-        *bytes += bytes_in.len() as u64;
-        if *bytes > MAX_COPY_BYTES {
-            return Err(ApiError::Unprocessable(TOO_LARGE.into()));
-        }
-        let key = snapshot_key(&document.id, 0, 0);
-        keys.push(key.clone());
-        let row = SnapshotRow {
-            document_id: document.id.clone(),
-            epoch: 0,
-            seq: 0,
-            key,
-            size: i64::try_from(bytes_in.len()).map_err(anyhow::Error::from)?,
-            created_at: document.created_at,
-        };
-        Ok((document, row, bytes_in))
-    };
-    for d in docs {
-        let (content, _, seq) = load_head_doc(state.store.as_ref(), state.blobs.as_ref(), &d.id)
-            .await
-            .with_context(|| format!("could not read document {} to copy it", d.id))?;
-        let new = new_ids[&d.id].clone();
-        ids.documents.insert(d.id.clone(), (new.clone(), seq));
-        let copy = Document {
-            id: new,
-            project_id: project.to_owned(),
-            folder_id: match &d.folder_id {
-                None => None,
-                Some(f) => Some(
-                    ids.folders
-                        .get(f)
-                        .cloned()
-                        .context("a document is in a folder that is not in the project")?,
-                ),
-            },
-            name: d.name,
-            kind: d.kind,
-            format_version: d.format_version,
-            head_seq: 0,
-            created_by: by.clone(),
-            created_at: now,
-            updated_at: now,
-            deleted_at: None,
-        };
-        if copy.kind == "assembly" {
-            waiting.push((copy, content));
-        } else {
-            let encoded = tokio::task::spawn_blocking(move || {
-                snapshot::encode(&content, &Index::default(), 0)
-            })
-            .await?;
-            let (document, row, encoded) = write(copy, encoded, &mut bytes, keys)?;
-            state.blobs.put(&row.key, encoded).await?;
-            out.push((document, row));
+    let (folder_ids, new_ids) = (&folder_ids, &new_ids);
+    let mut reads = futures_util::stream::iter(docs)
+        .map(|d| async move {
+            let (content, _, seq) =
+                load_head_doc(state.store.as_ref(), state.blobs.as_ref(), &d.id)
+                    .await
+                    .with_context(|| format!("could not read document {} to copy it", d.id))?;
+            let copy = Document {
+                id: new_ids[&d.id].clone(),
+                project_id: project.to_owned(),
+                folder_id: folder_for(folder_ids, &d)?,
+                name: d.name,
+                kind: d.kind,
+                format_version: d.format_version,
+                head_seq: 0,
+                created_by: by.clone(),
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            };
+            let read = if copy.kind == "assembly" {
+                Read::Waiting(copy, content)
+            } else {
+                let (document, row) = write_snapshot(state, budget, copy, content).await?;
+                Read::Done(document, row)
+            };
+            Ok::<_, ApiError>((d.id, seq, read))
+        })
+        .buffer_unordered(READ_AT_ONCE);
+    while let Some(read) = reads.next().await {
+        let (source_id, seq, read) = read?;
+        match read {
+            Read::Done(document, row) => {
+                documents.insert(source_id, (document.id.clone(), seq));
+                out.push((document, row));
+            }
+            Read::Waiting(document, content) => {
+                documents.insert(source_id, (document.id.clone(), seq));
+                waiting.push((document, content));
+            }
         }
     }
+    drop(reads);
 
-    let map = Arc::new(ids.documents);
+    let map = Arc::new(documents);
     let source = Arc::new(source);
     let mut refs = Vec::new();
     let mut left_pins = 0;
     let mut outside = BTreeSet::new();
-    for (copy, content) in waiting {
-        let (map, source, asm) = (map.clone(), source.clone(), copy.id.clone());
-        let (content, left, rows, pinned) = tokio::task::spawn_blocking(move || {
-            let (content, left) = repin(&content, &map, &source);
-            let copies: HashSet<&Id> = map.values().map(|(id, _)| id).collect();
-            let outside: Vec<Id> = assemblies::pins(&content)
-                .values()
-                .map(|p| p.part.to_string())
-                .filter(|p| !copies.contains(p))
-                .collect();
-            let rows: Vec<AssemblyRefRow> = assemblies::rows(&content)
-                .into_iter()
-                .map(|r| AssemblyRefRow {
-                    assembly_id: asm.clone(),
-                    component_id: r.component_id,
-                    part_id: r.part_id,
-                    seq: i64::try_from(r.seq).unwrap_or(i64::MAX),
-                })
-                .collect();
-            (content, left, rows, outside)
+    let (map_ref, source_ref) = (&map, &source);
+    let mut repinned = futures_util::stream::iter(waiting)
+        .map(|(copy, content)| async move {
+            let (map, source, asm) = (map_ref.clone(), source_ref.clone(), copy.id.clone());
+            let (content, left, rows, pinned) = tokio::task::spawn_blocking(move || {
+                let (content, left) = repin(&content, &map, &source);
+                let copies: HashSet<&Id> = map.values().map(|(id, _)| id).collect();
+                let outside: Vec<Id> = assemblies::pins(&content)
+                    .values()
+                    .map(|p| p.part.to_string())
+                    .filter(|p| !copies.contains(p))
+                    .collect();
+                let rows: Vec<AssemblyRefRow> = assemblies::rows(&content)
+                    .into_iter()
+                    .map(|r| AssemblyRefRow {
+                        assembly_id: asm.clone(),
+                        component_id: r.component_id,
+                        part_id: r.part_id,
+                        seq: i64::try_from(r.seq).unwrap_or(i64::MAX),
+                    })
+                    .collect();
+                (content, left, rows, outside)
+            })
+            .await?;
+            let (document, row) = write_snapshot(state, budget, copy, content).await?;
+            Ok::<_, ApiError>((document, row, left, rows, pinned))
         })
-        .await?;
+        .buffer_unordered(READ_AT_ONCE);
+    while let Some(done) = repinned.next().await {
+        let (document, row, left, rows, pinned) = done?;
         left_pins += left;
         outside.extend(pinned);
         if !rows.is_empty() {
-            refs.push((copy.id.clone(), rows));
+            refs.push((document.id.clone(), rows));
         }
-        let encoded =
-            tokio::task::spawn_blocking(move || snapshot::encode(&content, &Index::default(), 0))
-                .await?;
-        let (document, row, encoded) = write(copy, encoded, &mut bytes, keys)?;
-        state.blobs.put(&row.key, encoded).await?;
         out.push((document, row));
     }
     Ok(Prepared {
@@ -330,6 +453,33 @@ mod tests {
             parent_id: parent.map(Into::into),
             name: id.into(),
             created_at: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_document_in_a_folder_the_listing_lacks_is_a_conflict() {
+        let doc = |folder: Option<&str>| Document {
+            id: "d".into(),
+            project_id: "p".into(),
+            folder_id: folder.map(Into::into),
+            name: "d".into(),
+            kind: "part".into(),
+            format_version: None,
+            head_seq: 0,
+            created_by: "u".into(),
+            created_at: 0.0,
+            updated_at: 0.0,
+            deleted_at: None,
+        };
+        let map = HashMap::from([("f".to_owned(), "f2".to_owned())]);
+        assert_eq!(folder_for(&map, &doc(None)).unwrap(), None);
+        assert_eq!(
+            folder_for(&map, &doc(Some("f"))).unwrap(),
+            Some("f2".into())
+        );
+        match folder_for(&map, &doc(Some("gone"))) {
+            Err(ApiError::Conflict(m)) => assert_eq!(m, CHANGED),
+            other => panic!("expected a conflict, got {other:?}"),
         }
     }
 
