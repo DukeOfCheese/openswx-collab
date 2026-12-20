@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use common::*;
+use oswx_core::wire::RejectCode;
+use oswx_core::{Op, Pos};
 use oswx_server::ext::{Context, Event, Extensions, Quota, Refusal};
 use oswx_server::project_copy::{COPIES_AT_ONCE, COPIES_BUSY, TOO_LARGE};
 use oswx_server::store::{Document, Id};
@@ -1424,6 +1426,89 @@ async fn a_component_without_a_pin_stays_writable_but_never_gains_a_pin_unchecke
         "a pin into a project Bob opens",
     );
     live.close().await;
+}
+
+#[tokio::test]
+async fn a_pin_cannot_be_stripped_by_an_undo_or_by_any_other_write() {
+    let (server, world) = world().await;
+    let (bob, asm, _secret, open, content) = bob_copies_with_a_dropped_pin(&server, &world).await;
+    let mut live = Live::connect(&server, &asm, &bob).await;
+    let invalid = |outcome: Outcome, what: &str| {
+        assert!(
+            matches!(outcome, Outcome::Rejected { .. }),
+            "{what}: {outcome:?}"
+        );
+        assert_eq!(outcome.code(), RejectCode::Invalid, "{what}");
+    };
+    let unset_ref = |id: &str| Op::Unset {
+        path: path(&["components", id, "ref"]),
+    };
+
+    // A move of a bare component within the list changes no pin.
+    let moved = Op::Move {
+        list: path(&["components"]),
+        id: Arc::from("c2"),
+        pos: Pos::between(None, None),
+    };
+    live.change(vec![moved], vec![], vec![]).await.seq();
+
+    // Remove the bare c2 (A), put it back pinned (B): the undo of A cannot strip that pin.
+    let removal = live.make_change(live.seq, vec![remove(&["components"], "c2")]);
+    live.send_change(&removal).await;
+    live.outcome(&removal.change_id).await.seq();
+    let mut pinned = content["components"][1].clone();
+    pinned["ref"] = json!({"document": open, "seq": 0});
+    live.change(vec![add_component(pinned)], vec![], vec![])
+        .await
+        .seq();
+    invalid(
+        live.undo(&removal.change_id, vec![unset_ref("c2")]).await,
+        "an undo that strips a pin",
+    );
+    // Nor can a plain write un-pin a component, one at a time or with the whole list.
+    invalid(
+        live.change(vec![unset_ref("c1")], vec![], vec![]).await,
+        "an unset of a ref",
+    );
+    let mut stripped = content["components"].clone();
+    stripped[0].as_object_mut().unwrap().remove("ref");
+    invalid(
+        live.change(vec![set(&["components"], stripped)], vec![], vec![])
+            .await,
+        "a whole list with a ref stripped",
+    );
+    // An undo that sends a formerly pinned component back bare is refused too.
+    let removal = live.make_change(live.seq, vec![remove(&["components"], "c3")]);
+    live.send_change(&removal).await;
+    live.outcome(&removal.change_id).await.seq();
+    let mut bare = content["components"][2].clone();
+    bare.as_object_mut().unwrap().remove("ref");
+    invalid(
+        live.undo(&removal.change_id, vec![add_component(bare)])
+            .await,
+        "an undo that brings a pinned component back bare",
+    );
+    live.close().await;
+}
+
+#[tokio::test]
+async fn the_server_reverts_the_removal_of_a_component_without_a_pin() {
+    let (server, world) = world().await;
+    let (bob, asm, _secret, _open, _content) = bob_copies_with_a_dropped_pin(&server, &world).await;
+    let mut live = Live::connect(&server, &asm, &bob).await;
+    let removal = live.make_change(live.seq, vec![remove(&["components"], "c2")]);
+    live.send_change(&removal).await;
+    let removed_at = live.outcome(&removal.change_id).await.seq();
+    live.revert(removed_at).await.seq();
+    live.close().await;
+    let (_, content) = content_of(&server, &bob, &asm).await;
+    let c2 = content["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "c2")
+        .expect("c2 is back");
+    assert!(c2.get("ref").is_none(), "{c2}");
 }
 
 #[tokio::test]

@@ -327,7 +327,9 @@ pub fn inserted_pins(ops: &[Op]) -> HashMap<Arc<str>, Pin> {
 ///
 /// A component with no pin at all ([`is_bare`]) is not a reference change as long as it stays so:
 /// a write that keeps a bare component bare (a move, a rename, a whole-list write) needs nothing,
-/// and neither does one that brings it back as it was (`restored_bare(id)`: an undo, a revert).
+/// and neither does one that brings it back as it was (`restored_bare(id, present)`: an undo, a
+/// revert; `present` says the component is in `before`, and an undo's kept inverse can bring back a
+/// bare component only where there is none, never strip the pin of one that has since got one).
 /// Any other write that leaves a component bare, or malformed, is refused as before; giving a bare
 /// component a `ref` is a new pin like any other.
 pub fn ref_change(
@@ -335,7 +337,7 @@ pub fn ref_change(
     after: &Value,
     writes: &BTreeSet<Write>,
     restored: impl Fn(&str, &Pin) -> bool,
-    restored_bare: impl Fn(&str) -> bool,
+    restored_bare: impl Fn(&str, bool) -> bool,
 ) -> Result<RefChange, String> {
     let mut whole = false;
     let mut touched: BTreeSet<Arc<str>> = BTreeSet::new();
@@ -371,7 +373,7 @@ pub fn ref_change(
         let old = was.and_then(|c| pin_of(&id, c).ok());
         let new = match after.at(&["components", &id]) {
             Some(c) if is_bare(c) => {
-                if !(was.is_some_and(is_bare) || restored_bare(&id)) {
+                if !(was.is_some_and(is_bare) || restored_bare(&id, was.is_some())) {
                     return Err(needs_ref(&id));
                 }
                 None
@@ -777,18 +779,18 @@ mod tests {
             w(&["components", "c3"]),
         ]
         .into();
-        let rc = ref_change(&before, &after, &writes, |_, _| false, |_| false).unwrap();
+        let rc = ref_change(&before, &after, &writes, |_, _| false, |_, _| false).unwrap();
         let chosen: Vec<&str> = rc.chosen.iter().map(|(id, _)| &**id).collect();
         assert_eq!(chosen, ["c2", "c3"]);
         assert_eq!(rc.rows.as_ref().unwrap().len(), 3);
         // Brought back by history: the new component needs no check; the re-pin does.
-        let rc = ref_change(&before, &after, &writes, |_, _| true, |_| true).unwrap();
+        let rc = ref_change(&before, &after, &writes, |_, _| true, |_, _| true).unwrap();
         let chosen: Vec<&str> = rc.chosen.iter().map(|(id, _)| &**id).collect();
         assert_eq!(chosen, ["c2"]);
         // A relabel alone changes nothing.
         let only = [w(&["components", "c1", "x"])].into();
         assert!(
-            ref_change(&before, &after, &only, |_, _| false, |_| false)
+            ref_change(&before, &after, &only, |_, _| false, |_, _| false)
                 .unwrap()
                 .is_empty()
         );

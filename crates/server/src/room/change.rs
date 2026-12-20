@@ -724,7 +724,10 @@ fn judge(
         let restored = |id: &str, pin: &assemblies::Pin| {
             kind.trusted_history || kept.get(id).is_some_and(|p| p == pin)
         };
-        let restored_bare = |id: &str| kind.trusted_history || kept_bare.contains(id);
+        // (A kept inverse brings back a bare component that is gone; it never strips the pin of one
+        // that is there. The server's own history may restore either way.)
+        let restored_bare =
+            |id: &str, present: bool| kind.trusted_history || (!present && kept_bare.contains(id));
         let found = assemblies::ref_change(
             &head.doc,
             &accepted.doc,
