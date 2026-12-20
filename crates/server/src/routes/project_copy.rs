@@ -32,6 +32,7 @@ use crate::org_queue::OrgTurn;
 use crate::project_copy::{COPIES_BUSY, Prepared, WrittenGuard, copy_fits, forget, prepare};
 use crate::routes::RequestMeta;
 use crate::routes::orgs::clean_name;
+use crate::routes::projects::{kind_in, project_out};
 use crate::security::{OrgRole, ProjectRole};
 use crate::state::AppState;
 use crate::store::{Id, Project, ProjectKind, ProjectMember, Tx, new_id};
@@ -63,28 +64,6 @@ impl<'de> Deserialize<'de> for CopyIn {
             serde_json::from_value(value).map_err(serde::de::Error::custom)?;
         Ok(Self { name, kind })
     }
-}
-
-/// The `kind` of a body: `null` or absent is not given; exactly `"project"` or `"library"`
-/// otherwise (422 for anything else).
-fn kind_in(kind: Option<Value>) -> Result<Option<ProjectKind>, ApiError> {
-    match kind {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => s.parse().map(Some).map_err(|()| bad_kind()),
-        Some(_) => Err(bad_kind()),
-    }
-}
-
-fn bad_kind() -> ApiError {
-    ApiError::Unprocessable("kind must be \"project\" or \"library\"".into())
-}
-
-/// A project as the client sees it, with the caller's role.
-fn project_out(p: &Project, role: ProjectRole) -> Value {
-    json!({
-        "id": p.id, "name": p.name, "org_id": p.org_id, "role": role.as_str(),
-        "kind": p.kind, "org_visible": p.org_visible,
-    })
 }
 
 async fn copy_project(

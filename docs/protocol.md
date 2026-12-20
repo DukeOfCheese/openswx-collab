@@ -41,6 +41,7 @@ in `detail`; they say so below). Times are float seconds since the epoch; ids ar
 | `GET/POST /api/orgs/{id}/invites` · `DELETE …/invites/{id}` · `POST /api/invites/accept` `{token}` | an invite with an `email` is emailed when the server can (`send_email: false` to skip); the answer says `emailed` (see below). An organisation has at most 1,000 open (unused, unexpired) invites: one more is 409 |
 | `GET/POST /api/orgs/{id}/projects` · `PATCH/DELETE /api/projects/{id}` · `GET …/members` · `PUT/DELETE …/members/{user}` | a project is `{id, name, org_id, role, kind, org_visible}` (`role` is the caller's); see [Libraries](#libraries). `POST` takes `{name, kind?}` and `PATCH` `{name?, kind?}` (owners; `null` is not given; neither is 422 `nothing to change`) |
 | `GET /api/orgs/{id}/libraries` | the libraries of the organisation the caller can open, by name, each as above (404 `no such organisation` for a non-member); see [Libraries](#libraries) |
+| `POST /api/projects/{id}/copy` `{name, kind?}` | a project copied as a new one in the same organisation; see [Copying a project](#copying-a-project) |
 | `GET/POST /api/projects/{id}/folders` · `PATCH/DELETE /api/folders/{id}` | folders, nested at most 32 deep; `{name, parent_id?}`; deleting one moves what was in it to its parent, or with `?contents=delete` (project owners only) deletes the folder, the folders inside it and every document in them, all or nothing (open connections close 4404; 409 as for a single document when assemblies elsewhere use a part in it); any other `contents` value is 400 |
 | `POST /api/projects/{id}/blobs/missing` `[sha256…]` · `PUT/GET /api/projects/{id}/blobs/{sha256}` | large data, by the SHA-256 of its raw bytes; at most 2,000 hashes a call (400 beyond, 422 for one that is not a hash) |
 | `GET/POST /api/projects/{id}/documents` `?folder=<id>\|root` | create = turn collaboration on for a file (`{name, content, kind?, folder_id?}`, at most 8 MB); the list gives each document `online: [{name, colour}]` (who has it open now, one entry per person, in the order they joined, at most 8) and `online_count` (all of them) |
@@ -687,7 +688,38 @@ documents, history, blobs, members and quotas (a library counts as a project aga
     subassemblies, as the deletion of such a project is: `detail` is `{message, assemblies: [{id, name}],
     in_projects_you_cannot_open, copy_instead: true}` and nothing is changed (a `name` in the same request is
     not applied). `assemblies` names only what the caller can open; `in_projects_you_cannot_open` says whether
-    there are others.
+    there are others. `POST /api/projects/{id}/copy` (below) makes a project from it instead.
+
+### Copying a project
+
+`POST /api/projects/{project}/copy` with `{name, kind?}` makes a new project in the source's organisation
+(`kind` is `project`, the default, or `library`; `null` is not given) from the source's folders and live
+documents. It is useful for any project, and it is what to do with a used library the owner wants as a project
+(the 409 above says `copy_instead`).
+- **Who.** Whoever opens the source (viewer is enough, so a member with no row in a visible library may copy
+  it; for anyone else 404 `no such project`) and is a member of the organisation. The caller owns the copy and
+  is its only member: rows, history, named versions, locks and presence are not copied.
+- **What.** The same folder tree (new ids) and every live document, with its name, kind and format version, as
+  one new snapshot at seq 0 holding the content of the source's durable head (read from the store, so the same
+  on every node, whoever has the document open). Each document is copied as it was when it was read, not all
+  at one instant. Blobs stay where they are and are shared by hash, so nothing is stored twice and deleting
+  the source never removes them.
+- **Pins.** A component of an assembly that is pinned to a source document at exactly the seq that was copied
+  is pinned to that document's copy at seq 0 (its `version` label is kept). Every other pin is left as it was:
+  an older state, a document of another project, a deleted document. So each state an assembly of the copy
+  names renders as it did in the source.
+- **The answer** is 201 `{project: {id, name, org_id, role, kind, org_visible}, from, documents, folders,
+  pins_to_source}`. `pins_to_source` counts the pins kept into the source: when it is above 0 the copy uses
+  the source as the source's other users do.
+- **Order of checks and refusals.** The body (422); the source (404); a permit, at most 2 copies run on a
+  server at once (429 `too many copies are running; try again in a moment`); the extensions' quotas for one
+  more project and for the copy's documents (402, or the refusal's own status); the caps, 1000 documents, 1000
+  folders and 512 MiB of encoded snapshots, checked before and while copying (422 `the project is too large to
+  copy (at most 1000 documents, 1000 folders and 512 MiB)`); a folder or document that went while it was being
+  copied (409 `the project changed while it was being copied; try again`). It is all or nothing: a refused or
+  dropped copy leaves no project and no stored snapshot. It runs under the normal request time limit.
+- **Editions.** A copy emits `ProjectCreated` then `ProjectCopied {org, project, from, documents, by}`, and asks
+  `quota` for `Quota::Projects` and then for `Quota::MoreDocuments(n)`, `n` the documents it will hold.
 
 ## Close codes
 

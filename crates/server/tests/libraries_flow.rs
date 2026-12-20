@@ -227,3 +227,97 @@ async fn the_kind_change_reaches_the_other_node() {
         .expect("refused");
     assert_eq!(refused, nothing);
 }
+
+#[tokio::test]
+async fn a_used_library_is_copied_instead() {
+    let (server, w) = world().await;
+    let (carol, _) = w
+        .invite(&server, "carol@example.com", Some("Carol"), None, "member")
+        .await;
+    set_kind(&server, &w.project, &w.admin, "library").await;
+    let part_id = w.document(&server, None, None, None).await;
+    // Carol (a member with no row) has the part open.
+    let mut carol_live = Live::connect(&server, &part_id, &carol).await;
+    assert_eq!(carol_live.welcome.role, "viewer");
+    // An assembly in project Q uses the part.
+    let (s, q) = server
+        .post(
+            &format!("/api/orgs/{}/projects", w.org),
+            Some(&w.admin),
+            json!({"name": "Q"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{q}");
+    let q = q["id"].as_str().unwrap().to_owned();
+    let (s, asm) = server
+        .post(
+            &format!("/api/projects/{q}/documents"),
+            Some(&w.admin),
+            json!({"name": "Rover", "kind": "assembly",
+                   "content": assembly(vec![component("c1", &part_id, 0, None)], vec![])}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{asm}");
+    let asm = asm["id"].as_str().unwrap().to_owned();
+    let refs = || async {
+        let (s, body) = server
+            .get(&format!("/api/documents/{asm}/references"), Some(&w.admin))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        body
+    };
+    let before = refs().await;
+
+    // The owner cannot turn it into a project: 409, which offers a copy.
+    let (s, body) = server
+        .patch(
+            &format!("/api/projects/{}", w.project),
+            Some(&w.admin),
+            json!({"kind": "project"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"]["copy_instead"], true);
+    assert_eq!(body["detail"]["assemblies"][0]["id"], json!(asm));
+
+    // The copy: a new project the caller owns, alone.
+    let (s, body) = server
+        .post(
+            &format!("/api/projects/{}/copy", w.project),
+            Some(&w.admin),
+            json!({"name": "Hardware copy"}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let copy = &body["project"];
+    assert_eq!(copy["kind"], "project");
+    assert_eq!(copy["role"], "owner");
+    assert_ne!(copy["id"], json!(w.project));
+    assert_eq!(
+        (&body["from"], &body["documents"]),
+        (&json!(w.project), &json!(1))
+    );
+    let copy_id = copy["id"].as_str().unwrap();
+    let (s, members) = server
+        .get(&format!("/api/projects/{copy_id}/members"), Some(&w.admin))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{members}");
+    assert_eq!(members.as_array().unwrap().len(), 1);
+
+    // The library is still a library, carol is still connected, and the assembly in Q is as it was.
+    assert_eq!(kind_in_store(&server, &w.project).await, "library");
+    assert_eq!(libraries(&server, &w, &carol).await.len(), 1);
+    carol_live.drain().await;
+    assert_eq!(refs().await, before);
+}
+
+async fn kind_in_store(server: &TestServer, project: &str) -> String {
+    server
+        .state
+        .store
+        .project_by_id(project)
+        .await
+        .unwrap()
+        .unwrap()
+        .kind
+}

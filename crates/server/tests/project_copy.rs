@@ -674,9 +674,8 @@ async fn only_someone_who_opens_the_source_copies_it() {
     assert_eq!(members.as_array().unwrap().len(), 1);
 }
 
-/// Needs Task 2's access rule (an organisation's member opens a library that is visible to it).
+/// An organisation's member opens a library that is visible to it (Task 2's rule), so may copy it.
 #[tokio::test]
-#[ignore = "needs the library access rule of Task 2"]
 async fn a_member_without_a_row_copies_a_visible_library() {
     let (server, world) = world().await;
     let (bob, _) = world
