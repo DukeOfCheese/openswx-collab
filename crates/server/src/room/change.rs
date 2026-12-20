@@ -717,11 +717,22 @@ fn judge(
             .and_then(|r| r.inverse.as_deref())
             .map(assemblies::inserted_pins)
             .unwrap_or_default();
+        let kept_bare = reverts
+            .and_then(|r| r.inverse.as_deref())
+            .map(assemblies::inserted_bare)
+            .unwrap_or_default();
         let restored = |id: &str, pin: &assemblies::Pin| {
             kind.trusted_history || kept.get(id).is_some_and(|p| p == pin)
         };
-        let found = assemblies::ref_change(&head.doc, &accepted.doc, &accepted.writes, restored)
-            .map_err(Refusal::Invalid)?;
+        let restored_bare = |id: &str| kind.trusted_history || kept_bare.contains(id);
+        let found = assemblies::ref_change(
+            &head.doc,
+            &accepted.doc,
+            &accepted.writes,
+            restored,
+            restored_bare,
+        )
+        .map_err(Refusal::Invalid)?;
         (!found.is_empty()).then_some(found)
     } else if assemblies::touches_assembly_lists(&accepted.writes) {
         return Err(Refusal::Invalid(assemblies::ONLY_ASSEMBLIES.to_owned()).into());

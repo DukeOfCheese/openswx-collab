@@ -25,7 +25,9 @@ protocol or the database; the change is listed here).
   - A sixth migration, `0006_libraries`: `projects.kind` (default `project`) and `projects.org_visible`
     (default true), so every existing project stays a plain, visible project.
   - A seventh, `0007_project_kind_check`: `projects.kind` may only be `project` or `library` (a CHECK on
-    PostgreSQL; two triggers on SQLite, which cannot add a CHECK to an existing column).
+    PostgreSQL; two triggers on SQLite, which cannot add a CHECK to an existing column). PostgreSQL checks the
+    rows that exist, so an upgrade fails if a hand-written project has another kind (set it to `project`
+    first); the SQLite triggers guard only later writes and leave such a row as it is.
   - For editions: the new event `Event::ProjectKindChanged { org, project, kind, by }` (`project_kind_changed`),
     announced after `ProjectRenamed` when a request does both.
 - The organisation and account exports list each project's `kind` and `org_visible`.
@@ -39,7 +41,9 @@ protocol or the database; the change is listed here).
   - A pin in a copied assembly whose part is a document of a project the caller cannot open (and not of the
     source) is dropped: the component stays, without its `ref` (openswx shows it as "Not available"), and
     the copy holds no reference into that project, so its owner can still delete it. The answer's new
-    `pins_dropped` counts them; the answer and every error say nothing else about that project.
+    `pins_dropped` counts them; the answer and every error say nothing else about that project. A component
+    with no pin can be moved, renamed, removed, written with the whole list and restored by an undo; giving
+    it a `ref` is checked like any other pin, and a new component still needs one.
   - `pins_to_source` now also counts pins into the source's deleted documents, as the source's deletion does.
   - The caps are checked on two counts (a new `Store::project_sizes`) before the rows are listed, and before
     `Quota::MoreDocuments(n)` is asked, so `n` is at most 1000 and a project far over the caps is refused

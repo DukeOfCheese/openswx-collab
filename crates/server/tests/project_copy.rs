@@ -1200,20 +1200,8 @@ async fn a_pin_into_a_project_the_copier_cannot_open_is_dropped() {
     );
 
     // It opens over the socket (no part for the component, so no "no part" refusal on load).
-    let mut live = Live::connect(&server, &asm, &bob).await;
+    let live = Live::connect(&server, &asm, &bob).await;
     assert_eq!(live.welcome.role, "owner");
-    // A component with no pin cannot be written, only removed (or given a `ref`).
-    let moved = live
-        .change(
-            vec![set(&["components", "c2", "x"], json!([1, 0, 0, 0, 0, 0]))],
-            vec![],
-            vec![],
-        )
-        .await;
-    match &moved {
-        Outcome::Rejected { message, .. } => assert!(message.contains("needs ref"), "{message}"),
-        other => panic!("expected a rejection, got {other:?}"),
-    }
     live.close().await;
     // Its owner can delete the project: only the library's assembly names it.
     let (status, body) = server
@@ -1307,4 +1295,178 @@ async fn a_pin_into_a_deleted_document_of_the_source_is_counted() {
     let new = answer["project"]["id"].as_str().unwrap();
     let (_, content) = copied_assembly(&server, &world.admin, new, "A").await;
     assert_eq!(pin(&content, "c1").0, gone);
+}
+
+/// Bob (a member, a viewer of the world's project) copies a library whose assembly pins a part of
+/// a hidden project (`secret`), one of the world's project (`open`) and one of the library.
+async fn bob_copies_with_a_dropped_pin(
+    server: &TestServer,
+    world: &World,
+) -> (Token, Id, Id, Id, Json) {
+    let (bob, _) = world
+        .invite(
+            server,
+            "bob@example.com",
+            Some("Bob"),
+            Some("viewer"),
+            "member",
+        )
+        .await;
+    let hidden = project(server, world, "Hidden").await;
+    let lib = library(server, world, "Lib").await;
+    let own = part_in(server, world, &lib, "Own").await;
+    let secret = part_in(server, world, &hidden, "Secret").await;
+    let open = part_in(server, world, &world.project, "Open").await;
+    asm_in(
+        server,
+        world,
+        &lib,
+        "A",
+        vec![
+            component("c1", &own, 0, None),
+            component("c2", &secret, 0, None),
+            component("c3", &open, 0, None),
+        ],
+    )
+    .await;
+    let answer = copy_ok_as(server, &bob, &lib, "Bob's").await;
+    let new = answer["project"]["id"].as_str().unwrap().to_owned();
+    let (asm, content) = copied_assembly(server, &bob, &new, "A").await;
+    (bob, asm, secret, open, content)
+}
+
+async fn copy_ok_as(server: &TestServer, token: &str, source: &str, name: &str) -> Json {
+    let (status, body) = copy(server, token, source, json!({"name": name})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["pins_dropped"], 1, "{body}");
+    body
+}
+
+#[tokio::test]
+async fn a_component_without_a_pin_stays_writable_but_never_gains_a_pin_unchecked() {
+    let (server, world) = world().await;
+    let (bob, asm, secret, open, content) = bob_copies_with_a_dropped_pin(&server, &world).await;
+    let mut live = Live::connect(&server, &asm, &bob).await;
+    let accepted = |outcome: Outcome, what: &str| match outcome {
+        Outcome::Accepted(_) => {}
+        other => panic!("{what}: expected acceptance, got {other:?}"),
+    };
+    let refused = |outcome: Outcome, what: &str, text: &str| match outcome {
+        Outcome::Rejected { message, .. } => {
+            assert!(message.contains(text), "{what}: {message}");
+        }
+        other => panic!("{what}: expected a rejection, got {other:?}"),
+    };
+
+    // A rename, and a write of the whole list that keeps it bare.
+    accepted(
+        live.change(
+            vec![set(&["components", "c2", "name"], json!("Renamed"))],
+            vec![],
+            vec![],
+        )
+        .await,
+        "rename",
+    );
+    let mut whole = content["components"].clone();
+    whole[1]["name"] = json!("Whole");
+    accepted(
+        live.change(vec![set(&["components"], whole)], vec![], vec![])
+            .await,
+        "whole list",
+    );
+    // Removing it, and taking the removal back (the kept inverse puts it back bare).
+    let removal = live.make_change(live.seq, vec![remove(&["components"], "c2")]);
+    live.send_change(&removal).await;
+    accepted(live.outcome(&removal.change_id).await, "removal");
+    let mut bare = content["components"][1].clone();
+    bare.as_object_mut().unwrap().remove("ref");
+    bare["name"] = json!("Whole");
+    let back = vec![add_component(bare.clone())];
+    accepted(
+        live.undo(&removal.change_id, back).await,
+        "undo of the removal",
+    );
+
+    // A bare component cannot be made from nothing, and gains a pin only through the checks.
+    let mut fresh = bare.clone();
+    fresh["id"] = json!(&*live.new_id());
+    fresh["name"] = json!("Fresh");
+    refused(
+        live.change(vec![add_component(fresh)], vec![], vec![])
+            .await,
+        "a new bare component",
+        "needs ref",
+    );
+    refused(
+        live.change(
+            vec![set(
+                &["components", "c2", "ref"],
+                json!({"document": secret, "seq": 0}),
+            )],
+            vec![],
+            vec![],
+        )
+        .await,
+        "a pin into the hidden project",
+        "there is no part",
+    );
+    accepted(
+        live.change(
+            vec![set(
+                &["components", "c2", "ref"],
+                json!({"document": open, "seq": 0}),
+            )],
+            vec![],
+            vec![],
+        )
+        .await,
+        "a pin into a project Bob opens",
+    );
+    live.close().await;
+}
+
+#[tokio::test]
+async fn pins_into_other_libraries_follow_who_can_see_them() {
+    let (server, world) = world().await;
+    let (bob, _) = world
+        .invite(&server, "bob@example.com", Some("Bob"), None, "member")
+        .await;
+    let lib = library(&server, &world, "Lib").await;
+    let visible = library(&server, &world, "Visible").await;
+    let restricted = library(&server, &world, "Restricted").await;
+    server
+        .sql(&format!(
+            "UPDATE projects SET org_visible = FALSE WHERE id = '{restricted}'"
+        ))
+        .await;
+    let seen = part_in(&server, &world, &visible, "Seen").await;
+    let unseen = part_in(&server, &world, &restricted, "Unseen").await;
+    asm_in(
+        &server,
+        &world,
+        &lib,
+        "A",
+        vec![
+            component("c1", &seen, 0, None),
+            component("c2", &unseen, 0, None),
+        ],
+    )
+    .await;
+    let (status, answer) = copy(&server, &bob, &lib, json!({"name": "Bob's"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    assert_eq!(answer["pins_dropped"], 1);
+    let new = answer["project"]["id"].as_str().unwrap();
+    let (asm, content) = copied_assembly(&server, &bob, new, "A").await;
+    assert_eq!(pin(&content, "c1").0, seen);
+    let c2 = content["components"][1].clone();
+    assert_eq!(c2["id"], "c2");
+    assert!(c2.get("ref").is_none(), "{c2}");
+    let rows = |part: &str| {
+        format!(
+            "SELECT COUNT(*) FROM assembly_refs WHERE assembly_id = '{asm}' AND part_id = '{part}'"
+        )
+    };
+    assert_eq!(count(&server, &rows(&seen)).await, 1);
+    assert_eq!(count(&server, &rows(&unseen)).await, 0);
 }

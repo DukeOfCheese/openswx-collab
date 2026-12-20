@@ -716,10 +716,12 @@ documents. It is useful for any project, and it is what to do with a used librar
   role (and which is no visible library, and the caller is no organisation owner or admin), the component
   stays in the copy with everything it had except its `ref`: a component with no pin, which openswx shows as
   "Not available" and which has no `assembly_refs` row. So the copy holds no reference into that project, and
-  its owner can still delete it. (Such a component cannot be moved or renamed until it is given a `ref` again
-  or removed: a change that writes a component without a pin is refused, as for any component.) Access is
-  read once for the whole copy, with the caller's roles at that moment. A pin to a document that does not
-  exist any more is kept.
+  its owner can still delete it. Such a component is an ordinary one for editing: it can be moved, renamed,
+  written with the whole `components` list, removed, and put back by an undo or a revert, as long as it stays
+  without a pin. Nothing else may leave a component without a `ref`: a new component, or one that had a pin,
+  needs one (refused as `invalid`, "needs ref"), and giving the bare component a `ref` is a new pin like any
+  other (the usual checks). Access is read once for the whole copy, with the caller's roles at that
+  moment. A pin to a document that does not exist any more is kept.
 - **The answer** is 201 `{project: {id, name, org_id, role, kind, org_visible}, from, documents, folders,
   pins_to_source, pins_dropped}`. `pins_to_source` counts the pins kept into the source's project, deleted
   documents included (the deletion of a project counts those too): when it is above 0 the copy uses the

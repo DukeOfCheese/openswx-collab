@@ -127,13 +127,11 @@ pub struct IdMap {
 
 /// The document with every component whose `ref` is exactly `(d, s)` for `d -> (d', s)` in `map`
 /// rewritten to `{document: d', seq: 0}` (the ref's other keys, such as `version`, kept; so is
-/// everything else of the component). Answers the new document and how many refs into `source`
-/// (the ids of the source's documents) it left as they were.
-pub fn repin(doc: &Value, map: &HashMap<Id, (Id, Seq)>, source: &HashSet<Id>) -> (Value, usize) {
+/// everything else of the component).
+pub fn repin(doc: &Value, map: &HashMap<Id, (Id, Seq)>) -> Value {
     let (Value::Map(top), Some(Value::Keyed(components))) = (doc, doc.at(&["components"])) else {
-        return (doc.clone(), 0);
+        return doc.clone();
     };
-    let mut left = 0;
     let mut out = components.clone();
     for (id, _, component) in components.iter() {
         let Value::Map(c) = component else { continue };
@@ -143,24 +141,19 @@ pub fn repin(doc: &Value, map: &HashMap<Id, (Id, Seq)>, source: &HashSet<Id>) ->
         let (Some(Value::Str(d)), Some(Value::Int(s))) = (r.get("document"), r.get("seq")) else {
             continue;
         };
-        match map.get(&**d) {
-            Some((copy, seq)) if u64::try_from(*s).is_ok_and(|s| s == *seq) => {
-                let r = r
-                    .update("document".into(), Value::Str(copy.as_str().into()))
-                    .update("seq".into(), Value::Int(0));
-                let c = c.update("ref".into(), Value::Map(r));
-                if let Some(next) = out.updated(id, Value::Map(c)) {
-                    out = next;
-                }
+        if let Some((copy, seq)) = map.get(&**d)
+            && u64::try_from(*s).is_ok_and(|s| s == *seq)
+        {
+            let r = r
+                .update("document".into(), Value::Str(copy.as_str().into()))
+                .update("seq".into(), Value::Int(0));
+            let c = c.update("ref".into(), Value::Map(r));
+            if let Some(next) = out.updated(id, Value::Map(c)) {
+                out = next;
             }
-            _ if source.contains(&**d) => left += 1,
-            _ => {}
         }
     }
-    (
-        Value::Map(top.update("components".into(), Value::Keyed(out))),
-        left,
-    )
+    Value::Map(top.update("components".into(), Value::Keyed(out)))
 }
 
 /// What [`prepare`] made: the rows the route inserts, and the files already written.
@@ -370,7 +363,6 @@ async fn read_and_write(
         folder_ids.insert(f.id.clone(), new_id());
     }
     let new_ids: HashMap<Id, Id> = docs.iter().map(|d| (d.id.clone(), new_id())).collect();
-    let source: HashSet<Id> = docs.iter().map(|d| d.id.clone()).collect();
 
     let folders = parents_first(folders)?
         .into_iter()
@@ -463,17 +455,15 @@ async fn read_and_write(
     let mut sources: Vec<Id> = documents.keys().cloned().collect();
     sources.sort();
     let map = Arc::new(documents);
-    let source = Arc::new(source);
     let map_ref = &map;
-    let source_ref = &source;
 
     // First every assembly is re-pinned (CPU work, off the task) and its pins listed.
     let mut pending: Vec<Repinned> = Vec::new();
     let mut repinned = futures_util::stream::iter(waiting)
         .map(|(copy, content)| async move {
-            let (map, source) = (map_ref.clone(), source_ref.clone());
+            let map = map_ref.clone();
             tokio::task::spawn_blocking(move || {
-                let (content, _) = repin(&content, &map, &source);
+                let content = repin(&content, &map);
                 let copies: HashSet<&str> = map.values().map(|(id, _)| id.as_str()).collect();
                 let pinned = assemblies::pins(&content)
                     .into_iter()
@@ -737,10 +727,8 @@ mod tests {
         )
     }
 
-    fn ids() -> (HashMap<Id, (Id, Seq)>, HashSet<Id>) {
-        let map = HashMap::from([("P".to_owned(), ("P2".to_owned(), 3))]);
-        let source = HashSet::from(["P".to_owned()]);
-        (map, source)
+    fn ids() -> HashMap<Id, (Id, Seq)> {
+        HashMap::from([("P".to_owned(), ("P2".to_owned(), 3))])
     }
 
     fn ref_of(doc: &Value, component: &str) -> (String, i64, Option<String>) {
@@ -759,28 +747,25 @@ mod tests {
 
     #[test]
     fn repin_maps_only_the_copied_state() {
-        let (map, source) = ids();
+        let map = ids();
         let doc = assembly(vec![
             component("c1", "P", 3),
             component("c2", "P", 1),
             component("c3", "X", 5),
         ]);
-        let (out, left) = repin(&doc, &map, &source);
+        let out = repin(&doc, &map);
         assert_eq!(ref_of(&out, "c1"), ("P2".into(), 0, Some("v1".into())));
         assert_eq!(ref_of(&out, "c2"), ("P".into(), 1, Some("v1".into())));
         assert_eq!(ref_of(&out, "c3"), ("X".into(), 5, Some("v1".into())));
-        assert_eq!(left, 1, "only P@1 is a pin kept into the source");
         let part = json(serde_json::json!({"features": []}));
-        let (same, left) = repin(&part, &map, &source);
-        assert_eq!(same, part);
-        assert_eq!(left, 0);
+        assert_eq!(repin(&part, &map), part);
     }
 
     #[test]
     fn repin_keeps_everything_but_the_ref() {
-        let (map, source) = ids();
+        let map = ids();
         let doc = assembly(vec![component("c1", "P", 3), component("c2", "X", 2)]);
-        let (out, _) = repin(&doc, &map, &source);
+        let out = repin(&doc, &map);
         for key in ["id", "name", "x", "fixed"] {
             assert_eq!(
                 out.at(&["components", "c1", key]),

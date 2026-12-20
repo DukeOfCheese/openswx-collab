@@ -273,6 +273,32 @@ pub fn chosen_parts(chosen: &[(Arc<str>, Pin)]) -> Vec<ChosenPart> {
     out
 }
 
+/// Whether a component has no pin at all: an object with neither `ref` nor `part` (a copy drops a
+/// pin into a project the copier cannot open this way). Anything else without a valid pin is
+/// malformed, not bare.
+pub fn is_bare(component: &Value) -> bool {
+    matches!(component, Value::Map(c) if !c.contains_key("ref") && !c.contains_key("part"))
+}
+
+/// The ids of the pin-less components ([`is_bare`]) an operation list inserts into `components`:
+/// what the kept inverse of an undone change would put back besides pins.
+pub fn inserted_bare(ops: &[Op]) -> HashSet<Arc<str>> {
+    ops.iter()
+        .filter_map(|op| match op {
+            Op::Insert { list, item, .. } if list.len() == 1 && &*list[0] == "components" => {
+                let Value::Map(m) = item else {
+                    return None;
+                };
+                let Some(Value::Str(id)) = m.get("id") else {
+                    return None;
+                };
+                is_bare(item).then(|| id.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The pins of the components an operation list inserts into `components`, by component id: what
 /// the kept inverse of an undone change would put back.
 pub fn inserted_pins(ops: &[Op]) -> HashMap<Arc<str>, Pin> {
@@ -298,11 +324,18 @@ pub fn inserted_pins(ops: &[Op]) -> HashMap<Arc<str>, Pin> {
 /// the components the change writes (all of them only when it replaces the whole list). `Err`: a
 /// component it writes has no valid pin, or the change chooses more than [`MAX_CHOSEN_PARTS`]
 /// parts.
+///
+/// A component with no pin at all ([`is_bare`]) is not a reference change as long as it stays so:
+/// a write that keeps a bare component bare (a move, a rename, a whole-list write) needs nothing,
+/// and neither does one that brings it back as it was (`restored_bare(id)`: an undo, a revert).
+/// Any other write that leaves a component bare, or malformed, is refused as before; giving a bare
+/// component a `ref` is a new pin like any other.
 pub fn ref_change(
     before: &Value,
     after: &Value,
     writes: &BTreeSet<Write>,
     restored: impl Fn(&str, &Pin) -> bool,
+    restored_bare: impl Fn(&str) -> bool,
 ) -> Result<RefChange, String> {
     let mut whole = false;
     let mut touched: BTreeSet<Arc<str>> = BTreeSet::new();
@@ -334,10 +367,15 @@ pub fn ref_change(
     let mut altered = false;
     let mut parts = HashSet::new();
     for id in touched {
-        let old = before
-            .at(&["components", &id])
-            .and_then(|c| pin_of(&id, c).ok());
+        let was = before.at(&["components", &id]);
+        let old = was.and_then(|c| pin_of(&id, c).ok());
         let new = match after.at(&["components", &id]) {
+            Some(c) if is_bare(c) => {
+                if !(was.is_some_and(is_bare) || restored_bare(&id)) {
+                    return Err(needs_ref(&id));
+                }
+                None
+            }
             Some(c) => Some(pin_of(&id, c)?),
             None => None,
         };
@@ -739,18 +777,18 @@ mod tests {
             w(&["components", "c3"]),
         ]
         .into();
-        let rc = ref_change(&before, &after, &writes, |_, _| false).unwrap();
+        let rc = ref_change(&before, &after, &writes, |_, _| false, |_| false).unwrap();
         let chosen: Vec<&str> = rc.chosen.iter().map(|(id, _)| &**id).collect();
         assert_eq!(chosen, ["c2", "c3"]);
         assert_eq!(rc.rows.as_ref().unwrap().len(), 3);
         // Brought back by history: the new component needs no check; the re-pin does.
-        let rc = ref_change(&before, &after, &writes, |_, _| true).unwrap();
+        let rc = ref_change(&before, &after, &writes, |_, _| true, |_| true).unwrap();
         let chosen: Vec<&str> = rc.chosen.iter().map(|(id, _)| &**id).collect();
         assert_eq!(chosen, ["c2"]);
         // A relabel alone changes nothing.
         let only = [w(&["components", "c1", "x"])].into();
         assert!(
-            ref_change(&before, &after, &only, |_, _| false)
+            ref_change(&before, &after, &only, |_, _| false, |_| false)
                 .unwrap()
                 .is_empty()
         );

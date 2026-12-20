@@ -9,8 +9,9 @@
 //!
 //! The checks, in order: the body (422), the source (404 `no such project`, as for one that does
 //! not exist), a permit ([`COPIES_AT_ONCE`] copies run on a server; 429), the extensions' quota for
-//! one more project (402), the caps on the counts ([`copy_fits`], 422), the quota for as many more
-//! documents (402; so never for more than the cap), the rows listed and the caps again, then
+//! one more project (402), the caps on the counts ([`copy_fits`], 422), the rows listed and the
+//! caps again, the quota for as many more documents as were listed (402; so never for more than the
+//! cap), then
 //! [`prepare`] (the reading phase: each live document's durable head read from the store, never
 //! from a room, re-pinned, encoded and written to storage; 422 over the byte cap) and last one
 //! transaction that inserts everything. Nothing that can fail runs after the commit; a failure
@@ -104,13 +105,6 @@ async fn copy_project(
         usize::try_from(counted_docs).unwrap_or(usize::MAX),
         usize::try_from(counted_folders).unwrap_or(usize::MAX),
     )?;
-    check_quota(
-        &state.ext,
-        &ctx,
-        &source.org_id,
-        Quota::MoreDocuments(u64::try_from(counted_docs).unwrap_or(u64::MAX)),
-    )
-    .await?;
     // (Folders first: a folder that goes meanwhile is then found missing by its documents, 409,
     // rather than a document naming a folder the listing never had. What was added since the
     // count is checked against the caps again.)
@@ -118,6 +112,14 @@ async fn copy_project(
     let docs = state.store.documents_in_project(&source.id).await?;
     let (documents, folder_count) = (docs.len(), folders.len());
     copy_fits(documents, folder_count)?;
+    // (Asked with what was listed, so the hook approves exactly the documents that are copied.)
+    check_quota(
+        &state.ext,
+        &ctx,
+        &source.org_id,
+        Quota::MoreDocuments(documents as u64),
+    )
+    .await?;
 
     let project = Project {
         id: new_id(),

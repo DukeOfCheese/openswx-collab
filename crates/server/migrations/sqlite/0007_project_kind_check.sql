@@ -6,7 +6,9 @@
 -- rename) is not safe here: with foreign keys on, dropping it would cascade through every table
 -- that references it. So the same rule is two triggers, one for inserts and one for updates of
 -- `kind`; PostgreSQL has a CHECK constraint (../postgres/0007_project_kind_check.sql). Rows that
--- exist are all `project`, as 0006 made them.
+-- exist are all `project`, as 0006 made them. They are not checked here: PostgreSQL validates the
+-- rows that exist when it adds its constraint (and fails on a stray value); these triggers guard
+-- only later writes.
 --
 -- Never edit this file once released: add 0008_<what>.sql instead.
 

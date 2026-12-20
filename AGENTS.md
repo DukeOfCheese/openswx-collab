@@ -109,7 +109,8 @@ client speaks protocol 2, and is changed only for fixes to that line.
    anonymous.
 8. **Every table change comes with a migration**, written for SQLite and for PostgreSQL in
    `crates/server/migrations/`, in SQL both read alike (`$n` placeholders, no dialect functions) unless the
-   two files must differ. The tests compare the two schemas. Never edit a migration that has been
+   two files must differ. The tests compare the two schemas' columns, indexes and foreign keys; a CHECK or a trigger is not
+   seen by that comparison and has a test of its own (`schema_0007`). Never edit a migration that has been
    released; add a new one. Every public migration from `0005` starts with the line `-- scope: both`,
    `-- scope: directory` or `-- scope: region`, the same in both dialects (a test fails otherwise). An
    extension's migrations are `Migration { id, scope, sql }`, the same ids and scopes for both databases.

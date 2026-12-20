@@ -1866,7 +1866,7 @@ async fn ada_with_a_password() -> (TestServer, Id) {
             google(s);
             s.open_registration = true;
         },
-        |state| state.clock = Clock::manual(1_000_000.0),
+        |state| state.clock = Clock::manual(T0),
     )
     .await;
     server.providers.person("ada", "ada@example.com");
