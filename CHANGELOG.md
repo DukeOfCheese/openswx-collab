@@ -6,6 +6,14 @@ protocol or the database; the change is listed here).
 
 ## Unreleased
 
+## 0.3.0 - 2026-12-21
+
+Several servers on one database, sign-in limits shared between them, libraries and copying a project.
+Protocol 2 gains routes, fields and a wider meaning of close 4410; nothing a 0.2 client relies on is
+removed. Five migrations (`0003` to `0007`) upgrade a 0.2 database when the server starts (unless
+`OSWX_COLLAB_AUTO_MIGRATE` is `false`; then run `openswx-collab-server migrate`). Editions built against
+0.2 must be updated (see Changed).
+
 ### Added
 - Libraries: a project is a plain project or a library (`kind`), and a library is visible to the whole
   organisation (`org_visible`, true by default; no route changes it). A member of the organisation with no
@@ -152,6 +160,8 @@ protocol or the database; the change is listed here).
 - A relay to a node at an `https://` address no longer panics (and leaves its socket open): its TLS settings
   name the `ring` provider and trust Mozilla's roots and the machine's, and a forwarded restore trusts the
   same roots. Every exit of a document connection (a panic included) now closes it.
+- A conflict-index snapshot with an empty, over-long, `$list` or `~`-prefixed path segment is refused at load
+  instead of being accepted.
 - A relayed connection clears its take-over at the connection limit once the holder has welcomed it, and the
   relay pings a holder only when it has sent nothing for 2 s.
 - With a cluster secret the start-up check of open files counts the second socket of each relayed client.
@@ -205,9 +215,6 @@ protocol or the database; the change is listed here).
 - sqlx 0.9 (SQLite 3.54 bundled; fixes RUSTSEC-2026-0459). Building the server needs Rust 1.94 or later, and so does building
   `openswx-collab-core` from its sdist (`oswx-core` and `oswx-core-py` share the workspace's rust-version).
 
-### Fixed
-- A conflict-index snapshot with an empty, over-long, `$list` or `~`-prefixed path segment is refused at load
-  instead of being accepted.
 
 ## 0.2.0 - 2026-12-13
 

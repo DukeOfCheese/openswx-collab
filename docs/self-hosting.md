@@ -1,6 +1,6 @@
 # Self-hosting
 
-This is about the Rust server (`crates/serverd`, the program `openswx-collab-server`, version 0.2), which
+This is about the Rust server (`crates/serverd`, the program `openswx-collab-server`, version 0.3), which
 speaks protocol version 2. The Python server 0.1.x (protocol 1, the image
 `ghcr.io/dukeofcheese/openswx-collab-server` at `latest` or a `0.1` tag, and `deploy/docker-compose.yml`)
 is still in the repository for openswx releases that speak only version 1; its settings were the same where
