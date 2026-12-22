@@ -31,7 +31,8 @@ use serde_json::json;
 
 use crate::access::{CurrentUser, recheck_project, require_project};
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
-use crate::ext::{Event, emit};
+use crate::ext::Event;
+use crate::outbox;
 use crate::routes::RequestMeta;
 use crate::routes::assemblies::in_use;
 use crate::routes::documents::{NO_FOLDER_HERE, folder_in, present};
@@ -204,11 +205,16 @@ async fn create_folder(
         folder: folder.id.clone(),
         by: user.id,
     };
-    let ext = state.ext.clone();
+    outbox::record(
+        tx.as_mut(),
+        state.ext.as_ref(),
+        state.clock.now(),
+        &ctx,
+        &event,
+    )
+    .await?;
     state
-        .commit_then((tx, turn), |_| async {}, async move {
-            emit(&ext, &ctx, event).await
-        })
+        .commit_then((tx, turn), |_| async {}, async {})
         .await?;
     Ok((StatusCode::CREATED, ApiJson(folder_out(&folder))))
 }
@@ -329,13 +335,18 @@ async fn patch_folder(
             by: user.id.clone(),
         });
     }
-    let ext = state.ext.clone();
+    for event in &events {
+        outbox::record(
+            tx.as_mut(),
+            state.ext.as_ref(),
+            state.clock.now(),
+            &ctx,
+            event,
+        )
+        .await?;
+    }
     state
-        .commit_then((tx, turn), |_| async {}, async move {
-            for event in events {
-                emit(&ext, &ctx, event).await;
-            }
-        })
+        .commit_then((tx, turn), |_| async {}, async {})
         .await?;
     Ok(ApiJson(folder_out(&folder)))
 }
@@ -434,7 +445,17 @@ async fn delete_folder(
         folder: folder.id,
         by: user.id,
     });
-    let (revoker, ext) = (state.clone(), state.ext.clone());
+    for event in &events {
+        outbox::record(
+            tx.as_mut(),
+            state.ext.as_ref(),
+            state.clock.now(),
+            &ctx,
+            event,
+        )
+        .await?;
+    }
+    let revoker = state.clone();
     state
         .commit_then(
             (tx, turn),
@@ -446,11 +467,7 @@ async fn delete_folder(
                         .await;
                 }
             },
-            async move {
-                for event in events {
-                    emit(&ext, &ctx, event).await;
-                }
-            },
+            async {},
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)

@@ -89,7 +89,7 @@ use tokio::time::Instant;
 use crate::hub::Online;
 use crate::security::ProjectRole;
 use crate::state::AppState;
-use crate::store::Id;
+use crate::store::{Id, NewOutboxRow};
 use util::Bounded;
 
 pub use conn::{ConnId, Heard, Outbox};
@@ -434,14 +434,20 @@ pub struct ServerChange {
 }
 
 /// How a change the server makes is judged.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct ServerChangeOptions {
     /// Refuse it (`stale`) if another client changed what it writes since the current head when it
     /// was asked for. Off: it lands whatever happened (a restore); ids are never prefix-checked.
     pub check_stale: bool,
     /// Which locks refuse it (`locked`); by default none do.
     pub locks: LockRule,
+    /// What the extensions are told if it is written, in the same transaction; `None`: nothing.
+    pub event: Option<ServerChangeEvent>,
 }
+
+/// Makes the outbox row of a change the server makes, once the room knows the change's seq. An
+/// error refuses the change before it reaches the journal.
+pub type ServerChangeEvent = Arc<dyn Fn(Seq) -> anyhow::Result<NewOutboxRow> + Send + Sync>;
 
 /// Which locks stand in the way of a change the server makes (it opts in to being stopped).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

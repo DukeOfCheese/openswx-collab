@@ -114,21 +114,26 @@ pub async fn record(
     if !ext.wants_events() {
         return Ok(());
     }
+    tx.insert_outbox(&row(now, ctx, event)?).await?;
+    Ok(())
+}
+
+/// The row that holds `event`, for a write that is not the caller's own transaction (a restore's
+/// goes to the journal with its record). Errs for a payload over [`OUTBOX_PAYLOAD_MAX`].
+pub(crate) fn row(now: f64, ctx: &Context, event: &Event) -> anyhow::Result<NewOutboxRow> {
     let payload = serde_json::to_string(&Written { ctx, event })?;
     anyhow::ensure!(
         payload.len() <= OUTBOX_PAYLOAD_MAX,
         "an event of {} bytes is too long for the outbox",
         payload.len()
     );
-    tx.insert_outbox(&NewOutboxRow {
+    Ok(NewOutboxRow {
         created_at: now,
         org_id: event.org().map(str::to_owned),
         kind: EVENT,
         payload,
         source_id: None,
     })
-    .await?;
-    Ok(())
 }
 
 /// [`record`] in a transaction of its own, for an event with no change behind it. Call before

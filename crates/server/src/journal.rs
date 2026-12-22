@@ -74,6 +74,7 @@ use anyhow::Context;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use crate::outbox::OUTBOX_PAYLOAD_MAX;
 pub use crate::record::{AssemblyRef, ChosenPart, Extra, Record};
 pub use crate::snapshot::{
     LoadError, SERVER_CLIENT, WriteSnapshotError, load_head, state_at, write_snapshot,
@@ -326,6 +327,7 @@ fn check(r: &Record) -> Result<(), String> {
         || zero_in(&r.change_id)
         || r.extra.iter().any(|e| match e {
             Extra::SetRevertedBy { .. } | Extra::SetFormatVersion { .. } => false,
+            Extra::Outbox { row } => zero(&row.payload) || row.org_id.as_deref().is_some_and(zero),
             Extra::AssemblyRefs { rows, chosen } => {
                 rows.iter()
                     .any(|a| zero(&a.component_id) || zero(&a.part_id))
@@ -360,6 +362,11 @@ fn check(r: &Record) -> Result<(), String> {
     } else if r.extra.iter().any(|e| match e {
         Extra::SetRevertedBy { seq } => !fits(*seq),
         Extra::SetFormatVersion { version } => *version < 1,
+        Extra::Outbox { row } => {
+            row.payload.len() > OUTBOX_PAYLOAD_MAX
+                || row.org_id.as_deref().is_some_and(|o| chars(o) > MAX_ID)
+                || !row.created_at.is_finite()
+        }
         Extra::AssemblyRefs { rows, chosen } => {
             rows.len() > MAX_ASSEMBLY_ROWS
                 || chosen.len() > MAX_CHOSEN
@@ -818,6 +825,9 @@ async fn with_extra(
             }
             Extra::SetFormatVersion { version } => {
                 sp.set_format_version(&r.document, *version).await?;
+            }
+            Extra::Outbox { row } => {
+                sp.insert_outbox(row).await?;
             }
         }
     }

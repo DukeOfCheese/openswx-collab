@@ -21,7 +21,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use oswx_core::{MAX_DEPTH, MAX_NAME, Op, Path, Plain, Seq, Write};
 
-use crate::store::Id;
+use crate::store::{Id, NewOutboxRow};
 
 /// How far the MessagePack reader may recurse in a stored value (as the core's frame reader).
 const PARSE_DEPTH: usize = 2 * oswx_core::wire::MAX_NESTING + 4;
@@ -78,6 +78,9 @@ pub enum Extra {
     /// An upgrade: the document's `format_version` becomes `version`, in the record's own
     /// transaction (so the column and the journal never disagree).
     SetFormatVersion { version: i64 },
+    /// What the extensions are told of this change: an outbox row, written in the record's own
+    /// transaction, so that it exists exactly when the change does.
+    Outbox { row: NewOutboxRow },
 }
 
 /// A component of an assembly, the part it refers to and the state of that part it is pinned to.

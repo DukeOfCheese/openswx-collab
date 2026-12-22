@@ -851,6 +851,7 @@ async fn document_and_folder_changes_are_events_with_ids_only() {
     server
         .delete(&format!("/api/folders/{f}"), Some(&w.admin))
         .await;
+    server.drained().await;
     let events = recorder.0.lock().unwrap().clone();
     let types: Vec<&str> = events
         .iter()
