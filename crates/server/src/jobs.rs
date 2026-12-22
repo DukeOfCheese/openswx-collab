@@ -199,6 +199,21 @@ impl Jobs<'_> {
         F: Fn(AppState, JobLease) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
+        self.run_once_or_else(name, every, job, |_| {});
+    }
+
+    /// [`Jobs::run_once`], calling `elsewhere` at each tick at which this node may not run the
+    /// job: another node holds it, or this one is draining or out of place.
+    pub(crate) fn run_once_or_else<F, Fut>(
+        &self,
+        name: &'static str,
+        every: Duration,
+        job: F,
+        elsewhere: fn(&AppState),
+    ) where
+        F: Fn(AppState, JobLease) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
         assert!(name_is_valid(name), "{name:?} is not a job name");
         assert!(every >= MIN_EVERY, "a job runs at most once a second");
         let set = &self.state.job_set;
@@ -216,14 +231,23 @@ impl Jobs<'_> {
             return;
         }
         let state = self.state.clone();
-        inner
-            .tasks
-            .push(tokio::spawn(job_loop(state, name, every, Arc::new(job))));
+        inner.tasks.push(tokio::spawn(job_loop(
+            state,
+            name,
+            every,
+            Arc::new(job),
+            elsewhere,
+        )));
     }
 }
 
-async fn job_loop<F, Fut>(state: AppState, name: &'static str, every: Duration, job: Arc<F>)
-where
+async fn job_loop<F, Fut>(
+    state: AppState,
+    name: &'static str,
+    every: Duration,
+    job: Arc<F>,
+    elsewhere: fn(&AppState),
+) where
     F: Fn(AppState, JobLease) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
 {
@@ -232,6 +256,7 @@ where
     loop {
         tick.tick().await;
         if state.hub.is_draining() || state.hub.is_out_of_place() {
+            elsewhere(&state);
             continue;
         }
         let timing = state.cluster.timing();
@@ -245,7 +270,10 @@ where
         .await
         {
             Ok(Some(lease)) => lease,
-            Ok(None) => continue,
+            Ok(None) => {
+                elsewhere(&state);
+                continue;
+            }
             Err(e) => {
                 tracing::warn!("the job {name} could not be claimed: {e:#}");
                 continue;

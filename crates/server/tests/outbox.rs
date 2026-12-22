@@ -4,15 +4,17 @@
 mod common;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::TestServer;
+use common::{LogCapture, TestServer};
 use oswx_server::ext::{Context, Delivery, Event, Extensions};
 use oswx_server::jobs::{self, JobLease, LostJobLease};
-use oswx_server::outbox::{self, OUTBOX_BATCH, OUTBOX_PAYLOAD_MAX};
+use oswx_server::outbox::{self, OUTBOX_BATCH, OUTBOX_PAYLOAD_MAX, WARNED_MAX};
 use oswx_server::room::Gate;
+use oswx_server::state::AppState;
 use oswx_server::store::{NewOutboxRow, OutboxRow};
 
 fn row(kind: &'static str, source_id: Option<i64>) -> NewOutboxRow {
@@ -124,11 +126,14 @@ enum Refuse {
 }
 
 /// An extension that keeps every delivery it was asked to take, and can be told to fail, panic
-/// or hang on the next one, or to wait at its gate.
+/// or hang on the next one (or on a chosen event), to refuse everything, or to wait at its gate.
 #[derive(Default)]
 struct Recorder {
     seen: Mutex<Vec<Delivery>>,
     refuse: Mutex<Option<Refuse>>,
+    /// Refused once, when it is delivered.
+    refused: Mutex<Option<Event>>,
+    closed: AtomicBool,
     gate: Gate,
 }
 
@@ -155,6 +160,18 @@ impl Extensions for Recorder {
     async fn on_event(&self, delivery: &Delivery) -> anyhow::Result<()> {
         self.seen.lock().unwrap().push(delivery.clone());
         self.gate.pass().await;
+        if self.closed.load(Ordering::SeqCst) {
+            anyhow::bail!("closed");
+        }
+        if self
+            .refused
+            .lock()
+            .unwrap()
+            .take_if(|e| *e == delivery.event)
+            .is_some()
+        {
+            anyhow::bail!("not this one");
+        }
         let refuse = self.refuse.lock().unwrap().take();
         match refuse {
             None => Ok(()),
@@ -301,15 +318,17 @@ async fn a_failing_extension_is_tried_again_in_order() {
 async fn what_was_delivered_before_a_failure_is_removed() {
     let (server, recorder) = start().await;
     server.hold_outbox().await;
-    record(&server, &event(0)).await;
+    for n in 0..3 {
+        record(&server, &event(n)).await;
+    }
+    *recorder.refused.lock().unwrap() = Some(event(1));
     let lease = lease(&server).await;
     assert_eq!(outbox::drain(&server.state, &lease).await.unwrap(), 1);
-    record(&server, &event(1)).await;
-    record(&server, &event(2)).await;
-    recorder.refuse_next(Refuse::Err);
-    assert_eq!(outbox::drain(&server.state, &lease).await.unwrap(), 0);
     assert_eq!(rows(&server).await, 2);
-    assert_eq!(recorder.seen().len(), 2);
+    assert_eq!(outbox::drain(&server.state, &lease).await.unwrap(), 2);
+    let events: Vec<Event> = recorder.seen().into_iter().map(|d| d.event).collect();
+    assert_eq!(events, [event(0), event(1), event(1), event(2)]);
+    assert_eq!(rows(&server).await, 0);
 }
 
 #[tokio::test]
@@ -325,6 +344,7 @@ async fn a_holder_that_lost_its_lease_deletes_nothing() {
         .await;
     record(&first, &event(1)).await;
     record(&first, &event(2)).await;
+    age_rows(&first).await;
     let stale = lease(&first).await;
     recorder.gate.shut();
     let state = first.state.clone();
@@ -346,6 +366,7 @@ async fn a_holder_that_lost_its_lease_deletes_nothing() {
     let error = paused.await.unwrap().unwrap_err();
     assert!(error.downcast_ref::<LostJobLease>().is_some(), "{error:#}");
     assert_eq!(rows(&first).await, 2);
+    assert_eq!(oldest(&first), 0.0, "the rows are no longer this node's");
 }
 
 #[tokio::test]
@@ -386,9 +407,7 @@ async fn the_gauge_tells_how_long_the_oldest_row_has_waited() {
     server.hold_outbox().await;
     assert_eq!(oldest(&server), 0.0);
     record(&server, &event(1)).await;
-    server
-        .sql("UPDATE event_outbox SET created_at = created_at - 100")
-        .await;
+    age_rows(&server).await;
     let lease = lease(&server).await;
     recorder.refuse_next(Refuse::Err);
     outbox::drain(&server.state, &lease).await.unwrap();
@@ -447,4 +466,176 @@ async fn a_payload_over_the_limit_is_refused() {
     let refused = outbox::record_alone(&server.state, &Context::cli(), &event).await;
     assert!(refused.is_err());
     assert_eq!(rows(&server).await, 0);
+}
+
+/// Makes every waiting row 100 s older.
+async fn age_rows(server: &TestServer) {
+    server
+        .sql("UPDATE event_outbox SET created_at = created_at - 100")
+        .await;
+}
+
+async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    let waited = async {
+        while !ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), waited)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for: {what}"));
+}
+
+#[tokio::test]
+async fn the_gauge_is_told_while_a_run_is_still_delivering() {
+    let (server, recorder) = start().await;
+    server.hold_outbox().await;
+    record(&server, &event(1)).await;
+    age_rows(&server).await;
+    let lease = lease(&server).await;
+    recorder.gate.shut();
+    let state = server.state.clone();
+    let run = tokio::spawn(async move { outbox::drain(&state, &lease).await });
+    recorder.gate.until_waiting(1).await;
+    assert!(oldest(&server) >= 100.0);
+    recorder.gate.open();
+    run.await.unwrap().unwrap();
+    assert_eq!(oldest(&server), 0.0);
+}
+
+#[tokio::test]
+async fn a_node_that_finds_the_job_held_elsewhere_reports_nothing_waiting() {
+    let (first, recorder) = start().await;
+    recorder.closed.store(true, Ordering::SeqCst);
+    let mut held = None;
+    let second = first
+        .second_node_custom(
+            |_| {},
+            |s| held = Some(s.room_hooks.outbox_hold.clone().try_write_owned().unwrap()),
+        )
+        .await;
+    record(&first, &event(1)).await;
+    age_rows(&first).await;
+    until("the first node's gauge", || oldest(&first) >= 100.0).await;
+    let timing = second.state.cluster.timing();
+    jobs::claim(
+        second.state.store.as_ref(),
+        outbox::JOB,
+        &second.state.node_id,
+        timing.clock.now() + 2.0 * timing.dead_after,
+        timing.dead_after,
+    )
+    .await
+    .unwrap()
+    .expect("the second node takes the job");
+    until("the first node's gauge to clear", || oldest(&first) == 0.0).await;
+    assert_eq!(rows(&first).await, 1);
+}
+
+// ------------------------------------------------------------------ unreadable rows
+
+/// Writes `n` rows that no version of this server can read.
+async fn insert_unreadable(server: &TestServer, n: usize) {
+    let row = "(1.0, 'event', '{\"event\":{\"type\":\"from_the_future\"}}')";
+    let rows = vec![row; n].join(", ");
+    server
+        .sql(&format!(
+            "INSERT INTO event_outbox (created_at, kind, payload) VALUES {rows}"
+        ))
+        .await;
+}
+
+/// The captured lines that say a row cannot be read.
+fn warnings(logs: &LogCapture) -> Vec<String> {
+    logs.text()
+        .lines()
+        .filter(|l| l.contains("cannot be read by this version"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn an_unreadable_row_is_warned_about_once() {
+    let logs = LogCapture::start();
+    let (server, _recorder) = start().await;
+    server.hold_outbox().await;
+    let lease = lease(&server).await;
+    insert_unreadable(&server, 1).await;
+    outbox::drain(&server.state, &lease).await.unwrap();
+    outbox::drain(&server.state, &lease).await.unwrap();
+    assert_eq!(warnings(&logs).len(), 1);
+    // A later one gets its own.
+    insert_unreadable(&server, 1).await;
+    outbox::drain(&server.state, &lease).await.unwrap();
+    let lines = warnings(&logs);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    // (Not the whole capture: on PostgreSQL `sqlx` logs this test's own insert.)
+    assert!(
+        lines.iter().all(|l| !l.contains("from_the_future")),
+        "{lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn more_unreadable_rows_than_are_remembered_do_not_flood_the_log() {
+    let logs = LogCapture::start();
+    let (server, _recorder) = start().await;
+    server.hold_outbox().await;
+    let lease = lease(&server).await;
+    insert_unreadable(&server, WARNED_MAX + 3).await;
+    outbox::drain(&server.state, &lease).await.unwrap();
+    outbox::drain(&server.state, &lease).await.unwrap();
+    // One for each row that is remembered, and one to say that no more are named.
+    assert_eq!(warnings(&logs).len(), WARNED_MAX);
+    let full = logs
+        .text()
+        .matches("too many unreadable outbox rows")
+        .count();
+    assert_eq!(full, 1);
+}
+
+// ------------------------------------------------------------------ starting
+
+/// Refuses until its server has been started a second time, then takes what it is given, noting
+/// anything that arrives before that `start` has returned.
+#[derive(Default)]
+struct SlowToStart {
+    starts: AtomicUsize,
+    ready: AtomicBool,
+    early: AtomicUsize,
+    taken: AtomicUsize,
+}
+
+#[async_trait]
+impl Extensions for SlowToStart {
+    fn start(&self, _state: AppState) {
+        if self.starts.fetch_add(1, Ordering::SeqCst) == 1 {
+            // (Long enough for a job spawned before this to have claimed and delivered. In
+            // place, so that such a job is not stuck behind this thread and could run.)
+            tokio::task::block_in_place(|| std::thread::sleep(Duration::from_secs(2)));
+            self.ready.store(true, Ordering::SeqCst);
+        }
+    }
+
+    async fn on_event(&self, _delivery: &Delivery) -> anyhow::Result<()> {
+        if self.starts.load(Ordering::SeqCst) < 2 {
+            anyhow::bail!("not before the restart");
+        }
+        if !self.ready.load(Ordering::SeqCst) {
+            self.early.fetch_add(1, Ordering::SeqCst);
+        }
+        self.taken.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_from_before_a_restart_waits_for_the_extension_to_start() {
+    let ext = Arc::new(SlowToStart::default());
+    let server = TestServer::start_ext(ext.clone(), |_| {}).await;
+    record(&server, &event(1)).await;
+    let server = server.restart().await;
+    server.drained().await;
+    assert_eq!(ext.taken.load(Ordering::SeqCst), 1);
+    assert_eq!(ext.early.load(Ordering::SeqCst), 0);
 }

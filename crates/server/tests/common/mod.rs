@@ -732,7 +732,7 @@ impl TestServer {
         state.org_queue = oswx_server::org_queue::OrgQueue::default();
         // (Its own jobs: the first's stay with the first.)
         state.job_set = Arc::default();
-        state.outbox_oldest = Arc::default();
+        state.outbox = Arc::default();
         state.after_commits = Arc::default();
         state.http = Arc::default();
         state.mail = Arc::new(oswx_server::mail::MailSends::new(s.max_mail_sends));

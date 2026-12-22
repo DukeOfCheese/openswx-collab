@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::blobs::{self, Blobs, LocalBlobs, S3Blobs, S3Config};
@@ -74,9 +74,8 @@ pub struct AppState {
     /// The background jobs this node runs when it holds their leases ([`crate::jobs`]); ended by
     /// [`AppState::shutdown`], which then releases the leases.
     pub job_set: Arc<crate::jobs::JobSet>,
-    /// The age in seconds (an `f64`'s bits) of the oldest outbox row this node's last delivery
-    /// left waiting; 0 when none ([`crate::outbox::drain`]).
-    pub outbox_oldest: Arc<AtomicU64>,
+    /// What this node remembers of the outbox's deliveries ([`crate::outbox`]).
+    pub outbox: Arc<crate::outbox::Status>,
     /// How many project copies run at once ([`crate::project_copy::COPIES_AT_ONCE`] permits).
     pub copies: Arc<tokio::sync::Semaphore>,
     /// The organisations with a copy running: each has at most one ([`crate::project_copy::OrgCopy`]).
@@ -249,7 +248,7 @@ impl AppState {
             ready_cache: crate::routes::meta::READY_CACHE,
             limits,
             job_set: Arc::default(),
-            outbox_oldest: Arc::default(),
+            outbox: Arc::default(),
             copies: Arc::new(tokio::sync::Semaphore::new(
                 crate::project_copy::COPIES_AT_ONCE,
             )),
@@ -509,6 +508,7 @@ impl AppState {
         // (The jobs are handed over: another node takes them at its next tick, rather than after
         // the drain, which may be long.)
         self.job_set.stop().await;
+        self.outbox.not_holding();
         // One deadline for both writes, so the accept loop is held for `DRAIN_ROW_WAIT` at most.
         let both = tokio::time::timeout(DRAIN_ROW_WAIT, async {
             tokio::join!(
@@ -620,7 +620,6 @@ pub fn app(state: AppState) -> axum::Router {
     crate::cluster::start_node(&state);
     crate::online::start_publisher(&state);
     crate::limits::start(&state);
-    crate::outbox::start(&state);
     // Last, so that the extension finds a complete node. (Its panic is logged and never stops
     // the server.)
     let ext = state.ext.clone();
@@ -628,5 +627,8 @@ pub fn app(state: AppState) -> axum::Router {
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ext.start(started))).is_err() {
         tracing::error!("an extension hook panicked: start");
     }
+    // After `start`: rows left from before a restart are delivered only to an extension that has
+    // had the chance to make itself ready.
+    crate::outbox::start(&state);
     crate::routes::router(state)
 }

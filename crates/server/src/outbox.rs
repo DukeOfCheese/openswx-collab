@@ -9,13 +9,15 @@
 //!
 //! A row is never logged beyond its id and kind: its payload holds the request's address.
 
-use std::sync::atomic::Ordering;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::ext::{self, Context, Delivery, Event, Extensions};
-use crate::jobs::JobLease;
+use crate::jobs::{JobLease, LostJobLease};
 use crate::state::AppState;
 use crate::store::{NewOutboxRow, OutboxRow, Tx};
 
@@ -27,8 +29,64 @@ const EVERY: Duration = Duration::from_secs(1);
 pub const OUTBOX_PAYLOAD_MAX: usize = 16_384;
 /// How many rows are read, delivered and then deleted together.
 pub const OUTBOX_BATCH: i64 = 200;
+/// The most unreadable rows that are warned about by id ([`Status`]).
+pub const WARNED_MAX: usize = 1024;
 /// The `kind` of a row that holds an [`Event`].
 const EVENT: &str = "event";
+
+/// What this node remembers of its deliveries ([`AppState::outbox`]).
+#[derive(Debug, Default)]
+pub struct Status {
+    /// The age in seconds (an `f64`'s bits) of the oldest waiting row.
+    oldest: AtomicU64,
+    /// The unreadable rows already warned about, at most [`WARNED_MAX`]. (A set, not the highest
+    /// id: on PostgreSQL a lower id can be committed after a higher one.)
+    warned: Mutex<HashSet<i64>>,
+    /// Set once it has been said that more rows than that are unreadable; they are not named.
+    full: AtomicBool,
+}
+
+impl Status {
+    /// How long the oldest row still waiting had waited when this node last looked; 0 when none
+    /// waited, or when the job is another node's.
+    pub fn oldest_seconds(&self) -> f64 {
+        f64::from_bits(self.oldest.load(Ordering::Relaxed))
+    }
+
+    /// Notes the oldest waiting row by when it was written.
+    fn waiting(&self, written: Option<f64>, now: f64) {
+        let age = written.map_or(0.0, |written| (now - written).max(0.0));
+        self.oldest.store(age.to_bits(), Ordering::Relaxed);
+    }
+
+    /// This node does not hold the job: what waits is another's to report.
+    pub(crate) fn not_holding(&self) {
+        self.waiting(None, 0.0);
+    }
+
+    /// Warns that `row` cannot be read, once for each row.
+    fn unreadable(&self, row: &OutboxRow) {
+        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+        if warned.contains(&row.id) {
+            return;
+        }
+        if warned.len() < WARNED_MAX {
+            warned.insert(row.id);
+            tracing::warn!(
+                id = row.id,
+                kind = %row.kind,
+                "an outbox row cannot be read by this version; it is kept"
+            );
+        } else if !self.full.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                id = row.id,
+                kind = %row.kind,
+                "too many unreadable outbox rows to name each; they are kept, and no more are \
+                 logged"
+            );
+        }
+    }
+}
 
 /// The payload of an [`EVENT`] row, as it is written.
 #[derive(Serialize)]
@@ -121,16 +179,15 @@ pub async fn drain(state: &AppState, lease: &JobLease) -> anyhow::Result<u64> {
             .store
             .outbox_after(&[EVENT], after, OUTBOX_BATCH)
             .await?;
+        // Told before the delivering, which may be slow or fail.
+        let oldest = left.or_else(|| rows.first().map(|row| row.created_at));
+        state.outbox.waiting(oldest, state.clock.now());
         let mut done = Vec::new();
         let mut refused = false;
         for row in &rows {
             after = row.id;
             let Some(delivery) = delivery(row) else {
-                tracing::warn!(
-                    id = row.id,
-                    kind = %row.kind,
-                    "an outbox row cannot be read by this version; it is kept"
-                );
+                state.outbox.unreadable(row);
                 left.get_or_insert(row.created_at);
                 continue;
             };
@@ -150,7 +207,12 @@ pub async fn drain(state: &AppState, lease: &JobLease) -> anyhow::Result<u64> {
         if !done.is_empty() {
             state.room_hooks.outbox_before_delete.pass().await;
             let mut tx = state.store.begin().await?;
-            lease.fence(tx.as_mut()).await?;
+            if let Err(e) = lease.fence(tx.as_mut()).await {
+                if e.is::<LostJobLease>() {
+                    state.outbox.not_holding();
+                }
+                return Err(e);
+            }
             tx.delete_outbox(&done).await?;
             tx.commit().await?;
             taken += done.len() as u64;
@@ -159,8 +221,7 @@ pub async fn drain(state: &AppState, lease: &JobLease) -> anyhow::Result<u64> {
             break;
         }
     }
-    let age = left.map_or(0.0, |written| (state.clock.now() - written).max(0.0));
-    state.outbox_oldest.store(age.to_bits(), Ordering::Relaxed);
+    state.outbox.waiting(left, state.clock.now());
     Ok(taken)
 }
 
@@ -169,11 +230,14 @@ pub(crate) fn start(state: &AppState) {
     if !state.ext.wants_events() {
         return;
     }
-    state
-        .jobs()
-        .run_once(JOB, EVERY, |state, lease| async move {
+    state.jobs().run_once_or_else(
+        JOB,
+        EVERY,
+        |state, lease| async move {
             let _running = state.room_hooks.outbox_hold.read().await;
             drain(&state, &lease).await?;
             Ok(())
-        });
+        },
+        |state| state.outbox.not_holding(),
+    );
 }
