@@ -309,6 +309,7 @@ async fn the_kind_change_emits_an_event() {
     let w = World::new(&server).await.unwrap();
     let (s, _) = patch(&server, &w.project, &w.admin, json!({"kind": "library"})).await;
     assert_eq!(s, StatusCode::OK);
+    server.drained().await;
     let seen = probe.project_events(&w.project, 1).await;
     assert_eq!(
         seen,
@@ -336,6 +337,7 @@ async fn the_kind_change_emits_an_event() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
+    server.drained().await;
     let seen = probe.project_events(&w.project, 3).await;
     assert_eq!(seen.len(), 3, "{seen:?}");
     assert!(matches!(seen[1], Event::ProjectRenamed { .. }), "{seen:?}");
@@ -348,8 +350,8 @@ async fn the_kind_change_emits_an_event() {
     );
     // a rename alone emits only the rename
     patch(&server, &w.project, &w.admin, json!({"name": "Rover"})).await;
+    server.drained().await;
     let seen = probe.project_events(&w.project, 4).await;
-    pause(Duration::from_millis(200)).await;
     assert_eq!(probe.project_events(&w.project, 4).await.len(), seen.len());
     assert_eq!(seen.len(), 4);
 }

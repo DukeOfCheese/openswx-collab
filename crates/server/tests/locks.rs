@@ -697,6 +697,7 @@ async fn the_server_says_which_locks_stop_its_own_changes() {
             let options = ServerChangeOptions {
                 check_stale: false,
                 locks: rule,
+                event: None,
             };
             room.server_change(vec![op], "test", &author, "X", options)
                 .await

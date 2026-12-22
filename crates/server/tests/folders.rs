@@ -477,6 +477,7 @@ async fn deleting_a_folder_with_its_contents_deletes_all_of_it() {
     assert_eq!(folders.as_array().unwrap().len(), 1);
 
     // After the commit: a document_deleted per document, and folder_deleted.
+    server.drained().await;
     let events = recorder.0.lock().unwrap().clone();
     let deleted: Vec<&Value> = events
         .iter()

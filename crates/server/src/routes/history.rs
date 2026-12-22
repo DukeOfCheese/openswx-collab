@@ -37,6 +37,7 @@
 //! 404 `no such document`, as everywhere.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
@@ -53,11 +54,12 @@ use crate::access::{CurrentUser, recheck_document, require_document};
 use crate::client_addr::{ClientAddr, Vouched};
 use crate::content::ops_json;
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
-use crate::ext::{Event, emit};
+use crate::ext::Event;
 use crate::forward::{forward_json, holder_url};
 use crate::hub::OpenError;
+use crate::outbox;
 use crate::record::decode_ops;
-use crate::room::{Landed, LockRule, ServerChangeError, ServerChangeOptions};
+use crate::room::{Landed, LockRule, ServerChangeError, ServerChangeEvent, ServerChangeOptions};
 use crate::routes::RequestMeta;
 use crate::routes::orgs::clean_name;
 use crate::security::ProjectRole;
@@ -374,7 +376,7 @@ async fn create_version(
             version.name
         )));
     }
-    // After the commit, run to the end even if the client goes away: the hub, then the event.
+    // After the commit, run to the end even if the client goes away: the hub.
     let created = oswx_core::wire::ServerMsg::VersionCreated {
         id: version.id.clone(),
         name: version.name.clone(),
@@ -387,14 +389,21 @@ async fn create_version(
         version: version.id.clone(),
         by: user.id,
     };
+    outbox::record(
+        tx.as_mut(),
+        state.ext.as_ref(),
+        state.clock.now(),
+        &ctx,
+        &event,
+    )
+    .await?;
     let after = state.clone();
     state
         .commit_then((tx, turn), |_| async {}, async move {
             // (The assemblies first: that step reads the store, so that once the document's own
-            // room has heard of the version, only the event is left.)
+            // room has heard of the version, nothing is left.)
             announce_newer(&after, &doc.id, seq).await;
             after.everywhere().notify(&doc.id, created).await;
-            emit(&after.ext, &ctx, event).await;
         })
         .await?;
     Ok((
@@ -496,11 +505,16 @@ async fn delete_version(
         version: version_id,
         by: user.id,
     };
-    let ext = state.ext.clone();
+    outbox::record(
+        tx.as_mut(),
+        state.ext.as_ref(),
+        state.clock.now(),
+        &ctx,
+        &event,
+    )
+    .await?;
     state
-        .commit_then((tx, turn), |_| async {}, async move {
-            emit(&ext, &ctx, event).await
-        })
+        .commit_then((tx, turn), |_| async {}, async {})
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -584,6 +598,23 @@ async fn restore(
         .map(|u| u.name)
         .unwrap_or_default();
     let command = format!("restore to {label}");
+    // A restore is written by the journal, so its event goes there with it: made by the room,
+    // once it knows the seq.
+    let event = state.ext.wants_events().then(|| {
+        let (org, project, document) = (project.org_id.clone(), project.id.clone(), doc.id.clone());
+        let (by, clock) = (user.id.clone(), state.clock.clone());
+        let make: ServerChangeEvent = Arc::new(move |seq| {
+            let event = Event::DocumentRestored {
+                org: org.clone(),
+                project: project.clone(),
+                document: document.clone(),
+                seq,
+                by: by.clone(),
+            };
+            outbox::row(clock.now(), &ctx, &event)
+        });
+        make
+    });
     // A room that unloads while the restore waits is opened again, once.
     for attempt in 0..2 {
         let room = match state.hub.open(&state, &doc.id).await {
@@ -620,6 +651,7 @@ async fn restore(
         let options = ServerChangeOptions {
             check_stale: false,
             locks: LockRule::AnyOfOtherUsers,
+            event: event.clone(),
         };
         // The room works out the operations against the head it applies them to.
         match room
@@ -629,21 +661,7 @@ async fn restore(
             // Nothing differed: the document was the target as of this durable seq; nothing was
             // written, so there is no event. (The answer has the same shape either way.)
             Ok(Landed::Unchanged(seq)) => return Ok(ApiJson(json!({"seq": seq})).into_response()),
-            Ok(Landed::Written(new_seq)) => {
-                // After the durable answer, run to the end even if the client goes away.
-                let event = Event::DocumentRestored {
-                    org: project.org_id,
-                    project: project.id,
-                    document: doc.id,
-                    seq: new_seq,
-                    by: user.id,
-                };
-                let ext = state.ext.clone();
-                state
-                    .after_commit(async move { emit(&ext, &ctx, event).await })
-                    .await;
-                return Ok(ApiJson(json!({"seq": new_seq})).into_response());
-            }
+            Ok(Landed::Written(seq)) => return Ok(ApiJson(json!({"seq": seq})).into_response()),
             Err(ServerChangeError::Locked(conflicts)) => {
                 return Err(refused(
                     "locked",
