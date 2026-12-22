@@ -160,17 +160,8 @@ async fn create_project(
         project: project.id.clone(),
         by: user.id,
     };
-    outbox::record(
-        tx.as_mut(),
-        state.ext.as_ref(),
-        state.clock.now(),
-        &ctx,
-        &event,
-    )
-    .await?;
-    state
-        .commit_then((tx, turn), |_| async {}, async {})
-        .await?;
+    outbox::record_all(tx.as_mut(), &state, &ctx, &[event]).await?;
+    state.commit((tx, turn)).await?;
     Ok((
         StatusCode::CREATED,
         Json(project_out(&project, ProjectRole::Owner)),
@@ -256,16 +247,7 @@ async fn update_project(
             by: user.id.clone(),
         });
     }
-    for event in &events {
-        outbox::record(
-            tx.as_mut(),
-            state.ext.as_ref(),
-            state.clock.now(),
-            &ctx,
-            event,
-        )
-        .await?;
-    }
+    outbox::record_all(tx.as_mut(), &state, &ctx, &events).await?;
     let answer = project_out(&project, role);
     let (revoker, org) = (state.clone(), project.org_id);
     state
@@ -336,14 +318,7 @@ async fn delete_project(
         project: project.id,
         by: user.id,
     };
-    outbox::record(
-        tx.as_mut(),
-        state.ext.as_ref(),
-        state.clock.now(),
-        &ctx,
-        &event,
-    )
-    .await?;
+    outbox::record_all(tx.as_mut(), &state, &ctx, &[event]).await?;
     let revoker = state.clone();
     let committed = state
         .commit_then(
@@ -440,14 +415,7 @@ async fn set_member(
         role: role.as_str().into(),
         by: user.id,
     };
-    outbox::record(
-        tx.as_mut(),
-        state.ext.as_ref(),
-        state.clock.now(),
-        &ctx,
-        &event,
-    )
-    .await?;
+    outbox::record_all(tx.as_mut(), &state, &ctx, &[event]).await?;
     let (revoker, member, org) = (state.clone(), user_id.clone(), project.org_id);
     state
         .commit_then(
@@ -488,14 +456,7 @@ async fn remove_member(
         user: user_id.clone(),
         by: user.id,
     };
-    outbox::record(
-        tx.as_mut(),
-        state.ext.as_ref(),
-        state.clock.now(),
-        &ctx,
-        &event,
-    )
-    .await?;
+    outbox::record_all(tx.as_mut(), &state, &ctx, &[event]).await?;
     let (revoker, org) = (state.clone(), project.org_id);
     state
         .commit_then(

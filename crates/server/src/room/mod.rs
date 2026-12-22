@@ -190,7 +190,7 @@ pub struct Hooks {
     pub stall: Arc<Stall>,
     /// Rooms of the documents named here panic when the hub's sweeper reaches them (a bug).
     pub panic_on_sweep: Arc<Mutex<std::collections::HashSet<String>>>,
-    /// Shut: the steps after a REST commit ([`crate::state::AppState::after_commit`]) wait here
+    /// Shut: the steps after a REST commit ([`crate::state::AppState::commit_then`]) wait here
     /// before they start (so that a test can drop the request meanwhile).
     pub after_commit: Arc<Gate>,
     /// How long a handshake waits for a room to take its join ([`JOIN_WAIT`]).

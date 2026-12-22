@@ -1466,8 +1466,10 @@ async fn a_request_that_rolls_back_leaves_no_event() {
     flaky.fail_commit(false);
     let rows = "SELECT COUNT(*) FROM event_outbox";
     assert_eq!(server.scalar::<i64>(rows).await, 0);
-    // Made, the same request leaves its event.
+    // Made, the same request leaves its event, written in the change's own transaction.
+    let begins = flaky.begins();
     assert_eq!(rename().await.0, StatusCode::OK);
+    assert_eq!(flaky.begins() - begins, 1, "its one transaction");
     assert_eq!(server.scalar::<i64>(rows).await, 1);
 }
 

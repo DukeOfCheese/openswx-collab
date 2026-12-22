@@ -186,8 +186,8 @@ async fn copy_project(
     };
     // From the commit on the rows may exist: their files must stay whatever happens to the request.
     written.disarm();
-    // (Nothing is revoked: no one loses access.)
-    match state.commit_then((tx, turn), |_| async {}, async {}).await {
+    // (No steps: no one loses access.)
+    match state.commit((tx, turn)).await {
         Ok(()) => {}
         Err(ApiError::Internal(err)) => {
             // The commit reported an error; it may still have taken effect (the events are then
@@ -253,16 +253,7 @@ async fn insert_all(
         tx.replace_assembly_refs(assembly, rows, 0).await?;
     }
     let (ctx, events) = announce;
-    for event in events {
-        outbox::record(
-            tx.as_mut(),
-            state.ext.as_ref(),
-            state.clock.now(),
-            ctx,
-            event,
-        )
-        .await?;
-    }
+    outbox::record_all(tx.as_mut(), state, ctx, events).await?;
     Ok((tx, turn))
 }
 

@@ -574,14 +574,7 @@ async fn insert_document(
         tx.replace_assembly_refs(&document.id, &rows, 0).await?;
     }
     let (ctx, event) = announce;
-    outbox::record(
-        tx.as_mut(),
-        state.ext.as_ref(),
-        state.clock.now(),
-        ctx,
-        event,
-    )
-    .await?;
+    outbox::record_all(tx.as_mut(), state, ctx, std::slice::from_ref(event)).await?;
     if let Err(err) = tx.commit().await {
         return Err(InsertError::Commit(err, role));
     }
@@ -677,19 +670,8 @@ async fn patch_document(
             by: user.id.clone(),
         });
     }
-    for event in &events {
-        outbox::record(
-            tx.as_mut(),
-            state.ext.as_ref(),
-            state.clock.now(),
-            &ctx,
-            event,
-        )
-        .await?;
-    }
-    state
-        .commit_then((tx, turn), |_| async {}, async {})
-        .await?;
+    outbox::record_all(tx.as_mut(), &state, &ctx, &events).await?;
+    state.commit((tx, turn)).await?;
     Ok(ApiJson(doc_out(&doc, Some(role))))
 }
 
@@ -736,14 +718,7 @@ async fn delete_document(
         document: doc.id.clone(),
         by: user.id,
     };
-    outbox::record(
-        tx.as_mut(),
-        state.ext.as_ref(),
-        state.clock.now(),
-        &ctx,
-        &event,
-    )
-    .await?;
+    outbox::record_all(tx.as_mut(), &state, &ctx, &[event]).await?;
     let revoker = state.clone();
     state
         .commit_then(

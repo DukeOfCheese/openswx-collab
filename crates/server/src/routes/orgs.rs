@@ -216,7 +216,7 @@ async fn create_org(
         by: user.id,
     };
     outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &event).await?;
-    state.commit_then(tx, |_| async {}, async {}).await?;
+    state.commit(tx).await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({"id": org.id, "name": org.name, "role": "owner", "members": 1})),
@@ -241,11 +241,8 @@ async fn rename_org(
         org: org_id.clone(),
         by: user.id,
     };
-    let now = state.clock.now();
-    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &event).await?;
-    state
-        .commit_then((tx, turn), |_| async {}, async {})
-        .await?;
+    outbox::record_all(&mut *tx, &state, &ctx, &[event]).await?;
+    state.commit((tx, turn)).await?;
     Ok(Json(json!({"id": org_id, "name": name})))
 }
 
@@ -312,8 +309,7 @@ async fn set_member_role(
         by: user.id,
     };
     let (revoker, member) = (state.clone(), user_id.clone());
-    let now = state.clock.now();
-    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &event).await?;
+    outbox::record_all(&mut *tx, &state, &ctx, &[event]).await?;
     state
         .commit_then(
             (tx, turn),
@@ -361,10 +357,10 @@ async fn remove_member(
         by: user.id,
     };
     let (revoker, member, org) = (state.clone(), user_id.clone(), org_id.clone());
-    let now = state.clock.now();
-    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &event).await?;
+    outbox::record_all(&mut *tx, &state, &ctx, &[event]).await?;
     let ext = state.ext.clone();
-    // Access goes first: their open documents close before any extension hears of it.
+    // Access goes first: their open documents close before the `member_removed` hook is called.
+    // (The event is delivered by the outbox, in its own time.)
     state
         .commit_then(
             (tx, turn),
@@ -631,11 +627,8 @@ async fn revoke_invite(
         invite: invite_id,
         by: user.id,
     };
-    let now = state.clock.now();
-    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &event).await?;
-    state
-        .commit_then((tx, turn), |_| async {}, async {})
-        .await?;
+    outbox::record_all(&mut *tx, &state, &ctx, &[event]).await?;
+    state.commit((tx, turn)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

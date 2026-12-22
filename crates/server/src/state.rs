@@ -51,7 +51,7 @@ pub struct AppState {
     /// Knobs of the rooms that tests turn (defaults otherwise).
     #[doc(hidden)]
     pub room_hooks: Arc<crate::room::Hooks>,
-    /// The steps after REST commits still running ([`AppState::after_commit`]).
+    /// The steps after REST commits still running ([`AppState::commit_then`]).
     pub after_commits: Arc<InFlight>,
     /// How many exports run at once, and how patient they are ([`Exports`]).
     pub exports: Arc<Exports>,
@@ -281,6 +281,12 @@ impl AppState {
         self.purger.wake(self.store.clone(), self.blobs.clone());
     }
 
+    /// [`AppState::commit_then`] with no steps after the commit: for a request that revokes
+    /// nothing and has nothing to tell beyond what `tx` itself holds (its events among it).
+    pub(crate) async fn commit(&self, tx: impl Into<Commit>) -> Result<(), ApiError> {
+        self.commit_then(tx, |_| async {}, async {}).await
+    }
+
     /// Commits a request's transaction and runs what follows it, all in a task of its own that
     /// the request awaits but does not own: if the request is dropped (its client went away)
     /// once this is called, the commit and every step after it still run. Shutdown waits (a
@@ -294,8 +300,9 @@ impl AppState {
     ///   took effect: a connection lost during `COMMIT`). That is safe: [`Hub::drop_user`] reads
     ///   the roles again and drops nobody whose role did not change, and the other drops cost at
     ///   worst a reconnect.
-    /// - `announcing`: mail, extension notifications and events. They run only after a commit
-    ///   that succeeded; their answer is the request's.
+    /// - `announcing`: mail and the extension's member hooks. They run only after a commit
+    ///   that succeeded; their answer is the request's. (Events are not among them: they are
+    ///   written in `tx` itself, [`crate::outbox`].)
     ///
     /// A commit error is answered as the error (500) after the revoking steps.
     ///
@@ -352,27 +359,6 @@ impl AppState {
                 Ok(()) => Ok(announcing.await),
                 Err(e) => Err(ApiError::Internal(e)),
             }
-        })
-        .await
-    }
-
-    /// Runs what follows a write that has no transaction for the request to commit (a restore,
-    /// written by the room's journal; a document creation, whose commit has its own handling of an
-    /// uncertain outcome) to completion in a task of its own, as [`AppState::commit_then`] runs
-    /// its steps, and answers what it answers.
-    ///
-    /// # Panics
-    ///
-    /// If the steps panic (the panic is passed on to the request).
-    pub async fn after_commit<T, F>(&self, steps: F) -> T
-    where
-        T: Send + 'static,
-        F: Future<Output = T> + Send + 'static,
-    {
-        let gate = self.room_hooks.after_commit.clone();
-        self.detached(async move {
-            gate.pass().await;
-            steps.await
         })
         .await
     }

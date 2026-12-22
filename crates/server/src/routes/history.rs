@@ -389,14 +389,7 @@ async fn create_version(
         version: version.id.clone(),
         by: user.id,
     };
-    outbox::record(
-        tx.as_mut(),
-        state.ext.as_ref(),
-        state.clock.now(),
-        &ctx,
-        &event,
-    )
-    .await?;
+    outbox::record_all(tx.as_mut(), &state, &ctx, &[event]).await?;
     let after = state.clone();
     state
         .commit_then((tx, turn), |_| async {}, async move {
@@ -505,17 +498,8 @@ async fn delete_version(
         version: version_id,
         by: user.id,
     };
-    outbox::record(
-        tx.as_mut(),
-        state.ext.as_ref(),
-        state.clock.now(),
-        &ctx,
-        &event,
-    )
-    .await?;
-    state
-        .commit_then((tx, turn), |_| async {}, async {})
-        .await?;
+    outbox::record_all(tx.as_mut(), &state, &ctx, &[event]).await?;
+    state.commit((tx, turn)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -282,13 +282,8 @@ fn callback_url(state: &AppState, provider: Provider) -> String {
 
 /// Commits `tx` (a code taken in it stays used up) and answers `error`.
 async fn used_up<T>(state: &AppState, tx: Box<dyn Tx>, error: ApiError) -> Result<T, ApiError> {
-    commit(state, tx).await?;
+    state.commit(tx).await?;
     Err(error)
-}
-
-/// Commits a transaction that has nothing to announce.
-async fn commit(state: &AppState, tx: Box<dyn Tx>) -> Result<(), ApiError> {
-    state.commit_then(tx, |_| async {}, async {}).await
 }
 
 /// The signed-in account's row (401 if it vanished since the session was checked).
@@ -345,7 +340,7 @@ async fn begin(
         expires_at: now + STATE_SECS,
     })
     .await?;
-    commit(state, tx).await?;
+    state.commit(tx).await?;
     Ok(authorize.into())
 }
 
@@ -514,11 +509,11 @@ async fn callback(
         // Another provider's state stays (rolled back) for its own callback.
         Some(st) if st.provider != provider.name() => return Err(expired()),
         Some(st) if st.expires_at < now => {
-            commit(&state, tx).await?;
+            state.commit(tx).await?;
             return Err(expired());
         }
         Some(st) => {
-            commit(&state, tx).await?;
+            state.commit(tx).await?;
             st
         }
     };
@@ -656,7 +651,7 @@ async fn link_code(
         expires_at: now + CODE_SECS,
     };
     let value = issue_code(&mut *tx, code, now).await?;
-    commit(state, tx).await?;
+    state.commit(tx).await?;
     Ok(Back::Code(value))
 }
 
@@ -1036,7 +1031,7 @@ async fn exchange_for_session(
     };
     let ctx = meta.context(None).with_actor(&user.id);
     outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &signed_in).await?;
-    commit(&state, tx).await?;
+    state.commit(tx).await?;
     // The session exists: what follows is housekeeping and never changes the answer.
     let cleared = state
         .limits
@@ -1130,7 +1125,7 @@ async fn link_finish(
         let ctx = meta.context(Some(&current));
         outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &linked).await?;
     }
-    commit(&state, tx).await?;
+    state.commit(tx).await?;
     Ok(Json(json!({"linked": provider, "user": me_out(&account)})))
 }
 
@@ -1204,7 +1199,7 @@ async fn unlink(
     };
     let (ctx, now) = (meta.context(Some(&current)), state.clock.now());
     outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &unlinked).await?;
-    commit(&state, tx).await?;
+    state.commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

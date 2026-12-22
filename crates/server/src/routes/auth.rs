@@ -463,7 +463,7 @@ async fn login(
     };
     let ctx = meta.context(None).with_actor(&user.id);
     outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &signed_in).await?;
-    state.commit_then(tx, |_| async {}, async {}).await?;
+    state.commit(tx).await?;
     // The session exists: what follows is housekeeping and never changes the answer.
     trail.forget_counts(&state).await;
     Ok(Json(json!({"token": token, "user": me_out(&user)})))

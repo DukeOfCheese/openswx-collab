@@ -205,17 +205,8 @@ async fn create_folder(
         folder: folder.id.clone(),
         by: user.id,
     };
-    outbox::record(
-        tx.as_mut(),
-        state.ext.as_ref(),
-        state.clock.now(),
-        &ctx,
-        &event,
-    )
-    .await?;
-    state
-        .commit_then((tx, turn), |_| async {}, async {})
-        .await?;
+    outbox::record_all(tx.as_mut(), &state, &ctx, &[event]).await?;
+    state.commit((tx, turn)).await?;
     Ok((StatusCode::CREATED, ApiJson(folder_out(&folder))))
 }
 
@@ -335,19 +326,8 @@ async fn patch_folder(
             by: user.id.clone(),
         });
     }
-    for event in &events {
-        outbox::record(
-            tx.as_mut(),
-            state.ext.as_ref(),
-            state.clock.now(),
-            &ctx,
-            event,
-        )
-        .await?;
-    }
-    state
-        .commit_then((tx, turn), |_| async {}, async {})
-        .await?;
+    outbox::record_all(tx.as_mut(), &state, &ctx, &events).await?;
+    state.commit((tx, turn)).await?;
     Ok(ApiJson(folder_out(&folder)))
 }
 
@@ -445,16 +425,7 @@ async fn delete_folder(
         folder: folder.id,
         by: user.id,
     });
-    for event in &events {
-        outbox::record(
-            tx.as_mut(),
-            state.ext.as_ref(),
-            state.clock.now(),
-            &ctx,
-            event,
-        )
-        .await?;
-    }
+    outbox::record_all(tx.as_mut(), &state, &ctx, &events).await?;
     let revoker = state.clone();
     state
         .commit_then(

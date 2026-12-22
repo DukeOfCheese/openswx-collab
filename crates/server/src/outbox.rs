@@ -118,6 +118,20 @@ pub async fn record(
     Ok(())
 }
 
+/// [`record`] for each of `events` in turn, with the extension and clock of `state`: what a
+/// request records in its own transaction.
+pub(crate) async fn record_all(
+    tx: &mut dyn Tx,
+    state: &AppState,
+    ctx: &Context,
+    events: &[Event],
+) -> anyhow::Result<()> {
+    for event in events {
+        record(tx, state.ext.as_ref(), state.clock.now(), ctx, event).await?;
+    }
+    Ok(())
+}
+
 /// The row that holds `event`, for a write that is not the caller's own transaction (a restore's
 /// goes to the journal with its record). Errs for a payload over [`OUTBOX_PAYLOAD_MAX`].
 pub(crate) fn row(now: f64, ctx: &Context, event: &Event) -> anyhow::Result<NewOutboxRow> {
