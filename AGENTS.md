@@ -7,8 +7,8 @@ need to know to change this repository without breaking it.
 
 The collaboration server and wire protocol for [openswx](https://github.com/DukeOfCheese/openswx). The
 openswx client lives in the openswx repository, not here. The server is a Cargo workspace (Rust, edition
-2024); the Python server (`protocol/`, `server/`, `tests/`) is the released 0.1.x line, kept until openswx's
-client speaks protocol 2, and is changed only for fixes to that line.
+2024); the Python server (`protocol/`, `server/`, `tests/`) is the released 0.1.x line, kept for openswx 0.4,
+which speaks only protocol 1, and is changed only for fixes to that line.
 
 - `crates/core/` (`oswx-core`): the document model and the client engine. No async, no I/O.
   - `client/`: `Engine`, a client's side of protocol 2 (offline queue, resends, undo, revert, restart
