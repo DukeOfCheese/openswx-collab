@@ -18,8 +18,9 @@ use oswx_server::journal::{
     SERVER_CLIENT, WriteSnapshotError, load_head, state_at, write_snapshot,
 };
 use oswx_server::lease::acquire;
+use oswx_server::outbox::OUTBOX_PAYLOAD_MAX;
 use oswx_server::record::{encode_ops, encode_paths, encode_reads};
-use oswx_server::store::Store;
+use oswx_server::store::{NewOutboxRow, Store};
 use reqwest::StatusCode;
 
 fn p(segs: &[&str]) -> Path {
@@ -95,6 +96,22 @@ async fn row_count(server: &TestServer, doc: &str) -> usize {
 /// A writer that waits long enough for everything a test submits at once to share a batch.
 fn slow_writer(server: &TestServer) -> JournalWriter {
     JournalWriter::start(server.state.store.clone(), 256, Duration::from_millis(200))
+}
+
+/// An outbox row for a record to carry.
+fn outbox_row() -> NewOutboxRow {
+    NewOutboxRow {
+        created_at: 2000.0,
+        org_id: Some("o".into()),
+        kind: "event",
+        payload: "{}".into(),
+        source_id: None,
+    }
+}
+
+async fn outbox_count(server: &TestServer) -> usize {
+    let rows = store(server).outbox_after(&["event"], 0, 1000).await;
+    rows.unwrap().len()
 }
 
 fn refused(why: RefusedWhy) -> Result<(), JournalError> {
@@ -629,6 +646,19 @@ async fn a_record_breaking_a_column_limit_is_refused_before_it_is_queued() {
         chosen: Vec::new(),
     }];
     cases.push(r);
+    let broken: [fn(&mut NewOutboxRow); 4] = [
+        |row| row.payload = "x".repeat(OUTBOX_PAYLOAD_MAX + 1),
+        |row| row.org_id = Some("o".repeat(33)),
+        |row| row.payload = "a\0b".into(),
+        |row| row.created_at = f64::NAN,
+    ];
+    for spoil in broken {
+        let mut row = outbox_row();
+        spoil(&mut row);
+        let mut r = simple(&a, 1, ea);
+        r.extra = vec![Extra::Outbox { row }];
+        cases.push(r);
+    }
     for r in cases {
         assert!(
             matches!(
@@ -638,10 +668,61 @@ async fn a_record_breaking_a_column_limit_is_refused_before_it_is_queued() {
             "{r:?}"
         );
     }
-    // A command of exactly 100 characters is fine.
+    assert_eq!(outbox_count(&server).await, 0);
+    // A command of exactly 100 characters is fine, and an outbox row at both its limits.
     let mut r = simple(&a, 1, ea);
     r.command = "é".repeat(100);
+    let mut row = outbox_row();
+    row.payload = "x".repeat(OUTBOX_PAYLOAD_MAX);
+    row.org_id = Some("o".repeat(32));
+    r.extra = vec![Extra::Outbox { row }];
     assert_eq!(writer.append(r).await, Ok(()));
+    assert_eq!(outbox_count(&server).await, 1);
+}
+
+#[tokio::test]
+async fn an_outbox_row_that_cannot_be_written_refuses_its_own_record_only() {
+    let (server, flaky, world) = setup().await;
+    let (a, b) = (
+        new_doc(&server, &world, "A").await,
+        new_doc(&server, &world, "B").await,
+    );
+    let (ea, eb) = (lease(&server, &a).await, lease(&server, &b).await);
+    let writer = slow_writer(&server);
+    flaky.fail_outbox_inserts(true);
+    let mut with_event = simple(&a, 1, ea);
+    with_event.extra = vec![Extra::Outbox { row: outbox_row() }];
+    let ra = writer.submit(with_event.clone()).await;
+    let rb = writer.submit(simple(&b, 1, eb)).await;
+    assert_eq!(ra.outcome().await, refused(RefusedWhy::ExtraFailed));
+    assert_eq!(rb.outcome().await, Ok(()));
+    assert_eq!(
+        (head_seq(&server, &a).await, row_count(&server, &a).await),
+        (0, 0)
+    );
+    assert_eq!(head_seq(&server, &b).await, 1);
+    assert_eq!(outbox_count(&server).await, 0);
+    // With the store well again, the record and its row go in together.
+    flaky.fail_outbox_inserts(false);
+    assert_eq!(writer.append(with_event).await, Ok(()));
+    assert_eq!(head_seq(&server, &a).await, 1);
+    assert_eq!(outbox_count(&server).await, 1);
+}
+
+#[tokio::test]
+async fn a_batch_that_fails_leaves_no_outbox_row() {
+    let (server, flaky, world) = setup().await;
+    let a = new_doc(&server, &world, "A").await;
+    let ea = lease(&server, &a).await;
+    let writer = new_journal(&server.state.store);
+    let mut with_event = simple(&a, 1, ea);
+    with_event.extra = vec![Extra::Outbox { row: outbox_row() }];
+    // The head is written after the record and its row: the whole batch then fails.
+    flaky.fail_head_writes(true);
+    assert_eq!(writer.append(with_event).await, Err(JournalError::Unknown));
+    flaky.fail_head_writes(false);
+    assert_eq!(row_count(&server, &a).await, 0);
+    assert_eq!(outbox_count(&server).await, 0);
 }
 
 // ------------------------------------------------------------------ loading

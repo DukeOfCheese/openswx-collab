@@ -1927,6 +1927,44 @@ async fn a_restore_the_journal_refuses_leaves_no_event() {
 }
 
 #[tokio::test]
+async fn a_restore_judged_again_says_its_new_seq_in_its_event() {
+    let (server, flaky, recorder, world, doc) = slow_journal_server(0).await;
+    let mut a = Live::connect(&server, &doc, &world.admin).await;
+    assert_eq!(a.change(vec![set_depth(20)], vec![], vec![]).await.seq(), 1);
+    // Ada's next change is being written (its batch's commit is slow) with the restore behind it,
+    // and the journal then refuses that change.
+    let change = a.make_change(1, vec![set_depth(30)]);
+    flaky.refuse_change_once(&change.change_id);
+    flaky.commit_delay(std::time::Duration::from_millis(1500));
+    a.send_change(&change).await;
+    until_tentative(&server, &doc).await;
+    let restoring = {
+        let url = server.url(&format!("/api/documents/{doc}/restore"));
+        let token = world.admin.clone();
+        tokio::spawn(async move {
+            let request = reqwest::Client::new().post(url).bearer_auth(token);
+            let answer = request.json(&json!({"seq": 0})).send().await.unwrap();
+            answer.json::<Json>().await.unwrap()
+        })
+    };
+    // The restore was judged as seq 3, behind the change.
+    let mut waited = 0;
+    while server.room_status(&doc).await.tentative < 2 {
+        assert!(waited < 100, "the restore was not judged in time");
+        waited += 1;
+        pause(std::time::Duration::from_millis(10)).await;
+    }
+    let body = restoring.await.unwrap();
+    flaky.commit_delay(std::time::Duration::ZERO);
+    assert_eq!(body, json!({"seq": 2}));
+    server.release_outbox();
+    server.drained().await;
+    let events = recorder.restores();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["seq"], 2);
+}
+
+#[tokio::test]
 async fn a_restore_that_changes_nothing_leaves_no_event() {
     let ext = Arc::new(Recorder::default());
     let server = TestServer::start_custom(|_| {}, move |s| s.ext = ext).await;

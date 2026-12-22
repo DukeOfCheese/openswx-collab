@@ -169,6 +169,7 @@ pub mod sql;
 pub mod sqlite;
 
 use async_trait::async_trait;
+use std::fmt;
 
 pub use postgres::{PgStore, PgTx};
 pub use sqlite::{SqliteStore, SqliteTx};
@@ -861,7 +862,7 @@ pub struct JobLeaseRow {
 }
 
 /// A row of the outbox (`event_outbox`): something waiting to be delivered.
-#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+#[derive(Clone, PartialEq, sqlx::FromRow)]
 pub struct OutboxRow {
     pub id: i64,
     pub created_at: f64,
@@ -873,13 +874,40 @@ pub struct OutboxRow {
 }
 
 /// An [`OutboxRow`] to be written (the database gives it its id).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct NewOutboxRow {
     pub created_at: f64,
     pub org_id: Option<Id>,
     pub kind: &'static str,
     pub payload: String,
     pub source_id: Option<i64>,
+}
+
+// (By hand: a payload holds the request's session hash, address and user agent, which are never
+// printed. Its length is shown instead.)
+impl fmt::Debug for OutboxRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutboxRow")
+            .field("id", &self.id)
+            .field("created_at", &self.created_at)
+            .field("org_id", &self.org_id)
+            .field("kind", &self.kind)
+            .field("source_id", &self.source_id)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for NewOutboxRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewOutboxRow")
+            .field("created_at", &self.created_at)
+            .field("org_id", &self.org_id)
+            .field("kind", &self.kind)
+            .field("source_id", &self.source_id)
+            .field("payload_len", &self.payload.len())
+            .finish()
+    }
 }
 
 /// One of an account's organisations, as its own export lists it ([`Store::user_memberships`]).

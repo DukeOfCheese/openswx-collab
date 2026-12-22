@@ -1483,6 +1483,7 @@ pub struct FlakyStore {
     fail_commit: Arc<AtomicBool>,
     fail_reverted_by: Arc<AtomicBool>,
     fail_head_writes: Arc<AtomicBool>,
+    fail_outbox_inserts: Arc<AtomicBool>,
     commit_then_fail: Arc<AtomicBool>,
     fail_document_insert: Arc<AtomicUsize>,
     fail_document_reads: AtomicBool,
@@ -1573,6 +1574,7 @@ impl FlakyStore {
             fail_commit: Arc::new(AtomicBool::new(false)),
             fail_reverted_by: Arc::new(AtomicBool::new(false)),
             fail_head_writes: Arc::new(AtomicBool::new(false)),
+            fail_outbox_inserts: Arc::new(AtomicBool::new(false)),
             project_read_delay: Mutex::new(Duration::ZERO),
             commit_then_fail: Arc::new(AtomicBool::new(false)),
             fail_document_insert: Arc::new(AtomicUsize::new(0)),
@@ -1811,6 +1813,7 @@ impl FlakyStore {
             fail_commit: self.fail_commit.clone(),
             fail_reverted_by: self.fail_reverted_by.clone(),
             fail_head_writes: self.fail_head_writes.clone(),
+            fail_outbox_inserts: self.fail_outbox_inserts.clone(),
             commit_then_fail: self.commit_then_fail.clone(),
             fail_document_insert: self.fail_document_insert.clone(),
             hang_commit: self.hang_commit.clone(),
@@ -1897,6 +1900,12 @@ impl FlakyStore {
     /// loads and everything else go on.
     pub fn fail_head_writes(&self, fail: bool) {
         self.fail_head_writes.store(fail, Ordering::SeqCst);
+    }
+
+    /// Makes every transaction's `insert_outbox` write its row and then report an error (`true`),
+    /// or delegate again (`false`).
+    pub fn fail_outbox_inserts(&self, fail: bool) {
+        self.fail_outbox_inserts.store(fail, Ordering::SeqCst);
     }
 
     /// Makes every [`Store::project_by_id`] wait this long first.
@@ -2484,6 +2493,7 @@ pub struct FlakyTx<'a> {
     fail_commit: Arc<AtomicBool>,
     fail_reverted_by: Arc<AtomicBool>,
     fail_head_writes: Arc<AtomicBool>,
+    fail_outbox_inserts: Arc<AtomicBool>,
     commit_then_fail: Arc<AtomicBool>,
     fail_document_insert: Arc<AtomicUsize>,
     hang_commit: Arc<AtomicBool>,
@@ -2562,6 +2572,7 @@ impl Tx for FlakyTx<'_> {
             fail_commit,
             fail_reverted_by,
             fail_head_writes: self.fail_head_writes.clone(),
+            fail_outbox_inserts: self.fail_outbox_inserts.clone(),
             commit_then_fail,
             fail_document_insert: self.fail_document_insert.clone(),
             hang_commit,
@@ -2649,7 +2660,11 @@ impl Tx for FlakyTx<'_> {
     }
 
     async fn insert_outbox(&mut self, row: &NewOutboxRow) -> anyhow::Result<bool> {
-        self.inner.insert_outbox(row).await
+        let written = self.inner.insert_outbox(row).await?;
+        if self.fail_outbox_inserts.load(Ordering::SeqCst) {
+            anyhow::bail!("the flaky store was told to fail outbox inserts");
+        }
+        Ok(written)
     }
 
     async fn delete_outbox(&mut self, ids: &[i64]) -> anyhow::Result<u64> {

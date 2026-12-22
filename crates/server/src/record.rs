@@ -257,6 +257,8 @@ mod tests {
     use oswx_core::{Pos, Value};
 
     use super::*;
+    use crate::ext::{Context, Event};
+    use crate::store::OutboxRow;
 
     fn path(segs: &[&str]) -> Path {
         segs.iter().map(|s| Arc::from(*s)).collect()
@@ -271,6 +273,58 @@ mod tests {
         ]);
         let removed = BTreeSet::from([path(&["features", "f2"])]);
         (writes, removed)
+    }
+
+    #[test]
+    fn a_records_debug_output_hides_what_its_outbox_row_holds() {
+        let ctx = Context {
+            session_hash: Some("secret-session-hash".into()),
+            address: Some("203.0.113.77".into()),
+            user_agent: Some("SecretAgent/9".into()),
+            ..Context::default()
+        };
+        let event = Event::DocumentRestored {
+            org: "o".into(),
+            project: "p".into(),
+            document: "d".into(),
+            seq: 2,
+            by: "u".into(),
+        };
+        let row = crate::outbox::row(1.0, &ctx, &event).unwrap();
+        let held = OutboxRow {
+            id: 1,
+            created_at: row.created_at,
+            org_id: row.org_id.clone(),
+            kind: row.kind.into(),
+            payload: row.payload.clone(),
+            source_id: None,
+        };
+        let length = format!("payload_len: {}", row.payload.len());
+        let record = Record {
+            document: "d".into(),
+            seq: 2,
+            parent_seq: 1,
+            epoch: 1,
+            author: "u".into(),
+            client_id: None,
+            change_id: None,
+            command: "restore".into(),
+            ops: Bytes::new(),
+            inverse: Bytes::new(),
+            paths: Bytes::new(),
+            reads: Bytes::new(),
+            undo_of: None,
+            reverts: None,
+            created_at: 1.0,
+            extra: vec![Extra::Outbox { row }],
+        };
+        for shown in [format!("{record:?}"), format!("{held:?}")] {
+            for secret in ["secret-session-hash", "203.0.113.77", "SecretAgent/9"] {
+                assert!(held.payload.contains(secret), "the row holds {secret}");
+                assert!(!shown.contains(secret), "{shown}");
+            }
+            assert!(shown.contains(&length), "{shown}");
+        }
     }
 
     #[test]
