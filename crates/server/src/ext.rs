@@ -4,9 +4,10 @@
 //! Every method has a default that does nothing (or allows everything), which is the open-source
 //! server, [`NoExtensions`].
 //!
-//! The server never calls a hook directly: it goes through the functions of this module, which run
-//! each call on a task of its own, wait at most [`Extensions::hook_timeout`] for it, and never while
-//! a database transaction is open (so a slow hook delays only its own request):
+//! The server never calls a hook directly: each call goes through this module, which runs it on a
+//! task of its own and waits at most [`Extensions::hook_timeout`] for it, never while a database
+//! transaction is open (so a slow hook delays only its own request, or for an event the deliveries
+//! after it):
 //!
 //! - The refusing hooks are asked **before the request's transaction begins**:
 //!   [`check_seat`] ([`Extensions::may_add_member`], then [`Extensions::quota`] for
@@ -24,10 +25,14 @@
 //!   that what was approved still holds (e.g. the member count has not grown) and otherwise answers
 //!   409 "try again" without asking again.
 //! - The notifying hooks are called **after the commit**, after the session cache and the open
-//!   documents have been updated and after any email: [`notify_member_added`],
-//!   [`notify_member_removed`] and [`emit`] ([`Extensions::on_event`]). A timeout or panic is logged
-//!   and ignored: the request has already happened. (The Python server called the member hooks inside
-//!   its transaction so they could write to it; an extension here keeps its own state.)
+//!   documents have been updated and after any email: [`notify_member_added`] and
+//!   [`notify_member_removed`]. A timeout or panic is logged and ignored: the request has already
+//!   happened. (The Python server called the member hooks inside its transaction so they could write
+//!   to it; an extension here keeps its own state.)
+//! - Events ([`Extensions::on_event`]) are delivered by the outbox ([`crate::outbox`]): an event is
+//!   written in the transaction of its change, and a job delivers it afterwards. Delivery is at least
+//!   once: after a failure (an error, a timeout or a panic) or a crash the same event comes again,
+//!   with the same [`Delivery::id`], and it is retried until the hook answers `Ok`.
 //!
 //! The refusing and notifying hooks are told who acts and from where, in a [`Context`] (the request's account, session,
 //! address, user agent and client, and its request id); a command line action has
@@ -45,7 +50,6 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::clock::Clock;
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::store::Id;
@@ -738,11 +742,11 @@ pub trait Extensions: Send + Sync + 'static {
         true
     }
 
-    /// Something happened (an audit sink). Delivered after the change is committed, in order,
-    /// by one node at a time ([`crate::outbox`]). An `Err` (or a panic, or no answer within
-    /// [`Extensions::hook_timeout`]) is tried again, and later events wait; a delivery can also be
-    /// repeated after a crash, with the same [`Delivery::id`]. (Routes that still report an event
-    /// after their commit deliver it once, with the `id` 0.)
+    /// Something happened (an audit sink). Delivered after the change is committed, by one node
+    /// at a time, in id order among the rows committed when a run reads them ([`crate::outbox`]).
+    /// An `Err` (or a panic, or no answer within [`Extensions::hook_timeout`]) is tried again, and
+    /// later events wait; a delivery can also be repeated after a crash, with the same
+    /// [`Delivery::id`].
     async fn on_event(&self, _delivery: &Delivery) -> anyhow::Result<()> {
         Ok(())
     }
@@ -930,20 +934,6 @@ pub async fn notify_member_removed(ext: &Arc<dyn Extensions>, ctx: &Context, org
         e.member_removed(&c, &org_id, &user).await;
     })
     .await;
-}
-
-/// [`Extensions::on_event`], after the commit, last.
-pub async fn emit(ext: &Arc<dyn Extensions>, ctx: &Context, event: Event) {
-    let delivery = Delivery {
-        id: 0,
-        created_at: Clock::system().now(),
-        source_id: None,
-        ctx: ctx.clone(),
-        event,
-    };
-    if !deliver(ext, delivery).await {
-        tracing::warn!("the extension did not take an event");
-    }
 }
 
 /// One call of [`Extensions::on_event`]; `false` when the extension did not take the delivery
@@ -1391,12 +1381,14 @@ mod tests {
             .unwrap_err();
         assert_eq!((e.status().as_u16(), e.detail()), (409, HOOK_FAILED));
         notify_member_added(&ext, &Context::default(), &org, &"u".to_owned()).await;
-        emit(
-            &ext,
-            &Context::default(),
-            Event::SignedIn { user: "u".into() },
-        )
-        .await;
+        let delivery = Delivery {
+            id: 1,
+            created_at: 0.0,
+            source_id: None,
+            ctx: Context::default(),
+            event: Event::SignedIn { user: "u".into() },
+        };
+        assert!(!deliver(&ext, delivery).await);
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 

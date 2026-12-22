@@ -6,6 +6,27 @@ protocol or the database; the change is listed here).
 
 ## Unreleased
 
+### Changed
+
+- **Breaking for extensions.** Events are written to the database in the same transaction as the change they
+  are about (an outbox), and delivered afterwards by one server of the cluster at a time. A change that is made
+  has its event, even if the server stops before delivering it. A migration, `0008_outbox`, adds the table.
+  - `Extensions::on_event` now takes a `Delivery` (`id`, `created_at`, `source_id`, `ctx`, `event`) and returns
+    a `Result`. Delivery is at least once: an error, a panic, a timeout or a crash repeats the event, later
+    events wait, and `Delivery.id` tells a repeat.
+  - New: `Extensions::wants_events`, `true` by default. When `false`, no event is written or delivered.
+  - The `role` and `kind` fields of `Event` are `Cow<'static, str>` (they were `&'static str`), and `Event` and
+    `Context` now implement `Deserialize`.
+  - `ext::emit` is gone.
+  - `member_added` and `member_removed` are still called after the commit, and are not ordered against events.
+  - The commands (`create-admin`, `disable-account` and the others) only record their events; a running server
+    delivers them.
+  - An export's event is written before the download begins, and the export is refused if it cannot be.
+
+### Added
+
+- The metric `oswx_collab_outbox_oldest_seconds`: the age of the oldest event waiting for the extension.
+
 ## 0.3.0 - 2026-12-21
 
 Several servers on one database, sign-in limits shared between them, libraries and copying a project.
