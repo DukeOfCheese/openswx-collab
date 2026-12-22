@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::blobs::{self, Blobs, LocalBlobs, S3Blobs, S3Config};
@@ -74,6 +74,9 @@ pub struct AppState {
     /// The background jobs this node runs when it holds their leases ([`crate::jobs`]); ended by
     /// [`AppState::shutdown`], which then releases the leases.
     pub job_set: Arc<crate::jobs::JobSet>,
+    /// The age in seconds (an `f64`'s bits) of the oldest outbox row this node's last delivery
+    /// left waiting; 0 when none ([`crate::outbox::drain`]).
+    pub outbox_oldest: Arc<AtomicU64>,
     /// How many project copies run at once ([`crate::project_copy::COPIES_AT_ONCE`] permits).
     pub copies: Arc<tokio::sync::Semaphore>,
     /// The organisations with a copy running: each has at most one ([`crate::project_copy::OrgCopy`]).
@@ -246,6 +249,7 @@ impl AppState {
             ready_cache: crate::routes::meta::READY_CACHE,
             limits,
             job_set: Arc::default(),
+            outbox_oldest: Arc::default(),
             copies: Arc::new(tokio::sync::Semaphore::new(
                 crate::project_copy::COPIES_AT_ONCE,
             )),
@@ -616,6 +620,7 @@ pub fn app(state: AppState) -> axum::Router {
     crate::cluster::start_node(&state);
     crate::online::start_publisher(&state);
     crate::limits::start(&state);
+    crate::outbox::start(&state);
     // Last, so that the extension finds a complete node. (Its panic is logged and never stops
     // the server.)
     let ext = state.ext.clone();

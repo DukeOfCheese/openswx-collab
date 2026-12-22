@@ -823,8 +823,10 @@ impl Extensions for Probe {
         }
     }
 
-    async fn on_event(&self, _ctx: &Context, event: &Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let event = &delivery.event;
         self.0.lock().unwrap().events.push(event.clone());
+        Ok(())
     }
 }
 

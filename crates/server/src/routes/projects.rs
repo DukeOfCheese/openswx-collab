@@ -246,7 +246,7 @@ async fn update_project(
         events.push(Event::ProjectKindChanged {
             org: project.org_id.clone(),
             project: project.id.clone(),
-            kind: kind.as_str(),
+            kind: kind.as_str().into(),
             by: user.id.clone(),
         });
     }
@@ -417,7 +417,7 @@ async fn set_member(
         org: project.org_id.clone(),
         project: project.id,
         user: user_id.clone(),
-        role: role.as_str(),
+        role: role.as_str().into(),
         by: user.id,
     };
     let (revoker, member, org) = (state.clone(), user_id.clone(), project.org_id);

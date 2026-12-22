@@ -32,8 +32,8 @@ macro_rules! needs_postgres {
 }
 
 const CURRENT: SchemaStatus = SchemaStatus {
-    current: Some(7),
-    latest: 7,
+    current: Some(8),
+    latest: 8,
     pending: vec![],
     unknown: vec![],
 };
@@ -201,8 +201,8 @@ async fn connect_then_migrate_builds_the_schema() {
         store.schema_status().await.unwrap(),
         SchemaStatus {
             current: None,
-            latest: 7,
-            pending: vec![1, 2, 3, 4, 5, 6, 7],
+            latest: 8,
+            pending: vec![1, 2, 3, 4, 5, 6, 7, 8],
             unknown: vec![],
         }
     );
@@ -233,12 +233,12 @@ fn copy_migrations(to: &Path) {
     }
 }
 
-/// Migrations of a "newer binary": the real ones plus `0008_extra.sql`.
+/// Migrations of a "newer binary": the real ones plus `0009_extra.sql`.
 async fn newer_migrator(dir: &TempDir) -> &'static Migrator {
     let to = dir.path().join("migrations");
     copy_migrations(&to);
     std::fs::write(
-        to.join("0008_extra.sql"),
+        to.join("0009_extra.sql"),
         "CREATE TABLE extra (id BIGINT);\n",
     )
     .unwrap();
@@ -257,23 +257,23 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         schema_error(refused),
         SchemaError::Outdated {
-            current: Some(7),
-            latest: 8
+            current: Some(8),
+            latest: 9
         }
     );
     let store = PgStore::open_with_migrations(&schema.url, true, pools(2), newer)
         .await
         .unwrap();
-    assert_eq!(store.schema_status().await.unwrap().current, Some(8));
+    assert_eq!(store.schema_status().await.unwrap().current, Some(9));
     assert_eq!(scalar::<i64>(&store, "SELECT COUNT(*) FROM extra").await, 0);
     store.close().await;
 
-    // Now this binary (which knows only 0001 to 0007) meets a database written by the newer one.
+    // Now this binary (which knows only 0001 to 0008) meets a database written by the newer one.
     assert_eq!(
         schema_error(PgStore::open(&schema.url, true, pools(2)).await),
         SchemaError::Newer {
-            unknown: vec![8],
-            latest: 7
+            unknown: vec![9],
+            latest: 8
         }
     );
 }
@@ -539,7 +539,12 @@ async fn sqlite_schema(lite: &oswx_server::store::SqliteStore) -> Vec<String> {
                 .fetch_all(&mut *c)
                 .await
                 .unwrap();
-        for (column, declared, not_null, default) in columns {
+        for (column, mut declared, mut not_null, default) in columns {
+            if declared == "INTEGER" {
+                // The rowid: never NULL, and its key has no index of its own to list.
+                (declared, not_null) = ("BIGINT".into(), true);
+                out.push(index_line(&table, "", true, &column));
+            }
             out.push(format!(
                 "column {table}.{column} {declared}{}{}",
                 if not_null { " NN" } else { "" },

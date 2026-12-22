@@ -314,7 +314,7 @@ async fn set_member_role(
     let event = Event::MemberRoleChanged {
         org: org_id.clone(),
         user: user_id.clone(),
-        role: role.as_str(),
+        role: role.as_str().into(),
         by: user.id,
     };
     let (revoker, member) = (state.clone(), user_id.clone());
@@ -782,7 +782,7 @@ impl Accepted {
                 Event::MemberAdded {
                     org: self.org.clone(),
                     user: self.user.clone(),
-                    role: self.role.as_str(),
+                    role: self.role.as_str().into(),
                 },
             )
             .await;

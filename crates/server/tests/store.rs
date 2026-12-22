@@ -60,8 +60,8 @@ async fn applied(store: &SqliteStore) -> Vec<i64> {
 }
 
 const CURRENT: SchemaStatus = SchemaStatus {
-    current: Some(7),
-    latest: 7,
+    current: Some(8),
+    latest: 8,
     pending: Vec::new(),
     unknown: Vec::new(),
 };
@@ -102,7 +102,7 @@ async fn reopening_is_a_no_op_and_keeps_the_data() {
     for auto_migrate in [true, false] {
         let store = SqliteStore::open(&url, auto_migrate).await.unwrap();
         assert_eq!(store.schema_status().await.unwrap(), CURRENT);
-        assert_eq!(applied(&store).await, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(applied(&store).await, vec![1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(count(&store, "orgs").await, 1);
         store.close().await;
     }
@@ -127,12 +127,12 @@ fn copy_migrations(to: &Path) {
     }
 }
 
-/// Migrations of a "newer binary": the real ones plus `0008_extra.sql`.
+/// Migrations of a "newer binary": the real ones plus `0009_extra.sql`.
 async fn newer_migrator(dir: &TempDir) -> &'static Migrator {
     let to = dir.path().join("migrations");
     copy_migrations(&to);
     std::fs::write(
-        to.join("0008_extra.sql"),
+        to.join("0009_extra.sql"),
         "CREATE TABLE extra (id BIGINT);\n",
     )
     .unwrap();
@@ -151,8 +151,8 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         err,
         SchemaError::Outdated {
-            current: Some(7),
-            latest: 8
+            current: Some(8),
+            latest: 9
         }
     );
     assert!(err.to_string().contains("migrate"), "{err}");
@@ -163,8 +163,8 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         store.schema_status().await.unwrap(),
         SchemaStatus {
-            current: Some(8),
-            latest: 8,
+            current: Some(9),
+            latest: 9,
             pending: vec![],
             unknown: vec![],
         }
@@ -172,13 +172,13 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(count(&store, "extra").await, 0);
     store.close().await;
 
-    // Now this binary (which knows only 0001 to 0007) meets a database written by the newer one.
+    // Now this binary (which knows only 0001 to 0008) meets a database written by the newer one.
     let err = schema_error(SqliteStore::open(&url, true).await);
     assert_eq!(
         err,
         SchemaError::Newer {
-            unknown: vec![8],
-            latest: 7
+            unknown: vec![9],
+            latest: 8
         }
     );
     assert!(err.to_string().contains("newer version"), "{err}");
@@ -195,14 +195,14 @@ async fn connect_then_migrate_builds_the_schema() {
         store.schema_status().await.unwrap(),
         SchemaStatus {
             current: None,
-            latest: 7,
-            pending: vec![1, 2, 3, 4, 5, 6, 7],
+            latest: 8,
+            pending: vec![1, 2, 3, 4, 5, 6, 7, 8],
             unknown: vec![],
         }
     );
     assert_eq!(store.migrate().await.unwrap(), CURRENT);
     assert_eq!(store.migrate().await.unwrap(), CURRENT);
-    assert_eq!(applied(&store).await, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(applied(&store).await, vec![1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
 #[tokio::test]
@@ -228,7 +228,7 @@ async fn a_migration_version_this_binary_does_not_know_is_refused() {
             err,
             SchemaError::Newer {
                 unknown: vec![9999],
-                latest: 7
+                latest: 8
             }
         );
     }
@@ -1339,6 +1339,7 @@ async fn the_schema_is_exactly_as_expected() {
         "assembly_refs",
         "changes",
         "documents",
+        "event_outbox",
         "extension_migrations",
         "folders",
         "invites",
@@ -1403,6 +1404,12 @@ documents.created_by VARCHAR(32) NN
 documents.created_at DOUBLE PRECISION NN
 documents.updated_at DOUBLE PRECISION NN
 documents.deleted_at DOUBLE PRECISION
+event_outbox.id INTEGER pk1
+event_outbox.created_at DOUBLE PRECISION NN
+event_outbox.org_id VARCHAR(32)
+event_outbox.kind VARCHAR(32) NN
+event_outbox.payload TEXT NN
+event_outbox.source_id BIGINT
 extension_migrations.version BIGINT NN pk1
 extension_migrations.checksum VARCHAR(64) NN
 extension_migrations.applied_at DOUBLE PRECISION NN
@@ -1524,6 +1531,7 @@ versions.created_at DOUBLE PRECISION NN";
         "documents (folder_id) ix_documents_folder_id",
         "documents (project_id) ix_documents_project_id",
         "documents unique (id) pk",
+        "event_outbox unique (source_id) u",
         "extension_migrations unique (version) pk",
         "folders (parent_id) ix_folders_parent_id",
         "folders (project_id) ix_folders_project_id",

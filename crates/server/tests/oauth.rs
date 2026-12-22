@@ -1507,12 +1507,14 @@ struct Recording(Arc<Events>);
 
 #[async_trait]
 impl Extensions for Recording {
-    async fn on_event(&self, _ctx: &oswx_server::ext::Context, event: &Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let event = &delivery.event;
         self.0
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(event.clone());
+        Ok(())
     }
 }
 

@@ -16,7 +16,7 @@ use futures_util::stream::{self, StreamExt};
 use oswx_server::blobs::{Blobs, ByteStream, Pace, PutOutcome, blob_key};
 use oswx_server::clock::Clock;
 use oswx_server::export::Exports;
-use oswx_server::ext::{Event, Extensions};
+use oswx_server::ext::Extensions;
 use oswx_server::security::token_hash;
 use oswx_server::store::Id;
 use reqwest::{Method, StatusCode, header};
@@ -229,8 +229,10 @@ impl Extensions for Recording {
         }
     }
 
-    async fn on_event(&self, _ctx: &oswx_server::ext::Context, event: &Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let event = &delivery.event;
         lock(&self.0.events).push(serde_json::to_value(event).unwrap());
+        Ok(())
     }
 }
 

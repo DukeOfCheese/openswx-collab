@@ -1,0 +1,179 @@
+//! The outbox: what an extension is to be told is written to `event_outbox` in the transaction
+//! of the change it is about ([`record`]), so that it exists exactly when the change does, and a
+//! job delivers it afterwards ([`drain`]), on one node of the cluster at a time.
+//!
+//! Delivery is in id order and at least once: a row is deleted only after the extension has taken
+//! it, so a crash in between repeats it with the same id. An extension that does not take one is
+//! asked again at the next run, and the rows after it wait. A row this version cannot read
+//! (written by a newer node) is kept and passed over.
+//!
+//! A row is never logged beyond its id and kind: its payload holds the request's address.
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ext::{self, Context, Delivery, Event, Extensions};
+use crate::jobs::JobLease;
+use crate::state::AppState;
+use crate::store::{NewOutboxRow, OutboxRow, Tx};
+
+/// The job that delivers.
+pub const JOB: &str = "outbox.events";
+/// How often it runs.
+const EVERY: Duration = Duration::from_secs(1);
+/// The longest payload of a row, in bytes of JSON text.
+pub const OUTBOX_PAYLOAD_MAX: usize = 16_384;
+/// How many rows are read, delivered and then deleted together.
+pub const OUTBOX_BATCH: i64 = 200;
+/// The `kind` of a row that holds an [`Event`].
+const EVENT: &str = "event";
+
+/// The payload of an [`EVENT`] row, as it is written.
+#[derive(Serialize)]
+struct Written<'a> {
+    ctx: &'a Context,
+    event: &'a Event,
+}
+
+/// The same, as it is read back.
+#[derive(Deserialize)]
+struct Read {
+    ctx: Context,
+    event: Event,
+}
+
+/// Writes `event` to the outbox in `tx`, the transaction of the change it is about. Writes
+/// nothing when the extension does not want events.
+pub async fn record(
+    tx: &mut dyn Tx,
+    ext: &dyn Extensions,
+    now: f64,
+    ctx: &Context,
+    event: &Event,
+) -> anyhow::Result<()> {
+    if !ext.wants_events() {
+        return Ok(());
+    }
+    let payload = serde_json::to_string(&Written { ctx, event })?;
+    anyhow::ensure!(
+        payload.len() <= OUTBOX_PAYLOAD_MAX,
+        "an event of {} bytes is too long for the outbox",
+        payload.len()
+    );
+    tx.insert_outbox(&NewOutboxRow {
+        created_at: now,
+        org_id: event.org().map(str::to_owned),
+        kind: EVENT,
+        payload,
+        source_id: None,
+    })
+    .await?;
+    Ok(())
+}
+
+/// [`record`] in a transaction of its own, for an event with no change behind it. Call before
+/// answering.
+pub async fn record_alone(state: &AppState, ctx: &Context, event: &Event) -> anyhow::Result<()> {
+    if !state.ext.wants_events() {
+        return Ok(());
+    }
+    let mut tx = state.store.begin().await?;
+    record(
+        tx.as_mut(),
+        state.ext.as_ref(),
+        state.clock.now(),
+        ctx,
+        event,
+    )
+    .await?;
+    tx.commit().await
+}
+
+/// What a row delivers; `None` when this version cannot read it.
+fn delivery(row: &OutboxRow) -> Option<Delivery> {
+    let Read { ctx, event } = serde_json::from_str(&row.payload).ok()?;
+    Some(Delivery {
+        id: row.id,
+        created_at: row.created_at,
+        source_id: row.source_id,
+        ctx,
+        event,
+    })
+}
+
+/// Whether this version can deliver `row` (for tests that wait for a drained outbox).
+#[doc(hidden)]
+pub fn readable(row: &OutboxRow) -> bool {
+    delivery(row).is_some()
+}
+
+/// Delivers what is waiting, once: each row in id order until the extension does not take one,
+/// deleting what it took. Answers how many it took. What the job runs, and the tests.
+pub async fn drain(state: &AppState, lease: &JobLease) -> anyhow::Result<u64> {
+    let mut taken = 0;
+    let mut after = 0;
+    // The oldest row this run leaves behind: when it was written.
+    let mut left = None;
+    loop {
+        let rows = state
+            .store
+            .outbox_after(&[EVENT], after, OUTBOX_BATCH)
+            .await?;
+        let mut done = Vec::new();
+        let mut refused = false;
+        for row in &rows {
+            after = row.id;
+            let Some(delivery) = delivery(row) else {
+                tracing::warn!(
+                    id = row.id,
+                    kind = %row.kind,
+                    "an outbox row cannot be read by this version; it is kept"
+                );
+                left.get_or_insert(row.created_at);
+                continue;
+            };
+            if ext::deliver(&state.ext, delivery).await {
+                done.push(row.id);
+            } else {
+                tracing::warn!(
+                    id = row.id,
+                    kind = %row.kind,
+                    "the extension did not take an outbox row; it is tried again"
+                );
+                left.get_or_insert(row.created_at);
+                refused = true;
+                break;
+            }
+        }
+        if !done.is_empty() {
+            state.room_hooks.outbox_before_delete.pass().await;
+            let mut tx = state.store.begin().await?;
+            lease.fence(tx.as_mut()).await?;
+            tx.delete_outbox(&done).await?;
+            tx.commit().await?;
+            taken += done.len() as u64;
+        }
+        if refused || i64::try_from(rows.len())? < OUTBOX_BATCH {
+            break;
+        }
+    }
+    let age = left.map_or(0.0, |written| (state.clock.now() - written).max(0.0));
+    state.outbox_oldest.store(age.to_bits(), Ordering::Relaxed);
+    Ok(taken)
+}
+
+/// Registers the job on this node, when the extension wants events.
+pub(crate) fn start(state: &AppState) {
+    if !state.ext.wants_events() {
+        return;
+    }
+    state
+        .jobs()
+        .run_once(JOB, EVERY, |state, lease| async move {
+            let _running = state.room_hooks.outbox_hold.read().await;
+            drain(&state, &lease).await?;
+            Ok(())
+        });
+}

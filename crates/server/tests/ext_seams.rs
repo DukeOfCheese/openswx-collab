@@ -64,8 +64,11 @@ impl Extensions for Probe {
         seen.refusal.clone().map_or(Ok(()), Err)
     }
 
-    async fn on_event(&self, ctx: &Context, event: &Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let ctx = &delivery.ctx;
+        let event = &delivery.event;
         self.lock().events.push((ctx.clone(), event.clone()));
+        Ok(())
     }
 
     fn me_info(&self, me: &MeView<'_>) -> Value {

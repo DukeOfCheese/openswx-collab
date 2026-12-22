@@ -263,8 +263,11 @@ struct Probe(Arc<Mutex<Vec<(Context, Event)>>>);
 
 #[async_trait]
 impl Extensions for Probe {
-    async fn on_event(&self, ctx: &Context, event: &Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let ctx = &delivery.ctx;
+        let event = &delivery.event;
         self.0.lock().unwrap().push((ctx.clone(), event.clone()));
+        Ok(())
     }
 }
 
@@ -312,7 +315,7 @@ async fn the_kind_change_emits_an_event() {
         vec![Event::ProjectKindChanged {
             org: w.org.clone(),
             project: w.project.clone(),
-            kind: "library",
+            kind: "library".into(),
             by: w.admin_id.clone(),
         }]
     );
@@ -339,10 +342,7 @@ async fn the_kind_change_emits_an_event() {
     assert!(
         matches!(
             &seen[2],
-            Event::ProjectKindChanged {
-                kind: "project",
-                ..
-            }
+            Event::ProjectKindChanged { kind, .. } if kind == "project"
         ),
         "{seen:?}"
     );

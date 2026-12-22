@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use common::{LogCapture, PASSWORD, TestServer, Token, World, new_journal, world};
-use oswx_server::ext::{Event, Extensions, Quota};
+use oswx_server::ext::{Extensions, Quota};
 use oswx_server::hub::Hub;
 use oswx_server::mail::{Mailer, MemoryMailer};
 use oswx_server::security::token_hash;
@@ -1200,7 +1200,8 @@ impl Extensions for Recording {
         self.0.push("hook member_removed".into());
     }
 
-    async fn on_event(&self, _ctx: &oswx_server::ext::Context, event: &Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let event = &delivery.event;
         let v = serde_json::to_value(event).unwrap();
         self.0.push(v["type"].as_str().unwrap().to_owned());
         self.0
@@ -1208,6 +1209,7 @@ impl Extensions for Recording {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(v);
+        Ok(())
     }
 
     async fn quota(
@@ -1886,7 +1888,7 @@ impl Extensions for PanicsAfterHub {
         panic!("a broken member_removed hook");
     }
 
-    async fn on_event(&self, _ctx: &oswx_server::ext::Context, _event: &Event) {
+    async fn on_event(&self, _delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
         panic!("a broken audit sink");
     }
 }
@@ -2199,8 +2201,9 @@ impl Extensions for SlowEvents {
         Duration::from_secs(600)
     }
 
-    async fn on_event(&self, _ctx: &oswx_server::ext::Context, _event: &Event) {
+    async fn on_event(&self, _delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
         self.0.pass().await;
+        Ok(())
     }
 }
 

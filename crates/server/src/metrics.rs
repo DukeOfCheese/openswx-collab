@@ -729,7 +729,7 @@ impl Text {
         self.sample(name, "", value);
     }
 
-    fn gauge(&mut self, name: &str, help: &str, value: usize) {
+    fn gauge(&mut self, name: &str, help: &str, value: impl std::fmt::Display) {
         self.head(name, "gauge", help);
         self.sample(name, "", value);
     }
@@ -1019,6 +1019,12 @@ pub fn render(state: &AppState) -> String {
         LIMIT_NAMES
             .iter()
             .map(|l| (l.as_str(), c.rate_limited[*l as usize])),
+    );
+    t.gauge(
+        "outbox_oldest_seconds",
+        "How long the oldest event still waiting for the extension had waited at this node's \
+         last delivery (0: none waited).",
+        f64::from_bits(state.outbox_oldest.load(Ordering::Relaxed)),
     );
     t.gauge(
         "mail_sending",

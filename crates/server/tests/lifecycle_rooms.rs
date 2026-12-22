@@ -1086,8 +1086,10 @@ struct Heard(std::sync::Mutex<Vec<String>>);
 
 #[async_trait::async_trait]
 impl oswx_server::ext::Extensions for Heard {
-    async fn on_event(&self, _ctx: &oswx_server::ext::Context, event: &oswx_server::ext::Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let event = &delivery.event;
         self.0.lock().unwrap().push(format!("{event:?}"));
+        Ok(())
     }
 }
 

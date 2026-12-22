@@ -811,11 +811,13 @@ struct Recorder(std::sync::Mutex<Vec<Value>>);
 
 #[async_trait]
 impl Extensions for Recorder {
-    async fn on_event(&self, _ctx: &oswx_server::ext::Context, event: &oswx_server::ext::Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let event = &delivery.event;
         self.0
             .lock()
             .unwrap()
             .push(serde_json::to_value(event).unwrap());
+        Ok(())
     }
 }
 

@@ -220,6 +220,10 @@ pub struct Hooks {
     pub live_tick: Duration,
     /// Set: the relay panics (once, the flag taken) at its next frame from the client (a bug).
     pub panic_in_relay: Arc<std::sync::atomic::AtomicBool>,
+    /// Held for writing: the outbox's job waits before its run.
+    pub outbox_hold: Arc<tokio::sync::RwLock<()>>,
+    /// Shut: [`crate::outbox::drain`] waits here once it has delivered, before it deletes.
+    pub outbox_before_delete: Arc<Gate>,
 }
 
 /// A gate tests shut to hold work at a point and open to let it go on.
@@ -377,6 +381,8 @@ impl Default for Hooks {
             slowest_reader: conn::SLOWEST_READER,
             live_tick: LIVE_TICK,
             panic_in_relay: Arc::default(),
+            outbox_hold: Arc::default(),
+            outbox_before_delete: Arc::default(),
         }
     }
 }

@@ -860,6 +860,28 @@ pub struct JobLeaseRow {
     pub expires_at: f64,
 }
 
+/// A row of the outbox (`event_outbox`): something waiting to be delivered.
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct OutboxRow {
+    pub id: i64,
+    pub created_at: f64,
+    pub org_id: Option<Id>,
+    pub kind: String,
+    pub payload: String,
+    /// The directory event the row came from; `None` when it was written here.
+    pub source_id: Option<i64>,
+}
+
+/// An [`OutboxRow`] to be written (the database gives it its id).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewOutboxRow {
+    pub created_at: f64,
+    pub org_id: Option<Id>,
+    pub kind: &'static str,
+    pub payload: String,
+    pub source_id: Option<i64>,
+}
+
 /// One of an account's organisations, as its own export lists it ([`Store::user_memberships`]).
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct Membership {
@@ -895,6 +917,14 @@ pub trait Store: Send + Sync + 'static {
 
     /// A background job's lease row (`None`: no row).
     async fn job_lease(&self, name: &str) -> anyhow::Result<Option<JobLeaseRow>>;
+
+    /// At most `limit` outbox rows of the `kinds` with an id over `after`, in id order.
+    async fn outbox_after(
+        &self,
+        kinds: &[&str],
+        after: i64,
+        limit: i64,
+    ) -> anyhow::Result<Vec<OutboxRow>>;
 
     /// Opens a write transaction (on SQLite it waits while another one is open); see the module
     /// documentation.
@@ -1694,6 +1724,12 @@ pub trait Tx: Send {
 
     /// Frees every job lease `node_id` holds (`node_id ''`; epochs stay).
     async fn release_job_leases(&mut self, node_id: &str) -> anyhow::Result<()>;
+
+    /// Writes an outbox row. A `source_id` the outbox already holds is ignored: `false`.
+    async fn insert_outbox(&mut self, row: &NewOutboxRow) -> anyhow::Result<bool>;
+
+    /// Removes the outbox rows `ids`; answers how many there were.
+    async fn delete_outbox(&mut self, ids: &[i64]) -> anyhow::Result<u64>;
 
     /// A node's row.
     async fn node(&mut self, node_id: &str) -> anyhow::Result<Option<NodeRow>>;

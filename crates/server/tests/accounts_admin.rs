@@ -233,11 +233,14 @@ struct Seen(Mutex<Vec<(Context, Event)>>);
 
 #[async_trait]
 impl Extensions for Seen {
-    async fn on_event(&self, ctx: &Context, event: &Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let ctx = &delivery.ctx;
+        let event = &delivery.event;
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((ctx.clone(), event.clone()));
+        Ok(())
     }
 }
 
