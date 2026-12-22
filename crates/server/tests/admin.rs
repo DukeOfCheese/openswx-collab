@@ -879,6 +879,23 @@ async fn an_extension_whose_dialects_have_different_steps_is_refused_before_anyt
 
 // ------------------------------------------------------------------ events and disabling
 
+/// The events waiting in the outbox of the database at `settings`, in the order they were
+/// written. (The commands deliver nothing: a running server does.)
+async fn waiting(settings: &Settings) -> Vec<(oswx_server::ext::Context, oswx_server::ext::Event)> {
+    let db = Db::connect(settings).await.unwrap();
+    let rows = db.store().outbox_after(&["event"], 0, 100).await.unwrap();
+    db.close().await;
+    rows.iter()
+        .map(|row| {
+            let payload: serde_json::Value = serde_json::from_str(&row.payload).unwrap();
+            (
+                serde_json::from_value(payload["ctx"].clone()).unwrap(),
+                serde_json::from_value(payload["event"].clone()).unwrap(),
+            )
+        })
+        .collect()
+}
+
 /// An extension that keeps what it is told.
 #[derive(Default)]
 struct Seen(std::sync::Mutex<Vec<(oswx_server::ext::Context, oswx_server::ext::Event)>>);
@@ -897,13 +914,12 @@ impl Extensions for Seen {
 }
 
 #[tokio::test]
-async fn cli_commands_emit_events() {
+async fn cli_commands_record_events() {
     use oswx_server::ext::Event;
     let place = Place::new().await;
     let settings = place.settings(true);
     let seen = Arc::new(Seen::default());
     let ext: Arc<dyn Extensions> = seen.clone();
-    let events = || seen.0.lock().unwrap().clone();
 
     admin::create_admin(&settings, &ext, "ada@example.com", None, PASSWORD)
         .await
@@ -947,7 +963,7 @@ async fn cli_commands_emit_events() {
         .unwrap();
     assert_eq!(said, "account ada@example.com enabled");
 
-    let got = events();
+    let got = waiting(&settings).await;
     let kinds: Vec<Event> = got.iter().map(|(_, e)| e.clone()).collect();
     assert_eq!(
         kinds,
@@ -981,7 +997,8 @@ async fn cli_commands_emit_events() {
     admin::create_admin(&settings, &ext, "bob@example.com", None, PASSWORD)
         .await
         .unwrap();
-    assert_eq!(events().len(), got.len() + 1);
+    assert_eq!(waiting(&settings).await.len(), got.len() + 1);
+    assert!(seen.0.lock().unwrap().is_empty(), "no server delivers");
 }
 
 #[tokio::test]
@@ -993,7 +1010,7 @@ async fn cli_disable_refuses_the_last_admin() {
     admin::create_admin(&settings, &ext, "ada@example.com", None, PASSWORD)
         .await
         .unwrap();
-    let before = seen.0.lock().unwrap().len();
+    let before = waiting(&settings).await.len();
     let refused = admin::disable_account(&settings, &ext, "ada@example.com")
         .await
         .unwrap_err();
@@ -1012,7 +1029,11 @@ async fn cli_disable_refuses_the_last_admin() {
         .await
         .unwrap_err();
     assert_eq!(bad.to_string(), "not an email address");
-    assert_eq!(seen.0.lock().unwrap().len(), before, "nothing was emitted");
+    assert_eq!(
+        waiting(&settings).await.len(),
+        before,
+        "nothing was recorded"
+    );
     let db = Db::connect(&settings).await.unwrap();
     let ada = db
         .store()

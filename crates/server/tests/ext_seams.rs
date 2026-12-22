@@ -417,6 +417,7 @@ async fn events_carry_the_context() {
     let probe = Probe::default();
     let server = server_with(&probe).await;
     let (_, ada) = server.register("ada@example.com").await;
+    server.drained().await;
     eventually("the Registered event", || {
         probe
             .lock()
@@ -440,6 +441,7 @@ async fn events_carry_the_context() {
 
     // Signing in: the account itself acts (there is no session yet).
     server.login("ada@example.com", common::PASSWORD).await;
+    server.drained().await;
     eventually("the SignedIn event", || {
         probe
             .lock()

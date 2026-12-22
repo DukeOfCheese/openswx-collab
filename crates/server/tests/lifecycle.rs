@@ -840,8 +840,10 @@ async fn deleting_an_account_tells_the_extensions_with_ids_only() {
             "member",
         )
         .await;
+    server.drained().await;
     lock(&recorder.events).clear();
     assert_eq!(delete_me(&server, &bob, confirmed()).await.0, 204);
+    server.drained().await;
     assert_eq!(
         recorder.calls(),
         [format!("member_removed {} {bob_id}", world.org)]
@@ -858,6 +860,90 @@ async fn deleting_an_account_tells_the_extensions_with_ids_only() {
         !told.contains("Bob") && !told.contains("example.com"),
         "{told}"
     );
+}
+
+#[tokio::test]
+async fn deleting_an_account_records_every_departure_first() {
+    let (server, recorder) = recording().await;
+    let world = World::new(&server).await.unwrap();
+    let (bob, bob_id) = world.editor(&server, "bob@example.com").await;
+    let (status, other) = server
+        .post("/api/orgs", Some(&world.admin), json!({"name": "Other"}))
+        .await;
+    assert_eq!(status, 201);
+    let other = other["id"].as_str().unwrap();
+    let (status, invite) = server
+        .post(
+            &format!("/api/orgs/{other}/invites"),
+            Some(&world.admin),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 201);
+    let (status, _) = server
+        .post(
+            "/api/invites/accept",
+            Some(&bob),
+            json!({"token": invite["token"]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    server.drained().await;
+    server.hold_outbox().await;
+    lock(&recorder.events).clear();
+
+    assert_eq!(delete_me(&server, &bob, confirmed()).await.0, 204);
+    let rows = server
+        .db()
+        .store()
+        .outbox_after(&["event"], 0, 100)
+        .await
+        .unwrap();
+    let events: Vec<Value> = rows
+        .iter()
+        .map(|r| serde_json::from_str::<Value>(&r.payload).unwrap()["event"].clone())
+        .collect();
+    let kinds: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        ["member_removed", "member_removed", "account_deleted"]
+    );
+    let mut left: Vec<&str> = events[..2]
+        .iter()
+        .map(|e| e["org"].as_str().unwrap())
+        .collect();
+    left.sort_unstable();
+    let mut orgs = [world.org.as_str(), other];
+    orgs.sort_unstable();
+    assert_eq!(left, orgs);
+    assert!(events.iter().all(|e| e["user"] == json!(bob_id)));
+    assert!(recorder.events().is_empty(), "the job is stopped");
+
+    server.release_outbox();
+    server.drained().await;
+    assert_eq!(recorder.events(), events);
+}
+
+#[tokio::test]
+async fn an_export_whose_event_cannot_be_written_is_not_made() {
+    let recorder = Arc::new(Recorder::default());
+    let ext = Arc::new(Recording(recorder.clone()));
+    let (server, flaky) = TestServer::start_flaky_full(|_| {}, new_journal, |s| s.ext = ext).await;
+    let world = World::new(&server).await.unwrap();
+    server.sql("DELETE FROM event_outbox").await;
+    let paths = [
+        "/api/me/export".to_owned(),
+        format!("/api/orgs/{}/export", world.org),
+    ];
+    flaky.fail_commit(true);
+    for path in &paths {
+        let (status, _) = server.get(path, Some(&world.admin)).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+    }
+    flaky.fail_commit(false);
+    assert_eq!(server.state.exports.running(), 0);
+    let rows = "SELECT COUNT(*) FROM event_outbox";
+    assert_eq!(server.scalar::<i64>(rows).await, 0);
 }
 
 #[tokio::test]
@@ -1211,6 +1297,7 @@ async fn an_export_is_for_owners_of_that_organisation_only() {
         .await;
     assert_eq!(status, 201);
     let other = other["id"].as_str().unwrap();
+    server.drained().await;
     lock(&recorder.events).clear();
 
     let no_such = json!({"detail": "no such organisation"});
@@ -1229,10 +1316,12 @@ async fn an_export_is_for_owners_of_that_organisation_only() {
         assert_eq!(r.status(), 404, "{id}");
         assert_eq!(r.json::<Value>().await.unwrap(), no_such);
     }
+    server.drained().await;
     assert!(recorder.events().is_empty(), "no export began");
 
     let z = export_zip(&server, &world.org, &world.admin).await;
     assert_eq!(names(&z), ["organisation.json"]);
+    server.drained().await;
     assert_eq!(
         recorder.events(),
         [json!({"type": "org_exported", "org": world.org, "by": world.admin_id})]
@@ -2105,6 +2194,7 @@ async fn deleting_an_organisation_tells_the_extensions_with_ids_only() {
     let (server, recorder) = recording().await;
     let world = World::new(&server).await.unwrap();
     let (_, bob_id) = world.editor(&server, "bob@example.com").await;
+    server.drained().await;
     lock(&recorder.events).clear();
     lock(&recorder.calls).clear();
     assert_eq!(
@@ -2122,6 +2212,7 @@ async fn deleting_an_organisation_tells_the_extensions_with_ids_only() {
     assert_eq!(calls.remove(0), format!("before_org_delete {}", world.org));
     calls.sort();
     assert_eq!(calls, removed);
+    server.drained().await;
     assert_eq!(recorder.event_types(), ["org_deleted"]);
     assert_eq!(
         recorder.events()[0],
@@ -2279,6 +2370,7 @@ async fn exports_are_not_to_be_cached_and_head_starts_none() {
         "/api/me/export".to_owned(),
         format!("/api/orgs/{}/export", world.org),
     ];
+    server.drained().await;
     lock(&recorder.events).clear();
     for path in &paths {
         // HEAD would have to make the export to know its headers: it is not offered.
@@ -2300,6 +2392,7 @@ async fn exports_are_not_to_be_cached_and_head_starts_none() {
         }
     }
     pause(Duration::from_millis(100)).await;
+    server.drained().await;
     assert!(recorder.events().is_empty(), "{:?}", recorder.events());
     assert_eq!(server.state.exports.running(), 0);
     for path in &paths {
@@ -2313,6 +2406,7 @@ async fn exports_are_not_to_be_cached_and_head_starts_none() {
         assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store", "{path}");
         r.bytes().await.unwrap();
     }
+    server.drained().await;
     assert_eq!(recorder.event_types(), ["account_exported", "org_exported"]);
 }
 

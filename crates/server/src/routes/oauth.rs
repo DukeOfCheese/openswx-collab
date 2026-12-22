@@ -89,9 +89,10 @@ use url::Url;
 use crate::access::CurrentUser;
 use crate::client_addr::{ClientAddr, network_of};
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
-use crate::ext::{Event, emit};
+use crate::ext::Event;
 use crate::limits::{self, Check};
 use crate::oauth::{Identity, OAuthError, Provider};
+use crate::outbox;
 use crate::routes::RequestMeta;
 use crate::routes::auth::{
     CHECKED_PASSWORD_MAX, EMAIL_MAX, NAME_MAX, TOKEN_MAX, confirm, full_lifetime, max_len, me_out,
@@ -804,32 +805,34 @@ async fn sign_in_once(
         expires_at: now + CODE_SECS,
     };
     let value = issue_code(&mut *tx, code, now).await?;
-    let (ext, user_id, name) = (
-        state.ext.clone(),
-        user.id.clone(),
-        provider.name().to_owned(),
-    );
     let first = created.as_ref().is_some_and(|(first, _)| *first);
     let made = created.is_some();
+    let accepted = created.and_then(|(_, accepted)| accepted);
     let ctx = ctx.with_actor(&user.id);
+    if made {
+        let registered = Event::RegisteredWithProvider {
+            user: user.id.clone(),
+            provider: provider.name().to_owned(),
+        };
+        outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &registered).await?;
+        if let Some(accepted) = &accepted {
+            accepted
+                .record(&mut *tx, state.ext.as_ref(), now, &ctx)
+                .await?;
+        }
+    }
+    if attached {
+        let linked = Event::ProviderLinked {
+            user: user.id.clone(),
+            provider: provider.name().to_owned(),
+        };
+        outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &linked).await?;
+    }
+    let ext = state.ext.clone();
     state
         .commit_then((tx, turn), |_| async {}, async move {
-            if let Some((_, accepted)) = created {
-                let registered = Event::RegisteredWithProvider {
-                    user: user_id.clone(),
-                    provider: name.clone(),
-                };
-                emit(&ext, &ctx, registered).await;
-                if let Some(accepted) = accepted {
-                    accepted.announce(ext.clone(), ctx.clone()).await;
-                }
-            }
-            if attached {
-                let linked = Event::ProviderLinked {
-                    user: user_id,
-                    provider: name,
-                };
-                emit(&ext, &ctx, linked).await;
+            if let Some(accepted) = accepted {
+                accepted.notify(ext, ctx).await;
             }
         })
         .await?;
@@ -1028,18 +1031,12 @@ async fn exchange_for_session(
         )
         .await?;
     }
-    let (ext, signed_in) = (
-        state.ext.clone(),
-        Event::SignedInWithProvider {
-            user: user.id.clone(),
-        },
-    );
+    let signed_in = Event::SignedInWithProvider {
+        user: user.id.clone(),
+    };
     let ctx = meta.context(None).with_actor(&user.id);
-    state
-        .commit_then(tx, |_| async {}, async move {
-            emit(&ext, &ctx, signed_in).await
-        })
-        .await?;
+    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &signed_in).await?;
+    commit(&state, tx).await?;
     // The session exists: what follows is housekeeping and never changes the answer.
     let cleared = state
         .limits
@@ -1125,21 +1122,15 @@ async fn link_finish(
         tx.set_user_email_verified(&account.id, true).await?;
         account.email_verified = true;
     }
-    let (ext, linked) = (
-        state.ext.clone(),
-        Event::ProviderLinked {
+    if new {
+        let linked = Event::ProviderLinked {
             user: current.id.clone(),
             provider: provider.clone(),
-        },
-    );
-    let ctx = meta.context(Some(&current));
-    state
-        .commit_then(tx, |_| async {}, async move {
-            if new {
-                emit(&ext, &ctx, linked).await;
-            }
-        })
-        .await?;
+        };
+        let ctx = meta.context(Some(&current));
+        outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &linked).await?;
+    }
+    commit(&state, tx).await?;
     Ok(Json(json!({"linked": provider, "user": me_out(&account)})))
 }
 
@@ -1207,21 +1198,13 @@ async fn unlink(
         return Err(ApiError::Conflict(ONLY_WAY_IN.into()));
     }
     tx.delete_user_identities(&user.id, &name).await?;
-    let (ext, unlinked) = (
-        state.ext.clone(),
-        Event::ProviderUnlinked {
-            user: user.id.clone(),
-            provider: name,
-        },
-    );
-    let ctx = meta.context(Some(&current));
-    state
-        .commit_then(
-            tx,
-            |_| async {},
-            async move { emit(&ext, &ctx, unlinked).await },
-        )
-        .await?;
+    let unlinked = Event::ProviderUnlinked {
+        user: user.id.clone(),
+        provider: name,
+    };
+    let (ctx, now) = (meta.context(Some(&current)), state.clock.now());
+    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &unlinked).await?;
+    commit(&state, tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

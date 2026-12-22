@@ -1530,6 +1530,7 @@ async fn sign_ins_links_and_unlinks_are_events() {
         .post("/api/me/providers/github/unlink", Some(&token), json!({}))
         .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
+    server.drained().await;
     let got = events.0.lock().unwrap().clone();
     let user = || ada.clone();
     assert_eq!(

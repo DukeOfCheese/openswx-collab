@@ -1173,8 +1173,13 @@ impl Recorder {
             .push(s);
     }
 
-    fn take(&self) -> Vec<String> {
+    /// The hook calls and the events since the last time, each in their order. (The hooks are
+    /// called by the request and the events delivered by the outbox's job, so how the two lists
+    /// interleave says nothing.)
+    fn take(&self) -> (Vec<String>, Vec<String>) {
         std::mem::take(&mut *self.calls.lock().unwrap_or_else(PoisonError::into_inner))
+            .into_iter()
+            .partition(|c| c.starts_with("hook "))
     }
 }
 
@@ -1240,28 +1245,60 @@ async fn the_hooks_and_events_are_called_where_things_happen() {
         },
     )
     .await;
-    let w = World::new(&server).await.unwrap();
-    assert_eq!(
-        recorder.take(),
-        [
-            "registered",
-            "org_created",
-            "hook quota Projects",
-            "project_created"
-        ]
-    );
+    // (As `World::new`, waiting for the outbox between the requests.)
+    let (status, body) = server
+        .post(
+            "/api/auth/register",
+            None,
+            json!({"email": "ada@example.com", "password": PASSWORD, "name": "Ada"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let admin = body["token"].as_str().unwrap().to_owned();
+    let admin_id = body["user"]["id"].as_str().unwrap().to_owned();
+    server.drained().await;
+    let (_, body) = server
+        .post("/api/orgs", Some(&admin), json!({"name": "Robotics"}))
+        .await;
+    let org = body["id"].as_str().unwrap().to_owned();
+    server.drained().await;
+    let (_, body) = server
+        .post(
+            &format!("/api/orgs/{org}/projects"),
+            Some(&admin),
+            json!({"name": "Rover"}),
+        )
+        .await;
+    let project = body["id"].as_str().unwrap().to_owned();
+    server.drained().await;
+    let w = World {
+        admin,
+        admin_id,
+        org,
+        project,
+    };
+    let (hooks, events) = recorder.take();
+    assert_eq!(hooks, ["hook quota Projects"]);
+    assert_eq!(events, ["registered", "org_created", "project_created"]);
 
     let (bob, bob_id) = w.editor(&server, "bob@example.com").await;
+    server.drained().await;
+    let (hooks, events) = recorder.take();
     assert_eq!(
-        recorder.take(),
+        hooks,
         [
             "hook may_add_member 1",
             "hook quota Members",
-            "invite_created",
             "hook may_add_member 1",
             "hook quota Members",
-            "registered",
             "hook member_added",
+        ]
+    );
+    assert_eq!(
+        events,
+        [
+            "invite_created",
+            "registered",
             "member_added",
             "invite_accepted",
         ]
@@ -1275,6 +1312,7 @@ async fn the_hooks_and_events_are_called_where_things_happen() {
             json!({"role": "admin"}),
         )
         .await;
+    server.drained().await;
     server
         .put(
             &format!("/api/projects/{project}/members/{bob_id}"),
@@ -1314,22 +1352,30 @@ async fn the_hooks_and_events_are_called_where_things_happen() {
     server
         .delete(&format!("/api/orgs/{org}/members/{bob_id}"), Some(&w.admin))
         .await;
+    server.drained().await;
     server
         .delete(&format!("/api/projects/{project}"), Some(&w.admin))
         .await;
+    server.drained().await;
+    let (hooks, events) = recorder.take();
     assert_eq!(
-        recorder.take(),
+        hooks,
+        [
+            "hook may_add_member 2",
+            "hook quota Members",
+            "hook member_removed",
+        ]
+    );
+    assert_eq!(
+        events,
         [
             "member_role_changed",
             "project_member_set",
             "project_member_removed",
             "project_renamed",
             "org_renamed",
-            "hook may_add_member 2",
-            "hook quota Members",
             "invite_created",
             "invite_revoked",
-            "hook member_removed",
             "member_removed",
             "project_deleted",
         ]
@@ -1382,8 +1428,11 @@ async fn the_hooks_and_events_are_called_where_things_happen() {
             json!({"token": reset, "password": "a third one"}),
         )
         .await;
+    server.drained().await;
+    let (hooks, events) = recorder.take();
+    assert!(hooks.is_empty(), "{hooks:?}");
     assert_eq!(
-        recorder.take(),
+        events,
         [
             "signed_in",
             "signed_out",
@@ -1400,6 +1449,26 @@ async fn the_hooks_and_events_are_called_where_things_happen() {
     }
     assert!(events.contains(&bob_id));
     let _ = bob;
+}
+
+#[tokio::test]
+async fn a_request_that_rolls_back_leaves_no_event() {
+    let recorder = Arc::new(Recorder::default());
+    let ext = Arc::new(Recording(recorder.clone()));
+    // (The outbox is held from the start on a flaky server: the rows stay to be counted.)
+    let (server, flaky) = TestServer::start_flaky_full(|_| {}, new_journal, |s| s.ext = ext).await;
+    let w = World::new(&server).await.unwrap();
+    server.sql("DELETE FROM event_outbox").await;
+    let path = format!("/api/orgs/{}", w.org);
+    let rename = || server.patch(&path, Some(&w.admin), json!({"name": "R"}));
+    flaky.fail_commit(true);
+    assert_eq!(rename().await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    flaky.fail_commit(false);
+    let rows = "SELECT COUNT(*) FROM event_outbox";
+    assert_eq!(server.scalar::<i64>(rows).await, 0);
+    // Made, the same request leaves its event.
+    assert_eq!(rename().await.0, StatusCode::OK);
+    assert_eq!(server.scalar::<i64>(rows).await, 1);
 }
 
 #[tokio::test]
@@ -2190,20 +2259,19 @@ async fn an_account_being_deleted_joins_and_founds_nothing() {
 
 // ------------------------------------------------------------------ Task 16, fix round 3
 
-/// A hook that, once its gate is shut, waits at it before it answers an event.
+/// A hook that, once its gate is shut, waits at it when it is told of a removed member.
 #[derive(Default)]
-struct SlowEvents(oswx_server::room::Gate);
+struct SlowHooks(oswx_server::room::Gate);
 
 #[async_trait]
-impl Extensions for SlowEvents {
+impl Extensions for SlowHooks {
     fn hook_timeout(&self) -> Duration {
         // (Longer than any test: the gate decides.)
         Duration::from_secs(600)
     }
 
-    async fn on_event(&self, _delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+    async fn member_removed(&self, _ctx: &oswx_server::ext::Context, _org: &Id, _user: &Id) {
         self.0.pass().await;
-        Ok(())
     }
 }
 
@@ -2212,31 +2280,29 @@ impl Extensions for SlowEvents {
 /// its transaction at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_next_write_does_not_wait_for_the_hooks_of_the_one_before() {
-    let ext = Arc::new(SlowEvents::default());
+    let ext = Arc::new(SlowHooks::default());
     let kept = ext.clone();
     let server = TestServer::start_custom(|_| {}, |s| s.ext = kept).await;
     let w = World::new(&server).await.unwrap();
+    let (_, bob_id) = w.editor(&server, "bob@example.com").await;
+    let (_, cy_id) = w.editor(&server, "cy@example.com").await;
     ext.0.shut();
     let server = Arc::new(server);
-    let create = |name: &'static str| {
+    let remove = |user: Id| {
         let (server, w) = (server.clone(), (w.org.clone(), w.admin.clone()));
         tokio::spawn(async move {
             server
-                .post(
-                    &format!("/api/orgs/{}/projects", w.0),
-                    Some(&w.1),
-                    json!({"name": name}),
-                )
+                .delete(&format!("/api/orgs/{}/members/{user}", w.0), Some(&w.1))
                 .await
         })
     };
-    let committed = |name: &'static str| {
+    let committed = |user: Id| {
         let (server, org) = (server.clone(), w.org.clone());
         async move {
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
-                let projects = server.state.store.projects_in_org(&org).await.unwrap();
-                if projects.iter().any(|p| p.name == name) {
+                let member = server.state.store.org_member(&org, &user).await.unwrap();
+                if member.is_none() {
                     return true;
                 }
                 if Instant::now() > deadline {
@@ -2247,8 +2313,8 @@ async fn the_next_write_does_not_wait_for_the_hooks_of_the_one_before() {
         }
     };
     // The first is committed, and its answer waits for the hook (held at its gate).
-    let first = create("First");
-    assert!(committed("First").await);
+    let first = remove(bob_id.clone());
+    assert!(committed(bob_id).await);
     tokio::time::timeout(Duration::from_secs(20), ext.0.until_waiting(1))
         .await
         .expect("the first one's hook runs");
@@ -2259,15 +2325,15 @@ async fn the_next_write_does_not_wait_for_the_hooks_of_the_one_before() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     // The second commits meanwhile.
-    let second = create("Second");
+    let second = remove(cy_id.clone());
     assert!(
-        committed("Second").await,
+        committed(cy_id).await,
         "the second write waited for the first one's hook"
     );
     assert!(!first.is_finished(), "the hook still hangs");
     ext.0.open();
     for request in [first, second] {
-        assert_eq!(request.await.unwrap().0, StatusCode::CREATED);
+        assert_eq!(request.await.unwrap().0, StatusCode::NO_CONTENT);
     }
 }
 

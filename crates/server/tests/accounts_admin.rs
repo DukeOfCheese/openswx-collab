@@ -254,6 +254,7 @@ async fn disabling_emits_an_event_with_the_admin_as_actor() {
     // Asked twice: the second changes nothing and says nothing.
     disable(&server, &world.admin, &bob_id, true).await;
     disable(&server, &world.admin, &bob_id, false).await;
+    server.drained().await;
     let events: Vec<(Context, Event)> = seen
         .0
         .lock()
