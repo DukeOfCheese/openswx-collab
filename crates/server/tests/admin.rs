@@ -658,15 +658,32 @@ async fn reset_password_sets_it_and_ends_the_sessions_of_an_account_that_exists(
         "no account with the address nobody@example.com"
     );
 
+    // (A failed sign-in, counted against the address.)
+    let wrong = json!({"email": "ada@example.com", "password": "not the password"});
+    assert_eq!(server.post("/api/auth/login", None, wrong).await.0, 401);
+    const COUNTED: &str = "SELECT COUNT(*) FROM rate_counts WHERE kind = 'L2'";
+    assert_eq!(server.account_scalar::<i64>(COUNTED).await, 1);
+
     let said = admin::reset_password(&settings, &none, "ADA@example.com", PASSWORD)
         .await
         .unwrap();
-    assert_eq!(
-        said,
-        "the password of ada@example.com is set; its sessions are ended\n\
-         the hourly sign-in limit on the address expires on its own within the hour \
-         (set OSWX_COLLAB_CLUSTER_SECRET, the same as the server's, to lift it from here)"
-    );
+    // With no secret the server's key is in its memory alone, so the count cannot be lifted
+    // from here. A split server always has one (the directory's), and lifts it.
+    let set = "the password of ada@example.com is set; its sessions are ended";
+    if settings.is_split() {
+        assert_eq!(said, set);
+        assert_eq!(server.account_scalar::<i64>(COUNTED).await, 0);
+    } else {
+        assert_eq!(
+            said,
+            format!(
+                "{set}\nthe hourly sign-in limit on the address expires on its own within the \
+                 hour (set OSWX_COLLAB_CLUSTER_SECRET, the same as the server's, to lift it from \
+                 here)"
+            )
+        );
+        assert_eq!(server.account_scalar::<i64>(COUNTED).await, 1);
+    }
     assert!(
         server
             .state

@@ -24,6 +24,16 @@ async fn flaky_with_ready_cache(cache: Duration) -> (TestServer, Arc<common::Fla
     TestServer::start_flaky_full(|_| {}, common::new_journal, |s| s.ready_cache = cache).await
 }
 
+/// What `/api/ready` says of a server that is or is not ready: a split one also says that its
+/// directory answers.
+fn answer(server: &TestServer, ok: bool) -> Value {
+    if server.state.settings.is_split() {
+        json!({"ok": ok, "directory": true})
+    } else {
+        json!({"ok": ok})
+    }
+}
+
 async fn get(server: &TestServer, path: &str) -> (StatusCode, Value) {
     let r = reqwest::get(server.url(path)).await.unwrap();
     let status = r.status();
@@ -56,13 +66,13 @@ async fn ready_is_ok_while_the_store_answers_and_503_when_it_does_not() {
     let (server, store) = flaky_with_ready_cache(Duration::ZERO).await;
     assert_eq!(
         get(&server, "/api/ready").await,
-        (StatusCode::OK, json!({"ok": true}))
+        (StatusCode::OK, answer(&server, true))
     );
 
     store.fail_health(true);
     let (status, body) = ready(&server).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body, json!({"ok": false}));
+    assert_eq!(body, answer(&server, false));
 
     store.fail_health(false);
     assert_eq!(ready(&server).await.0, StatusCode::OK);
