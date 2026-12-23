@@ -67,11 +67,12 @@ use sqlx::{Acquire, ConnectOptions, Connection, Postgres, Transaction};
 
 use super::{
     AccountStore, AccountTx, AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow,
-    ChangeRow, ChangeSize, Document, ExtensionSchema, Folder, HistoryRow, Id, Invite, JobLeaseRow,
-    LoginCode, Member, Membership, NestedRef, NewChange, NewOutboxRow, NodeRow, OAuthIdentity,
-    OAuthState, Org, OrgMember, OrgSummary, OutboxRow, PartRow, PasswordReset, PinnedComponent,
-    Project, ProjectKind, ProjectMember, ProjectWithRole, RoomLease, SchemaError, SchemaStatus,
-    Session, SnapshotRow, Store, Tx, UndoTarget, User, Version, VersionWithAuthor, WholeTx, sql,
+    ChangeRow, ChangeSize, Document, ExtensionSchema, Folder, HistoryRow, Holds, Id, Invite,
+    JobLeaseRow, LoginCode, Member, Membership, NestedRef, NewChange, NewOutboxRow, NodeRow,
+    OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, OutboxRow, PartRow, PasswordReset,
+    PinnedComponent, Project, ProjectKind, ProjectMember, ProjectWithRole, RoomLease, SchemaError,
+    SchemaStatus, Session, SnapshotRow, Store, Tx, UndoTarget, User, Version, VersionWithAuthor,
+    WholeTx, sql,
 };
 use crate::config::{Database, parse_database_url};
 use crate::metrics::{self, DbPool};
@@ -142,6 +143,8 @@ pub struct PgConfig {
     pub lock_timeout: Duration,
     /// How long the journal's transaction waits for a row lock before it fails (`55P03`).
     pub journal_lock_timeout: Duration,
+    /// What the database is for, which decides the migrations it gets.
+    pub holds: Holds,
 }
 
 impl Default for PgConfig {
@@ -151,6 +154,7 @@ impl Default for PgConfig {
             journal_pool: DEFAULT_JOURNAL_POOL,
             lock_timeout: Duration::from_secs_f64(DEFAULT_LOCK_TIMEOUT),
             journal_lock_timeout: Duration::from_secs_f64(DEFAULT_JOURNAL_LOCK_TIMEOUT),
+            holds: Holds::All,
         }
     }
 }
@@ -163,6 +167,7 @@ impl PgConfig {
             journal_pool: settings.database_journal_pool,
             lock_timeout: Duration::from_secs_f64(settings.database_lock_timeout),
             journal_lock_timeout: Duration::from_secs_f64(settings.database_journal_lock_timeout),
+            holds: Holds::All,
         }
     }
 }
@@ -182,6 +187,8 @@ pub struct PgStore {
     /// How every connection is opened (for the migrations' own connection).
     options: Arc<PgConnectOptions>,
     migrator: &'static Migrator,
+    /// What the database is for ([`PgConfig::holds`]).
+    holds: Holds,
 }
 
 /// (Never the URL: it holds the password.)
@@ -315,6 +322,7 @@ impl PgStore {
             nodes,
             options: Arc::new(options),
             migrator: &MIGRATOR,
+            holds: config.holds,
         };
         store.warm().await;
         Ok(store)
@@ -352,10 +360,16 @@ impl PgStore {
             .map_err(|e| cannot_connect(&self.options, &e))
     }
 
+    /// What the database is for.
+    fn holds(&self) -> Holds {
+        self.holds
+    }
+
     /// Applies the pending migrations on a connection of their own.
     async fn run_migrations(&self) -> Result<()> {
+        let half = super::half_migrator(self.migrator, self.holds)?;
         let mut conn = self.unhurried().await?;
-        let ran = self.migrator.run(&mut conn).await;
+        let ran = half.as_ref().unwrap_or(self.migrator).run(&mut conn).await;
         let _ = conn.close().await;
         Ok(ran?)
     }
@@ -370,7 +384,7 @@ impl PgStore {
             sqlx::query("LOCK TABLE extension_migrations IN ACCESS EXCLUSIVE MODE")
                 .execute(&mut *tx)
                 .await?;
-            q::apply_extension_migrations(&mut tx, extension).await?;
+            q::apply_extension_migrations(&mut tx, extension, self.holds).await?;
             Ok(tx.commit().await?)
         }
         .await;

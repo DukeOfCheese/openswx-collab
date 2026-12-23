@@ -69,7 +69,9 @@ macro_rules! store_impl {
                 extension: &[crate::ext::Migration],
             ) -> Result<ExtensionSchema> {
                 let applied = q::extension_migrations(&mut *self.reader().await?).await?;
-                let schema = ExtensionSchema::compare(&applied, &$crate::store::sqls(extension))?;
+                let holds = self.holds();
+                let steps = $crate::store::steps(extension, holds);
+                let schema = ExtensionSchema::compare_held(&applied, &steps, holds)?;
                 if schema.unknown() > 0 && !extension.is_empty() {
                     bail!(SchemaError::ExtensionNewer {
                         applied: schema.applied,
@@ -488,13 +490,15 @@ macro_rules! store_impl {
                     .into_iter()
                     .map(|(version, _)| version)
                     .collect();
-                let known: Vec<i64> = self
-                    .migrator
-                    .iter()
-                    .filter(|m| !m.migration_type.is_down_migration())
-                    .map(|m| m.version)
-                    .collect();
-                Ok(SchemaStatus::compare(&applied, &known))
+                let versions = |holds| -> Result<Vec<i64>> {
+                    let held = $crate::store::held(self.migrator, holds)?;
+                    Ok(held.into_iter().map(|m| m.version).collect())
+                };
+                Ok(SchemaStatus::compare_held(
+                    &applied,
+                    &versions(self.holds())?,
+                    &versions($crate::store::Holds::All)?,
+                ))
             }
 
             fn ext_db(&self) -> $crate::ext_db::ExtDb {
@@ -1484,19 +1488,24 @@ macro_rules! store_impl {
 
             /// Inside a transaction that nobody else can be running beside: applies the
             /// `extension` migrations the database has not had (read again here: another
-            /// server may have applied them meanwhile) and records each.
+            /// server may have applied them meanwhile) and records each, under its place in the
+            /// whole list. A database that `holds` one half gets only the steps of its scope.
             pub async fn apply_extension_migrations(
                 c: &mut $Conn,
                 extension: &[crate::ext::Migration],
+                holds: $crate::store::Holds,
             ) -> Result<()> {
                 let applied = extension_migrations(&mut *c).await?;
-                let sqls = $crate::store::sqls(extension);
-                let had = ExtensionSchema::compare(&applied, &sqls)?.applied;
+                let steps = $crate::store::steps(extension, holds);
+                ExtensionSchema::compare_held(&applied, &steps, holds)?;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0.0, |d| d.as_secs_f64());
-                for (place, step) in extension.iter().enumerate().skip(had) {
+                for (place, step) in extension.iter().enumerate() {
                     let version = i64::try_from(place + 1)?;
+                    if !holds.includes(step.scope) || applied.iter().any(|a| a.0 == version) {
+                        continue;
+                    }
                     let migration = step.sql;
                     // (Its text is never put in the error: only which one it was.)
                     sqlx::raw_sql(sqlx::AssertSqlSafe(migration.to_owned()))

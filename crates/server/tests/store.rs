@@ -60,8 +60,8 @@ async fn applied(store: &SqliteStore) -> Vec<i64> {
 }
 
 const CURRENT: SchemaStatus = SchemaStatus {
-    current: Some(8),
-    latest: 8,
+    current: Some(10),
+    latest: 10,
     pending: Vec::new(),
     unknown: Vec::new(),
 };
@@ -102,7 +102,7 @@ async fn reopening_is_a_no_op_and_keeps_the_data() {
     for auto_migrate in [true, false] {
         let store = SqliteStore::open(&url, auto_migrate).await.unwrap();
         assert_eq!(store.schema_status().await.unwrap(), CURRENT);
-        assert_eq!(applied(&store).await, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(applied(&store).await, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         assert_eq!(count(&store, "orgs").await, 1);
         store.close().await;
     }
@@ -127,12 +127,12 @@ fn copy_migrations(to: &Path) {
     }
 }
 
-/// Migrations of a "newer binary": the real ones plus `0009_extra.sql`.
+/// Migrations of a "newer binary": the real ones plus `0011_extra.sql`.
 async fn newer_migrator(dir: &TempDir) -> &'static Migrator {
     let to = dir.path().join("migrations");
     copy_migrations(&to);
     std::fs::write(
-        to.join("0009_extra.sql"),
+        to.join("0011_extra.sql"),
         "CREATE TABLE extra (id BIGINT);\n",
     )
     .unwrap();
@@ -151,8 +151,8 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         err,
         SchemaError::Outdated {
-            current: Some(8),
-            latest: 9
+            current: Some(10),
+            latest: 11
         }
     );
     assert!(err.to_string().contains("migrate"), "{err}");
@@ -163,8 +163,8 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(
         store.schema_status().await.unwrap(),
         SchemaStatus {
-            current: Some(9),
-            latest: 9,
+            current: Some(11),
+            latest: 11,
             pending: vec![],
             unknown: vec![],
         }
@@ -172,13 +172,13 @@ async fn an_older_schema_is_upgraded_only_when_auto_migrate_is_on() {
     assert_eq!(count(&store, "extra").await, 0);
     store.close().await;
 
-    // Now this binary (which knows only 0001 to 0008) meets a database written by the newer one.
+    // Now this binary (which knows only 0001 to 0010) meets a database written by the newer one.
     let err = schema_error(SqliteStore::open(&url, true).await);
     assert_eq!(
         err,
         SchemaError::Newer {
-            unknown: vec![9],
-            latest: 8
+            unknown: vec![11],
+            latest: 10
         }
     );
     assert!(err.to_string().contains("newer version"), "{err}");
@@ -195,14 +195,14 @@ async fn connect_then_migrate_builds_the_schema() {
         store.schema_status().await.unwrap(),
         SchemaStatus {
             current: None,
-            latest: 8,
-            pending: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            latest: 10,
+            pending: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
             unknown: vec![],
         }
     );
     assert_eq!(store.migrate().await.unwrap(), CURRENT);
     assert_eq!(store.migrate().await.unwrap(), CURRENT);
-    assert_eq!(applied(&store).await, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(applied(&store).await, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 }
 
 #[tokio::test]
@@ -228,7 +228,7 @@ async fn a_migration_version_this_binary_does_not_know_is_refused() {
             err,
             SchemaError::Newer {
                 unknown: vec![9999],
-                latest: 8
+                latest: 10
             }
         );
     }
@@ -1338,9 +1338,13 @@ async fn the_schema_is_exactly_as_expected() {
 
     let expected_tables = [
         "_sqlx_migrations",
+        "account_orgs",
+        "account_regions",
         "assembly_ref_history",
         "assembly_refs",
         "changes",
+        "directory_cursor",
+        "directory_events",
         "documents",
         "event_outbox",
         "extension_migrations",
@@ -1351,12 +1355,15 @@ async fn the_schema_is_exactly_as_expected() {
         "nodes",
         "oauth_identities",
         "oauth_states",
+        "org_directory",
         "org_members",
         "orgs",
         "password_resets",
         "project_members",
         "projects",
         "rate_counts",
+        "region_cursors",
+        "regions",
         "room_leases",
         "server_locks",
         "sessions",
@@ -1368,6 +1375,11 @@ async fn the_schema_is_exactly_as_expected() {
     assert_eq!(tables, expected_tables);
 
     let expected_columns = "\
+account_orgs.user_id VARCHAR(32) NN pk1
+account_orgs.org_id VARCHAR(32) NN pk2
+account_orgs.role VARCHAR(16) NN
+account_regions.user_id VARCHAR(32) NN pk1
+account_regions.region VARCHAR(32) NN pk2
 assembly_ref_history.assembly_id VARCHAR(32) NN pk1
 assembly_ref_history.component_id VARCHAR(200) NN pk2
 assembly_ref_history.document_id VARCHAR(32) NN
@@ -1396,6 +1408,13 @@ changes.undo_of BIGINT
 changes.reverts BIGINT
 changes.reverted_by BIGINT
 changes.broke TEXT
+directory_cursor.region VARCHAR(32) NN pk1
+directory_cursor.last_id BIGINT NN
+directory_events.id INTEGER pk1
+directory_events.region VARCHAR(32)
+directory_events.kind VARCHAR(32) NN
+directory_events.payload TEXT NN
+directory_events.created_at DOUBLE PRECISION NN
 documents.id VARCHAR(32) NN pk1
 documents.project_id VARCHAR(32) NN
 documents.folder_id VARCHAR(32)
@@ -1459,6 +1478,11 @@ oauth_states.invite TEXT
 oauth_states.challenge VARCHAR(64) NN =''
 oauth_states.link_user_id VARCHAR(32)
 oauth_states.expires_at DOUBLE PRECISION NN
+org_directory.org_id VARCHAR(32) NN pk1
+org_directory.region VARCHAR(32)
+org_directory.name VARCHAR(200) NN
+org_directory.state VARCHAR(16) NN
+org_directory.created_at DOUBLE PRECISION NN
 org_members.org_id VARCHAR(32) NN pk1
 org_members.user_id VARCHAR(32) NN pk2
 org_members.role VARCHAR(16) NN
@@ -1484,6 +1508,13 @@ rate_counts.kind VARCHAR(8) NN pk1
 rate_counts.key VARCHAR(64) NN pk2
 rate_counts.bucket BIGINT NN pk3
 rate_counts.count BIGINT NN
+region_cursors.region VARCHAR(32) NN pk1
+region_cursors.last_id BIGINT NN
+region_cursors.moved_at DOUBLE PRECISION NN
+regions.id VARCHAR(32) NN pk1
+regions.name VARCHAR(200) NN
+regions.api_base VARCHAR(2048) NN
+regions.accepting BOOLEAN NN
 room_leases.document_id VARCHAR(32) NN pk1
 room_leases.node_id VARCHAR(64) NN
 room_leases.epoch BIGINT NN
@@ -1523,6 +1554,9 @@ versions.created_at DOUBLE PRECISION NN";
     assert_eq!(columns.join("\n"), expected_columns);
 
     let mut expected_indexes = vec![
+        "account_orgs (org_id) ix_account_orgs_org_id",
+        "account_orgs unique (user_id, org_id) pk",
+        "account_regions unique (user_id, region) pk",
         "assembly_ref_history (assembly_id, from_seq) ix_assembly_ref_history_from",
         "assembly_ref_history unique (assembly_id, component_id, from_seq) pk",
         "assembly_refs (part_id) ix_assembly_refs_part_id",
@@ -1531,6 +1565,7 @@ versions.created_at DOUBLE PRECISION NN";
         "changes (document_id, client_id, seq) ix_changes_client_seq",
         "changes unique (document_id, client_id, change_id) u",
         "changes unique (document_id, seq) pk",
+        "directory_cursor unique (region) pk",
         "documents (folder_id) ix_documents_folder_id",
         "documents (project_id) ix_documents_project_id",
         "documents unique (id) pk",
@@ -1549,6 +1584,7 @@ versions.created_at DOUBLE PRECISION NN";
         "oauth_identities (user_id) ix_oauth_identities_user_id",
         "oauth_identities unique (provider, subject) pk",
         "oauth_states unique (state_hash) pk",
+        "org_directory unique (org_id) pk",
         "org_members (user_id) ix_org_members_user_id",
         "org_members unique (org_id, user_id) pk",
         "orgs (id) ix_orgs_deleted",
@@ -1562,6 +1598,8 @@ versions.created_at DOUBLE PRECISION NN";
         "projects (org_id) ix_projects_org_id",
         "projects unique (id) pk",
         "rate_counts unique (kind, key, bucket) pk",
+        "region_cursors unique (region) pk",
+        "regions unique (id) pk",
         "room_leases unique (document_id) pk",
         "server_locks unique (name) pk",
         "sessions (user_id) ix_sessions_user_id",

@@ -181,6 +181,10 @@ use async_trait::async_trait;
 use std::fmt;
 use std::sync::Arc;
 
+use sqlx::migrate::{Migration, Migrator};
+
+use crate::ext::Scope;
+
 pub use postgres::{PgStore, PgTx};
 pub use sqlite::{SqliteStore, SqliteTx};
 
@@ -277,15 +281,93 @@ impl SchemaStatus {
         }
     }
 
+    /// [`SchemaStatus::compare`] for a database that is to have only the `held` of the `known`
+    /// versions: one it has beside those is not unknown (a whole database opened as a half).
+    pub(crate) fn compare_held(applied: &[i64], held: &[i64], known: &[i64]) -> Self {
+        let mut status = Self::compare(applied, held);
+        status.unknown.retain(|v| !known.contains(v));
+        status
+    }
+
     /// The schema is exactly what this binary expects.
     pub fn is_current(&self) -> bool {
         self.pending.is_empty() && self.unknown.is_empty()
     }
 }
 
+/// What a database is for: what it holds says which migrations it gets (each declares a
+/// [`Scope`]). One database is [`Holds::All`]; a split server has a directory (accounts and what
+/// every region agrees on) and a database for each region (organisations and documents).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Holds {
+    #[default]
+    All,
+    Directory,
+    Region,
+}
+
+impl Holds {
+    /// Whether a migration of `scope` belongs in such a database.
+    pub fn includes(self, scope: Scope) -> bool {
+        match self {
+            Self::All => true,
+            Self::Directory => scope != Scope::Region,
+            Self::Region => scope != Scope::Directory,
+        }
+    }
+}
+
+/// The scope a migration of the server's own declares: `0001` to `0004` (released before there
+/// were scopes) are [`Scope::Both`]; every later one says so on its first line.
+pub fn scope_of(sql: &str, version: i64) -> anyhow::Result<Scope> {
+    if version <= 4 {
+        return Ok(Scope::Both);
+    }
+    let line = sql.lines().next().unwrap_or_default().trim_end();
+    [Scope::Both, Scope::Directory, Scope::Region]
+        .into_iter()
+        .find(|scope| line.strip_prefix("-- scope: ") == Some(scope.as_str()))
+        .ok_or_else(|| {
+            anyhow::anyhow!("migration {version} does not declare its scope on its first line")
+        })
+}
+
+/// The migrations of `migrator` that a database which `holds` this is to have.
+pub(crate) fn held(migrator: &Migrator, holds: Holds) -> anyhow::Result<Vec<&Migration>> {
+    let mut found = Vec::new();
+    for migration in migrator.iter() {
+        if migration.migration_type.is_down_migration() {
+            continue;
+        }
+        // (One database takes every migration, whatever it declares.)
+        if holds == Holds::All
+            || holds.includes(scope_of(migration.sql.as_str(), migration.version)?)
+        {
+            found.push(migration);
+        }
+    }
+    Ok(found)
+}
+
+/// For a database that is one half: a migrator with only its migrations, to run in place of
+/// `migrator`. `None` for a whole database, which runs `migrator` itself. The half's ignores
+/// applied migrations it does not carry (the other half's, in a database that was whole):
+/// [`SchemaStatus`], not sqlx, is what refuses a newer schema.
+pub(crate) fn half_migrator(migrator: &Migrator, holds: Holds) -> anyhow::Result<Option<Migrator>> {
+    if holds == Holds::All {
+        return Ok(None);
+    }
+    let held = held(migrator, holds)?.into_iter().cloned().collect();
+    let mut migrator = Migrator::with_migrations(held);
+    migrator.set_ignore_missing(true);
+    Ok(Some(migrator))
+}
+
 /// Which of an extension's migrations ([`crate::ext::Extensions::migrations`]) a database has
 /// had. They are applied in the extension's order, after the server's own, and recorded in
-/// `extension_migrations` under their place in that order, counted from 1.
+/// `extension_migrations` under their place in that order, counted from 1. A database that is one
+/// half of a split server has only the steps of its scope, under the places they have in the whole
+/// list; `applied` and `known` count those.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ExtensionSchema {
     /// How many the database has had.
@@ -294,9 +376,16 @@ pub struct ExtensionSchema {
     pub known: usize,
 }
 
-/// The SQL of each of an extension's migrations, in order.
-pub(crate) fn sqls(migrations: &[crate::ext::Migration]) -> Vec<&'static str> {
-    migrations.iter().map(|m| m.sql).collect()
+/// The SQL of each of an extension's migrations, in order, with whether a database which `holds`
+/// this is to have it.
+pub(crate) fn steps(
+    migrations: &[crate::ext::Migration],
+    holds: Holds,
+) -> Vec<(&'static str, bool)> {
+    migrations
+        .iter()
+        .map(|m| (m.sql, holds.includes(m.scope)))
+        .collect()
 }
 
 impl ExtensionSchema {
@@ -321,20 +410,48 @@ impl ExtensionSchema {
     /// the versions 1, 2, … without a gap, or when a migration the database has had is not the
     /// one the extension carries in that place ([`SchemaError::ExtensionChanged`]).
     pub fn compare(applied: &[(i64, String)], migrations: &[&str]) -> Result<Self, SchemaError> {
-        for (place, (version, checksum)) in applied.iter().enumerate() {
-            if usize::try_from(*version).ok() != Some(place + 1) {
+        let all: Vec<_> = migrations.iter().map(|&sql| (sql, true)).collect();
+        Self::compare_held(applied, &all, Holds::All)
+    }
+
+    /// [`ExtensionSchema::compare`] for a database that may be one half of a split server: each
+    /// of `migrations` comes with whether the database is to have it. The record may hold the
+    /// others too (a database that was whole has had them), but none of its own may be missing
+    /// before a later one.
+    pub(crate) fn compare_held(
+        applied: &[(i64, String)],
+        migrations: &[(&str, bool)],
+        holds: Holds,
+    ) -> Result<Self, SchemaError> {
+        // The places (counted from 0) seen so far, and the first one not yet looked at.
+        let (mut had, mut next) = (0, 0);
+        for (version, checksum) in applied {
+            let place = usize::try_from(*version)
+                .ok()
+                .and_then(|v| v.checked_sub(1))
+                .filter(|&place| place >= next)
+                .ok_or(SchemaError::ExtensionRecord)?;
+            let skipped = &migrations[next.min(migrations.len())..place.min(migrations.len())];
+            // A whole database has no gaps, not even past what this binary knows.
+            if skipped.iter().any(|&(_, held)| held) || (holds == Holds::All && place != next) {
                 return Err(SchemaError::ExtensionRecord);
             }
-            if migrations
-                .get(place)
-                .is_some_and(|m| Self::checksum(m) != *checksum)
-            {
-                return Err(SchemaError::ExtensionChanged { version: *version });
+            match migrations.get(place) {
+                Some(&(sql, held)) => {
+                    if Self::checksum(sql) != *checksum {
+                        return Err(SchemaError::ExtensionChanged { version: *version });
+                    }
+                    had += usize::from(held);
+                }
+                // Of a newer version of the extension.
+                None => had += 1,
             }
+            next = place + 1;
         }
+        let known = migrations.iter().filter(|&&(_, held)| held).count();
         Ok(Self {
-            applied: applied.len(),
-            known: migrations.len(),
+            applied: had,
+            known,
         })
     }
 }
