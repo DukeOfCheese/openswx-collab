@@ -2594,8 +2594,8 @@ async fn one_database_has_no_regions() {
     );
     let (ada, _) = server.register("ada@example.com").await;
     let (bob, bob_id) = server.register("bob@example.com").await;
-    // Nothing to list: the account is answered as before.
-    assert_eq!(server.get("/api/me", Some(&ada)).await.1.get("orgs"), None);
+    // Nothing to list is an empty list.
+    assert_eq!(server.get("/api/me", Some(&ada)).await.1["orgs"], json!([]));
     for region in [json!("us-1"), json!(""), json!(7), json!("x".repeat(33))] {
         let (status, body) = server
             .post(
