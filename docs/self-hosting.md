@@ -12,6 +12,10 @@ PostgreSQL; PostgreSQL with Garage) on a Raspberry Pi 5 (arm64, Debian 13, Docke
 `tools/check_deploy_rust.py --docker`. What has not: AWS S3, Cloudflare R2 or Backblaze itself, and a
 real mail relay with the Rust server.
 
+**One server needs none of the directory or region settings.** They are only for
+[a split server](#a-split-server-regions): accounts in one place, organisations and documents in several
+regions.
+
 ## Smallest install
 
 Download the program from a release on GitHub (from 0.2.0): an archive for Linux x86_64 or aarch64 (static,
@@ -38,11 +42,14 @@ openswx-collab-server create-admin <email> [name]
 openswx-collab-server reset-password <email>
 openswx-collab-server disable-account <email>
 openswx-collab-server enable-account <email>
+openswx-collab-server region add <id> --api-base <url> [--name <text>] [--accepting true|false]
+openswx-collab-server region list         # both: a split server only
 openswx-collab-server --help              # every setting, with its default
 ```
 
 `disable-account` stops an account from signing in and ends its sessions; its open documents close within
 `OSWX_COLLAB_ACCESS_RECHECK` (30 s by default), or at once through `PUT /api/admin/users/{id}/disabled`.
+(On a split server every region closes them within about a second.)
 `enable-account` lets it sign in again; the sessions it had stay ended. Both leave an account that is already
 as asked alone and say so. `disable-account` is refused for the last active server admin (exit 1). An edition
 with extensions may add commands of its own beside these (see "Seat limits and other extensions"); a command named like a
@@ -185,6 +192,9 @@ The first account registered becomes the server admin and can create organisatio
 with an invite link made by an organisation owner or admin. Set `OSWX_COLLAB_OPEN_REGISTRATION=true` to let
 anyone sign up and create their own organisation.
 
+On a server that has no accounts, whoever registers first is that admin: make your own with `create-admin`
+before the server can be reached from outside.
+
 Locked out? On the server (with Compose: `docker compose -f deploy/docker-compose.rust.yml exec server
 openswx-collab-server ...`):
 
@@ -197,7 +207,8 @@ openswx-collab-server reset-password someone@example.org
 networks (429), as a reset by email does: see [What the error answers mean](#what-the-error-answers-mean).
 (The limits' hashes are keyed; without `OSWX_COLLAB_CLUSTER_SECRET` the running server's key lives in its memory
 alone, so the command cannot find the address's L2 count and it expires on its own within the hour. With the
-secret set, give the command the same one.)
+secret set, give the command the same one. On a split server it is `OSWX_COLLAB_DIRECTORY_SECRET` that keys
+them.)
 
 A server admin can also find an account by its address and disable or enable it over the REST API
 (`GET /api/admin/users?email=` and `PUT /api/admin/users/{user_id}/disabled`, in
@@ -214,6 +225,10 @@ Create an OAuth app with the provider and set the callback address to
 then set `OSWX_COLLAB_GOOGLE_CLIENT_ID` / `_SECRET` or `OSWX_COLLAB_GITHUB_CLIENT_ID` / `_SECRET`.
 A provider with no credentials (or only one of the pair) is simply not offered.
 
+On a split server each region sends the browser back to its own `PUBLIC_URL`, so every region's callback
+address must be registered with the provider (where an app takes only one address, give each region an app
+of its own).
+
 Someone who already has a password account adds a provider from inside openswx while signed in. A
 provider sign-in never takes over a password account just because the address matches (unless it is the
 first, admin, account or one the operator created): otherwise a person could register someone else's
@@ -223,7 +238,8 @@ address and wait for its owner to arrive.
 
 All are environment variables, read once at start. A setting that cannot be read stops the program before
 it opens anything. Booleans are `true`/`false`, `1`/`0`, `yes`/`no` or `on`/`off`; anything else is an
-error. Seconds may have a fraction. `openswx-collab-server --help` prints the same list.
+error. Seconds may have a fraction. `openswx-collab-server --help` prints the same list. The four settings of
+a split server are under [A split server](#a-split-server-regions).
 
 ### The database
 
@@ -313,7 +329,7 @@ while the alarm is on). With an edition whose extensions take events, the gauge
 this server does not deliver (in a cluster one server does). A value that keeps growing usually means the
 extension is not taking an event (this server's log names the row it stopped at), and later events pile up in
 the database until it does. It also grows while a row written by a newer version waits (during a rolling
-upgrade).
+upgrade). A split server has two more gauges: see [Watching a split server](#watching-a-split-server).
 **Make the token
 long and random** (`openssl rand -hex 32`): it is compared in constant time, but it is all that stands
 between the internet and the server's counters. Better still, do not route `/metrics` through the public
@@ -471,7 +487,9 @@ whose address or network is in it by trying the likely ones (there are only 2^24
 `openswx-collab limits key v1`), so every server of the cluster agrees. Without it (one server) the key is 32
 random bytes made at start and kept in memory only, so **counts and known networks start afresh when the
 server restarts**: a user's next failed sign-ins from a network the server no longer knows count towards C1
-(ceiling 100) until they sign in again. **Changing the cluster secret does the same**, on every server. The
+(ceiling 100) until they sign in again. **Changing the cluster secret does the same**, on every server. On a
+split server the counts and networks are in the directory, and the key comes from
+`OSWX_COLLAB_DIRECTORY_SECRET` instead, which every region must have alike. The
 hashes are still personal data (whoever has the key and the database can test a guess): `sign_in_networks` is
 kept 90 days and erased with the account. Over a million
 rows the alarm turns on and keys not yet counted for L1, L2 and R1 are neither recorded nor enforced.
@@ -505,6 +523,12 @@ People can delete their own account (their work stays with the organisation, cre
 user") and export what the server holds about them. Organisation owners can export everything in the
 organisation as a zip, and delete it.
 
+On a split server a deleted account is emptied in the directory at once, and each region removes its
+memberships and its copy of the account within about a second (later for a region that cannot reach the
+directory). An organisation must still keep an owner; if a deletion slips past that check, its
+longest-standing admin is made owner, and one with no admin is left without an owner. An account's export is
+gathered from the directory and from each region that holds part of it (see [the protocol](protocol.md)).
+
 **Deletion is two steps.** Deleting a project or an organisation answers at once: one short transaction
 marks it, and from then on it is gone for everyone (no query finds it, its open documents are closed, its
 name is free, nothing more is written to it). The rows and files are then removed **in the background**, a
@@ -525,6 +549,9 @@ server then refuses to start on an older database until you run
 openswx-collab-server migrate      # docker compose -f deploy/docker-compose.rust.yml ... run --rm server openswx-collab-server migrate
 openswx-collab-server db-status    # exits 1 on a missing SQLite file or a database written by a newer version
 ```
+
+A split server has two databases, and `migrate` alone upgrades only the region's: see
+[A split server](#a-split-server-regions).
 
 A database written by a newer version is never opened by an older one. An edition with extensions adds its
 own migrations, which run in the same places; **a migration holds its locks while it runs**, so on a
@@ -566,7 +593,8 @@ database"). A server that crashed only delays the next start, by at most `OSWX_C
 
 Several servers on one PostgreSQL database need `OSWX_COLLAB_CLUSTER_SECRET` and `OSWX_COLLAB_NODE_ADDRESS`
 on each, the same `OSWX_COLLAB_NODE_DEAD_AFTER`, and clocks within 1 s of each other. There is one
-cluster per database, and never one on SQLite. The database URL of every server must be a direct
+cluster per database, and never one on SQLite. (On a [split server](#a-split-server-regions) each region is
+one cluster.) The database URL of every server must be a direct
 connection, or a session-pooled one: `LISTEN` does not work through a transaction pooler such as
 PgBouncer's, and the bus would then silently do nothing, leaving only the 30 s recheck. A cluster you
 can start from is
@@ -636,6 +664,120 @@ answers as before (4410 `moved` for a WebSocket, 503 `busy` for REST). So:
 - A forwarded restore that fails before it reached the holder (the holder cannot be reached) is 503 `busy`:
   nothing was done. One that times out or fails after the request was sent is 504 `outcome_unknown`: the
   restore may have been done, so the client should reload the document before it tries again.
+
+## A split server (regions)
+
+One server, or one cluster, needs none of this. A split server keeps the accounts, sessions and sign-in of
+everybody in one **directory** database, and each **region's** organisations and documents in a database of its
+own, served by the region's own servers at the region's own address. A region is one server, or a cluster as
+under [Several servers](#several-servers); no region reads another's database. Every region holds the
+directory's credentials, so whoever controls one region's server can reach every account.
+
+**Turning an existing one-database server into a split one is not supported yet.** Start a split server with
+new databases. A database that was set up with split settings, even only by `migrate` or `region add`, is half
+of a split server: the server refuses it once the settings are removed again.
+
+### Settings
+
+| Variable | Default | |
+|---|---|---|
+| `OSWX_COLLAB_DIRECTORY_DATABASE_URL` | | the directory: a `postgres://` URL, the same database for every region; empty: one database. `OSWX_COLLAB_DATABASE_URL` then names this region's database, which must be PostgreSQL too and another database, or another schema (`?options=-csearch_path%3D<schema>`), than the directory's |
+| `OSWX_COLLAB_REGION` | | this server's region: a lower-case letter, then at most 31 lower-case letters, digits or `-`. Needed with a directory, refused without one |
+| `OSWX_COLLAB_DIRECTORY_SECRET` | | 32 to 256 characters, the same on every server of every region. Needed with a directory, refused without one |
+| `OSWX_COLLAB_DIRECTORY_GRACE` | `300` | seconds, 0 to 3600: how long after the directory confirmed a session this server goes on answering it while the directory cannot be reached; 0: no grace beyond the 30 s a session is trusted anyway. **Do not pass it empty:** an empty value is refused (exit 2), so leave the variable out rather than passing it through as `${...:-}` |
+
+The two secrets key different things. `OSWX_COLLAB_DIRECTORY_SECRET` keys the hashes of the sign-in limits and
+of the networks accounts sign in from (in the directory, so every region must have the same one; changing it
+resets them). `OSWX_COLLAB_CLUSTER_SECRET` is still what the servers of one region share; give each region its
+own.
+
+Set `OSWX_COLLAB_PUBLIC_URL` to the region's address (the one given to `region add`): invite links use the
+address in the directory, password reset links and OAuth callbacks the `PUBLIC_URL` of the server that made
+them. Give each region its own file storage. A server holds up to `OSWX_COLLAB_DATABASE_POOL` connections to
+the directory besides those to its region's database: set the directory's `max_connections` for every server
+of every region. Back up the directory and every region's database.
+
+### Setting it up
+
+1. Make the directory database and one database per region.
+2. Set the settings above on each region's servers.
+3. Add every region to the directory, from any server with the settings:
+
+   ```
+   openswx-collab-server region add eu --api-base https://eu.collab.example.org --name Europe
+   openswx-collab-server region add us --api-base https://us.collab.example.org
+   openswx-collab-server region list
+   ```
+
+   `--api-base` is `https://host[:port]` (`http://` only for a loopback host), with nothing after it. Running
+   `region add` again for a region changes what you name. A server whose region is not listed does not start.
+4. **Make the server admin now, before any server can be reached:**
+   `openswx-collab-server create-admin you@example.org`. On a server with no accounts, the first to register
+   becomes the admin.
+5. Start the servers.
+
+A server refuses to start when the two URLs reach the same database and schema, when either is the other kind,
+or when the region's database belongs to another region. `db-status` prints a line for the directory and one
+for the region.
+
+`serve` upgrades both databases, as `OSWX_COLLAB_AUTO_MIGRATE` allows. By hand it is
+`openswx-collab-server migrate --scope directory|region|all`; without `--scope` only this server's region is
+upgraded (and with `AUTO_MIGRATE=false`, a new setup needs `migrate --scope all` before step 3). Upgrade all
+regions together: once one server has upgraded the directory, an older server cannot start against it.
+
+Organisations are made in the region of the server asked, unless the request names another. `region add <id>
+--api-base <url> --accepting false` stops new ones in a region.
+
+### When the directory cannot be reached
+
+`GET /api/ready` stays 200 with `"directory": false`, so that a load balancer does not take servers out and
+close the documents open on them. The log says the directory does not answer, at most once a minute.
+
+**Goes on:** open documents, with changes saved in the region's database and roles still checked; requests and
+new connections with a session this server saw the directory confirm within `OSWX_COLLAB_DIRECTORY_GRACE`
+seconds, for what needs only the region (projects, documents, blobs, history).
+
+**Stops (503 `busy`; a WebSocket closes 4408, which clients retry):** signing in, registering and signing out;
+sessions this server has not seen confirmed, or whose grace is over; the lists of organisations and
+`/api/server`; making, deleting and exporting organisations; invites (making and accepting); changes to
+accounts, including the account commands. Nobody is signed out by it. What happened in other regions (a
+sign-out, a disabled or deleted account) reaches this region when the directory is back.
+
+- The grace is per server and in memory. A restart loses it, and **a server cannot start while the directory is
+  down**. A server that may have missed a message from its cluster loses it too: it forgets every session, and
+  answers them 503 until the directory answers.
+- To users a wrong directory password, or a directory database that is not there, looks the same as an outage
+  once the server runs. The warning in the log says which it is.
+- A sign-out (or password change, or disabling) whose message a server never received, followed by an outage,
+  stays trusted on that server for up to the grace. A longer grace rides out longer outages and keeps such a
+  session alive longer.
+
+### Watching a split server
+
+`/metrics` has two gauges more. Each is reported by the one server of a region that does that work (0 on the
+others). Alert on either when it stays above a few seconds.
+
+- `oswx_collab_directory_index_oldest_seconds`: how long the oldest change of this region's organisations and
+  memberships had waited to reach the directory. While it grows, other regions list them as they were. Look
+  for: the directory not reachable; a row written by a newer version during a rolling upgrade (the log names
+  it: finish the upgrade); a region the directory no longer lists (`region add` it).
+- `oswx_collab_directory_tail_oldest_seconds`: how long the oldest thing that happened to accounts has waited
+  to be applied in this region. While it grows, sign-outs, disabled and deleted accounts from elsewhere are
+  not applied here (and account events wait for this region's extension). Look for: the directory not
+  reachable; an event this version cannot read (the log has its id and kind: upgrade this region).
+
+### Retiring a region
+
+The directory keeps each event until every region has read it, so a region that is gone holds back that
+pruning (its row in `region_cursors`) and the table grows. To retire a region: stop new organisations in it
+(`--accepting false`), delete its organisations while its servers run, give them a minute to tell the
+directory (the first gauge at 0), stop them, then run in the directory's database (and schema):
+
+```sql
+DELETE FROM region_cursors WHERE region = 'us';
+DELETE FROM account_regions WHERE region = 'us';
+DELETE FROM regions WHERE id = 'us';
+```
 
 ## Seat limits and other extensions
 

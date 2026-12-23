@@ -25,7 +25,13 @@ which speaks only protocol 1, and is changed only for fixes to that line.
   Python (`tests/`, pytest); cargo does not run them. CI (`wheels` in rust.yml) and the release
   (`core-wheels`, `pypi-core`) build it.
 - `crates/server/` (`oswx-server`): the server as a library.
-  - `state.rs`: `AppState`, `app`, and `commit_then` (a commit and what follows it, in a detached task).
+  - `state.rs`: `AppState`, `app`, and `commit_then` (a commit and what follows it, in a detached task);
+    `use_directory` makes a split server's state (and wires the sessions' grace).
+  - `directory/`: a split server's accounts apart from its regions. `mod.rs` (the jobs, the checks of the
+    two databases, the list of regions, the lock order), `events.rs` (`directory_events`, `push_event`),
+    `index.rs` (which organisation is where, written through the outbox), `projection.rs` (a region's copies
+    of accounts), `reconcile.rs` (organisations half made), `tail.rs` (a region applying what happened to
+    accounts).
   - `room/`: one task per open document. **Every change to a document goes through `room/change.rs`**
     (judge, write to the journal, then broadcast). `conn.rs` (a connection's queue and writer; soft
     frames), `locks.rs`, `presence.rs`, `history.rs` (undo, revert), `rebuild.rs`, `people.rs`,
@@ -49,15 +55,18 @@ which speaks only protocol 1, and is changed only for fixes to that line.
   - Next to it in `src/` (not in `routes/`): `access.rs` (roles; `org_view` is the library rule: a member of
     the organisation views a visible library as viewer with no row, applied in `role_in_project`,
     `recheck_project` (an inline copy, keep both), `visible_projects` and `assemblies::Access::of`),
-    `security.rs`, `sessions.rs`, `oauth.rs`, `mail.rs`: accounts and roles.
+    `security.rs`, `sessions.rs` (the session cache; on a split server, its grace while the directory does
+    not answer), `oauth.rs`, `mail.rs`: accounts and roles.
     `org_queue.rs` (writes one at a time per organisation), `purge.rs` (deletion's second step),
     `export.rs`, `uploads.rs`, `assemblies.rs`, `content.rs`, `project_copy.rs` (the copy's pure parts and
     reading phase: durable heads, pins rewritten (and those into projects the caller cannot open dropped),
     blobs shared).
-  - `store/` (the `Store` trait; `sqlite.rs`, `postgres.rs`, shared SQL in `sql.rs`), `blobs.rs` and
+  - `store/` (the `Store` trait, and `AccountStore` for accounts, sessions and the directory; `sqlite.rs`,
+    `postgres.rs`, shared SQL in `sql.rs`), `blobs.rs` and
     `blobs/s3.rs` (files), `migrations/{sqlite,postgres}/` (the schema, embedded in the binary).
   - `serve.rs` (the serving loop: time limits, connection limits, stopping), `config.rs` (settings),
-    `metrics.rs`, `admin.rs` (`migrate`, `db-status`, `create-admin`, `disable-account`, `enable-account`),
+    `metrics.rs`, `admin.rs` (`migrate`, `db-status`, `region`, `create-admin`, `disable-account`,
+    `enable-account`),
     `ext.rs` (`Extensions`: what a paid edition plugs in; the refusing and notifying hooks take a
     `Context`, and a refusing hook refuses with `Refusal`), `error.rs` (`ApiError`), `clock.rs`.
   - `outbox.rs` (events for the extension: written in the transaction of their change, then delivered in id
@@ -89,10 +98,13 @@ which speaks only protocol 1, and is changed only for fixes to that line.
    to the journal; only when the journal reports it durable does the durable head move, then the change is
    broadcast and its sender told `change.accepted`. Nothing that can fail runs after that report. In REST,
    everything that can fail happens before the commit, and that includes the events: write them in the
-   change's transaction with `outbox::record` (`outbox::record_all` for several), never in `commit_then`.
+   change's transaction with `outbox::record` (`outbox::record_all` for several, `outbox::record_account` for
+   an account's), never in `commit_then`.
    What follows the commit (revoking connections, notices to open rooms, mail, the member hooks) goes in
    `commit_then` and must not be able to undo or fail the request; a request with nothing to follow commits
-   with `AppState::commit`.
+   with `AppState::commit`. `access::require_org` may ask the directory, so never call it inside a
+   transaction; over the two databases, nobody who holds a lock in a region waits for one in the directory
+   (the whole order: `directory/mod.rs`).
 3. **State is shared between versions.** Documents, the conflict index and the room's heads are
    persistent values: a change makes a new version that shares what it did not touch. Never mutate one in
    place. If you add or change an operation, `writes()`, `removed()` and `apply()` must agree about
@@ -109,8 +121,9 @@ which speaks only protocol 1, and is changed only for fixes to that line.
    document content; a panic is logged with its location only. `Debug` of anything holding a secret
    redacts it. An outbox row holds the client's address and user agent until it is delivered: log its id and
    kind only. The same for email and IP addresses: `rate_counts.key` and `sign_in_networks` hold
-   HMAC-SHA256 hashes, keyed from the cluster secret (or a random key kept in memory), never stored in the
-   database. They keep the text out of tables and logs but are **not anonymous** (whoever has the key can
+   HMAC-SHA256 hashes, keyed from the directory secret on a split server, else from the cluster secret (or a
+   random key kept in memory), never stored in the database. They keep the text out of tables and logs but
+   are **not anonymous** (whoever has the key can
    recover a /24 or an address by guessing), so `sign_in_networks` is personal data: kept 90 days
    (`limits::KNOWN_NETWORK_FOR`) and erased with the account (`ON DELETE CASCADE`). Do not describe them as
    anonymous.
@@ -121,16 +134,18 @@ which speaks only protocol 1, and is changed only for fixes to that line.
    released; add a new one. Every public migration from `0005` starts with the line `-- scope: both`,
    `-- scope: directory` or `-- scope: region`, the same in both dialects (a test fails otherwise). An
    extension's migrations are `Migration { id, scope, sql }`, the same ids and scopes for both databases.
-9. **One node holds a document.** An open document, its locks, presence and recent change ids live in the
-   memory of the node that holds its lease (`room_leases`, checked by epoch in every journal write).
-   Several processes on one PostgreSQL database are supported, with a cluster secret and never on SQLite.
-   Another process sees or changes a node's memory only through the bus (at most once; the access recheck
-   is the backstop) and the database. Anything another node must act on goes through
-   `AppState::everywhere()`, never straight to the hub or the session cache (a test fails on a route that
-   does). A node takes a lease only from a node that is not alive or that released it, and fences itself
-   when its heartbeat lapses. A request that proves the cluster secret is never relayed or forwarded again:
-   one hop, then 4410 or 503 `busy`. Do not add anything that assumes another process can see or change that
-   memory.
+9. **One node holds a document, and one cluster holds a region.** An open document, its locks, presence
+   and recent change ids live in the memory of the node that holds its lease (`room_leases`, checked by epoch
+   in every journal write). Several processes on one PostgreSQL database form a cluster (a cluster secret;
+   never on SQLite). Another process sees or changes a node's memory only through the bus (at most once; the
+   access recheck is the backstop) and the database. Anything another node must act on goes through
+   `AppState::everywhere()`, never straight to the hub or the session cache. A node takes a lease only from a
+   node that is not alive or that released it, and fences itself when its heartbeat lapses. A request that
+   proves the cluster secret is never relayed or forwarded again. **A region is one cluster on its own
+   database. Accounts, sessions and sign-in live in the directory, reached only through `AccountStore`. In a
+   single-database server the directory is the same database. A node never reads another region's database,
+   and nothing is relayed between regions. What another region must act on goes through `directory_events`.**
+   Do not add anything that assumes another process can see or change that memory.
 
 ## Before you finish
 
@@ -140,6 +155,7 @@ cargo clippy --workspace --all-targets -j 2 -- -D warnings
 cargo clippy -p oswx-server --features testing --all-targets -j 2 -- -D warnings   # the `testing` harness
 cargo test --workspace -j 2                     # SQLite; files in a folder and in an in-process S3
 python tools/test_postgres_rust.py              # the server's suite on PostgreSQL
+python tools/test_postgres_rust.py --split      # the same, every test server split (directory and region)
 # the wheel's tests, after a change to crates/core-py or to the engine (a venv with pytest and msgpack):
 maturin develop -m crates/core-py/Cargo.toml && python -m pytest crates/core-py/tests
 ```

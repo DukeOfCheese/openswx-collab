@@ -6,6 +6,45 @@ protocol or the database; the change is listed here).
 
 ## Unreleased
 
+### Added: a split server
+
+- One **directory** database for accounts and sessions, and one database per **region** for organisations and
+  documents, all PostgreSQL. One server needs none of it. See "A split server" in `docs/self-hosting.md`;
+  turning an existing one-database server into a split one is not supported yet.
+  - Settings `OSWX_COLLAB_DIRECTORY_DATABASE_URL`, `OSWX_COLLAB_REGION`, `OSWX_COLLAB_DIRECTORY_SECRET` and
+    `OSWX_COLLAB_DIRECTORY_GRACE`; commands `region add` and `region list`, and `migrate --scope`.
+  - Protocol: `regions` in `GET /api/server`; `region` and `api_base` on organisations; `region` when
+    creating one; 421 `wrong_region`; `"joined": false` from registering with an invite;
+    `GET /api/me/export/region`; `directory` in `GET /api/ready`.
+  - While the directory cannot be reached, open documents go on and recently confirmed sessions work for the
+    grace (5 minutes by default); the rest is 503 `busy` (WebSocket 4408), never a sign-out.
+  - Metrics `oswx_collab_directory_index_oldest_seconds` and `oswx_collab_directory_tail_oldest_seconds`.
+  - Events `owner_promoted` and `org_ownerless`, for an organisation whose last owner's account was deleted
+    all the same.
+  - On a split server an account's own events reach the extension after the region's events of the same
+    request.
+- Two migrations, `0009_directory` and `0010_directory_cursor`, which one database gets too.
+
+### Changed: with one database
+
+- `GET /api/me` has `orgs`; organisations in it and in `GET /api/orgs` have `region` and `api_base` (`null`);
+  `GET /api/server` has `regions: []`.
+- `GET /api/me/export` has `regions: []`, and there is `GET /api/me/export/region`.
+- The access recheck of open documents now forgets a session it finds gone, expired or disabled (refused at
+  once, not within 30 s), and renews one it confirms.
+
+### Changed: for extensions
+
+- **Breaking.** Accounts, sessions and sign-in moved from `Store` and `Tx` to the new `AccountStore` and
+  `AccountTx`, reached through `AppState::accounts` (in a command, `CommandEnv::open_accounts`).
+  `erase_user` became `empty_account` and `remove_memberships`.
+- **Breaking.** `access::require_org` takes the `AppState` (it may ask the directory: do not call it inside a
+  transaction), and what worked on accounts through a `Store` or `Tx` (`Sessions::get`, `Limits`,
+  `accounts::set_disabled`) takes an `AccountStore` or `AccountTx`.
+- On a split server `AppState::ext_db(Scope::Directory)` is the directory's database.
+- An extension that changes accounts through `AccountTx` itself tells no other region: write the
+  `DirectoryEvent` with `directory::events::push_event`, as the last write before the commit.
+
 ### Changed
 
 - **Breaking for extensions.** Events are written to the database in the same transaction as the change they
