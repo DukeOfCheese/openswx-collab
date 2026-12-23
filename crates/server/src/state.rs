@@ -487,6 +487,7 @@ impl AppState {
     /// Makes this the state of a split server whose directory is `db`: the accounts are its, and
     /// `store` is the database of the settings' region.
     pub fn use_directory(&mut self, db: PgStore) {
+        let db = db.into_directory();
         self.accounts = Arc::new(db.clone()).account_store();
         self.directory = Some(Arc::new(Directory::new(self.settings.region.clone(), db)));
         self.sessions.split(self.settings.directory_grace);

@@ -57,8 +57,8 @@
 //! printed.
 
 use std::str::FromStr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -79,6 +79,7 @@ use super::{
 use crate::config::{Database, parse_database_url, url_is_unambiguous};
 use crate::directory::index::IndexChange;
 use crate::metrics::{self, DbPool};
+use crate::sessions::DirectoryDown;
 
 /// The migrations in `migrations/postgres/`, embedded in the binary.
 pub static MIGRATOR: Migrator = sqlx::migrate!("migrations/postgres");
@@ -194,7 +195,13 @@ pub struct PgStore {
     holds: Holds,
     /// Where it is, as errors and `Debug` say it ([`place`]).
     place: Arc<str>,
+    /// Set for a split server's directory ([`PgStore::into_directory`]): when the log last said
+    /// that no connection to it could be had.
+    directory: Option<Arc<Mutex<Option<Instant>>>>,
 }
+
+/// How often at most the log says that no connection to the directory can be had.
+const UNREACHED_AGAIN: Duration = Duration::from_secs(60);
 
 /// (Never the URL: it holds the password.)
 impl std::fmt::Debug for PgStore {
@@ -340,6 +347,7 @@ impl PgStore {
             options: Arc::new(options),
             migrator: &MIGRATOR,
             holds: config.holds,
+            directory: None,
             place,
         };
         store.warm().await;
@@ -461,8 +469,9 @@ impl PgStore {
     /// A transaction with direct access to its connection (for tests and tools; handlers use
     /// [`Store::begin`]).
     pub async fn begin_tx(&self) -> Result<PgTx<'static>> {
+        let begun = metrics::acquiring(DbPool::Transactions, self.transactions.begin()).await;
         Ok(PgTx {
-            tx: metrics::acquiring(DbPool::Transactions, self.transactions.begin()).await?,
+            tx: self.connected(begun)?,
         })
     }
 
@@ -481,9 +490,58 @@ impl PgStore {
         })
     }
 
+    /// This database again, with pools of its own that wait `acquire` for a connection and, if
+    /// `host` is given, connect there instead (for tests of a database that cannot be reached).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reopened(&self, host: Option<&str>, acquire: Duration) -> Self {
+        let again = |of: &PgPool| {
+            let mut options = (*of.connect_options()).clone();
+            if let Some(host) = host {
+                options = options.host(host);
+            }
+            PgPoolOptions::new()
+                .max_connections(of.options().get_max_connections())
+                .acquire_timeout(acquire)
+                .connect_lazy_with(options)
+        };
+        Self {
+            transactions: again(&self.transactions),
+            reads: again(&self.reads),
+            ..self.clone()
+        }
+    }
+
     /// A connection for reads (each statement sees what was committed when it started).
     pub async fn reader(&self) -> Result<PoolConnection<Postgres>> {
-        Ok(metrics::acquiring(DbPool::Reads, self.reads.acquire()).await?)
+        self.connected(metrics::acquiring(DbPool::Reads, self.reads.acquire()).await)
+    }
+
+    /// This database as a split server's directory: a failure to get a connection to it (by
+    /// [`PgStore::reader`] or [`PgStore::begin_tx`]), whatever the reason, is
+    /// [`DirectoryDown`], which routes answer 503 `busy`. Nothing was sent, so nothing was
+    /// done. A failure later, a commit's above all, is left as it is: its outcome may be
+    /// unknown.
+    #[must_use]
+    pub(crate) fn into_directory(mut self) -> Self {
+        self.directory.get_or_insert_default();
+        self
+    }
+
+    /// `got`, a connection or why there is none, as this database's errors are said.
+    fn connected<T>(&self, got: sqlx::Result<T>) -> Result<T> {
+        got.map_err(|e| {
+            let Some(said) = &self.directory else {
+                return e.into();
+            };
+            let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
+            if said.is_none_or(|at| at.elapsed() >= UNREACHED_AGAIN) {
+                *said = Some(Instant::now());
+                // (A fixed phrase and where it is: never the URL, the user or the password.)
+                tracing::warn!("the directory: {}", cannot_connect(&self.place, &e));
+            }
+            anyhow::Error::new(e).context(DirectoryDown)
+        })
     }
 
     /// This database as the extension's ([`crate::ext_db::ExtDb`]).

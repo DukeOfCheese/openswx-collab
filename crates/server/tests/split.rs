@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    FlakyStore, Hello, Live, PASSWORD, PgSchema, TEST_DIRECTORY_SECRET, TEST_REGION, TcpCut,
-    TestServer, World, on_postgres, set_depth, two_regions,
+    FlakyStore, Hello, Live, LogCapture, PASSWORD, PgSchema, TEST_DIRECTORY_SECRET, TEST_REGION,
+    TcpCut, TestServer, World, on_postgres, set_depth, two_regions,
 };
 use oswx_server::admin::{self, open_server};
 use oswx_server::directory::events::{DirectoryEvent, SESSIONS_PER_EVENT, push_event};
@@ -18,7 +18,7 @@ use oswx_server::error::BUSY;
 use oswx_server::ext::{Extensions, Scope};
 use oswx_server::jobs::{self, JobLease};
 use oswx_server::security::token_hash;
-use oswx_server::sessions::TRUST_SECS;
+use oswx_server::sessions::{self, TRUST_SECS};
 use oswx_server::state::PairTx;
 use oswx_server::store::User;
 use oswx_server::{AppState, Clock, Settings};
@@ -2071,6 +2071,11 @@ fn through_a_cut(settings: &mut Settings) -> TcpCut {
 /// A split server with a manual clock at [`T0`], a grace of 300 s, no recheck of its own, and the
 /// cut its directory is reached through.
 async fn cuttable() -> (TestServer, TcpCut) {
+    cuttable_with(|_| {}).await
+}
+
+/// [`cuttable`] with the state changed by `state`.
+async fn cuttable_with(state: impl FnOnce(&mut AppState)) -> (TestServer, TcpCut) {
     let mut cut = None;
     let server = TestServer::start_split_custom(
         |s| {
@@ -2078,10 +2083,27 @@ async fn cuttable() -> (TestServer, TcpCut) {
             s.access_recheck = 3600.0;
             cut = Some(through_a_cut(s));
         },
-        |s| s.clock = Clock::manual(T0),
+        |s| {
+            s.clock = Clock::manual(T0);
+            state(s);
+        },
     )
     .await;
     (server, cut.unwrap())
+}
+
+/// Shortens how long `server` waits for the directory, so that a test of an outage takes seconds.
+/// (Called once the test is set up: under load a lookup of a healthy directory can take longer.)
+fn impatient(server: &TestServer) {
+    let wait = Duration::from_secs(1);
+    server.state.sessions.set_waits(wait, wait);
+}
+
+/// Opens the directory's pools anew: a connection is waited `acquire` for, at `host` if given.
+fn reopen_directory(state: &mut AppState, host: Option<&str>, acquire: Duration) {
+    let db = state.directory.as_ref().expect("a split server").db();
+    let db = db.reopened(host, acquire);
+    state.use_directory(db);
 }
 
 fn busy() -> (StatusCode, Value) {
@@ -2101,6 +2123,7 @@ async fn open_documents_outlive_the_directory() {
     let token = Some(world.admin.as_str());
     assert_eq!(server.get(&content, token).await.0, StatusCode::OK);
 
+    impatient(&server);
     cut.cut().await;
     let edit = ada.change(vec![set_depth(7)], vec![], vec![]).await;
     assert_eq!(edit.seq(), 1);
@@ -2129,6 +2152,7 @@ async fn an_unknown_session_waits_rather_than_signs_out() {
     let doc = world.document(&server, None, None, None).await;
     // (Signed in and never used: this node has not seen it.)
     let unseen = server.login("ada@example.com", PASSWORD).await;
+    impatient(&server);
     cut.cut().await;
     assert_eq!(server.get("/api/me", Some(&unseen)).await, busy());
     let refused = Live::try_connect(&server, &doc, &unseen, Hello::default())
@@ -2144,13 +2168,138 @@ async fn signing_in_without_the_directory_is_busy() {
     if !on_postgres() {
         return;
     }
-    let (server, cut) = cuttable().await;
+    let (server, cut) = cuttable_with(|s| reopen_directory(s, None, Duration::from_secs(8))).await;
     server.register("ada@example.com").await;
     cut.cut().await;
     let body = json!({"email": "ada@example.com", "password": PASSWORD});
     let started = Instant::now();
     assert_eq!(server.post("/api/auth/login", None, body).await, busy());
-    assert!(started.elapsed() < Duration::from_secs(40));
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+/// A connection that cannot be had in any other way than a refused one (which the pool tries
+/// again until its time is up) is answered the same: 503, and no error line for each request.
+#[tokio::test]
+async fn signing_in_behind_a_proxy_that_closes_at_once_is_busy() {
+    if !on_postgres() {
+        return;
+    }
+    let (server, cut) = cuttable().await;
+    server.register("ada@example.com").await;
+    let body = json!({"email": "ada@example.com", "password": PASSWORD});
+    cut.slam();
+    let log = LogCapture::start();
+    for _ in 0..3 {
+        let answered = server.post("/api/auth/login", None, body.clone()).await;
+        assert_eq!(answered, busy());
+    }
+    let logged = log.text();
+    assert!(!logged.contains("request failed"), "{logged}");
+}
+
+#[tokio::test]
+async fn signing_in_when_the_directorys_name_does_not_resolve_is_busy() {
+    if !on_postgres() {
+        return;
+    }
+    let server = TestServer::start_split_custom(
+        |_| {},
+        |s| reopen_directory(s, Some("directory.invalid"), Duration::from_secs(8)),
+    )
+    .await;
+    let body = json!({"email": "ada@example.com", "password": PASSWORD});
+    assert_eq!(server.post("/api/auth/login", None, body).await, busy());
+}
+
+/// Someone who only has a document open gets a grace again from the recheck, after everything
+/// was forgotten (the bus may have lost messages).
+#[tokio::test]
+async fn a_recheck_gives_a_forgotten_session_its_grace_again() {
+    if !on_postgres() {
+        return;
+    }
+    let (server, cut) = cuttable().await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let _ada = Live::connect(&server, &doc, &world.admin).await;
+    server.state.sessions.forget_all();
+    let state = &server.state;
+    let closed = state
+        .hub
+        .recheck_access(&*state.accounts, &*state.store, state.clock.now())
+        .await;
+    assert_eq!(closed, 0);
+    impatient(&server);
+    cut.cut().await;
+    server.state.clock.advance(100.0);
+    let path = format!("/api/projects/{}/documents", world.project);
+    assert_eq!(
+        server.get(&path, Some(&world.admin)).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_sessions_own_expiry_holds_during_the_grace() {
+    if !on_postgres() {
+        return;
+    }
+    let (server, cut) = cuttable().await;
+    let world = World::new(&server).await.unwrap();
+    let lifetime = Duration::from_secs(100);
+    let short = sessions::issue(&server.state, &world.admin_id, "short", lifetime)
+        .await
+        .unwrap();
+    let path = format!("/api/projects/{}/documents", world.project);
+    assert_eq!(server.get(&path, Some(&short)).await.0, StatusCode::OK);
+    impatient(&server);
+    cut.cut().await;
+    server.state.clock.advance(99.0);
+    assert_eq!(server.get(&path, Some(&short)).await.0, StatusCode::OK);
+    server.state.clock.advance(2.0);
+    let status = server.get(&path, Some(&short)).await.0;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A round in an outage stops asking after a few reads go unanswered, rather than wait for each
+/// session in turn, and still judges every role.
+#[tokio::test]
+async fn a_recheck_in_an_outage_does_not_wait_for_every_session() {
+    if !on_postgres() {
+        return;
+    }
+    let (server, cut) = cuttable().await;
+    let world = World::new(&server).await.unwrap();
+    let (cid, cid_id) = world.editor(&server, "cid@example.com").await;
+    let doc = world.document(&server, None, None, None).await;
+    let mut cid = Live::connect(&server, &doc, &cid).await;
+    let mut others = Vec::new();
+    for _ in 0..32 {
+        let token = server.login("ada@example.com", PASSWORD).await;
+        others.push(Live::connect(&server, &doc, &token).await);
+    }
+    impatient(&server);
+    cut.blackhole();
+    server
+        .sql(&format!(
+            "UPDATE project_members SET role = 'viewer' WHERE user_id = '{cid_id}'"
+        ))
+        .await;
+    let state = &server.state;
+    let started = Instant::now();
+    let closed = state
+        .hub
+        .recheck_access(&*state.accounts, &*state.store, state.clock.now())
+        .await;
+    // (33 sessions, 8 at a time, 1 s each: 5 s if every one were asked.)
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(closed, 1);
+    assert_eq!(cid.closed().await.0, 4403);
+    cut.cut().await;
 }
 
 #[tokio::test]
@@ -2193,6 +2342,8 @@ async fn a_revoked_session_does_not_come_back_with_the_grace() {
     tx.commit().await.unwrap();
     server.tailed().await;
     wait_until(|| other.state.sessions.len() == 1).await;
+    impatient(&server);
+    impatient(&other);
 
     cut.cut().await;
     other_cut.unwrap().cut().await;
@@ -2230,6 +2381,7 @@ async fn a_session_ended_during_a_lookup_gets_no_grace() {
         StatusCode::OK
     );
     server.state.clock.advance(TRUST_SECS);
+    impatient(&server);
     cut.blackhole();
     let request = {
         let (server, token) = (server.clone(), world.admin.clone());
@@ -2267,6 +2419,7 @@ async fn the_recheck_confirms_sessions_and_keeps_judging_roles() {
     // Long after the last request of ada's, the directory confirms her session to the recheck.
     server.state.clock.advance(1000.0);
     assert_eq!(recheck().await, 0);
+    impatient(&server);
     cut.cut().await;
     server.state.clock.advance(100.0);
     let path = format!("/api/projects/{}/documents", world.project);

@@ -1571,6 +1571,7 @@ pub struct TcpCut {
     addr: std::net::SocketAddr,
     cut: tokio::sync::watch::Sender<bool>,
     hole: tokio::sync::watch::Sender<bool>,
+    slam: tokio::sync::watch::Sender<bool>,
     accepting: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -1588,6 +1589,7 @@ impl TcpCut {
         let listener = tokio::net::TcpListener::from_std(std_listener).expect("a listener");
         let (cut, cuts) = tokio::sync::watch::channel(false);
         let (hole, holes) = tokio::sync::watch::channel(false);
+        let (slam, slams) = tokio::sync::watch::channel(false);
         // (The task owns the listener: when it ends, the listener is closed.)
         let accepting = tokio::spawn(async move {
             let mut stopped = cuts.clone();
@@ -1597,13 +1599,15 @@ impl TcpCut {
                     _ = stopped.changed() => return,
                 };
                 let Ok((client, _)) = accepted else { continue };
-                tokio::spawn(carry(client, target.clone(), cuts.clone(), holes.clone()));
+                let (cuts, holes) = (cuts.clone(), holes.clone());
+                tokio::spawn(carry(client, target.clone(), cuts, holes, slams.clone()));
             }
         });
         TcpCut {
             addr,
             cut,
             hole,
+            slam,
             accepting: Mutex::new(Some(accepting)),
         }
     }
@@ -1618,6 +1622,12 @@ impl TcpCut {
     /// [`TcpCut::cut`] (or dropping this) ends them afterwards.
     pub fn blackhole(&self) {
         let _ = self.hole.send(true);
+    }
+
+    /// Ends every connection it carries, and from now on takes new ones and closes them at once
+    /// (a proxy whose server is gone).
+    pub fn slam(&self) {
+        let _ = self.slam.send(true);
     }
 
     /// Drops every connection at once, with a reset, and refuses new ones: when this returns the
@@ -1656,7 +1666,11 @@ async fn carry(
     target: String,
     mut cuts: tokio::sync::watch::Receiver<bool>,
     mut holes: tokio::sync::watch::Receiver<bool>,
+    mut slams: tokio::sync::watch::Receiver<bool>,
 ) {
+    if *slams.borrow() {
+        return;
+    }
     if *cuts.borrow() {
         let _ = client.set_zero_linger();
         return;
@@ -1679,6 +1693,7 @@ async fn carry(
     };
     tokio::select! {
         _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+        () = async { let _ = slams.wait_for(|slam| *slam).await; } => {}
         () = async { let _ = cuts.wait_for(|cut| *cut).await; } => {
             // (A zero linger makes dropping a socket reset it instead of closing it in order.)
             let _ = client.set_zero_linger();

@@ -65,6 +65,10 @@ const STALE_LOADS: usize = 3;
 /// How long shutdown waits for the rooms to close.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(60);
 
+/// After this many session reads in a row that went unanswered, a split server's recheck round
+/// asks about no more sessions: its directory is down.
+const RECHECK_GIVE_UP: usize = 3;
+
 /// How many reads an access recheck ([`Hub::recheck_access`]) has in flight at once.
 pub const RECHECK_AT_ONCE: usize = 8;
 
@@ -221,13 +225,9 @@ impl Entry {
 type Revoked = (RoomHandle, ConnId, Id);
 
 /// Whether a session still works: it exists, has not expired and belongs to an account that may
-/// sign in (read from the database, never from the cache). `Some` of when it expires if it does,
-/// `Some(None)` if it does not, `None` if it could not be read.
-async fn session_works(
-    store: &dyn AccountStore,
-    token_hash: &str,
-    now: f64,
-) -> Option<Option<f64>> {
+/// sign in (read from the database, never from the cache). `Some` of its account and when it
+/// expires if it does, `Some(None)` if it does not, `None` if it could not be read.
+async fn session_works(store: &dyn AccountStore, token_hash: &str, now: f64) -> SessionRead {
     let session = match store.session_by_hash(token_hash).await {
         Ok(s) => s,
         Err(e) => {
@@ -239,13 +239,19 @@ async fn session_works(
         return Some(None);
     };
     match store.user_by_id(&session.user_id).await {
-        Ok(user) => Some(user.filter(|u| u.active()).map(|_| session.expires_at)),
+        Ok(user) => Some(
+            user.filter(|u| u.active())
+                .map(|u| (u.id, session.expires_at)),
+        ),
         Err(e) => {
             tracing::debug!("an account could not be read again: {e:#}");
             None
         }
     }
 }
+
+/// What [`session_works`] read.
+type SessionRead = Option<Option<(Id, f64)>>;
 
 /// The role of `user` in `project` now: `Some(None)` when there is none (or the project is gone);
 /// `None` when it could not be read.
@@ -1001,12 +1007,23 @@ impl Hub {
         let mut tokens: Vec<String> = seen.iter().map(|s| s.token_hash.clone()).collect();
         tokens.sort_unstable();
         tokens.dedup();
-        let sessions: HashMap<String, Option<Option<f64>>> = futures_util::stream::iter(tokens)
+        let unanswered = &AtomicUsize::new(0);
+        let sessions: HashMap<String, SessionRead> = futures_util::stream::iter(tokens)
             .map(|token: String| async move {
-                let read = session_works(accounts, &token, now);
                 let works = match wait {
-                    Some(wait) => tokio::time::timeout(wait, read).await.ok().flatten(),
-                    None => read.await,
+                    None => session_works(accounts, &token, now).await,
+                    // (A split server. Those not asked count as not read.)
+                    Some(_) if unanswered.load(Ordering::Relaxed) >= RECHECK_GIVE_UP => None,
+                    Some(wait) => {
+                        let read = session_works(accounts, &token, now);
+                        let works = tokio::time::timeout(wait, read).await.ok().flatten();
+                        if works.is_some() {
+                            unanswered.store(0, Ordering::Relaxed);
+                        } else {
+                            unanswered.fetch_add(1, Ordering::Relaxed);
+                        }
+                        works
+                    }
                 };
                 (token, works)
             })
@@ -1016,8 +1033,8 @@ impl Hub {
         if let Some(cache) = cache {
             // (The confirmations first: a forget would make them count for nothing.)
             for (token, works) in &sessions {
-                if let Some(Some(expires_at)) = works {
-                    cache.confirmed(token, *expires_at, generation, now);
+                if let Some(Some((user, expires_at))) = works {
+                    cache.confirmed(token, user, *expires_at, generation, now);
                 }
             }
             for (token, works) in &sessions {
@@ -1029,7 +1046,7 @@ impl Hub {
         let mut ended: Vec<ConnId> = Vec::new();
         let mut alive: Vec<&Seen> = Vec::new();
         for s in &seen {
-            match sessions.get(&s.token_hash).copied().flatten() {
+            match sessions.get(&s.token_hash).and_then(Option::as_ref) {
                 Some(None) => ended.push(s.conn),
                 Some(Some(_)) => alive.push(s),
                 None => {

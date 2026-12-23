@@ -65,6 +65,24 @@ pub const ASK_AGAIN: Duration = Duration::from_secs(5);
 /// How often at most the log says that the directory does not answer.
 const SAY_AGAIN: Duration = Duration::from_secs(60);
 
+/// How long this cache waits for the directory.
+#[derive(Debug, Clone, Copy)]
+struct Waits {
+    /// With a grace to fall back on ([`GRACED_WAIT`]).
+    graced: Duration,
+    /// Without ([`ASK_WAIT`]).
+    ungraced: Duration,
+}
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self {
+            graced: GRACED_WAIT,
+            ungraced: ASK_WAIT,
+        }
+    }
+}
+
 /// The directory did not answer, and the session was not confirmed recently enough to be answered
 /// without it. What [`Sessions::session`] fails with on a split server
 /// (`error.is::<DirectoryDown>()`); routes answer 503 `busy`.
@@ -94,6 +112,7 @@ struct Inner {
     generation: u64,
     /// The grace of a split server, in seconds; `None` with one database.
     grace: Option<f64>,
+    waits: Waits,
     /// Until when the directory is not asked about a session that has its grace.
     silent_until: Option<Instant>,
     /// When the log last said that the directory does not answer.
@@ -138,6 +157,12 @@ impl Sessions {
     /// Makes these the sessions of a split server, whose grace is `seconds`.
     pub(crate) fn split(&self, seconds: f64) {
         self.lock().grace = Some(seconds);
+    }
+
+    /// Shortens how long the directory is waited for, with and without a grace (for tests).
+    #[doc(hidden)]
+    pub fn set_waits(&self, graced: Duration, ungraced: Duration) {
+        self.lock().waits = Waits { graced, ungraced };
     }
 
     /// The account whose live session has this token hash at time `now`, or `None` when there is no
@@ -188,7 +213,8 @@ impl Sessions {
                     inner.silent_until = Some(real + ASK_AGAIN);
                 }
             }
-            let wait = grace.map(|_| if graced { GRACED_WAIT } else { ASK_WAIT });
+            let waits = inner.waits;
+            let wait = grace.map(|_| if graced { waits.graced } else { waits.ungraced });
             (inner.generation, wait)
         };
         let asked = ask(store, token_hash, now);
@@ -200,18 +226,30 @@ impl Sessions {
                 Err(_) => return self.unconfirmed(token_hash, now),
             },
         };
-        let found = answer?;
+        Ok(self.answered(token_hash, answer?, generation))
+    }
+
+    /// Takes in the database's answer to a lookup that began at `generation`.
+    fn answered(
+        &self,
+        token_hash: &str,
+        found: Option<Entry>,
+        generation: u64,
+    ) -> Option<LiveSession> {
         let mut inner = self.lock();
         inner.silent_until = None;
         let Some(entry) = found else {
-            inner.entries.remove(token_hash);
-            return Ok(None);
+            if inner.entries.remove(token_hash).is_some() {
+                // A slower, older lookup of it must not put it back.
+                inner.generation += 1;
+            }
+            return None;
         };
         let live = entry.live();
         if inner.generation == generation {
             self.remember(&mut inner, token_hash, entry);
         }
-        Ok(Some(live))
+        Some(live)
     }
 
     /// What [`Sessions::session`] answers when the directory did not. It reads the cache again:
@@ -244,7 +282,8 @@ impl Sessions {
     /// How long the recheck of open documents waits for one session; `None`: as long as the
     /// database takes.
     pub(crate) fn recheck_wait(&self) -> Option<Duration> {
-        self.lock().grace.map(|_| GRACED_WAIT)
+        let inner = self.lock();
+        inner.grace.map(|_| inner.waits.graced)
     }
 
     /// What [`Sessions::confirmed`] is told was read since.
@@ -253,9 +292,18 @@ impl Sessions {
     }
 
     /// The database was asked at `now`, after `generation` was taken, and said that this session
-    /// works until `expires_at`: what is remembered of it is renewed (nothing is added). Not if
-    /// anything was forgotten since: the answer may be from before that.
-    pub(crate) fn confirmed(&self, token_hash: &str, expires_at: f64, generation: u64, now: f64) {
+    /// works until `expires_at`: what is remembered of it is renewed. On a split server one that
+    /// is not remembered is added, so that someone who only has a document open gets a grace
+    /// again after a forget. Nothing if anything was forgotten since `generation`: the answer may
+    /// be from before that.
+    pub(crate) fn confirmed(
+        &self,
+        token_hash: &str,
+        user_id: &str,
+        expires_at: f64,
+        generation: u64,
+        now: f64,
+    ) {
         let mut inner = self.lock();
         inner.silent_until = None;
         if inner.generation != generation {
@@ -264,6 +312,13 @@ impl Sessions {
         if let Some(e) = inner.entries.get_mut(token_hash) {
             e.expires_at = expires_at;
             e.checked_at = e.checked_at.max(now);
+        } else if inner.grace.is_some() {
+            let entry = Entry {
+                user_id: user_id.to_owned(),
+                expires_at,
+                checked_at: now,
+            };
+            self.remember(&mut inner, token_hash, entry);
         }
     }
 
@@ -330,8 +385,15 @@ async fn ask(
 
 /// Whether `err` says that the database could not be reached or did not get to the question in
 /// time, rather than answering it.
+///
+/// A failure to get a connection to the directory is [`DirectoryDown`] already, whatever the
+/// reason ([`crate::store::PgStore`]): a refused password (SQLSTATE 28xxx) or a database that is
+/// not there (3D000) comes only then, and says nothing about any session, so the grace holds
+/// (the warning there says why, for the operator to put right). The same codes from a statement
+/// would be an answer this server does not expect, and stay errors.
 fn unanswered(err: &anyhow::Error) -> bool {
-    crate::store::is_busy(err)
+    err.is::<DirectoryDown>()
+        || crate::store::is_busy(err)
         || err.chain().any(|cause| {
             cause
                 .downcast_ref::<sqlx::Error>()
@@ -515,12 +577,103 @@ mod tests {
         }
         let before = sessions.generation();
         sessions.forget_token("other");
-        sessions.confirmed("a", 1e12, before, 50.0);
+        sessions.confirmed("a", "u1", 1e12, before, 50.0);
         assert_eq!(sessions.lock().entries["a"].checked_at, 1.0);
-        sessions.confirmed("a", 1e12, sessions.generation(), 50.0);
+        sessions.confirmed("a", "u1", 1e12, sessions.generation(), 50.0);
         assert_eq!(sessions.lock().entries["a"].checked_at, 50.0);
-        sessions.confirmed("never seen", 1e12, sessions.generation(), 50.0);
+        // With one database a confirmation adds nothing.
+        sessions.confirmed("new", "u2", 1e12, sessions.generation(), 50.0);
         assert_eq!(sessions.len(), 1);
+    }
+
+    #[test]
+    fn a_split_servers_confirmation_adds_within_the_bound() {
+        let sessions = Sessions::with_capacity(2);
+        sessions.split(300.0);
+        let before = sessions.generation();
+        sessions.forget_user("u");
+        sessions.confirmed("early", "u", 1e12, before, 1.0);
+        assert!(sessions.is_empty());
+        for token in ["a", "b", "c"] {
+            sessions.confirmed(token, "u", 1e12, sessions.generation(), 1.0);
+        }
+        assert_eq!(sessions.len(), 2);
+    }
+
+    #[test]
+    fn what_counts_as_no_answer() {
+        use sqlx::error::{DatabaseError, ErrorKind};
+        use std::io;
+
+        /// A database's error with this SQLSTATE.
+        #[derive(Debug, thiserror::Error)]
+        #[error("an error of the database")]
+        struct Coded(&'static str);
+
+        impl DatabaseError for Coded {
+            fn message(&self) -> &str {
+                "an error of the database"
+            }
+            fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+                Some(self.0.into())
+            }
+            fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+            fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+                self
+            }
+            fn kind(&self) -> ErrorKind {
+                ErrorKind::Other
+            }
+        }
+
+        let coded = |code| sqlx::Error::Database(Box::new(Coded(code)));
+        let io = || sqlx::Error::Io(io::ErrorKind::ConnectionReset.into());
+        for (error, no_answer) in [
+            (io(), true),
+            (sqlx::Error::Tls("refused".into()), true),
+            (sqlx::Error::PoolTimedOut, true),
+            (sqlx::Error::PoolClosed, true),
+            (sqlx::Error::WorkerCrashed, true),
+            (coded("08006"), true),
+            (coded("53300"), true),
+            (coded("57014"), true),
+            (coded("57P01"), true),
+            (coded("28P01"), false),
+            (coded("3D000"), false),
+            (coded("42P01"), false),
+            (coded("23505"), false),
+            (sqlx::Error::RowNotFound, false),
+            (sqlx::Error::Protocol("odd".into()), false),
+        ] {
+            let said = format!("{error:?}");
+            assert_eq!(unanswered(&error.into()), no_answer, "{said}");
+        }
+        // Whatever kept a connection from being had.
+        let unreached = anyhow::Error::new(coded("28P01")).context(DirectoryDown);
+        assert!(unanswered(&unreached));
+    }
+
+    #[test]
+    fn a_slower_older_lookup_does_not_put_back_a_session_found_gone() {
+        let sessions = Sessions::default();
+        sessions.answered("a", Some(entry("u", 1.0)), 0);
+        let older = sessions.generation();
+        assert!(
+            sessions
+                .answered("a", None, sessions.generation())
+                .is_none()
+        );
+        sessions.answered("a", Some(entry("u", 2.0)), older);
+        assert!(sessions.is_empty());
+        // An answer that removes nothing leaves the generation alone.
+        let before = sessions.generation();
+        sessions.answered("never seen", None, before);
+        assert_eq!(sessions.generation(), before);
     }
 
     #[test]
