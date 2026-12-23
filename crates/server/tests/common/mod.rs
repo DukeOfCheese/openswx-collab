@@ -48,12 +48,12 @@ use oswx_server::pgbus::PgBus;
 use oswx_server::sessions::Sessions;
 use oswx_server::store::{
     AccountStore, AccountTx, AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow,
-    ChangeRow, ChangeSize, DirectoryEventRow, DirectoryOrg, Document, Folder, HistoryRow, Id,
-    Invite, LoginCode, Member, Membership, NestedRef, NewChange, NewOutboxRow, NodeRow,
-    OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, OutboxRow, OwnedOrg, PartRow,
-    PasswordReset, PgStore, PinnedComponent, Project, ProjectKind, ProjectMember, ProjectWithRole,
-    RoomLease, SchemaStatus, Session, SnapshotRow, SqliteStore, Store, Tx, UndoTarget, User,
-    Version, VersionWithAuthor, WholeTx,
+    ChangeRow, ChangeSize, DirectoryEvents, DirectoryOrg, Document, Folder, HistoryRow, Id, Invite,
+    LoginCode, Member, Membership, NestedRef, NewChange, NewOutboxRow, NodeRow, OAuthIdentity,
+    OAuthState, Org, OrgMember, OrgSummary, OutboxRow, OwnedOrg, PartRow, PasswordReset, PgStore,
+    PinnedComponent, Project, ProjectKind, ProjectMember, ProjectWithRole, RoomLease, SchemaStatus,
+    Session, SnapshotRow, SqliteStore, Store, Tx, UndoTarget, User, Version, VersionWithAuthor,
+    WholeTx,
 };
 use oswx_server::{AppState, Settings};
 use reqwest::StatusCode;
@@ -126,6 +126,56 @@ pub async fn two_regions_with(
     )
     .await;
     (us, eu)
+}
+
+/// [`two_regions`] where `eu-1` is a cluster of two nodes, each with a [`PgBus`] of its own:
+/// the region `us-1`'s server, then `eu-1`'s two.
+pub async fn two_regions_with_a_cluster(
+    settings: fn(&mut Settings),
+) -> (TestServer, TestServer, TestServer) {
+    let us = TestServer::start_split(settings).await;
+    let directory = us.directory_schema.clone().expect("a split server");
+    let mut buses = Vec::new();
+    let first = TestServer::start_inner(
+        Arc::new(NoExtensions),
+        Split::Shared(directory, "eu-1"),
+        |s| {
+            clustered(s);
+            settings(s);
+        },
+        |state| buses.extend(pg_bus_for(state)),
+        new_journal,
+    )
+    .await;
+    let second = first
+        .second_node_custom(clustered, |state| buses.extend(pg_bus_for(state)))
+        .await;
+    for bus in &buses {
+        bus.listening(oswx_server::pgbus::LISTEN_WAIT)
+            .await
+            .expect("the node's bus listens");
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let live = first
+            .state
+            .store
+            .live_nodes(0.0)
+            .await
+            .expect("the nodes are listed");
+        let both = [&first, &second]
+            .iter()
+            .all(|n| live.iter().any(|row| row.node_id == n.state.node_id));
+        if both {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both nodes' rows are live"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (us, first, second)
 }
 
 /// A session token as the server hands it out.
@@ -913,6 +963,8 @@ impl TestServer {
         // (Its own jobs: the first's stay with the first.)
         state.job_set = Arc::default();
         state.outbox = Arc::default();
+        state.directory_index = Arc::default();
+        state.directory_tail = Arc::default();
         let (db, directory) = open_store(&state.settings, state.ext.as_ref()).await;
         let reopened: Arc<dyn Store> = db.store();
         match &self.store_kind {
@@ -1029,6 +1081,8 @@ impl TestServer {
         // (Its own jobs: the first's stay with the first.)
         state.job_set = Arc::default();
         state.outbox = Arc::default();
+        state.directory_index = Arc::default();
+        state.directory_tail = Arc::default();
         state.after_commits = Arc::default();
         state.http = Arc::default();
         state.mail = Arc::new(oswx_server::mail::MailSends::new(s.max_mail_sends));
@@ -2468,7 +2522,7 @@ impl AccountStore for FlakyStore {
         &self,
         after: i64,
         limit: i64,
-    ) -> anyhow::Result<Vec<DirectoryEventRow>> {
+    ) -> anyhow::Result<DirectoryEvents> {
         self.accounts().directory_events_after(after, limit).await
     }
 
@@ -3127,19 +3181,14 @@ impl<T: AccountTx + ?Sized> AccountTx for FlakyTx<T> {
         self.inner.orgs_owned_alone_indexed(user_id).await
     }
 
-    async fn lock_directory_events(&mut self) -> anyhow::Result<()> {
-        self.inner.lock_directory_events().await
-    }
-
-    async fn insert_directory_event(
+    async fn insert_directory_events(
         &mut self,
         region: Option<&str>,
-        kind: &str,
-        payload: &str,
+        events: &[(&str, String)],
         now: f64,
     ) -> anyhow::Result<()> {
         self.inner
-            .insert_directory_event(region, kind, payload, now)
+            .insert_directory_events(region, events, now)
             .await
     }
 

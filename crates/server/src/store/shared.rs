@@ -11,6 +11,17 @@
 //! reads), `begin_tx()`, and its transaction type with `conn()`, `commit_tx()`, `rollback_tx()` and
 //! `savepoint_tx()`.
 
+/// A row of `DIRECTORY_EVENTS_AFTER`: the last id given, and the event's columns, all null when
+/// there is none.
+pub(super) type EventRead = (
+    i64,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<f64>,
+);
+
 /// See the module documentation. `$Store` and `$Tx` are the store and its transaction type,
 /// `$Conn` its connection type, `$dialect` the module of [`super::sql`] with its own statements.
 macro_rules! store_impl {
@@ -316,7 +327,7 @@ macro_rules! store_impl {
                 &self,
                 after: i64,
                 limit: i64,
-            ) -> Result<Vec<DirectoryEventRow>> {
+            ) -> Result<DirectoryEvents> {
                 q::directory_events_after(&mut *self.reader().await?, after, limit).await
             }
         }
@@ -380,18 +391,13 @@ macro_rules! store_impl {
                 q::orgs_owned_alone_indexed(self.conn(), user_id).await
             }
 
-            async fn lock_directory_events(&mut self) -> Result<()> {
-                q::lock_directory_events(self.conn()).await
-            }
-
-            async fn insert_directory_event(
+            async fn insert_directory_events(
                 &mut self,
                 region: Option<&str>,
-                kind: &str,
-                payload: &str,
+                events: &[(&str, String)],
                 now: f64,
             ) -> Result<()> {
-                q::insert_directory_event(self.conn(), region, kind, payload, now).await
+                q::insert_directory_events(self.conn(), region, events, now).await
             }
 
             async fn activate_org(&mut self, org_id: &str) -> Result<()> {
@@ -3385,27 +3391,24 @@ macro_rules! store_impl {
                 Ok(found.is_some())
             }
 
-            pub async fn lock_directory_events(c: &mut $Conn) -> Result<()> {
-                sqlx::query(sql::$dialect::LOCK_DIRECTORY_EVENTS)
-                    .execute(c)
-                    .await?;
-                Ok(())
-            }
-
-            pub async fn insert_directory_event(
+            pub async fn insert_directory_events(
                 c: &mut $Conn,
                 region: Option<&str>,
-                kind: &str,
-                payload: &str,
+                events: &[(&str, String)],
                 now: f64,
             ) -> Result<()> {
-                sqlx::query(sql::INSERT_DIRECTORY_EVENT)
+                let added = sqlx::query(sql::$dialect::INSERT_DIRECTORY_EVENTS)
                     .bind(region)
-                    .bind(kind)
-                    .bind(payload)
                     .bind(now)
+                    .bind(serde_json::to_string(events)?)
                     .execute(c)
                     .await?;
+                // (Without the lock's row nothing would be inserted, and nothing said.)
+                anyhow::ensure!(
+                    added.rows_affected() == u64::try_from(events.len())?,
+                    "the directory's events were not all written: is the row `directory_events` \
+                     of `server_locks` there?"
+                );
                 Ok(())
             }
 
@@ -3480,12 +3483,27 @@ macro_rules! store_impl {
                 c: &mut $Conn,
                 after: i64,
                 limit: i64,
-            ) -> Result<Vec<DirectoryEventRow>> {
-                Ok(sqlx::query_as(sql::DIRECTORY_EVENTS_AFTER)
-                    .bind(after)
-                    .bind(limit)
-                    .fetch_all(c)
-                    .await?)
+            ) -> Result<DirectoryEvents> {
+                let rows: Vec<crate::store::shared::EventRead> =
+                    sqlx::query_as(sql::$dialect::DIRECTORY_EVENTS_AFTER)
+                        .bind(after)
+                        .bind(limit)
+                        .fetch_all(c)
+                        .await?;
+                let given = rows.first().map_or(0, |row| row.0);
+                let events = rows
+                    .into_iter()
+                    .filter_map(|(_, id, region, kind, payload, created_at)| {
+                        Some(DirectoryEventRow {
+                            id: id?,
+                            region,
+                            kind: kind?,
+                            payload: payload?,
+                            created_at: created_at?,
+                        })
+                    })
+                    .collect();
+                Ok(DirectoryEvents { given, events })
             }
 
             pub async fn set_region_cursor(

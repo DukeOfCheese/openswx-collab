@@ -157,7 +157,7 @@
 //! 5. room lease rows ([`Tx::lock_room_lease`], [`Tx::take_room_lease`]);
 //! 6. everything else (journal rows, references, versions, memberships, folders, sessions …):
 //!    rows no transaction holds while it waits for a lock above;
-//! 7. the directory's events ([`AccountTx::lock_directory_events`]), last: who holds it waits
+//! 7. the directory's events ([`AccountTx::insert_directory_events`]), last: who holds it waits
 //!    for nothing more.
 //!
 //! **Two databases** (a split server). Neither sees a deadlock that goes through both, so the
@@ -245,6 +245,11 @@ pub fn is_zero_character(err: &anyhow::Error) -> bool {
 pub fn is_conflict(err: &anyhow::Error) -> bool {
     database_error(err)
         .is_some_and(|e| matches!(e.code().as_deref(), Some("40P01" | "40001" | "55P03")))
+}
+
+/// Whether `err` is PostgreSQL giving up on a lock it waited too long for (`55P03`).
+pub(crate) fn is_lock_timeout(err: &anyhow::Error) -> bool {
+    database_error(err).is_some_and(|e| e.code().as_deref() == Some("55P03"))
 }
 
 /// Whether `err` is the database not getting to the work in time: no connection was free within
@@ -675,6 +680,15 @@ pub struct DirectoryOrg {
     pub region: Option<String>,
     /// How many members the index gives it.
     pub members: i64,
+}
+
+/// What [`AccountStore::directory_events_after`] read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectoryEvents {
+    /// The last id the table's sequence has given out, whether or not its row is still there (or
+    /// ever committed); 0 when it has given none.
+    pub given: i64,
+    pub events: Vec<DirectoryEventRow>,
 }
 
 /// A row of `directory_events` ([`crate::directory::events`]).
@@ -1248,12 +1262,13 @@ pub trait AccountStore: Send + Sync + 'static {
         limit: i64,
     ) -> anyhow::Result<Vec<Id>>;
 
-    /// Up to `limit` directory events after `after`, of every region, in id order.
+    /// Up to `limit` directory events after `after`, of every region, in id order, and how far the
+    /// ids have got.
     async fn directory_events_after(
         &self,
         after: i64,
         limit: i64,
-    ) -> anyhow::Result<Vec<DirectoryEventRow>>;
+    ) -> anyhow::Result<DirectoryEvents>;
 }
 
 /// A write transaction over the account tables. Dropping it without [`AccountTx::commit`] rolls it
@@ -1314,15 +1329,13 @@ pub trait AccountTx: Send {
     /// still there, by name then id.
     async fn orgs_owned_alone_indexed(&mut self, user_id: &str) -> anyhow::Result<Vec<OwnedOrg>>;
 
-    /// Takes the lock under which directory events are inserted, one transaction at a time.
-    async fn lock_directory_events(&mut self) -> anyhow::Result<()>;
-
-    /// Adds a `directory_events` row (under [`AccountTx::lock_directory_events`]).
-    async fn insert_directory_event(
+    /// Adds a `directory_events` row for each `(kind, payload)` of `events`, in their order, under
+    /// the lock that lets one transaction at a time add them: taken by the same statement, before
+    /// any id is given, and held until the transaction ends.
+    async fn insert_directory_events(
         &mut self,
         region: Option<&str>,
-        kind: &str,
-        payload: &str,
+        events: &[(&str, String)],
         now: f64,
     ) -> anyhow::Result<()>;
 

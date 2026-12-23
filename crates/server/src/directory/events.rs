@@ -12,6 +12,12 @@ use crate::ext::{Context, Event};
 use crate::state::AppState;
 use crate::store::{AccountTx, Id};
 
+/// What [`push_event`] fails with when another write held the events' lock for longer than the
+/// database waits for one; routes answer 503 `busy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the directory's events are locked by another write")]
+pub struct EventsLocked;
+
 /// The most sessions one [`DirectoryEvent::SessionsEnded`] names.
 pub const SESSIONS_PER_EVENT: usize = 100;
 
@@ -68,7 +74,7 @@ impl DirectoryEvent {
 ///
 /// # Errors
 ///
-/// The database's.
+/// The database's; [`EventsLocked`] when the lock was waited for too long.
 pub async fn push_event(
     state: &AppState,
     tx: &mut dyn AccountTx,
@@ -100,13 +106,19 @@ pub(crate) async fn push_event_at(
         !events.iter().any(too_many),
         "a directory event names at most {SESSIONS_PER_EVENT} sessions"
     );
-    tx.lock_directory_events().await?;
-    for event in events {
-        let payload = serde_json::to_string(event)?;
-        tx.insert_directory_event(region, event.kind(), &payload, now)
-            .await?;
-    }
-    Ok(())
+    let rows = events
+        .iter()
+        .map(|event| Ok((event.kind(), serde_json::to_string(event)?)))
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    tx.insert_directory_events(region, &rows, now)
+        .await
+        .map_err(|e| {
+            if crate::store::is_lock_timeout(&e) {
+                e.context(EventsLocked)
+            } else {
+                e
+            }
+        })
 }
 
 #[cfg(test)]

@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail};
 
 use crate::state::AppState;
-use crate::store::{Holds, PgStore, sql};
+use crate::store::{AccountStore, Holds, PgStore, Store, sql};
 
 /// How long the list of regions is given again before it is read anew.
 pub const REGIONS_FRESH: Duration = Duration::from_secs(60);
@@ -144,10 +144,11 @@ pub(crate) fn start(state: &AppState) {
     );
 }
 
-/// The migration that makes the directory's tables, and the one that makes a region's cursor.
 /// The server's migration that makes the tables of accounts and organisations.
 const FIRST_TABLES: i64 = 1;
+/// The one that makes the directory's tables.
 const DIRECTORY_TABLES: i64 = 9;
+/// The one that makes a region's cursor.
 const CURSOR_TABLE: i64 = 10;
 
 /// The regions of the directory `db`; none when it has no table for them yet.
@@ -279,6 +280,37 @@ fn belongs_to(other: &str, id: &str) -> String {
         "the database OSWX_COLLAB_DATABASE_URL names is the region `{other}`'s, and \
          OSWX_COLLAB_REGION is `{id}`: each region has a database of its own"
     )
+}
+
+/// Refuses a directory that has given out no id as high as the one this region has read up to:
+/// restored from a backup, or failed over to a replica that lagged, it would give the region's
+/// ids again, and the region would pass their events by. Only reads.
+pub(crate) async fn check_not_behind(
+    directory: &PgStore,
+    region: &PgStore,
+    id: &str,
+) -> anyhow::Result<()> {
+    if !region.has_applied(CURSOR_TABLE).await? {
+        return Ok(());
+    }
+    let read = Store::directory_cursor(region, id).await?.unwrap_or(0);
+    let given = if directory.has_applied(DIRECTORY_TABLES).await? {
+        AccountStore::directory_events_after(directory, read, 0)
+            .await?
+            .given
+    } else {
+        0
+    };
+    if read > given {
+        bail!(
+            "the directory is behind this region: the region has read its events up to {read}, \
+             and the directory has given no id past {given}. It was restored from a backup, or \
+             failed over to a replica that lagged, and the events it gives these ids again would \
+             be passed by. Nothing was changed: see \"Restoring\" under \"A split server\" in \
+             docs/self-hosting.md"
+        );
+    }
+    Ok(())
 }
 
 /// Refuses one database for both, however the two URLs are spelled: they are the same database

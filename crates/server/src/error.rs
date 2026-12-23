@@ -171,6 +171,7 @@ pub const BUSY: &str = "the server is busy; try again";
 impl<E: Into<anyhow::Error>> From<E> for ApiError {
     /// 500, except for what the database says about itself rather than about a fault:
     ///
+    /// - the directory's events stayed locked: 503 [`BUSY`];
     /// - two transactions got in each other's way, or one waited too long for the other's lock
     ///   ([`crate::store::is_conflict`]): nothing was written and the request can be sent again,
     ///   409 [`TRY_AGAIN`];
@@ -182,6 +183,12 @@ impl<E: Into<anyhow::Error>> From<E> for ApiError {
         let err = err.into();
         // (Not logged here: the sessions say it, once in a while rather than per request.)
         if err.is::<crate::sessions::DirectoryDown>() {
+            return Self::Unavailable(BUSY);
+        }
+        // (Every change to an account takes this lock: waiting for it is the server being busy,
+        // not two requests changing one thing.)
+        if err.is::<crate::directory::events::EventsLocked>() {
+            tracing::warn!("a request waited too long: {err:#}");
             return Self::Unavailable(BUSY);
         }
         if crate::store::is_zero_character(&err) {

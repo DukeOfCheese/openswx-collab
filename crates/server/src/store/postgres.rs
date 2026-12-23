@@ -69,7 +69,7 @@ use sqlx::{Acquire, ConnectOptions, Connection, Postgres, Transaction};
 
 use super::{
     AccountStore, AccountTx, AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow,
-    ChangeRow, ChangeSize, DirectoryEventRow, DirectoryOrg, Document,
+    ChangeRow, ChangeSize, DirectoryEventRow, DirectoryEvents, DirectoryOrg, Document,
     ExtensionSchema, Folder, HistoryRow, Holds, Id, Invite, JobLeaseRow, LoginCode, Member,
     Membership, NestedRef, NewChange, NewOutboxRow, NodeRow, OAuthIdentity, OAuthState, Org,
     OrgMember, OrgSummary, OutboxRow, OwnedOrg, PartRow, PasswordReset, PinnedComponent, Project,

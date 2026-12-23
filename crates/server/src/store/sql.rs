@@ -202,14 +202,6 @@ pub const ACCOUNT_REGIONS: &str =
 pub const INSERT_ACCOUNT_REGION: &str =
     "INSERT INTO account_regions (user_id, region) VALUES ($1, $2) ON CONFLICT DO NOTHING";
 
-/// [`super::AccountTx::insert_directory_event`].
-pub const INSERT_DIRECTORY_EVENT: &str = "INSERT INTO directory_events \
-     (region, kind, payload, created_at) VALUES ($1, $2, $3, $4)";
-
-/// [`super::AccountStore::directory_events_after`].
-pub const DIRECTORY_EVENTS_AFTER: &str = "SELECT id, region, kind, payload, created_at \
-     FROM directory_events WHERE id > $1 ORDER BY id LIMIT $2";
-
 /// [`super::AccountTx::set_region_cursor`].
 pub const SET_REGION_CURSOR: &str = "UPDATE region_cursors SET last_id = $2, moved_at = $3 \
      WHERE region = $1 AND last_id < $2";
@@ -1131,10 +1123,34 @@ dialects! {
         "SELECT region FROM region_cursors WHERE region = $1",
         "SELECT region FROM region_cursors WHERE region = $1 FOR NO KEY UPDATE";
 
-    /// [`crate::store::AccountTx::lock_directory_events`].
-    LOCK_DIRECTORY_EVENTS:
-        "SELECT name FROM server_locks WHERE name = 'directory_events'",
-        "SELECT name FROM server_locks WHERE name = 'directory_events' FOR UPDATE";
+    /// [`crate::store::AccountTx::insert_directory_events`]: one statement, so that the lock is held
+    /// for no round trip before the commit's. On PostgreSQL the row of `server_locks` is locked
+    /// first: no row of the insert exists, and no id is taken for one, until the materialized
+    /// query has answered. `$3` is a JSON array of `[kind, payload]` pairs.
+    INSERT_DIRECTORY_EVENTS:
+        "INSERT INTO directory_events (region, kind, payload, created_at) \
+         SELECT $1, json_extract(value, '$[0]'), json_extract(value, '$[1]'), $2 \
+         FROM json_each($3) ORDER BY key",
+        "WITH held AS MATERIALIZED \
+         (SELECT name FROM server_locks WHERE name = 'directory_events' FOR UPDATE) \
+         INSERT INTO directory_events (region, kind, payload, created_at) \
+         SELECT $1, e.pair ->> 0, e.pair ->> 1, $2 \
+         FROM held, json_array_elements($3::json) WITH ORDINALITY AS e (pair, n) ORDER BY e.n";
+
+    /// [`crate::store::AccountStore::directory_events_after`]: one row for each event, or one of
+    /// nulls when there is none, each with the last id the sequence has given out. (The sequence
+    /// itself: `pg_sequence_last_value` says nothing after `RESTART WITH`.)
+    DIRECTORY_EVENTS_AFTER:
+        "SELECT s.given, e.id, e.region, e.kind, e.payload, e.created_at FROM \
+         (SELECT COALESCE(MAX(seq), 0) AS given FROM sqlite_sequence \
+         WHERE name = 'directory_events') s \
+         LEFT JOIN (SELECT id, region, kind, payload, created_at FROM directory_events \
+         WHERE id > $1 ORDER BY id LIMIT $2) e ON TRUE ORDER BY e.id",
+        "SELECT s.given, e.id, e.region, e.kind, e.payload, e.created_at FROM \
+         (SELECT CASE WHEN is_called THEN last_value ELSE last_value - 1 END AS given \
+         FROM directory_events_id_seq) s \
+         LEFT JOIN (SELECT id, region, kind, payload, created_at FROM directory_events \
+         WHERE id > $1 ORDER BY id LIMIT $2) e ON TRUE ORDER BY e.id";
 
     /// [`crate::store::Tx::lock_org`].
     LOCK_ORG:

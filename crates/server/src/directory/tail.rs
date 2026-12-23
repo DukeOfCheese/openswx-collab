@@ -18,12 +18,17 @@
 //! their own, which a stopping server waits for: neither the directory nor the next events wait
 //! for them.
 //!
+//! **A directory that went back.** Restored from a backup, or failed over to a replica that
+//! lagged, the directory gives ids this region has passed: those events would never be read. The
+//! tail sees it when its cursor is past the last id the directory's sequence has given out, and
+//! stops for good (a server does not start either: [`crate::directory::check_not_behind`]).
+//!
 //! The job holds no lock of the directory, and reads what it needs there before its transaction
 //! begins. Its transaction locks the accounts it writes, then their organisations, each in id
 //! order ([`crate::store`]).
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -68,6 +73,10 @@ pub struct Status {
     /// The place last written to `region_cursors`.
     told: AtomicI64,
     behind: Mutex<Behind>,
+    /// Set for good once the directory was found to be behind this region.
+    directory_behind: AtomicBool,
+    /// When that was last said.
+    said_behind: outbox::Status,
 }
 
 /// How far behind the region is, as far as this node knows.
@@ -109,6 +118,11 @@ impl Status {
         behind.since.get_or_insert(read);
     }
 
+    /// Nothing will be applied any more: what waits has waited since `now`, at the latest.
+    fn stuck(&self, now: f64) {
+        self.behind().since.get_or_insert(now);
+    }
+
     fn applied(&self) {
         self.behind().since = None;
     }
@@ -138,7 +152,8 @@ enum Step {
 /// it. Nothing with one database. What the job runs, and the tests.
 ///
 /// An event this version cannot read (a newer node's) stops it there, with an error in the log:
-/// passing over it could keep a session alive.
+/// passing over it could keep a session alive. A directory behind the region stops it until the
+/// server is restarted.
 ///
 /// # Errors
 ///
@@ -157,11 +172,21 @@ pub async fn tail(state: &AppState, lease: &JobLease) -> anyhow::Result<u64> {
             .with_context(|| format!("this database has no cursor for the region `{region}`"))?;
         let status = &state.directory_tail;
         let asked = state.clock.now();
-        let rows = state
+        if status.directory_behind.load(Ordering::Relaxed) {
+            stop_behind(state, from, asked);
+            return Ok(applied);
+        }
+        let read = state
             .accounts
             .directory_events_after(from, TAIL_BATCH)
             .await;
-        let rows = rows.inspect_err(|_| status.unread(state.clock.now()))?;
+        let read = read.inspect_err(|_| status.unread(state.clock.now()))?;
+        if from > read.given {
+            status.directory_behind.store(true, Ordering::Relaxed);
+            stop_behind(state, from, asked);
+            return Ok(applied);
+        }
+        let rows = read.events;
         let mine = |row: &&DirectoryEventRow| row.region.as_deref().is_none_or(|r| r == region);
         status.read(rows.iter().find(mine).map(|row| row.created_at), asked);
         let mut to = from;
@@ -204,6 +229,20 @@ pub async fn tail(state: &AppState, lease: &JobLease) -> anyhow::Result<u64> {
         if stopped.is_some() || i64::try_from(rows.len())? < TAIL_BATCH {
             return Ok(applied);
         }
+    }
+}
+
+/// What a run does once the directory is behind the region: nothing, but say so.
+fn stop_behind(state: &AppState, cursor: i64, now: f64) {
+    let status = &state.directory_tail;
+    status.stuck(now);
+    if status.said_behind.say_stopped(cursor, now) {
+        tracing::error!(
+            cursor,
+            "the directory is behind this region (restored from a backup, or failed over to a \
+             replica that lagged): no directory event is applied here until this server is \
+             restarted; see \"Restoring\" in docs/self-hosting.md"
+        );
     }
 }
 

@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::{Live, PASSWORD, TestServer, on_postgres, part, set_depth, two_regions_with};
+use common::{
+    Live, LogCapture, PASSWORD, TestServer, on_postgres, part, set_depth, two_regions_with,
+    two_regions_with_a_cluster,
+};
 use oswx_server::AppState;
 use oswx_server::admin;
 use oswx_server::directory::events::{DirectoryEvent, push_event};
@@ -1007,4 +1010,301 @@ async fn a_draining_node_reports_no_waiting_directory_events() {
     // The jobs are handed over: what waits is another node's to report.
     assert!(b.state.begin_drain().await);
     assert!(behind(&b) == 0.0, "{}", behind(&b));
+}
+
+/// What a restore of the directory from a backup does to its events: they are gone, and ids are
+/// given again from before what the regions have read.
+async fn roll_back_the_directorys_events(server: &TestServer) {
+    server.account_sql("DELETE FROM directory_events").await;
+    server
+        .account_sql("ALTER TABLE directory_events ALTER COLUMN id RESTART WITH 1")
+        .await;
+}
+
+/// `count` events that every region has read: ids that a directory which went back gives again.
+async fn read_by_all(a: &TestServer, b: &TestServer, user: &str, count: usize) {
+    for _ in 0..count {
+        let user = user.to_owned();
+        push(a, &[DirectoryEvent::UserChanged { user }]).await;
+    }
+    settled(a, b).await;
+}
+
+async fn region_cursor_row(server: &TestServer, region: &str) -> String {
+    server
+        .account_scalar(&format!(
+            "SELECT last_id || ' ' || moved_at FROM region_cursors WHERE region = '{region}'"
+        ))
+        .await
+}
+
+const CURSOR: &str = "SELECT last_id FROM directory_cursor";
+
+#[tokio::test]
+async fn a_region_ahead_of_its_directory_is_refused_at_a_start() {
+    if !on_postgres() {
+        return;
+    }
+    let _slot = slot().await;
+    let (mut a, mut b) = regions().await;
+    let (_, ada_id) = a.register("ada@example.com").await;
+    read_by_all(&a, &b, &ada_id, 5).await;
+    let cursor: i64 = b.scalar(CURSOR).await;
+    assert!(cursor > 0);
+    a.shutdown().await;
+    b.shutdown().await;
+    let start = || AppState::from_settings((*b.state.settings).clone());
+    // Pruned empty, the directory has still given out those ids.
+    a.account_sql("DELETE FROM directory_events").await;
+    let started = start().await.expect("a pruned directory is not behind");
+    started.shutdown().await;
+
+    roll_back_the_directorys_events(&a).await;
+    let row = region_cursor_row(&a, "eu-1").await;
+    let Err(e) = start().await else {
+        panic!("a region ahead of its directory started")
+    };
+    let said = format!("{e:#}");
+    assert!(said.contains("restored from a backup"), "{said}");
+    assert!(said.contains("Restoring"), "{said}");
+    assert_eq!(b.scalar::<i64>(CURSOR).await, cursor);
+    assert_eq!(region_cursor_row(&a, "eu-1").await, row);
+}
+
+#[tokio::test]
+async fn a_running_tail_stops_when_the_directory_falls_behind() {
+    if !on_postgres() {
+        return;
+    }
+    let _slot = slot().await;
+    let (a, b) = regions().await;
+    let (_, ada_id) = a.register("ada@example.com").await;
+    create_org(&b, &a.login("ada@example.com", PASSWORD).await, "Robotics").await;
+    read_by_all(&a, &b, &ada_id, 5).await;
+    let _held = (hold_tail(&a).await, hold_tail(&b).await);
+    let cursor: i64 = b.scalar(CURSOR).await;
+    let row = region_cursor_row(&a, "eu-1").await;
+    let log = LogCapture::start();
+    roll_back_the_directorys_events(&a).await;
+    assert_eq!(run_tail(&b).await, 0);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let first = behind(&b);
+    assert!(first > 0.0);
+    // Ids catch up with the cursor and pass it: the tail stays stopped all the same.
+    a.account_sql(&format!(
+        "UPDATE users SET name = 'Countess' WHERE id = '{ada_id}'"
+    ))
+    .await;
+    for _ in 0..=cursor {
+        let user = ada_id.clone();
+        push(&a, &[DirectoryEvent::UserChanged { user }]).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(run_tail(&b).await, 0);
+    assert!(behind(&b) > first, "{first}");
+    assert_eq!(b.scalar::<i64>(CURSOR).await, cursor);
+    assert_eq!(region_cursor_row(&a, "eu-1").await, row);
+    let name = format!("SELECT name FROM users WHERE id = '{ada_id}'");
+    assert_ne!(text(&b, name).await, "Countess");
+    let logged = log.text();
+    let errors = logged
+        .lines()
+        .filter(|l| l.contains("ERROR") && l.contains("the directory is behind this region"))
+        .count();
+    assert_eq!(errors, 1, "{logged}");
+}
+
+/// The statements of the self-hosting guide's "Restoring".
+const READ_CURSOR: &str = "SELECT region, last_id FROM directory_cursor;";
+const READ_GIVEN: &str = "SELECT CASE WHEN is_called THEN last_value ELSE last_value - 1 END \
+     FROM directory_events_id_seq;";
+const RESTART_IDS: &str = "ALTER TABLE directory_events ALTER COLUMN id RESTART WITH";
+const QUEUE_COPIES: &str = "INSERT INTO event_outbox (created_at, kind, payload) \
+     SELECT extract(epoch FROM now()), 'account_region', \
+     json_build_object('kind', 'account_region', 'user', id)::text FROM users;";
+
+/// The guide says these statements as the test runs them.
+#[test]
+fn the_guide_gives_the_restoring_statements() {
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let guide = words(include_str!("../../../docs/self-hosting.md"));
+    for statement in [READ_CURSOR, READ_GIVEN, RESTART_IDS, QUEUE_COPIES] {
+        assert!(guide.contains(&words(statement)), "{statement}");
+    }
+}
+
+#[tokio::test]
+async fn the_guides_statements_bring_a_restored_directory_back() {
+    if !on_postgres() {
+        return;
+    }
+    let _slot = slot().await;
+    let (mut a, mut b) = regions().await;
+    a.register("root@example.com").await;
+    let (ada, _) = a.register("ada@example.com").await;
+    let (bob, bob_id) = a.register("bob@example.com").await;
+    let org = create_org(&b, &ada, "Robotics").await;
+    join(&b, &ada, &bob, &org, "member", None).await;
+    read_by_all(&a, &b, &bob_id, 20).await;
+    let name = format!("SELECT name FROM users WHERE id = '{bob_id}'");
+    assert_ne!(text(&b, name.clone()).await, "Deleted user");
+
+    // The directory is restored, and bob deletes his account before anybody notices: the event
+    // gets an id the region `eu-1` has passed.
+    {
+        let _held = (hold_tail(&a).await, hold_tail(&b).await);
+        roll_back_the_directorys_events(&a).await;
+        let (status, body) = delete_me(&a, &bob).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(run_tail(&b).await, 0);
+    }
+    assert_ne!(text(&b, name.clone()).await, "Deleted user");
+
+    // Stop the servers of every region.
+    a.shutdown().await;
+    b.shutdown().await;
+    let directory = a.state.settings.directory_database_url.clone();
+    let regions = [&a, &b].map(|s| s.state.settings.database_url.clone());
+    let mut highest = 0;
+    for region in &regions {
+        let mut conn = sqlx::PgConnection::connect(region).await.unwrap();
+        let (_, last): (String, i64) = sqlx::query_as(READ_CURSOR)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        highest = highest.max(last);
+        conn.close().await.unwrap();
+    }
+    let mut conn = sqlx::PgConnection::connect(&directory).await.unwrap();
+    let given: i64 = sqlx::query_scalar(READ_GIVEN)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert!(given < highest, "{given} {highest}");
+    let next = given.max(highest) + 1;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("{RESTART_IDS} {next};")))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    for region in &regions {
+        let mut conn = sqlx::PgConnection::connect(region).await.unwrap();
+        sqlx::raw_sql(QUEUE_COPIES)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
+    let a = a.restart().await;
+    let b = b.restart().await;
+    settled(&a, &b).await;
+    assert_eq!(text(&b, name).await, "Deleted user");
+    assert!(behind(&b) == 0.0, "{}", behind(&b));
+
+    // And what happens from now on arrives.
+    let (_, doc) = document(&b, &ada, &org).await;
+    let mut live = Live::connect(&b, &doc, &ada).await;
+    let (status, body) = a.post("/api/auth/logout", Some(&ada), json!({})).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(closed_within_2s(&mut live).await, 4401);
+}
+
+/// The spec's two clusters: the connection is on a node of `eu-1` whether or not it is the one
+/// that reads the directory's events.
+#[tokio::test]
+async fn a_session_ended_elsewhere_closes_on_every_node_of_a_cluster() {
+    if !on_postgres() {
+        return;
+    }
+    let _slot = slot().await;
+    let (a, first, second) = two_regions_with_a_cluster(|s| s.open_registration = true).await;
+    let (ada, _) = a.register("ada@example.com").await;
+    let org = create_org(&first, &ada, "Robotics").await;
+    settled(&a, &first).await;
+    let (project, one) = document(&first, &ada, &org).await;
+    let path = format!("/api/projects/{project}/documents");
+    let body = json!({"name": "Wheel", "content": part()});
+    let two = created(&first, &path, &ada, body).await;
+    let mut on_first = Live::connect(&first, &one, &ada).await;
+    let mut on_second = Live::connect(&second, &two, &ada).await;
+    let (status, body) = a.post("/api/auth/logout", Some(&ada), json!({})).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(closed_within_2s(&mut on_first).await, 4401);
+    assert_eq!(closed_within_2s(&mut on_second).await, 4401);
+}
+
+/// The events' lock is taken before any id is given, and the ids follow the order asked for.
+#[tokio::test]
+async fn an_event_gets_its_id_only_with_the_events_lock() {
+    if !on_postgres() {
+        return;
+    }
+    let _slot = slot().await;
+    let (a, _b) = regions().await;
+    let directory = &a.state.settings.directory_database_url;
+    let mut holder = sqlx::PgConnection::connect(directory).await.unwrap();
+    sqlx::raw_sql(
+        "BEGIN; SELECT name FROM server_locks WHERE name = 'directory_events' FOR UPDATE",
+    )
+    .execute(&mut holder)
+    .await
+    .unwrap();
+    let before: i64 = a.account_scalar(READ_GIVEN).await;
+    let users: Vec<String> = (0..20).map(|n| format!("u{n}")).collect();
+    let events: Vec<DirectoryEvent> = users
+        .iter()
+        .map(|user| DirectoryEvent::UserChanged { user: user.clone() })
+        .collect();
+    let state = a.state.clone();
+    let pushing = tokio::spawn(async move {
+        let mut tx = state.accounts.begin_accounts().await.unwrap();
+        push_event(&state, &mut *tx, Some("nowhere"), &events)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!pushing.is_finished(), "the events did not wait");
+    assert_eq!(a.account_scalar::<i64>(READ_GIVEN).await, before);
+    sqlx::raw_sql("COMMIT").execute(&mut holder).await.unwrap();
+    holder.close().await.unwrap();
+    pushing.await.unwrap();
+    let written: String = a
+        .account_scalar(
+            "SELECT string_agg(payload::json ->> 'user', ' ' ORDER BY id) \
+             FROM directory_events WHERE region = 'nowhere'",
+        )
+        .await;
+    assert_eq!(written, users.join(" "));
+}
+
+/// The events' lock waited for too long is 503 `busy`, not "another request changed it".
+#[tokio::test]
+async fn waiting_too_long_for_the_events_lock_is_busy() {
+    if !on_postgres() {
+        return;
+    }
+    let _slot = slot().await;
+    let (a, _b) = two_regions_with(Arc::new(NoExtensions), |s| {
+        s.open_registration = true;
+        s.database_lock_timeout = 1.0;
+    })
+    .await;
+    let (ada, _) = a.register("ada@example.com").await;
+    let directory = &a.state.settings.directory_database_url;
+    let mut holder = sqlx::PgConnection::connect(directory).await.unwrap();
+    sqlx::raw_sql(
+        "BEGIN; SELECT name FROM server_locks WHERE name = 'directory_events' FOR UPDATE",
+    )
+    .execute(&mut holder)
+    .await
+    .unwrap();
+    let (status, body) = a.post("/api/auth/logout", Some(&ada), json!({})).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["detail"], oswx_server::error::BUSY, "{body}");
+    sqlx::raw_sql("ROLLBACK")
+        .execute(&mut holder)
+        .await
+        .unwrap();
+    holder.close().await.unwrap();
 }

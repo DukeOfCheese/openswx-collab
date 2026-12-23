@@ -321,6 +321,7 @@ pub async fn open_server(settings: &Settings, ext: &dyn Extensions) -> anyhow::R
              `openswx-collab-server region add {id} --api-base <url>`"
         );
     }
+    directory::check_not_behind(&directory, &region, id).await?;
     // (A database this server cannot use is refused before the other is upgraded.)
     check_usable(&directory, settings.auto_migrate, ext).await?;
     check_usable(&region, settings.auto_migrate, ext).await?;
