@@ -808,6 +808,7 @@ impl AppState {
         self.job_set.stop().await;
         self.outbox.not_holding();
         self.directory_index.not_holding();
+        self.directory_tail.not_holding();
         // One deadline for both writes, so the accept loop is held for `DRAIN_ROW_WAIT` at most.
         let both = tokio::time::timeout(DRAIN_ROW_WAIT, async {
             tokio::join!(

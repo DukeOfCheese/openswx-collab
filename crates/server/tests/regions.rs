@@ -879,3 +879,21 @@ async fn a_stopped_or_cut_off_tail_is_seen_in_the_metrics() {
     assert!(behind(&b) > first, "{first}");
     drop(held);
 }
+
+#[tokio::test]
+async fn a_draining_node_reports_no_waiting_directory_events() {
+    if !on_postgres() {
+        return;
+    }
+    let _slot = slot().await;
+    let (a, b) = two_regions_with(Arc::new(NoExtensions), common::clustered).await;
+    a.account_sql(
+        "INSERT INTO directory_events (region, kind, payload, created_at) VALUES \
+         (NULL, 'recheck_org', '{}', 1)",
+    )
+    .await;
+    eventually("the event is seen to wait", async || behind(&b) > 0.0).await;
+    // The jobs are handed over: what waits is another node's to report.
+    assert!(b.state.begin_drain().await);
+    assert!(behind(&b) == 0.0, "{}", behind(&b));
+}
