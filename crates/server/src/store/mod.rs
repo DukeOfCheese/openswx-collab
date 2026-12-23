@@ -170,6 +170,12 @@
 //! follow the same order: nothing waits for a connection of the directory's transactions while
 //! holding one of the region's.
 //!
+//! Two rare circles remain where a split server's region applies the directory's events
+//! ([`crate::directory::tail`]). Freeing an address locks another account's row
+//! ([`Tx::free_address_of_other_copies`]), out of id order; and emptying two accounts in one
+//! transaction can cross a journal batch that refers to both. PostgreSQL ends one side, and the
+//! job, which wrote nothing, runs again.
+//!
 //! So a deletion that cascades (a project, an organisation) first locks every document row it
 //! will remove, in id order ([`Tx::lock_documents`]), and the journal first locks the rows of
 //! every document its batch writes to and every part its assembly changes chose. Account and

@@ -1023,7 +1023,8 @@ pub const DELETE_USER_PROJECT_MEMBERS: &str = "DELETE FROM project_members WHERE
 /// ... and the row itself, emptied (bind the id, the new address, the new name, `false`, `true`,
 /// the time).
 pub const ERASE_USER: &str = "UPDATE users SET email = $2, name = $3, password_hash = NULL, \
-     email_verified = $4, is_server_admin = $4, disabled = $5, deleted_at = $6 WHERE id = $1";
+     email_verified = $4, is_server_admin = $4, disabled = $5, \
+     deleted_at = COALESCE(deleted_at, $6) WHERE id = $1";
 
 /// [`super::Tx::org_document_ids`]: deleted documents included.
 pub const ORG_DOCUMENT_IDS: &str = "SELECT d.id FROM documents d \

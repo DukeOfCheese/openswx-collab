@@ -8,7 +8,7 @@
 //!   `no such account`; 409 for your own account and for the last server admin.
 //!
 //! Both answer 403 `needs a server admin` to anyone else. The change is one transaction
-//! ([`crate::accounts::set_disabled`], which the command line shares); what follows the commit
+//! (in [`crate::accounts`], which the command line shares); what follows the commit
 //! (closing the account's connections on every node) cannot undo it. The event for the extensions
 //! is written to the outbox in that transaction.
 

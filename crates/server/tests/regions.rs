@@ -13,12 +13,20 @@ use oswx_server::admin;
 use oswx_server::directory::events::{DirectoryEvent, push_event};
 use oswx_server::directory::index::{IndexChange, OrgState};
 use oswx_server::directory::{projection, tail};
-use oswx_server::ext::{Delivery, Event, Extensions, NoExtensions};
+use oswx_server::ext::{Context, Delivery, Event, Extensions, NoExtensions};
 use oswx_server::jobs::{self, JobLease};
 use oswx_server::security::OrgRole;
 use oswx_server::store::OrgMember;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+/// Held by each test of two regions: each server has pools of its own, and as many tests at once
+/// as the machine has threads are more than one database server's connections.
+async fn slot() -> SemaphorePermit<'static> {
+    static SLOTS: Semaphore = Semaphore::const_new(8);
+    SLOTS.acquire().await.expect("never closed")
+}
 
 #[derive(Default)]
 struct Recorder {
@@ -190,6 +198,7 @@ async fn a_session_ended_in_one_region_closes_its_connection_in_the_other() {
     if !on_postgres() {
         return;
     }
+    let _slot = slot().await;
     let (a, b) = regions().await;
     let (ada, _) = a.register("ada@example.com").await;
     let org = create_org(&b, &ada, "Robotics").await;
@@ -205,6 +214,7 @@ async fn a_new_session_survives_the_replay_of_the_old_ones_end() {
     if !on_postgres() {
         return;
     }
+    let _slot = slot().await;
     let (a, b) = regions().await;
     let (ada, _) = a.register("ada@example.com").await;
     let other = a.login("ada@example.com", PASSWORD).await;
@@ -230,6 +240,7 @@ async fn events_committed_out_of_order_are_both_applied() {
     if !on_postgres() {
         return;
     }
+    let _slot = slot().await;
     let (a, b) = regions().await;
     let (ada, ada_id) = a.register("ada@example.com").await;
     let (_, bob_id) = a.register("bob@example.com").await;
@@ -264,6 +275,7 @@ async fn an_audit_event_arrives_once_across_a_killed_tail() {
     if !on_postgres() {
         return;
     }
+    let _slot = slot().await;
     let (a, b, recorder) = recorded_regions().await;
     let (_, _) = a.register("ada@example.com").await;
     settled(&a, &b).await;
@@ -310,6 +322,7 @@ async fn deleting_an_account_empties_it_in_every_region() {
     if !on_postgres() {
         return;
     }
+    let _slot = slot().await;
     let (a, b) = regions().await;
     let (ada, _) = a.register("ada@example.com").await;
     let (bob, bob_id) = a.register("bobby@example.com").await;
@@ -346,6 +359,15 @@ async fn deleting_an_account_empties_it_in_every_region() {
             assert!(!body.contains("bobby"), "{body}");
         }
     }
+    // Said again, it does not move the time of the deletion.
+    let at = format!("SELECT CAST(deleted_at AS TEXT) FROM users WHERE id = '{bob_id}'");
+    let first = text(&b, at.clone()).await;
+    let gone = DirectoryEvent::UserDeleted {
+        user: bob_id.clone(),
+    };
+    push(&a, &[gone]).await;
+    b.tailed().await;
+    assert_eq!(text(&b, at).await, first);
     // The address is free again.
     a.register("bobby@example.com").await;
 }
@@ -355,6 +377,7 @@ async fn an_organisation_left_without_an_owner_gets_its_oldest_admin() {
     if !on_postgres() {
         return;
     }
+    let _slot = slot().await;
     let (a, b, recorder) = recorded_regions().await;
     let (ada, _) = a.register("ada@example.com").await;
     let (carol, carol_id) = a.register("carol@example.com").await;
@@ -416,6 +439,7 @@ async fn an_account_deleted_while_it_joins_is_emptied_here_too() {
     if !on_postgres() {
         return;
     }
+    let _slot = slot().await;
     let (a, b) = regions().await;
     let (ada, _) = a.register("ada@example.com").await;
     let (bob, bob_id) = a.register("bob@example.com").await;
@@ -463,6 +487,7 @@ async fn a_name_changed_in_one_region_is_changed_in_the_other() {
     if !on_postgres() {
         return;
     }
+    let _slot = slot().await;
     let (a, b) = regions().await;
     let (ada, ada_id) = a.register("ada@example.com").await;
     create_org(&b, &ada, "Robotics").await;
@@ -481,6 +506,7 @@ async fn pruning_waits_for_the_slowest_region() {
     if !on_postgres() {
         return;
     }
+    let _slot = slot().await;
     let (a, b) = regions().await;
     let (_, ada_id) = a.register("ada@example.com").await;
     settled(&a, &b).await;
@@ -513,6 +539,7 @@ async fn a_disabled_account_is_signed_out_everywhere() {
     if !on_postgres() {
         return;
     }
+    let _slot = slot().await;
     let (a, b) = regions().await;
     let (ada, _) = a.register("ada@example.com").await;
     let (bob, bob_id) = a.register("bob@example.com").await;
@@ -557,6 +584,7 @@ async fn an_operators_password_reset_closes_connections_in_both_regions() {
     if !on_postgres() {
         return;
     }
+    let _slot = slot().await;
     let (a, b) = regions().await;
     let (ada, _) = a.register("ada@example.com").await;
     let org = create_org(&b, &ada, "Robotics").await;
@@ -586,6 +614,7 @@ async fn an_event_this_version_does_not_know_stops_the_tail() {
     if !on_postgres() {
         return;
     }
+    let _slot = slot().await;
     let (a, b) = regions().await;
     let (ada, ada_id) = a.register("ada@example.com").await;
     create_org(&b, &ada, "Robotics").await;
@@ -622,6 +651,7 @@ async fn an_organisation_still_being_made_counts_only_if_it_may_exist() {
     if !on_postgres() {
         return;
     }
+    let _slot = slot().await;
     let (a, b) = regions().await;
     let (_, _) = a.register("ada@example.com").await;
     for (region, status) in [
@@ -691,4 +721,161 @@ async fn one_database_tells_no_region_anything() {
     }
     let jobs = "name LIKE 'directory.%' OR name = 'outbox.index'";
     assert_eq!(count(&server, "job_leases", jobs).await, 0);
+}
+
+/// An extension whose `member_removed` notes who left, and never returns when told to hang.
+#[derive(Default)]
+struct Removals {
+    left: Mutex<Vec<(String, String)>>,
+    hang: bool,
+}
+
+#[async_trait]
+impl Extensions for Removals {
+    fn hook_timeout(&self) -> Duration {
+        Duration::from_secs(60)
+    }
+
+    async fn member_removed(&self, _: &Context, org: &String, user: &String) {
+        self.left.lock().unwrap().push((org.clone(), user.clone()));
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Two regions, `ada` owning an organisation of the second that `bob` is a member of.
+async fn hooked(hang: bool) -> (TestServer, TestServer, Arc<Removals>, [String; 5]) {
+    let removals = Arc::new(Removals {
+        hang,
+        ..Removals::default()
+    });
+    let (a, b) = two_regions_with(removals.clone(), |s| s.open_registration = true).await;
+    let (ada, _) = a.register("ada@example.com").await;
+    let (bob, bob_id) = a.register("bob@example.com").await;
+    let org = create_org(&b, &ada, "Robotics").await;
+    let (_, doc) = document(&b, &ada, &org).await;
+    join(&b, &ada, &bob, &org, "member", None).await;
+    settled(&a, &b).await;
+    (a, b, removals, [ada, bob, bob_id, org, doc])
+}
+
+#[tokio::test]
+async fn a_directory_that_fails_after_the_regions_commit_loses_no_member_hook() {
+    if !on_postgres() {
+        return;
+    }
+    let _slot = slot().await;
+    let (a, _b, removals, [_, bob, bob_id, org, _]) = hooked(false).await;
+    a.account_sql(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'no'; END $$",
+    )
+    .await;
+    a.account_sql(
+        "CREATE TRIGGER refuse BEFORE UPDATE ON region_cursors FOR EACH ROW \
+         WHEN (OLD.region = 'eu-1') EXECUTE FUNCTION refuse()",
+    )
+    .await;
+    let (status, body) = delete_me(&a, &bob).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let expected = vec![(org, bob_id)];
+    eventually("the hook is called", async || {
+        *removals.left.lock().unwrap() == expected
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_hanging_member_hook_does_not_delay_the_next_event() {
+    if !on_postgres() {
+        return;
+    }
+    let _slot = slot().await;
+    let (a, b, removals, [ada, bob, _, _, doc]) = hooked(true).await;
+    let mut live = Live::connect(&b, &doc, &ada).await;
+    let (status, body) = delete_me(&a, &bob).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    eventually("the hook is called", async || {
+        !removals.left.lock().unwrap().is_empty()
+    })
+    .await;
+    let (status, _) = a.post("/api/auth/logout", Some(&ada), json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(closed_within_2s(&mut live).await, 4401);
+}
+
+#[tokio::test]
+async fn an_account_deleted_in_the_same_batch_is_not_made_owner() {
+    if !on_postgres() {
+        return;
+    }
+    let _slot = slot().await;
+    let (a, b, recorder) = recorded_regions().await;
+    let (ada, ada_id) = a.register("ada@example.com").await;
+    let (bob, bob_id) = a.register("bob@example.com").await;
+    let (carol, carol_id) = a.register("carol@example.com").await;
+    let org = create_org(&b, &ada, "Robotics").await;
+    join(&b, &ada, &bob, &org, "admin", None).await;
+    join(&b, &ada, &carol, &org, "admin", None).await;
+    settled(&a, &b).await;
+    let held = hold_tail(&b).await;
+    let deleted = |user: &String| DirectoryEvent::UserDeleted { user: user.clone() };
+    push(&a, &[deleted(&ada_id), deleted(&bob_id)]).await;
+    drop(held);
+    settled(&a, &b).await;
+    let owners = "SELECT string_agg(user_id, ',') FROM org_members WHERE role = 'owner'";
+    assert_eq!(text(&b, owners.into()).await, carol_id);
+    let promoted: Vec<Event> = recorder
+        .events()
+        .into_iter()
+        .filter(|e| matches!(e, Event::OwnerPromoted { .. }))
+        .collect();
+    let expected = Event::OwnerPromoted {
+        org,
+        user: carol_id,
+    };
+    assert_eq!(promoted, [expected]);
+}
+
+/// The value of the gauge of how far the region's reading of the directory is behind.
+fn behind(server: &TestServer) -> f64 {
+    oswx_server::metrics::render(&server.state)
+        .lines()
+        .find_map(|l| l.strip_prefix("oswx_collab_directory_tail_oldest_seconds "))
+        .expect("the gauge")
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_stopped_or_cut_off_tail_is_seen_in_the_metrics() {
+    if !on_postgres() {
+        return;
+    }
+    let _slot = slot().await;
+    let (a, b) = regions().await;
+    a.register("ada@example.com").await;
+    settled(&a, &b).await;
+    assert!(behind(&b) == 0.0, "{}", behind(&b));
+    let held = hold_tail(&b).await;
+    a.account_sql(
+        "INSERT INTO directory_events (region, kind, payload, created_at) VALUES \
+         (NULL, 'recheck_org', '{}', 1)",
+    )
+    .await;
+    assert_eq!(run_tail(&b).await, 0);
+    assert!(behind(&b) > 1_000_000.0, "{}", behind(&b));
+    a.account_sql("DELETE FROM directory_events WHERE kind = 'recheck_org'")
+        .await;
+    run_tail(&b).await;
+    assert!(behind(&b) == 0.0, "{}", behind(&b));
+    // The directory goes away: how long since it was last read, and growing.
+    let lease = lease(&b, tail::JOB).await;
+    b.state.directory.as_ref().unwrap().db().close().await;
+    assert!(tail::tail(&b.state, &lease).await.is_err());
+    let first = behind(&b);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(behind(&b) > first, "{first}");
+    drop(held);
 }
