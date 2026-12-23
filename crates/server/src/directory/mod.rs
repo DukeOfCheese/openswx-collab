@@ -145,6 +145,8 @@ pub(crate) fn start(state: &AppState) {
 }
 
 /// The migration that makes the directory's tables, and the one that makes a region's cursor.
+/// The server's migration that makes the tables of accounts and organisations.
+const FIRST_TABLES: i64 = 1;
 const DIRECTORY_TABLES: i64 = 9;
 const CURSOR_TABLE: i64 = 10;
 
@@ -241,7 +243,35 @@ pub(crate) async fn check_halves(
     if let Some(other) = others.iter().find(|other| *other != id) {
         bail!(belongs_to(other, id));
     }
+    // A database of a server with one database would be given one half's migrations only, and
+    // then nothing opens it: without the split settings it is a half, and no command undoes that.
+    if holds_any(region, sql::HAS_OWN_ACCOUNTS).await? {
+        bail!(one_database("OSWX_COLLAB_DATABASE_URL", "accounts"));
+    }
+    if holds_any(directory, sql::HAS_OWN_ORGS).await? {
+        bail!(one_database(
+            "OSWX_COLLAB_DIRECTORY_DATABASE_URL",
+            "organisations"
+        ));
+    }
     Ok(())
+}
+
+/// What `query` (an `EXISTS`) finds in `db`; `false` when it has no tables yet.
+async fn holds_any(db: &PgStore, query: &'static str) -> anyhow::Result<bool> {
+    if !db.has_applied(FIRST_TABLES).await? {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(query)
+        .fetch_one(&mut *db.reader().await?)
+        .await?)
+}
+
+fn one_database(setting: &str, what: &str) -> String {
+    format!(
+        "the database {setting} names belongs to a server with one database (it has {what} of \
+         its own): turning it into a split one is not supported, and nothing was written"
+    )
 }
 
 fn belongs_to(other: &str, id: &str) -> String {

@@ -440,6 +440,9 @@ async fn state(url: &str) -> String {
         ("_sqlx_migrations", "version"),
         ("extension_migrations", "version"),
         ("users", "email"),
+        ("sessions", "token_hash"),
+        ("oauth_identities", "subject"),
+        ("orgs", "id"),
         ("regions", "id"),
         ("directory_cursor", "region"),
     ] {
@@ -590,6 +593,146 @@ async fn a_half_by_its_rows_is_not_opened_as_one_database() {
         .unwrap();
     a_half_is_refused_as_one_database(&empty, &empty.directory.url, A_DIRECTORY).await;
     a_half_is_refused_as_one_database(&empty, &empty.region.url, A_REGION).await;
+}
+
+/// What only an account of a server with one database leaves: a password, a session, a sign-in
+/// identity.
+const OWN_ACCOUNTS: [&str; 3] = [
+    "INSERT INTO users (id, email, name, password_hash, created_at) \
+     VALUES ('u1', 'ada@example.com', 'Ada', 'hash', 0)",
+    "INSERT INTO users (id, email, name, created_at) VALUES ('u1', 'ada@example.com', 'Ada', 0); \
+     INSERT INTO sessions (token_hash, user_id, created_at, expires_at) VALUES ('t', 'u1', 0, 1)",
+    "INSERT INTO users (id, email, name, created_at) VALUES ('u1', 'ada@example.com', 'Ada', 0); \
+     INSERT INTO oauth_identities (provider, subject, user_id) VALUES ('github', '1', 'u1')",
+];
+/// The row the migration [`WITHOUT_0009`] takes out adds to a table it keeps.
+const ITS_LOCK: &str = "DELETE FROM server_locks WHERE name = 'directory_events'";
+const AN_ORG: &str = "INSERT INTO orgs (id, name, created_at) VALUES ('o1', 'Robotics', 0)";
+
+/// Every way of opening `settings` is refused for the database `setting` names, and neither
+/// database is written.
+async fn refused_as_a_one_database(empty: &Empty, settings: &Settings, setting: &str) {
+    use admin::MigrateScope::{All, Directory, Region};
+    let before = empty.states().await;
+    let mut said = all_refused(settings, &[None, Some(Directory), Some(Region), Some(All)]).await;
+    let Err(e) = open_server(settings, none().as_ref()).await else {
+        panic!("the server started")
+    };
+    said.push(format!("{e:#}"));
+    for said in said {
+        assert!(said.contains(setting), "{said}");
+        assert!(
+            said.contains("belongs to a server with one database"),
+            "{said}"
+        );
+        assert!(said.contains("nothing was written"), "{said}");
+        assert!(!said.contains("ada@"), "{said}");
+    }
+    assert_eq!(empty.states().await, before, "nothing was written");
+}
+
+#[tokio::test]
+async fn a_one_database_servers_database_is_not_taken_for_a_region() {
+    if !on_postgres() {
+        return;
+    }
+    for rows in OWN_ACCOUNTS {
+        let empty = Empty::new().await;
+        empty.add_region(TEST_REGION).await;
+        let one = empty.one(&empty.region.url);
+        admin::migrate(&one, none().as_ref()).await.unwrap();
+        // As an earlier server left it: a split start would have something to apply.
+        exec(&empty.region.url, WITHOUT_0010).await;
+        exec(&empty.region.url, WITHOUT_0009).await;
+        exec(&empty.region.url, ITS_LOCK).await;
+        exec(&empty.region.url, rows).await;
+        let settings = empty.settings(TEST_REGION);
+        refused_as_a_one_database(&empty, &settings, "OSWX_COLLAB_DATABASE_URL").await;
+        // It is still a whole database.
+        admin::migrate(&one, none().as_ref()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_one_database_servers_database_is_not_taken_for_a_directory() {
+    if !on_postgres() {
+        return;
+    }
+    let empty = Empty::new().await;
+    let one = empty.one(&empty.directory.url);
+    admin::migrate(&one, none().as_ref()).await.unwrap();
+    exec(&empty.directory.url, WITHOUT_0010).await;
+    exec(&empty.directory.url, WITHOUT_0009).await;
+    exec(&empty.directory.url, ITS_LOCK).await;
+    exec(&empty.directory.url, AN_ORG).await;
+    let settings = empty.settings(TEST_REGION);
+    let setting = "OSWX_COLLAB_DIRECTORY_DATABASE_URL";
+    refused_as_a_one_database(&empty, &settings, setting).await;
+    let added = admin::region_add(
+        &settings,
+        none().as_ref(),
+        TEST_REGION,
+        None,
+        "https://us.example.com",
+        None,
+    )
+    .await;
+    let said = format!("{:#}", added.expect_err("refused"));
+    assert!(
+        said.contains("belongs to a server with one database"),
+        "{said}"
+    );
+    admin::migrate(&one, none().as_ref()).await.unwrap();
+}
+
+/// A region's copies of members (live, disabled and emptied) are not accounts of its own, and a
+/// directory's accounts are no organisations: both still open.
+#[tokio::test]
+async fn a_region_with_copies_and_a_directory_with_accounts_still_open() {
+    if !on_postgres() {
+        return;
+    }
+    let server = TestServer::start_split(|s| s.open_registration = true).await;
+    let (ada, _) = server.register("ada@example.com").await;
+    let org = create_org(&server, &ada, "Robotics").await;
+    let mut ids = Vec::new();
+    let mut tokens = Vec::new();
+    for email in ["bob@example.com", "cam@example.com"] {
+        let (token, id) = server.register(email).await;
+        let link = invite(&server, &ada, &org, "member").await;
+        assert_eq!(accept(&server, &token, &link).await.0, StatusCode::OK);
+        ids.push(id);
+        tokens.push(token);
+    }
+    let settings = (*server.state.settings).clone();
+    admin::disable_account(&settings, &server.state.ext, "bob@example.com")
+        .await
+        .unwrap();
+    let (status, body) = server
+        .call(
+            reqwest::Method::DELETE,
+            "/api/me",
+            Some(&tokens[1]),
+            Some(json!({ "current_password": PASSWORD })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    server.drained().await;
+    for filter in [
+        format!("id = '{}' AND disabled", ids[0]),
+        format!("id = '{}' AND deleted_at IS NOT NULL", ids[1]),
+        "password_hash IS NULL AND deleted_at IS NULL AND NOT disabled".to_owned(),
+    ] {
+        let rows: i64 = server
+            .scalar(&format!("SELECT COUNT(*) FROM users WHERE {filter}"))
+            .await;
+        assert_eq!(rows, 1, "{filter}");
+    }
+    admin::migrate_scope(&settings, none().as_ref(), Some(admin::MigrateScope::All))
+        .await
+        .unwrap();
+    let server = server.restart().await;
+    assert_eq!(server.get("/api/me", Some(&ada)).await.0, StatusCode::OK);
 }
 
 /// Takes the directory's last migration out of a database again.

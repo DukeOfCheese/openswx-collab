@@ -85,6 +85,14 @@ pub const INSERT_REGION_CURSOR: &str = "INSERT INTO region_cursors (region, last
 /// The regions a database holds the cursor of (a region's own database: its one region).
 pub const DIRECTORY_CURSOR_REGIONS: &str = "SELECT region FROM directory_cursor ORDER BY region";
 
+/// Whether a database holds accounts of its own: what only a server with one database, or a
+/// directory, writes. (A region's copies of members have no password, session or identity.)
+pub const HAS_OWN_ACCOUNTS: &str = "SELECT EXISTS (SELECT 1 FROM users WHERE password_hash IS NOT NULL) \
+     OR EXISTS (SELECT 1 FROM sessions) OR EXISTS (SELECT 1 FROM oauth_identities)";
+
+/// Whether a database holds organisations of its own, which a directory never does.
+pub const HAS_OWN_ORGS: &str = "SELECT EXISTS (SELECT 1 FROM orgs)";
+
 /// (PostgreSQL only, as a split server is.) Held while a database is claimed for a region.
 pub const LOCK_DIRECTORY_CURSOR: &str = "LOCK TABLE directory_cursor IN EXCLUSIVE MODE";
 
