@@ -76,6 +76,27 @@ pub const SET_JOB_LEASE: &str =
 /// [`super::Tx::release_job_leases`]: the epoch stays, so that the next holder's is higher.
 pub const RELEASE_JOB_LEASES: &str = "UPDATE job_leases SET node_id = $2 WHERE node_id = $1";
 
+/// [`super::Store::outbox_after`], completed by [`outbox_after`].
+const OUTBOX_AFTER: &str =
+    "SELECT id, created_at, org_id, kind, payload, source_id FROM event_outbox WHERE kind IN ";
+
+/// [`OUTBOX_AFTER`] for `n` kinds (`$1` to `$n`), then the id to start after and the limit.
+pub fn outbox_after(n: usize) -> String {
+    let (after, limit) = (n + 1, n + 2);
+    format!(
+        "{} AND id > ${after} ORDER BY id LIMIT ${limit}",
+        in_list(OUTBOX_AFTER, n)
+    )
+}
+
+/// [`super::Tx::insert_outbox`].
+pub const INSERT_OUTBOX: &str = "INSERT INTO event_outbox \
+     (created_at, org_id, kind, payload, source_id) VALUES ($1, $2, $3, $4, $5) \
+     ON CONFLICT (source_id) DO NOTHING";
+
+/// [`super::Tx::delete_outbox`], completed by [`in_list`] with one placeholder per id.
+pub const DELETE_OUTBOX: &str = "DELETE FROM event_outbox WHERE id IN ";
+
 /// [`super::Tx::insert_session`].
 pub const INSERT_SESSION: &str = "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, label) \
      VALUES ($1, $2, $3, $4, $5)";

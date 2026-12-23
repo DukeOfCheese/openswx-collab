@@ -30,8 +30,9 @@ use serde_json::{Value, json};
 
 use crate::access::{CurrentUser, recheck_org, recheck_project, require_project};
 use crate::error::{ApiError, ApiJson, ApiPath};
-use crate::ext::{Event, Quota, check_quota, emit};
+use crate::ext::{Context, Event, Quota, check_quota};
 use crate::org_queue::OrgTurn;
+use crate::outbox;
 use crate::project_copy::{
     CHANGED, COPIES_BUSY, OrgCopy, Prepared, Source, WrittenGuard, copy_fits, forget, prepare,
 };
@@ -152,7 +153,31 @@ async fn copy_project(
         }
     };
 
-    let (tx, turn) = match insert_all(&state, &user.id, &source, &project, &prepared).await {
+    // (In this order: the project exists, then it is a copy.)
+    let events = [
+        Event::ProjectCreated {
+            org: project.org_id.clone(),
+            project: project.id.clone(),
+            by: user.id.clone(),
+        },
+        Event::ProjectCopied {
+            org: project.org_id.clone(),
+            project: project.id.clone(),
+            from: source.id.clone(),
+            documents: documents as u64,
+            by: user.id.clone(),
+        },
+    ];
+    let ready = insert_all(
+        &state,
+        &user.id,
+        &source,
+        &project,
+        &prepared,
+        (&ctx, &events),
+    )
+    .await;
+    let (tx, turn) = match ready {
         Ok(ready) => ready,
         Err(err) => {
             written.forget_now().await;
@@ -161,47 +186,13 @@ async fn copy_project(
     };
     // From the commit on the rows may exist: their files must stay whatever happens to the request.
     written.disarm();
-    // (In this order: the project exists, then it is a copy.)
-    let announce = {
-        let (ext, org, by) = (state.ext.clone(), project.org_id.clone(), user.id.clone());
-        let (new, from) = (project.id.clone(), source.id.clone());
-        move || {
-            let (ext, ctx, org, by, new, from) = (
-                ext.clone(),
-                ctx.clone(),
-                org.clone(),
-                by.clone(),
-                new.clone(),
-                from.clone(),
-            );
-            async move {
-                let created = Event::ProjectCreated {
-                    org: org.clone(),
-                    project: new.clone(),
-                    by: by.clone(),
-                };
-                emit(&ext, &ctx, created).await;
-                let copied = Event::ProjectCopied {
-                    org,
-                    project: new,
-                    from,
-                    documents: documents as u64,
-                    by,
-                };
-                emit(&ext, &ctx, copied).await;
-            }
-        }
-    };
-    // (Nothing is revoked: no one loses access.)
-    match state
-        .commit_then((tx, turn), |_| async {}, announce())
-        .await
-    {
+    // (No steps: no one loses access.)
+    match state.commit((tx, turn)).await {
         Ok(()) => {}
         Err(ApiError::Internal(err)) => {
-            // The commit reported an error; it may still have taken effect.
+            // The commit reported an error; it may still have taken effect (the events are then
+            // there with it).
             settle_commit_error(&state, &project, &prepared.keys, err).await?;
-            state.after_commit(announce()).await;
         }
         Err(other) => return Err(other),
     }
@@ -219,14 +210,15 @@ async fn copy_project(
 }
 
 /// The transaction: everything the copy inserts, in the order of the module documentation of
-/// [`crate::project_copy`]. Answers it uncommitted, with the organisation's turn, for
-/// `commit_then`; any error drops both.
+/// [`crate::project_copy`], with the events of the copy (`announce`). Answers it uncommitted, with
+/// the organisation's turn, for `commit_then`; any error drops both.
 async fn insert_all(
     state: &AppState,
     user: &Id,
     source: &Project,
     project: &Project,
     prepared: &Prepared,
+    announce: (&Context, &[Event]),
 ) -> Result<(Box<dyn Tx>, OrgTurn), ApiError> {
     let turn = state.org_turn(&project.org_id).await?;
     let mut tx = state.store.begin().await?;
@@ -260,6 +252,8 @@ async fn insert_all(
     for (assembly, rows) in &prepared.refs {
         tx.replace_assembly_refs(assembly, rows, 0).await?;
     }
+    let (ctx, events) = announce;
+    outbox::record_all(tx.as_mut(), state, ctx, events).await?;
     Ok((tx, turn))
 }
 

@@ -41,10 +41,11 @@ use oswx_server::pgbus::PgBus;
 use oswx_server::sessions::Sessions;
 use oswx_server::store::{
     AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
-    Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef, NewChange, NodeRow,
-    OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, PartRow, PasswordReset, PgStore,
-    PinnedComponent, Project, ProjectKind, ProjectMember, ProjectWithRole, RoomLease, SchemaStatus,
-    Session, SnapshotRow, SqliteStore, Store, Tx, UndoTarget, User, Version, VersionWithAuthor,
+    Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef, NewChange,
+    NewOutboxRow, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, OutboxRow,
+    PartRow, PasswordReset, PgStore, PinnedComponent, Project, ProjectKind, ProjectMember,
+    ProjectWithRole, RoomLease, SchemaStatus, Session, SnapshotRow, SqliteStore, Store, Tx,
+    UndoTarget, User, Version, VersionWithAuthor,
 };
 use oswx_server::{AppState, Settings};
 use reqwest::StatusCode;
@@ -114,6 +115,8 @@ pub struct TestServer {
     own_port: bool,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
+    /// Held: the outbox's job waits ([`TestServer::hold_outbox`]).
+    outbox_held: Mutex<Option<tokio::sync::OwnedRwLockWriteGuard<()>>>,
 }
 
 #[derive(Clone)]
@@ -568,6 +571,9 @@ impl TestServer {
         state: impl FnOnce(&mut AppState),
     ) -> (Self, Arc<FlakyStore>) {
         let mut handle = None;
+        // The outbox is held from the start: its job commits (to claim its lease, every second),
+        // and a test that shuts or fails commits means the requests' own.
+        let mut held = None;
         let mut server = Self::start_inner(
             Arc::new(NoExtensions),
             settings,
@@ -576,12 +582,14 @@ impl TestServer {
                 handle = Some(flaky.clone());
                 s.store = flaky;
                 state(s);
+                held = s.room_hooks.outbox_hold.clone().try_write_owned().ok();
             },
             journal,
         )
         .await;
         let flaky = handle.expect("the state function ran");
         server.store_kind = StoreKind::Flaky(flaky.clone());
+        server.outbox_held = Mutex::new(held);
         (server, flaky)
     }
 
@@ -632,6 +640,7 @@ impl TestServer {
         state.org_queue = oswx_server::org_queue::OrgQueue::default();
         // (Its own jobs: the first's stay with the first.)
         state.job_set = Arc::default();
+        state.outbox = Arc::default();
         let db = open_store(&state.settings, state.ext.as_ref()).await;
         let reopened: Arc<dyn Store> = db.store();
         match &self.store_kind {
@@ -724,6 +733,7 @@ impl TestServer {
         state.org_queue = oswx_server::org_queue::OrgQueue::default();
         // (Its own jobs: the first's stay with the first.)
         state.job_set = Arc::default();
+        state.outbox = Arc::default();
         state.after_commits = Arc::default();
         state.http = Arc::default();
         state.mail = Arc::new(oswx_server::mail::MailSends::new(s.max_mail_sends));
@@ -878,6 +888,7 @@ impl TestServer {
             own_port,
             stop: Some(stop),
             task: Some(task),
+            outbox_held: Mutex::default(),
         }
     }
 
@@ -949,6 +960,50 @@ impl TestServer {
         tokio::time::timeout(Duration::from_secs(60), self.state.purger.idle())
             .await
             .expect("the purger finishes");
+    }
+
+    /// Stops the outbox's job from delivering anything until [`TestServer::release_outbox`] (a
+    /// run in progress is waited for first), so that a test can look at the rows.
+    pub async fn hold_outbox(&self) {
+        let guard = self
+            .state
+            .room_hooks
+            .outbox_hold
+            .clone()
+            .write_owned()
+            .await;
+        *self
+            .outbox_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(guard);
+    }
+
+    /// Lets the outbox's job deliver again.
+    pub fn release_outbox(&self) {
+        self.outbox_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
+    /// Waits (10 s at most) until every readable `event` row of the outbox has been delivered.
+    pub async fn drained(&self) {
+        let store = self.db.store();
+        let delivered = async {
+            loop {
+                let rows = store
+                    .outbox_after(&["event"], 0, 10_000)
+                    .await
+                    .expect("the outbox is read");
+                if !rows.iter().any(oswx_server::outbox::readable) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), delivered)
+            .await
+            .expect("the outbox is drained");
     }
 
     /// The test database as this server opened it.
@@ -1429,6 +1484,7 @@ pub struct FlakyStore {
     fail_commit: Arc<AtomicBool>,
     fail_reverted_by: Arc<AtomicBool>,
     fail_head_writes: Arc<AtomicBool>,
+    fail_outbox_inserts: Arc<AtomicBool>,
     commit_then_fail: Arc<AtomicBool>,
     fail_document_insert: Arc<AtomicUsize>,
     fail_document_reads: AtomicBool,
@@ -1519,6 +1575,7 @@ impl FlakyStore {
             fail_commit: Arc::new(AtomicBool::new(false)),
             fail_reverted_by: Arc::new(AtomicBool::new(false)),
             fail_head_writes: Arc::new(AtomicBool::new(false)),
+            fail_outbox_inserts: Arc::new(AtomicBool::new(false)),
             project_read_delay: Mutex::new(Duration::ZERO),
             commit_then_fail: Arc::new(AtomicBool::new(false)),
             fail_document_insert: Arc::new(AtomicUsize::new(0)),
@@ -1757,6 +1814,7 @@ impl FlakyStore {
             fail_commit: self.fail_commit.clone(),
             fail_reverted_by: self.fail_reverted_by.clone(),
             fail_head_writes: self.fail_head_writes.clone(),
+            fail_outbox_inserts: self.fail_outbox_inserts.clone(),
             commit_then_fail: self.commit_then_fail.clone(),
             fail_document_insert: self.fail_document_insert.clone(),
             hang_commit: self.hang_commit.clone(),
@@ -1845,6 +1903,12 @@ impl FlakyStore {
         self.fail_head_writes.store(fail, Ordering::SeqCst);
     }
 
+    /// Makes every transaction's `insert_outbox` write its row and then report an error (`true`),
+    /// or delegate again (`false`).
+    pub fn fail_outbox_inserts(&self, fail: bool) {
+        self.fail_outbox_inserts.store(fail, Ordering::SeqCst);
+    }
+
     /// Makes every [`Store::project_by_id`] wait this long first.
     pub fn project_read_delay(&self, d: Duration) {
         *self
@@ -1880,6 +1944,15 @@ impl Store for FlakyStore {
         name: &str,
     ) -> anyhow::Result<Option<oswx_server::store::JobLeaseRow>> {
         self.inner().job_lease(name).await
+    }
+
+    async fn outbox_after(
+        &self,
+        kinds: &[&str],
+        after: i64,
+        limit: i64,
+    ) -> anyhow::Result<Vec<OutboxRow>> {
+        self.inner().outbox_after(kinds, after, limit).await
     }
 
     async fn begin(&self) -> anyhow::Result<Box<dyn Tx>> {
@@ -2421,6 +2494,7 @@ pub struct FlakyTx<'a> {
     fail_commit: Arc<AtomicBool>,
     fail_reverted_by: Arc<AtomicBool>,
     fail_head_writes: Arc<AtomicBool>,
+    fail_outbox_inserts: Arc<AtomicBool>,
     commit_then_fail: Arc<AtomicBool>,
     fail_document_insert: Arc<AtomicUsize>,
     hang_commit: Arc<AtomicBool>,
@@ -2499,6 +2573,7 @@ impl Tx for FlakyTx<'_> {
             fail_commit,
             fail_reverted_by,
             fail_head_writes: self.fail_head_writes.clone(),
+            fail_outbox_inserts: self.fail_outbox_inserts.clone(),
             commit_then_fail,
             fail_document_insert: self.fail_document_insert.clone(),
             hang_commit,
@@ -2583,6 +2658,18 @@ impl Tx for FlakyTx<'_> {
 
     async fn release_job_leases(&mut self, node_id: &str) -> anyhow::Result<()> {
         self.inner.release_job_leases(node_id).await
+    }
+
+    async fn insert_outbox(&mut self, row: &NewOutboxRow) -> anyhow::Result<bool> {
+        let written = self.inner.insert_outbox(row).await?;
+        if self.fail_outbox_inserts.load(Ordering::SeqCst) {
+            anyhow::bail!("the flaky store was told to fail outbox inserts");
+        }
+        Ok(written)
+    }
+
+    async fn delete_outbox(&mut self, ids: &[i64]) -> anyhow::Result<u64> {
+        self.inner.delete_outbox(ids).await
     }
 
     async fn insert_session(&mut self, session: &Session) -> anyhow::Result<()> {

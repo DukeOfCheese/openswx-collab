@@ -335,6 +335,8 @@ pub(super) enum Origin {
         check_stale: bool,
         /// Which locks refuse it.
         locks: super::LockRule,
+        /// Its outbox row, written with it.
+        event: Option<super::ServerChangeEvent>,
     },
     /// A revert from history a connection asked for (`change.revert`): judged as a change the
     /// server makes (stale since the reverted change), answered with `change.revert.result`.
@@ -984,6 +986,7 @@ impl Room {
                 reply: sc.reply,
                 check_stale: sc.options.check_stale,
                 locks: sc.options.locks,
+                event: sc.options.event,
             },
             author: Author {
                 client: Arc::from(SERVER_CLIENT),
@@ -1457,6 +1460,25 @@ impl Room {
         }
         let seq = d.accepted.seq;
         debug_assert_eq!(seq, self.tentative.seq + 1, "decided on the tentative head");
+        // Built now, so that a row that cannot be written fails this change alone, before the
+        // journal has it.
+        let outbox = match &item.origin {
+            Origin::Server { event, .. } => event.as_ref().map(|make| make(seq)).transpose(),
+            _ => Ok(None),
+        };
+        let outbox = match outbox {
+            Ok(outbox) => outbox,
+            Err(e) => {
+                tracing::error!("the event of a change of document {}: {e:#}", self.doc);
+                return self.answer_refused(
+                    item,
+                    RejectCode::ServerError,
+                    NOT_STORED,
+                    Vec::new(),
+                    None,
+                );
+            }
+        };
         let ticket = match item.ticket {
             Some(ticket) => ticket,
             None => {
@@ -1505,6 +1527,7 @@ impl Room {
                     r.rows.map(|rows| Extra::AssemblyRefs { rows, chosen })
                 }))
                 .chain(upgrade.map(|version| Extra::SetFormatVersion { version }))
+                .chain(outbox.map(|row| Extra::Outbox { row }))
                 .collect(),
         };
         if upgrade.is_some() {

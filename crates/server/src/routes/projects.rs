@@ -20,7 +20,8 @@ use crate::access::{
     CurrentUser, recheck_org, recheck_project, require_org, require_project, visible_projects,
 };
 use crate::error::{ApiError, ApiJson, ApiPath};
-use crate::ext::{Event, Quota, check_quota, emit};
+use crate::ext::{Event, Quota, check_quota};
+use crate::outbox;
 use crate::routes::RequestMeta;
 use crate::routes::orgs::clean_name;
 use crate::security::{OrgRole, ProjectRole};
@@ -159,12 +160,8 @@ async fn create_project(
         project: project.id.clone(),
         by: user.id,
     };
-    let ext = state.ext.clone();
-    state
-        .commit_then((tx, turn), |_| async {}, async move {
-            emit(&ext, &ctx, event).await
-        })
-        .await?;
+    outbox::record_all(tx.as_mut(), &state, &ctx, &[event]).await?;
+    state.commit((tx, turn)).await?;
     Ok((
         StatusCode::CREATED,
         Json(project_out(&project, ProjectRole::Owner)),
@@ -246,12 +243,13 @@ async fn update_project(
         events.push(Event::ProjectKindChanged {
             org: project.org_id.clone(),
             project: project.id.clone(),
-            kind: kind.as_str(),
+            kind: kind.as_str().into(),
             by: user.id.clone(),
         });
     }
+    outbox::record_all(tx.as_mut(), &state, &ctx, &events).await?;
     let answer = project_out(&project, role);
-    let (revoker, org, ext) = (state.clone(), project.org_id, state.ext.clone());
+    let (revoker, org) = (state.clone(), project.org_id);
     state
         .commit_then(
             (tx, turn),
@@ -270,11 +268,7 @@ async fn update_project(
                     });
                 }
             },
-            async move {
-                for event in events {
-                    emit(&ext, &ctx, event).await;
-                }
-            },
+            async {},
         )
         .await?;
     Ok(Json(answer))
@@ -324,7 +318,8 @@ async fn delete_project(
         project: project.id,
         by: user.id,
     };
-    let (revoker, ext) = (state.clone(), state.ext.clone());
+    outbox::record_all(tx.as_mut(), &state, &ctx, &[event]).await?;
+    let revoker = state.clone();
     let committed = state
         .commit_then(
             (tx, turn),
@@ -336,7 +331,7 @@ async fn delete_project(
                         .await;
                 }
             },
-            async move { emit(&ext, &ctx, event).await },
+            async {},
         )
         .await;
     // (Also after a commit that reported an error: the purger goes by what is marked.)
@@ -417,18 +412,18 @@ async fn set_member(
         org: project.org_id.clone(),
         project: project.id,
         user: user_id.clone(),
-        role: role.as_str(),
+        role: role.as_str().into(),
         by: user.id,
     };
+    outbox::record_all(tx.as_mut(), &state, &ctx, &[event]).await?;
     let (revoker, member, org) = (state.clone(), user_id.clone(), project.org_id);
-    let ext = state.ext.clone();
     state
         .commit_then(
             (tx, turn),
             |_| async move {
                 revoker.everywhere().drop_user(&member, &org).await;
             },
-            async move { emit(&ext, &ctx, event).await },
+            async {},
         )
         .await?;
     Ok(Json(json!({"user_id": user_id, "role": role.as_str()})))
@@ -461,15 +456,15 @@ async fn remove_member(
         user: user_id.clone(),
         by: user.id,
     };
+    outbox::record_all(tx.as_mut(), &state, &ctx, &[event]).await?;
     let (revoker, org) = (state.clone(), project.org_id);
-    let ext = state.ext.clone();
     state
         .commit_then(
             (tx, turn),
             |_| async move {
                 revoker.everywhere().drop_user(&user_id, &org).await;
             },
-            async move { emit(&ext, &ctx, event).await },
+            async {},
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)

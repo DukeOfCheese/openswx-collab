@@ -89,7 +89,7 @@ use tokio::time::Instant;
 use crate::hub::Online;
 use crate::security::ProjectRole;
 use crate::state::AppState;
-use crate::store::Id;
+use crate::store::{Id, NewOutboxRow};
 use util::Bounded;
 
 pub use conn::{ConnId, Heard, Outbox};
@@ -190,7 +190,7 @@ pub struct Hooks {
     pub stall: Arc<Stall>,
     /// Rooms of the documents named here panic when the hub's sweeper reaches them (a bug).
     pub panic_on_sweep: Arc<Mutex<std::collections::HashSet<String>>>,
-    /// Shut: the steps after a REST commit ([`crate::state::AppState::after_commit`]) wait here
+    /// Shut: the steps after a REST commit ([`crate::state::AppState::commit_then`]) wait here
     /// before they start (so that a test can drop the request meanwhile).
     pub after_commit: Arc<Gate>,
     /// How long a handshake waits for a room to take its join ([`JOIN_WAIT`]).
@@ -220,6 +220,10 @@ pub struct Hooks {
     pub live_tick: Duration,
     /// Set: the relay panics (once, the flag taken) at its next frame from the client (a bug).
     pub panic_in_relay: Arc<std::sync::atomic::AtomicBool>,
+    /// Held for writing: the outbox's job waits before its run.
+    pub outbox_hold: Arc<tokio::sync::RwLock<()>>,
+    /// Shut: [`crate::outbox::drain`] waits here once it has delivered, before it deletes.
+    pub outbox_before_delete: Arc<Gate>,
 }
 
 /// A gate tests shut to hold work at a point and open to let it go on.
@@ -377,6 +381,8 @@ impl Default for Hooks {
             slowest_reader: conn::SLOWEST_READER,
             live_tick: LIVE_TICK,
             panic_in_relay: Arc::default(),
+            outbox_hold: Arc::default(),
+            outbox_before_delete: Arc::default(),
         }
     }
 }
@@ -428,14 +434,20 @@ pub struct ServerChange {
 }
 
 /// How a change the server makes is judged.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct ServerChangeOptions {
     /// Refuse it (`stale`) if another client changed what it writes since the current head when it
     /// was asked for. Off: it lands whatever happened (a restore); ids are never prefix-checked.
     pub check_stale: bool,
     /// Which locks refuse it (`locked`); by default none do.
     pub locks: LockRule,
+    /// What the extensions are told if it is written, in the same transaction; `None`: nothing.
+    pub event: Option<ServerChangeEvent>,
 }
+
+/// Makes the outbox row of a change the server makes, once the room knows the change's seq. An
+/// error refuses the change before it reaches the journal.
+pub type ServerChangeEvent = Arc<dyn Fn(Seq) -> anyhow::Result<NewOutboxRow> + Send + Sync>;
 
 /// Which locks stand in the way of a change the server makes (it opts in to being stopped).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

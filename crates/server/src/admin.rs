@@ -22,9 +22,8 @@ use anyhow::{Context, bail};
 
 use crate::accounts::{AccountRefusal, set_disabled};
 use crate::config::{Database, Settings};
-use crate::ext::{
-    Context as ExtContext, Dialect, Event, Extensions, Migration, check_migrations, emit,
-};
+use crate::ext::{Context as ExtContext, Dialect, Event, Extensions, Migration, check_migrations};
+use crate::outbox;
 use crate::security::{PASSWORD_LEN, clean_email, hash_password};
 use crate::store::postgres::PgConfig;
 use crate::store::{
@@ -291,19 +290,20 @@ pub async fn create_admin(
                 (format!("created the server admin {email}"), id, false)
             }
         };
-        tx.commit()
-            .await
-            .context("the change could not be stored")?;
-        // Stored: the extensions hear of it, and nothing they do can undo it.
-        let ctx = ExtContext::cli();
+        // (A running server delivers them.)
+        let (ctx, at) = (ExtContext::cli(), now());
         if !was_admin {
             let granted = Event::ServerAdminGranted {
                 user: id.clone(),
                 by: None,
             };
-            emit(ext, &ctx, granted).await;
+            outbox::record(&mut *tx, ext.as_ref(), at, &ctx, &granted).await?;
         }
-        emit(ext, &ctx, Event::PasswordSetByOperator { user: id }).await;
+        let set = Event::PasswordSetByOperator { user: id };
+        outbox::record(&mut *tx, ext.as_ref(), at, &ctx, &set).await?;
+        tx.commit()
+            .await
+            .context("the change could not be stored")?;
         Ok(line)
     }
     .await;
@@ -334,17 +334,13 @@ pub async fn reset_password(
         tx.delete_user_sessions(&user.id).await?;
         tx.delete_user_password_resets(&user.id).await?;
         tx.clear_failed_sign_ins(&user.id).await?;
+        let set = Event::PasswordSetByOperator {
+            user: user.id.clone(),
+        };
+        outbox::record(&mut *tx, ext.as_ref(), now(), &ExtContext::cli(), &set).await?;
         tx.commit()
             .await
             .context("the change could not be stored")?;
-        emit(
-            ext,
-            &ExtContext::cli(),
-            Event::PasswordSetByOperator {
-                user: user.id.clone(),
-            },
-        )
-        .await;
         // The password is set: what follows cannot undo it. A server that is running counts
         // sign-ins per address; the count of the address is lifted (the other counts expire).
         // The hashes are keyed: with no cluster secret the running server's key lives in its
@@ -409,22 +405,26 @@ async fn set_account_disabled(
             Err(AccountRefusal::NoSuchAccount) => bail!("no account with the address {email}"),
             Err(refusal) => bail!("{refusal}"),
         };
+        if changed {
+            let user = user.id;
+            let event = if disabled {
+                Event::AccountDisabled { user, by: None }
+            } else {
+                Event::AccountEnabled { user, by: None }
+            };
+            outbox::record(&mut *tx, ext.as_ref(), now(), &ExtContext::cli(), &event).await?;
+        }
         tx.commit()
             .await
             .context("the change could not be stored")?;
         if !changed {
             let state = if disabled { "disabled" } else { "enabled" };
-            return Ok(format!("account {email} is already {state}"));
-        }
-        let ctx = ExtContext::cli();
-        let user = user.id;
-        if disabled {
-            emit(ext, &ctx, Event::AccountDisabled { user, by: None }).await;
+            Ok(format!("account {email} is already {state}"))
+        } else if disabled {
             Ok(format!(
                 "account {email} disabled; its sessions ended (open documents close within 30 s)"
             ))
         } else {
-            emit(ext, &ctx, Event::AccountEnabled { user, by: None }).await;
             Ok(format!("account {email} enabled"))
         }
     }

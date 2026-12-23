@@ -1086,8 +1086,10 @@ struct Heard(std::sync::Mutex<Vec<String>>);
 
 #[async_trait::async_trait]
 impl oswx_server::ext::Extensions for Heard {
-    async fn on_event(&self, _ctx: &oswx_server::ext::Context, event: &oswx_server::ext::Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let event = &delivery.event;
         self.0.lock().unwrap().push(format!("{event:?}"));
+        Ok(())
     }
 }
 
@@ -1210,10 +1212,10 @@ async fn a_commit_that_lands_but_reports_an_error_still_closes_connections() {
     flaky.commit_then_fail(false);
     assert_eq!(status, 500, "the outcome is reported as an error");
     assert_eq!(b.closed().await.0, 4403, "the removal landed: Bob goes");
-    assert!(
-        !heard.any("ProjectMemberRemoved"),
-        "nothing is announced for an uncertain commit"
-    );
+    // The commit took effect, so its event is there with it, whatever the request was told.
+    server.release_outbox();
+    server.drained().await;
+    assert!(heard.any("ProjectMemberRemoved"));
 }
 
 #[tokio::test]
@@ -1241,6 +1243,8 @@ async fn a_commit_that_fails_closes_nobody_and_announces_nothing() {
             .contains(&format!("drop_user {bob_id} {}", world.org))
     );
     assert!(alive(&mut b).await, "the role did not change: Bob stays");
+    server.release_outbox();
+    server.drained().await;
     assert!(!heard.any("ProjectMemberRemoved"));
 }
 

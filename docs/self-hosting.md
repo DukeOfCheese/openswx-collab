@@ -308,7 +308,13 @@ can still get in) and logs that at most once a minute. A request head must arriv
 Three of them watch sign-in guessing: `oswx_collab_sign_in_failures_total` (wrong passwords, on this
 server), `oswx_collab_rate_limited_total{limit="L1|L2|R1|O1|N1|N2|C1"}` (requests refused by each limit, on
 this server; see the 429 paragraph below for what each is) and the gauge `oswx_collab_sign_in_alarm` (1
-while the alarm is on). **Make the token
+while the alarm is on). With an edition whose extensions take events, the gauge
+`oswx_collab_outbox_oldest_seconds` is the age of the oldest event waiting to be delivered: 0 when none waits or
+this server does not deliver (in a cluster one server does). A value that keeps growing usually means the
+extension is not taking an event (this server's log names the row it stopped at), and later events pile up in
+the database until it does. It also grows while a row written by a newer version waits (during a rolling
+upgrade).
+**Make the token
 long and random** (`openssl rand -hex 32`): it is compared in constant time, but it is all that stands
 between the internet and the server's counters. Better still, do not route `/metrics` through the public
 proxy at all.
@@ -642,11 +648,21 @@ refuses something the answer is 402, or another 4xx with a code (see "Refusals b
 What an extension author should know, as the open server keeps it:
 
 - **Hooks are told who acts.** The refusing and notifying hooks (`may_add_member`, `member_added`,
-  `member_removed`, `before_org_delete`, `quota`, `on_event`) take a `Context`: the account, the hash of the session (never
+  `member_removed`, `before_org_delete`, `quota`) take a `Context`: the account, the hash of the session (never
   the token), the address, the `User-Agent` (at most 256 characters), the `x-oswx-client` header and the
   request's id. A command line action has the client `cli`. A hook is bounded by `hook_timeout` (5 s): one
-  that times out or panics is a refusal (409) when it is asked before the change, and is logged and ignored
-  when it is told after it.
+  that times out or panics is a refusal (409) when it is asked before the change. A member hook that does so
+  after the change is logged and ignored; `on_event` is tried again (below). `on_event` gets the same context
+  as `Delivery.ctx`.
+- **Events.** An event is stored with the change it is about and then given to `on_event`, **at least once**:
+  until it answers `Ok` the same event comes again, with the same `Delivery.id`, and later events wait. The
+  stored row holds the request's address and user agent until it is delivered. An extension that returns
+  `false` from `wants_events` has no events stored.
+- **Events that stay.** Some stored events are never delivered: those no version running here can read, and
+  those still waiting when the edition is replaced by the open server or its `wants_events` turns `false`
+  (then no job runs, and `oswx_collab_outbox_oldest_seconds` says 0). They hold addresses, even after the
+  account is deleted. `DELETE FROM event_outbox`, while no server is running, removes them, and loses those
+  events.
 - **Routes** come in groups (`ExtRoutes`), each with its own body limit (up to 64 MiB) and time limit
   (1 s to 600 s). They may not set a fallback or repeat a route the server has. A request with a method
   a route does not have gets the server's own 405, which runs outside an extension's layers (a guard, a header). A route

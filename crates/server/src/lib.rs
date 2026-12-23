@@ -34,6 +34,7 @@ pub mod metrics;
 pub mod oauth;
 pub mod online;
 pub mod org_queue;
+pub mod outbox;
 pub mod pgbus;
 pub mod project_copy;
 #[cfg(test)]

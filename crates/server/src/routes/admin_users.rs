@@ -9,7 +9,8 @@
 //!
 //! Both answer 403 `needs a server admin` to anyone else. The change is one transaction
 //! ([`crate::accounts::set_disabled`], which the command line shares); what follows the commit
-//! (closing the account's connections on every node, telling the extensions) cannot undo it.
+//! (closing the account's connections on every node) cannot undo it. The event for the extensions
+//! is written to the outbox in that transaction.
 
 use axum::Router;
 use axum::extract::State;
@@ -20,7 +21,8 @@ use serde_json::{Value, json};
 use crate::access::CurrentUser;
 use crate::accounts::{AccountRefusal, set_disabled};
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
-use crate::ext::{Event, emit};
+use crate::ext::Event;
+use crate::outbox;
 use crate::routes::RequestMeta;
 use crate::routes::orgs::load_user;
 use crate::security::clean_email;
@@ -103,9 +105,18 @@ async fn set_account_disabled(
         Err(AccountRefusal::NoSuchAccount) => return Err(ApiError::NotFound(NO_SUCH_ACCOUNT)),
         Err(refusal) => return Err(ApiError::Conflict(refusal.to_string())),
     };
-    let (revoker, announcer) = (state.clone(), state.clone());
-    let (user, admin, disabled) = (user_id.clone(), current.id.clone(), body.disabled);
-    let announced = user.clone();
+    let (user, disabled) = (user_id.clone(), body.disabled);
+    if changed {
+        let (user, by) = (user.clone(), Some(current.id.clone()));
+        let event = if disabled {
+            Event::AccountDisabled { user, by }
+        } else {
+            Event::AccountEnabled { user, by }
+        };
+        let now = state.clock.now();
+        outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &event).await?;
+    }
+    let revoker = state.clone();
     state
         .commit_then(
             tx,
@@ -125,18 +136,7 @@ async fn set_account_disabled(
                     revoker.everywhere().forget_user(&user).await;
                 }
             },
-            async move {
-                if changed {
-                    let by = Some(admin);
-                    let user = announced;
-                    let event = if disabled {
-                        Event::AccountDisabled { user, by }
-                    } else {
-                        Event::AccountEnabled { user, by }
-                    };
-                    emit(&announcer.ext, &ctx, event).await;
-                }
-            },
+            async {},
         )
         .await?;
     Ok(axum::Json(

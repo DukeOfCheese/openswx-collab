@@ -4,9 +4,10 @@
 //! Every method has a default that does nothing (or allows everything), which is the open-source
 //! server, [`NoExtensions`].
 //!
-//! The server never calls a hook directly: it goes through the functions of this module, which run
-//! each call on a task of its own, wait at most [`Extensions::hook_timeout`] for it, and never while
-//! a database transaction is open (so a slow hook delays only its own request):
+//! The server never calls a hook directly: each call goes through this module, which runs it on a
+//! task of its own and waits at most [`Extensions::hook_timeout`] for it, never while a database
+//! transaction is open (so a slow hook delays only its own request, or for an event the deliveries
+//! after it):
 //!
 //! - The refusing hooks are asked **before the request's transaction begins**:
 //!   [`check_seat`] ([`Extensions::may_add_member`], then [`Extensions::quota`] for
@@ -24,15 +25,20 @@
 //!   that what was approved still holds (e.g. the member count has not grown) and otherwise answers
 //!   409 "try again" without asking again.
 //! - The notifying hooks are called **after the commit**, after the session cache and the open
-//!   documents have been updated and after any email: [`notify_member_added`],
-//!   [`notify_member_removed`] and [`emit`] ([`Extensions::on_event`]). A timeout or panic is logged
-//!   and ignored: the request has already happened. (The Python server called the member hooks inside
-//!   its transaction so they could write to it; an extension here keeps its own state.)
+//!   documents have been updated and after any email: [`notify_member_added`] and
+//!   [`notify_member_removed`]. A timeout or panic is logged and ignored: the request has already
+//!   happened. (The Python server called the member hooks inside its transaction so they could write
+//!   to it; an extension here keeps its own state.)
+//! - Events ([`Extensions::on_event`]) are delivered by the outbox ([`crate::outbox`]): an event is
+//!   written in the transaction of its change, and a job delivers it afterwards. Delivery is at least
+//!   once: after a failure (an error, a timeout or a panic) or a crash the same event comes again,
+//!   with the same [`Delivery::id`], and it is retried until the hook answers `Ok`.
 //!
 //! The refusing and notifying hooks are told who acts and from where, in a [`Context`] (the request's account, session,
 //! address, user agent and client, and its request id); a command line action has
 //! [`Context::cli`].
 
+use std::borrow::Cow;
 use std::fmt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -43,8 +49,10 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::task::JoinHandle;
 
 use crate::error::ApiError;
+use crate::jobs::AbortOnDrop;
 use crate::state::AppState;
 use crate::store::Id;
 
@@ -57,7 +65,12 @@ pub const HOOK_FAILED: &str =
 
 /// Something that happened, for an audit log ([`Extensions::on_event`]). Events carry ids and the
 /// acting account, never names, email addresses, tokens or content. `by` is the account that did it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+///
+/// **A stored format** ([`crate::outbox`]): an event waits in the database as JSON and is read back
+/// by whichever version runs then, newer or (in a rolling upgrade) older. A new field is an
+/// `Option` or has a `#[serde(default)]`; a variant or a field is never renamed (nor a field
+/// removed); a newer node's row must stay readable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Event {
@@ -94,7 +107,7 @@ pub enum Event {
     MemberAdded {
         org: Id,
         user: Id,
-        role: &'static str,
+        role: Cow<'static, str>,
     },
     /// Someone left an organisation or was removed from it (and from its projects).
     MemberRemoved { org: Id, user: Id, by: Id },
@@ -102,7 +115,7 @@ pub enum Event {
     MemberRoleChanged {
         org: Id,
         user: Id,
-        role: &'static str,
+        role: Cow<'static, str>,
         by: Id,
     },
     /// An invite was made.
@@ -128,7 +141,7 @@ pub enum Event {
     ProjectKindChanged {
         org: Id,
         project: Id,
-        kind: &'static str,
+        kind: Cow<'static, str>,
         by: Id,
     },
     /// A project was deleted with everything in it.
@@ -138,7 +151,7 @@ pub enum Event {
         org: Id,
         project: Id,
         user: Id,
-        role: &'static str,
+        role: Cow<'static, str>,
         by: Id,
     },
     /// Someone's role in a project was taken away.
@@ -249,6 +262,70 @@ pub enum Event {
     /// An owner began downloading an organisation's export (which may not have been read to its
     /// end).
     OrgExported { org: Id, by: Id },
+}
+
+impl Event {
+    /// The organisation it happened in; `None` for what happens to an account alone.
+    pub fn org(&self) -> Option<&str> {
+        match self {
+            Self::OrgCreated { org, .. }
+            | Self::OrgRenamed { org, .. }
+            | Self::MemberAdded { org, .. }
+            | Self::MemberRemoved { org, .. }
+            | Self::MemberRoleChanged { org, .. }
+            | Self::InviteCreated { org, .. }
+            | Self::InviteAccepted { org, .. }
+            | Self::InviteRevoked { org, .. }
+            | Self::ProjectCreated { org, .. }
+            | Self::ProjectCopied { org, .. }
+            | Self::ProjectRenamed { org, .. }
+            | Self::ProjectKindChanged { org, .. }
+            | Self::ProjectDeleted { org, .. }
+            | Self::ProjectMemberSet { org, .. }
+            | Self::ProjectMemberRemoved { org, .. }
+            | Self::DocumentCreated { org, .. }
+            | Self::DocumentRenamed { org, .. }
+            | Self::DocumentMoved { org, .. }
+            | Self::DocumentDeleted { org, .. }
+            | Self::DocumentRestored { org, .. }
+            | Self::VersionCreated { org, .. }
+            | Self::VersionDeleted { org, .. }
+            | Self::FolderCreated { org, .. }
+            | Self::FolderRenamed { org, .. }
+            | Self::FolderMoved { org, .. }
+            | Self::FolderDeleted { org, .. }
+            | Self::OrgDeleted { org, .. }
+            | Self::OrgExported { org, .. } => Some(org),
+            Self::Registered { .. }
+            | Self::SignedIn { .. }
+            | Self::RegisteredWithProvider { .. }
+            | Self::SignedInWithProvider { .. }
+            | Self::ProviderLinked { .. }
+            | Self::ProviderUnlinked { .. }
+            | Self::SignedOut { .. }
+            | Self::PasswordChanged { .. }
+            | Self::PasswordResetRequested { .. }
+            | Self::PasswordResetCompleted { .. }
+            | Self::AccountDeleted { .. }
+            | Self::AccountExported { .. }
+            | Self::AccountDisabled { .. }
+            | Self::AccountEnabled { .. }
+            | Self::ServerAdminGranted { .. }
+            | Self::PasswordSetByOperator { .. } => None,
+        }
+    }
+}
+
+/// One delivery of an [`Event`] to [`Extensions::on_event`]. It may be repeated (a crash between
+/// the delivery and its removal from the outbox), with the same `id`.
+#[derive(Debug, Clone)]
+pub struct Delivery {
+    pub id: i64,
+    pub created_at: f64,
+    /// The directory event it came from (4c2); `None` when it was written here.
+    pub source_id: Option<i64>,
+    pub ctx: Context,
+    pub event: Event,
 }
 
 /// The databases the server runs on, for [`Extensions::migrations`].
@@ -395,7 +472,10 @@ pub const REFUSAL_URL_MAX: usize = 2_048;
 
 /// Who acts and from where, for every hook. What the server could read of the request is here
 /// bounded and never trusted further than that; a field the request did not give is `None`.
-#[derive(Clone, Default, Serialize)]
+///
+/// **A stored format** ([`crate::outbox`]), as [`Event`] is: a new field is an `Option` or has a
+/// `#[serde(default)]`; a field is never renamed or removed; a newer node's row must stay readable.
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Context {
     /// The account that acts (the one registering or signing in, for those requests).
     pub actor: Option<Id>,
@@ -666,8 +746,28 @@ pub trait Extensions: Send + Sync + 'static {
         Vec::new()
     }
 
-    /// Something happened (an audit sink). Called after the change is committed, last.
-    async fn on_event(&self, _ctx: &Context, _event: &Event) {}
+    /// Whether [`Extensions::on_event`] is wanted: when not, nothing is written to the outbox and
+    /// its job does not run. Synchronous and without I/O.
+    fn wants_events(&self) -> bool {
+        true
+    }
+
+    /// Something happened (an audit sink). Delivered after the change is committed, by the node
+    /// that holds the job, in id order among the rows committed when a run reads them
+    /// ([`crate::outbox`]). An `Err` (or a panic, or no answer within
+    /// [`Extensions::hook_timeout`]) is tried again, and later events wait; a delivery can also
+    /// be repeated after a crash, with the same [`Delivery::id`].
+    ///
+    /// A call is aborted when its time is up or its run ends (the node drains, stops or is out of
+    /// place), but that takes effect only where the call awaits: in a failure, two deliveries of
+    /// one id can overlap. Recognise a repeat with a unique key (an insert that cannot be made
+    /// twice), not with a check followed by an insert.
+    ///
+    /// The server does not log the error this returns (it could say what was in the event): log
+    /// your own reason, without personal data.
+    async fn on_event(&self, _delivery: &Delivery) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     /// May this organisation have one more of `what`? Asked before the transaction; `Err(reason)`
     /// refuses.
@@ -704,7 +804,33 @@ pub trait Extensions: Send + Sync + 'static {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoExtensions;
 
-impl Extensions for NoExtensions {}
+impl Extensions for NoExtensions {
+    fn wants_events(&self) -> bool {
+        false
+    }
+}
+
+/// Why a hook call gave no answer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Unanswered {
+    Panicked,
+    TimedOut(Duration),
+}
+
+impl Unanswered {
+    /// Logs it, with the hook's name and the organisation's id, if any.
+    pub(crate) fn log(self, hook: &'static str, org: &str) {
+        match self {
+            Self::Panicked => tracing::error!(hook, org, "an extension hook panicked"),
+            Self::TimedOut(timeout) => tracing::error!(
+                hook,
+                org,
+                ?timeout,
+                "an extension hook did not answer in time"
+            ),
+        }
+    }
+}
 
 /// How a hook call ended.
 enum Outcome<T> {
@@ -714,8 +840,9 @@ enum Outcome<T> {
 }
 
 /// Runs one hook call on a task of its own and waits at most the extension's timeout for it. A
-/// call that takes longer is cancelled. A timeout or panic is logged (with the hook's name and the
-/// organisation's id, if any) and reported as [`Outcome::Failed`].
+/// call that takes longer is aborted (where it next awaits). A timeout or panic is logged (with
+/// the hook's name and the organisation's id, if any) and reported as [`Outcome::Failed`]. The
+/// call goes on if this future is dropped.
 async fn run<T, F, Fut>(
     ext: &Arc<dyn Extensions>,
     hook: &'static str,
@@ -727,24 +854,24 @@ where
     F: FnOnce(Arc<dyn Extensions>) -> Fut,
     Fut: Future<Output = T> + Send + 'static,
 {
-    let timeout = ext.hook_timeout();
-    let task = tokio::spawn(call(ext.clone()));
-    let abort = task.abort_handle();
-    match tokio::time::timeout(timeout, task).await {
-        Ok(Ok(answer)) => Outcome::Answered(answer),
-        Ok(Err(_)) => {
-            tracing::error!(hook, org, "an extension hook panicked");
+    let mut task = tokio::spawn(call(ext.clone()));
+    match wait(ext.hook_timeout(), &mut task).await {
+        Ok(answer) => Outcome::Answered(answer),
+        Err(why) => {
+            why.log(hook, org);
             Outcome::Failed
         }
+    }
+}
+
+/// Waits at most `timeout` for a hook call's task, and aborts one that takes longer.
+async fn wait<T>(timeout: Duration, task: &mut JoinHandle<T>) -> Result<T, Unanswered> {
+    match tokio::time::timeout(timeout, &mut *task).await {
+        Ok(Ok(answer)) => Ok(answer),
+        Ok(Err(_)) => Err(Unanswered::Panicked),
         Err(_) => {
-            abort.abort();
-            tracing::error!(
-                hook,
-                org,
-                ?timeout,
-                "an extension hook did not answer in time"
-            );
-            Outcome::Failed
+            task.abort();
+            Err(Unanswered::TimedOut(timeout))
         }
     }
 }
@@ -850,13 +977,22 @@ pub async fn notify_member_removed(ext: &Arc<dyn Extensions>, ctx: &Context, org
     .await;
 }
 
-/// [`Extensions::on_event`], after the commit, last.
-pub async fn emit(ext: &Arc<dyn Extensions>, ctx: &Context, event: Event) {
-    let c = ctx.clone();
-    run(ext, "on_event", "", move |e| async move {
-        e.on_event(&c, &event).await;
-    })
-    .await;
+/// One call of [`Extensions::on_event`], on a task of its own, which is aborted when its time is
+/// up and when this future is dropped (the run ended: another node may deliver the same event).
+/// Errs when the extension did not take the delivery: with `None` when it answered an error,
+/// which is not passed on (it could say what was in the event). Nothing is logged here: the
+/// caller, which tries again, says it ([`crate::outbox`]).
+pub(crate) async fn deliver(
+    ext: &Arc<dyn Extensions>,
+    delivery: Delivery,
+) -> Result<(), Option<Unanswered>> {
+    let e = ext.clone();
+    let mut task = AbortOnDrop(tokio::spawn(async move { e.on_event(&delivery).await }));
+    match wait(ext.hook_timeout(), &mut task.0).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(None),
+        Err(why) => Err(Some(why)),
+    }
 }
 
 /// [`Extensions::me_info`]: what the extension adds to `GET /api/me`. A panic is logged (its
@@ -898,6 +1034,268 @@ pub async fn deliver_bus_gap(ext: &Arc<dyn Extensions>) {
 mod tests {
     use super::*;
 
+    /// One value of each variant: the match has no wildcard arm, so a new variant does not
+    /// compile until it is added to the chain.
+    fn every_event() -> Vec<Event> {
+        let id = || Id::from("an_id");
+        let next = |event: &Event| -> Option<Event> {
+            use Event as E;
+            Some(match event {
+                E::Registered { .. } => E::SignedIn { user: id() },
+                E::SignedIn { .. } => E::RegisteredWithProvider {
+                    user: id(),
+                    provider: "google".into(),
+                },
+                E::RegisteredWithProvider { .. } => E::SignedInWithProvider { user: id() },
+                E::SignedInWithProvider { .. } => E::ProviderLinked {
+                    user: id(),
+                    provider: "google".into(),
+                },
+                E::ProviderLinked { .. } => E::ProviderUnlinked {
+                    user: id(),
+                    provider: "google".into(),
+                },
+                E::ProviderUnlinked { .. } => E::SignedOut { user: id() },
+                E::SignedOut { .. } => E::PasswordChanged { user: id() },
+                E::PasswordChanged { .. } => E::PasswordResetRequested { user: id() },
+                E::PasswordResetRequested { .. } => E::PasswordResetCompleted { user: id() },
+                E::PasswordResetCompleted { .. } => E::OrgCreated {
+                    org: id(),
+                    by: id(),
+                },
+                E::OrgCreated { .. } => E::OrgRenamed {
+                    org: id(),
+                    by: id(),
+                },
+                E::OrgRenamed { .. } => E::MemberAdded {
+                    org: id(),
+                    user: id(),
+                    role: "member".into(),
+                },
+                E::MemberAdded { .. } => E::MemberRemoved {
+                    org: id(),
+                    user: id(),
+                    by: id(),
+                },
+                E::MemberRemoved { .. } => E::MemberRoleChanged {
+                    org: id(),
+                    user: id(),
+                    role: "member".into(),
+                    by: id(),
+                },
+                E::MemberRoleChanged { .. } => E::InviteCreated {
+                    org: id(),
+                    invite: id(),
+                    by: id(),
+                },
+                E::InviteCreated { .. } => E::InviteAccepted {
+                    org: id(),
+                    invite: id(),
+                    by: id(),
+                },
+                E::InviteAccepted { .. } => E::InviteRevoked {
+                    org: id(),
+                    invite: id(),
+                    by: id(),
+                },
+                E::InviteRevoked { .. } => E::ProjectCreated {
+                    org: id(),
+                    project: id(),
+                    by: id(),
+                },
+                E::ProjectCreated { .. } => E::ProjectCopied {
+                    org: id(),
+                    project: id(),
+                    from: id(),
+                    documents: 7,
+                    by: id(),
+                },
+                E::ProjectCopied { .. } => E::ProjectRenamed {
+                    org: id(),
+                    project: id(),
+                    by: id(),
+                },
+                E::ProjectRenamed { .. } => E::ProjectKindChanged {
+                    org: id(),
+                    project: id(),
+                    kind: "member".into(),
+                    by: id(),
+                },
+                E::ProjectKindChanged { .. } => E::ProjectDeleted {
+                    org: id(),
+                    project: id(),
+                    by: id(),
+                },
+                E::ProjectDeleted { .. } => E::ProjectMemberSet {
+                    org: id(),
+                    project: id(),
+                    user: id(),
+                    role: "member".into(),
+                    by: id(),
+                },
+                E::ProjectMemberSet { .. } => E::ProjectMemberRemoved {
+                    org: id(),
+                    project: id(),
+                    user: id(),
+                    by: id(),
+                },
+                E::ProjectMemberRemoved { .. } => E::DocumentCreated {
+                    org: id(),
+                    project: id(),
+                    document: id(),
+                    by: id(),
+                },
+                E::DocumentCreated { .. } => E::DocumentRenamed {
+                    org: id(),
+                    project: id(),
+                    document: id(),
+                    by: id(),
+                },
+                E::DocumentRenamed { .. } => E::DocumentMoved {
+                    org: id(),
+                    project: id(),
+                    document: id(),
+                    folder: Some(id()),
+                    by: id(),
+                },
+                E::DocumentMoved { .. } => E::DocumentDeleted {
+                    org: id(),
+                    project: id(),
+                    document: id(),
+                    by: id(),
+                },
+                E::DocumentDeleted { .. } => E::DocumentRestored {
+                    org: id(),
+                    project: id(),
+                    document: id(),
+                    seq: 7,
+                    by: id(),
+                },
+                E::DocumentRestored { .. } => E::VersionCreated {
+                    org: id(),
+                    project: id(),
+                    document: id(),
+                    version: id(),
+                    by: id(),
+                },
+                E::VersionCreated { .. } => E::VersionDeleted {
+                    org: id(),
+                    project: id(),
+                    document: id(),
+                    version: id(),
+                    by: id(),
+                },
+                E::VersionDeleted { .. } => E::FolderCreated {
+                    org: id(),
+                    project: id(),
+                    folder: id(),
+                    by: id(),
+                },
+                E::FolderCreated { .. } => E::FolderRenamed {
+                    org: id(),
+                    project: id(),
+                    folder: id(),
+                    by: id(),
+                },
+                E::FolderRenamed { .. } => E::FolderMoved {
+                    org: id(),
+                    project: id(),
+                    folder: id(),
+                    parent: Some(id()),
+                    by: id(),
+                },
+                E::FolderMoved { .. } => E::FolderDeleted {
+                    org: id(),
+                    project: id(),
+                    folder: id(),
+                    by: id(),
+                },
+                E::FolderDeleted { .. } => E::AccountDeleted { user: id() },
+                E::AccountDeleted { .. } => E::AccountExported { user: id() },
+                E::AccountExported { .. } => E::AccountDisabled {
+                    user: id(),
+                    by: Some(id()),
+                },
+                E::AccountDisabled { .. } => E::AccountEnabled {
+                    user: id(),
+                    by: Some(id()),
+                },
+                E::AccountEnabled { .. } => E::ServerAdminGranted {
+                    user: id(),
+                    by: Some(id()),
+                },
+                E::ServerAdminGranted { .. } => E::PasswordSetByOperator { user: id() },
+                E::PasswordSetByOperator { .. } => E::OrgDeleted {
+                    org: id(),
+                    by: id(),
+                },
+                E::OrgDeleted { .. } => E::OrgExported {
+                    org: id(),
+                    by: id(),
+                },
+                E::OrgExported { .. } => return None,
+            })
+        };
+        std::iter::successors(Some(Event::Registered { user: id() }), next).collect()
+    }
+
+    /// Rows written by earlier versions are still read: these strings are as they were written,
+    /// and are not changed when a type is.
+    #[test]
+    fn stored_events_and_contexts_are_still_read() {
+        let event = |text: &str| serde_json::from_str::<Event>(text).unwrap();
+        assert_eq!(
+            event(
+                r#"{"type":"project_member_set","org":"o","project":"p","user":"u","role":"viewer","by":"a"}"#
+            ),
+            Event::ProjectMemberSet {
+                org: "o".into(),
+                project: "p".into(),
+                user: "u".into(),
+                role: "viewer".into(),
+                by: "a".into(),
+            }
+        );
+        assert_eq!(
+            event(
+                r#"{"type":"project_kind_changed","org":"o","project":"p","kind":"library","by":"a"}"#
+            ),
+            Event::ProjectKindChanged {
+                org: "o".into(),
+                project: "p".into(),
+                kind: "library".into(),
+                by: "a".into(),
+            }
+        );
+        assert_eq!(
+            event(r#"{"type":"account_disabled","user":"u","by":null}"#),
+            Event::AccountDisabled {
+                user: "u".into(),
+                by: None,
+            }
+        );
+        let context: Context = serde_json::from_str(
+            r#"{"actor":"u","session_hash":"h","address":"192.0.2.1","user_agent":"agent","client":null,"request_id":"r"}"#,
+        )
+        .unwrap();
+        assert_eq!(context.actor.as_deref(), Some("u"));
+        assert_eq!(context.session_hash.as_deref(), Some("h"));
+        assert_eq!(context.address.as_deref(), Some("192.0.2.1"));
+        assert_eq!(context.user_agent.as_deref(), Some("agent"));
+        assert_eq!(context.client, None);
+        assert_eq!(context.request_id.as_deref(), Some("r"));
+    }
+
+    #[test]
+    fn every_event_survives_the_round_trip() {
+        let events = every_event();
+        assert_eq!(events.len(), 44);
+        for event in events {
+            let text = serde_json::to_string(&event).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+        }
+    }
+
     /// A migration of the scope `both`.
     fn m(id: &'static str, sql: &'static str) -> Migration {
         Migration {
@@ -913,7 +1311,7 @@ mod tests {
             org: "o".into(),
             project: "p".into(),
             user: "u".into(),
-            role: "viewer",
+            role: "viewer".into(),
             by: "a".into(),
         };
         assert_eq!(
@@ -965,7 +1363,7 @@ mod tests {
             panic!("a broken notification")
         }
 
-        async fn on_event(&self, _ctx: &Context, _event: &Event) {
+        async fn on_event(&self, _delivery: &Delivery) -> anyhow::Result<()> {
             std::future::pending().await
         }
     }
@@ -1078,12 +1476,14 @@ mod tests {
             .unwrap_err();
         assert_eq!((e.status().as_u16(), e.detail()), (409, HOOK_FAILED));
         notify_member_added(&ext, &Context::default(), &org, &"u".to_owned()).await;
-        emit(
-            &ext,
-            &Context::default(),
-            Event::SignedIn { user: "u".into() },
-        )
-        .await;
+        let delivery = Delivery {
+            id: 1,
+            created_at: 0.0,
+            source_id: None,
+            ctx: Context::default(),
+            event: Event::SignedIn { user: "u".into() },
+        };
+        assert!(deliver(&ext, delivery).await.is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 

@@ -385,11 +385,13 @@ struct Recorder(std::sync::Mutex<Vec<Value>>);
 
 #[async_trait::async_trait]
 impl oswx_server::ext::Extensions for Recorder {
-    async fn on_event(&self, _ctx: &oswx_server::ext::Context, event: &oswx_server::ext::Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let event = &delivery.event;
         self.0
             .lock()
             .unwrap()
             .push(serde_json::to_value(event).unwrap());
+        Ok(())
     }
 }
 
@@ -475,6 +477,7 @@ async fn deleting_a_folder_with_its_contents_deletes_all_of_it() {
     assert_eq!(folders.as_array().unwrap().len(), 1);
 
     // After the commit: a document_deleted per document, and folder_deleted.
+    server.drained().await;
     let events = recorder.0.lock().unwrap().clone();
     let deleted: Vec<&Value> = events
         .iter()

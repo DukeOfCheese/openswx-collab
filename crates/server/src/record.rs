@@ -21,7 +21,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use oswx_core::{MAX_DEPTH, MAX_NAME, Op, Path, Plain, Seq, Write};
 
-use crate::store::Id;
+use crate::store::{Id, NewOutboxRow};
 
 /// How far the MessagePack reader may recurse in a stored value (as the core's frame reader).
 const PARSE_DEPTH: usize = 2 * oswx_core::wire::MAX_NESTING + 4;
@@ -78,6 +78,9 @@ pub enum Extra {
     /// An upgrade: the document's `format_version` becomes `version`, in the record's own
     /// transaction (so the column and the journal never disagree).
     SetFormatVersion { version: i64 },
+    /// What the extensions are told of this change: an outbox row, written in the record's own
+    /// transaction, so that it exists exactly when the change does.
+    Outbox { row: NewOutboxRow },
 }
 
 /// A component of an assembly, the part it refers to and the state of that part it is pinned to.
@@ -254,6 +257,8 @@ mod tests {
     use oswx_core::{Pos, Value};
 
     use super::*;
+    use crate::ext::{Context, Event};
+    use crate::store::OutboxRow;
 
     fn path(segs: &[&str]) -> Path {
         segs.iter().map(|s| Arc::from(*s)).collect()
@@ -268,6 +273,58 @@ mod tests {
         ]);
         let removed = BTreeSet::from([path(&["features", "f2"])]);
         (writes, removed)
+    }
+
+    #[test]
+    fn a_records_debug_output_hides_what_its_outbox_row_holds() {
+        let ctx = Context {
+            session_hash: Some("secret-session-hash".into()),
+            address: Some("203.0.113.77".into()),
+            user_agent: Some("SecretAgent/9".into()),
+            ..Context::default()
+        };
+        let event = Event::DocumentRestored {
+            org: "o".into(),
+            project: "p".into(),
+            document: "d".into(),
+            seq: 2,
+            by: "u".into(),
+        };
+        let row = crate::outbox::row(1.0, &ctx, &event).unwrap();
+        let held = OutboxRow {
+            id: 1,
+            created_at: row.created_at,
+            org_id: row.org_id.clone(),
+            kind: row.kind.into(),
+            payload: row.payload.clone(),
+            source_id: None,
+        };
+        let length = format!("payload_len: {}", row.payload.len());
+        let record = Record {
+            document: "d".into(),
+            seq: 2,
+            parent_seq: 1,
+            epoch: 1,
+            author: "u".into(),
+            client_id: None,
+            change_id: None,
+            command: "restore".into(),
+            ops: Bytes::new(),
+            inverse: Bytes::new(),
+            paths: Bytes::new(),
+            reads: Bytes::new(),
+            undo_of: None,
+            reverts: None,
+            created_at: 1.0,
+            extra: vec![Extra::Outbox { row }],
+        };
+        for shown in [format!("{record:?}"), format!("{held:?}")] {
+            for secret in ["secret-session-hash", "203.0.113.77", "SecretAgent/9"] {
+                assert!(held.payload.contains(secret), "the row holds {secret}");
+                assert!(!shown.contains(secret), "{shown}");
+            }
+            assert!(shown.contains(&length), "{shown}");
+        }
     }
 
     #[test]

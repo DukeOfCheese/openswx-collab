@@ -42,7 +42,8 @@ which speaks only protocol 1, and is changed only for fixes to that line.
     heartbeat, fencing, supervision of the node's parts, the start guard).
   - `journal.rs` (the one writer that makes changes durable, in batches), `lease.rs` (who holds a
     document, fenced by epoch), `hub.rs` (open rooms; drops connections whose access ended), `ws.rs` (the
-    WebSocket handshake), `snapshot.rs`, `record.rs`.
+    WebSocket handshake), `snapshot.rs`, `record.rs` (what a journal record holds; a restore's event
+    travels with it as `record::Extra::Outbox`).
   - `routes/`: REST (accounts, organisations, projects, folders, documents, blobs, history, assemblies,
     leaving, and `project_copy.rs`, the route of `POST /api/projects/{id}/copy`).
   - Next to it in `src/` (not in `routes/`): `access.rs` (roles; `org_view` is the library rule: a member of
@@ -59,6 +60,8 @@ which speaks only protocol 1, and is changed only for fixes to that line.
     `metrics.rs`, `admin.rs` (`migrate`, `db-status`, `create-admin`, `disable-account`, `enable-account`),
     `ext.rs` (`Extensions`: what a paid edition plugs in; the refusing and notifying hooks take a
     `Context`, and a refusing hook refuses with `Refusal`), `error.rs` (`ApiError`), `clock.rs`.
+  - `outbox.rs` (events for the extension: written in the transaction of their change, then delivered in id
+    order, at least once, by the job `outbox.events`).
   - `ext_db.rs` (an extension's SQL access to its own tables, on both databases), `jobs.rs` (named jobs
     that run once per cluster under a lease fenced by epoch; only `JobLease::fence` writes are exclusive),
     `accounts.rs` (disabling and enabling an account, shared by the route and the commands),
@@ -85,8 +88,11 @@ which speaks only protocol 1, and is changed only for fixes to that line.
 2. **A change is all or nothing.** In the room, a change is judged against the tentative head and handed
    to the journal; only when the journal reports it durable does the durable head move, then the change is
    broadcast and its sender told `change.accepted`. Nothing that can fail runs after that report. In REST,
-   everything that can fail happens before the commit; what follows it (revoking connections, events,
-   mail) goes in `commit_then` and must not be able to undo or fail the request.
+   everything that can fail happens before the commit, and that includes the events: write them in the
+   change's transaction with `outbox::record` (`outbox::record_all` for several), never in `commit_then`.
+   What follows the commit (revoking connections, notices to open rooms, mail, the member hooks) goes in
+   `commit_then` and must not be able to undo or fail the request; a request with nothing to follow commits
+   with `AppState::commit`.
 3. **State is shared between versions.** Documents, the conflict index and the room's heads are
    persistent values: a change makes a new version that shares what it did not touch. Never mutate one in
    place. If you add or change an operation, `writes()`, `removed()` and `apply()` must agree about
@@ -101,7 +107,8 @@ which speaks only protocol 1, and is changed only for fixes to that line.
    message that other people receive.
 7. **Tokens are stored hashed** (SHA-256). Never log a token, a password, an invite, a login code or
    document content; a panic is logged with its location only. `Debug` of anything holding a secret
-   redacts it. The same for email and IP addresses: `rate_counts.key` and `sign_in_networks` hold
+   redacts it. An outbox row holds the client's address and user agent until it is delivered: log its id and
+   kind only. The same for email and IP addresses: `rate_counts.key` and `sign_in_networks` hold
    HMAC-SHA256 hashes, keyed from the cluster secret (or a random key kept in memory), never stored in the
    database. They keep the text out of tables and logs but are **not anonymous** (whoever has the key can
    recover a /24 or an address by guessing), so `sign_in_networks` is personal data: kept 90 days

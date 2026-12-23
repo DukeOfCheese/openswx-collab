@@ -39,7 +39,8 @@ use crate::content::{
     without_local_keys,
 };
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, detail_response};
-use crate::ext::{Context, Event, Quota, check_quota, emit};
+use crate::ext::{Context, Event, Quota, check_quota};
+use crate::outbox;
 use crate::record::{AssemblyRef, ChosenPart};
 use crate::routes::RequestMeta;
 use crate::routes::assemblies::in_use;
@@ -391,28 +392,33 @@ async fn create(
         created_at: now,
     };
     state.blobs.put(&key, bytes).await?;
-    let role =
-        match insert_document(&state, &user, &document, &snapshot, &references, &org_id).await {
-            Ok(role) => role,
-            Err(InsertError::BeforeCommit(err)) => {
-                forget_snapshot(&state, &key).await;
-                return Err(err);
-            }
-            Err(InsertError::Commit(err, role)) => {
-                settle_commit_error(&state, &document, &key, err).await?;
-                role
-            }
-        };
     let event = Event::DocumentCreated {
-        org: org_id,
+        org: org_id.clone(),
         project: project_id,
         document: document.id.clone(),
-        by: user.id,
+        by: user.id.clone(),
     };
-    let ext = state.ext.clone();
-    state
-        .after_commit(async move { emit(&ext, &ctx, event).await })
-        .await;
+    let role = match insert_document(
+        &state,
+        &user,
+        &document,
+        &snapshot,
+        &references,
+        &org_id,
+        (&ctx, &event),
+    )
+    .await
+    {
+        Ok(role) => role,
+        Err(InsertError::BeforeCommit(err)) => {
+            forget_snapshot(&state, &key).await;
+            return Err(err);
+        }
+        Err(InsertError::Commit(err, role)) => {
+            settle_commit_error(&state, &document, &key, err).await?;
+            role
+        }
+    };
     Ok((StatusCode::CREATED, ApiJson(doc_out(&document, Some(role)))))
 }
 
@@ -521,7 +527,8 @@ struct References {
 
 /// The transaction of [`create_document`]: the caller's role and the folder read again, then the
 /// document and its snapshot row, and for an assembly its references, each part locked and found
-/// still there (422 as the reference check otherwise). Answers the caller's role.
+/// still there (422 as the reference check otherwise), and the event of the creation (`announce`)
+/// in the outbox. Answers the caller's role.
 async fn insert_document(
     state: &AppState,
     user: &CurrentUser,
@@ -529,6 +536,7 @@ async fn insert_document(
     snapshot: &SnapshotRow,
     references: &References,
     org_id: &str,
+    announce: (&Context, &Event),
 ) -> Result<ProjectRole, InsertError> {
     // (Given up when this returns: right after its commit.)
     let _turn = state.org_turn(org_id).await?;
@@ -565,6 +573,8 @@ async fn insert_document(
             .collect();
         tx.replace_assembly_refs(&document.id, &rows, 0).await?;
     }
+    let (ctx, event) = announce;
+    outbox::record_all(tx.as_mut(), state, ctx, std::slice::from_ref(event)).await?;
     if let Err(err) = tx.commit().await {
         return Err(InsertError::Commit(err, role));
     }
@@ -660,14 +670,8 @@ async fn patch_document(
             by: user.id.clone(),
         });
     }
-    let ext = state.ext.clone();
-    state
-        .commit_then((tx, turn), |_| async {}, async move {
-            for event in events {
-                emit(&ext, &ctx, event).await;
-            }
-        })
-        .await?;
+    outbox::record_all(tx.as_mut(), &state, &ctx, &events).await?;
+    state.commit((tx, turn)).await?;
     Ok(ApiJson(doc_out(&doc, Some(role))))
 }
 
@@ -714,7 +718,8 @@ async fn delete_document(
         document: doc.id.clone(),
         by: user.id,
     };
-    let (revoker, ext) = (state.clone(), state.ext.clone());
+    outbox::record_all(tx.as_mut(), &state, &ctx, &[event]).await?;
+    let revoker = state.clone();
     state
         .commit_then(
             (tx, turn),
@@ -724,7 +729,7 @@ async fn delete_document(
                     .close_document(&doc.id, "the document was deleted")
                     .await;
             },
-            async move { emit(&ext, &ctx, event).await },
+            async {},
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)

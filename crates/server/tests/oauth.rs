@@ -1507,12 +1507,14 @@ struct Recording(Arc<Events>);
 
 #[async_trait]
 impl Extensions for Recording {
-    async fn on_event(&self, _ctx: &oswx_server::ext::Context, event: &Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let event = &delivery.event;
         self.0
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(event.clone());
+        Ok(())
     }
 }
 
@@ -1528,6 +1530,7 @@ async fn sign_ins_links_and_unlinks_are_events() {
         .post("/api/me/providers/github/unlink", Some(&token), json!({}))
         .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
+    server.drained().await;
     let got = events.0.lock().unwrap().clone();
     let user = || ada.clone();
     assert_eq!(

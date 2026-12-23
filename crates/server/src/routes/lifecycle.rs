@@ -71,7 +71,8 @@ use crate::blobs::{blob_key, is_sha256};
 use crate::content::{blob_refs, json_from_plain, ops_blob_refs};
 use crate::error::{ApiError, ApiJson, ApiPath, detail_response};
 use crate::export::{Archive, ExportKind, Pipe, close_entry, download};
-use crate::ext::{Context, Event, check_org_delete, emit, notify_member_removed};
+use crate::ext::{Event, check_org_delete, notify_member_removed};
+use crate::outbox;
 use crate::routes::RequestMeta;
 use crate::routes::auth::{CHECKED_PASSWORD_MAX, confirm, max_len};
 use crate::routes::history::{history_entry_of, rows_within, stored_ops};
@@ -79,7 +80,7 @@ use crate::routes::orgs::{NAME_MAX, load_user};
 use crate::security::OrgRole;
 use crate::snapshot::{LoadError, state_at};
 use crate::state::{AppState, Committed};
-use crate::store::{Id, Org, User};
+use crate::store::{Org, User};
 
 /// What a deleted account is called from then on.
 pub const DELETED_NAME: &str = "Deleted user";
@@ -102,8 +103,8 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/api/orgs/{org_id}/export", get(export_org).head(no_head))
 }
 
-/// `HEAD` on an export: 405. (Left to `get`, it would start the export, take a place and tell
-/// the extensions, only to throw the body away.)
+/// `HEAD` on an export: 405. (Left to `get`, it would start the export, take a place and record
+/// an event, only to throw the body away.)
 async fn no_head() -> Response {
     let mut response = detail_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed");
     response
@@ -123,7 +124,7 @@ struct ConfirmIn {
 /// then, in one transaction, the account read again (401 if it went meanwhile), the organisations
 /// it alone owns (409), the server's last admin (409), and the emptying. After the commit, and
 /// also when the commit reported an error (it may have taken effect), its sessions are forgotten
-/// and its document connections closed; then the extensions hear of it.
+/// and its document connections closed. The events are written to the outbox in the transaction.
 async fn delete_account(
     State(state): State<AppState>,
     current: CurrentUser,
@@ -175,8 +176,20 @@ async fn delete_account(
     let orgs = tx.user_org_ids(&me.id).await?;
     // (`.invalid` can never be delivered to.)
     let freed = format!("deleted-{}@deleted.invalid", me.id);
-    tx.erase_user(&me.id, &freed, DELETED_NAME, state.clock.now())
-        .await?;
+    let now = state.clock.now();
+    tx.erase_user(&me.id, &freed, DELETED_NAME, now).await?;
+    for org in &orgs {
+        let left = Event::MemberRemoved {
+            org: org.clone(),
+            user: me.id.clone(),
+            by: me.id.clone(),
+        };
+        outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &left).await?;
+    }
+    let gone = Event::AccountDeleted {
+        user: me.id.clone(),
+    };
+    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &gone).await?;
 
     let (revoker, revoked) = (state.clone(), me.id.clone());
     let (ext, user) = (state.ext.clone(), me.id.clone());
@@ -194,15 +207,8 @@ async fn delete_account(
             async move {
                 for org in orgs {
                     notify_member_removed(&ext, &ctx, &org, &user).await;
-                    let left = Event::MemberRemoved {
-                        org,
-                        user: user.clone(),
-                        by: user.clone(),
-                    };
-                    emit(&ext, &ctx, left).await;
                 }
                 tracing::info!(user = %user, "account deleted");
-                emit(&ext, &ctx, Event::AccountDeleted { user }).await;
             },
         )
         .await?;
@@ -220,9 +226,14 @@ async fn export_account(
     let ctx = meta.context(Some(&current));
     let me = load_user(&state, &current).await?;
     let place = state.exports.place(&me.id, ExportKind::Account)?;
+    let exported = Event::AccountExported {
+        user: me.id.clone(),
+    };
+    // Before anything is sent: an export that cannot be recorded is not made.
+    outbox::record_alone(&state, &ctx, &exported).await?;
     let (writer, id) = (state.clone(), me.id.clone());
     let body = download(&state.exports, place, "account", id, move |pipe| {
-        write_account_export(writer, ctx, me, pipe)
+        write_account_export(writer, me, pipe)
     });
     Ok((
         [
@@ -234,20 +245,7 @@ async fn export_account(
         .into_response())
 }
 
-async fn write_account_export(
-    state: AppState,
-    ctx: Context,
-    me: User,
-    mut out: Pipe,
-) -> anyhow::Result<()> {
-    emit(
-        &state.ext,
-        &ctx,
-        Event::AccountExported {
-            user: me.id.clone(),
-        },
-    )
-    .await;
+async fn write_account_export(state: AppState, me: User, mut out: Pipe) -> anyhow::Result<()> {
     let store = state.store.as_ref();
     let page_rows = state.exports.page_rows();
     let providers: Vec<String> = store
@@ -353,8 +351,8 @@ struct DeleteOrgIn {
 /// deletes the organisation's rows. After the commit, and also when the commit reported an error,
 /// every open document of the organisation closes. Only after a commit that took effect, the
 /// organisation's blobs and its documents' snapshots are removed from storage (a failure there is
-/// logged and leaves files behind: the organisation is gone either way) and the extensions hear
-/// of it.
+/// logged and leaves files behind: the organisation is gone either way) and the `member_removed`
+/// hook is called. The event is written to the outbox in the transaction.
 async fn delete_org(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -400,10 +398,16 @@ async fn delete_org(
     // storage is removed afterwards, a little at a time (`crate::purge`).
     let documents = tx.org_document_ids(&org.id).await?;
     let members = tx.org_member_ids(&org.id).await?;
-    tx.mark_org_deleted(&org.id, state.clock.now()).await?;
+    let now = state.clock.now();
+    tx.mark_org_deleted(&org.id, now).await?;
+    let deleted = Event::OrgDeleted {
+        org: org.id.clone(),
+        by: user.id,
+    };
+    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &deleted).await?;
 
     let (revoker, open) = (state.clone(), documents.clone());
-    let (after, org_id, by) = (state.clone(), org.id, user.id);
+    let (after, org_id) = (state.clone(), org.id);
     let committed = state
         .commit_then(
             (tx, turn),
@@ -420,8 +424,6 @@ async fn delete_org(
                     notify_member_removed(&after.ext, &ctx, &org_id, member).await;
                 }
                 tracing::info!(org = %org_id, "organisation deleted");
-                let deleted = Event::OrgDeleted { org: org_id, by };
-                emit(&after.ext, &ctx, deleted).await;
             },
         )
         .await;
@@ -447,9 +449,15 @@ async fn export_org(
         .ok_or(ApiError::NotFound(NO_SUCH_ORG))?;
     let place = state.exports.place(&user.id, ExportKind::Org)?;
     let disposition = HeaderValue::from_str(&content_disposition(&org.name))?;
-    let (writer, id, by) = (state.clone(), org.id.clone(), user.id);
+    let exported = Event::OrgExported {
+        org: org.id.clone(),
+        by: user.id,
+    };
+    // Before anything is sent: an export that cannot be recorded is not made.
+    outbox::record_alone(&state, &ctx, &exported).await?;
+    let (writer, id) = (state.clone(), org.id.clone());
     let body = download(&state.exports, place, "organisation", id, move |pipe| {
-        write_org_export(writer, ctx, org, by, pipe)
+        write_org_export(writer, org, pipe)
     });
     Ok((
         [
@@ -500,18 +508,7 @@ fn content_disposition(org_name: &str) -> String {
     format!("attachment; filename*=utf-8''{quoted}")
 }
 
-async fn write_org_export(
-    state: AppState,
-    ctx: Context,
-    org: Org,
-    by: Id,
-    pipe: Pipe,
-) -> anyhow::Result<()> {
-    let exported = Event::OrgExported {
-        org: org.id.clone(),
-        by,
-    };
-    emit(&state.ext, &ctx, exported).await;
+async fn write_org_export(state: AppState, org: Org, pipe: Pipe) -> anyhow::Result<()> {
     let store = state.store.as_ref();
     let now = state.clock.now();
     let mut archive = Archive::new(pipe, now);

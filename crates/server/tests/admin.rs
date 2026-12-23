@@ -130,7 +130,7 @@ impl Place {
         if self.schema.is_some() {
             let said = said.unwrap();
             assert!(
-                said.starts_with("database at none (an empty database); this server needs 7"),
+                said.starts_with("database at none (an empty database); this server needs 8"),
                 "{said}"
             );
             let ours = ext.migrations(Dialect::Postgres).len();
@@ -240,7 +240,7 @@ async fn an_empty_database_gets_the_servers_schema_and_then_the_extensions() {
             admin::db_status(&place.settings(auto_migrate), &ext)
                 .await
                 .unwrap(),
-            "database at 7; this server needs 7; extension migrations at 2, this server needs 2"
+            "database at 8; this server needs 8; extension migrations at 2, this server needs 2"
         );
     }
 }
@@ -254,14 +254,14 @@ async fn an_older_database_gets_them_from_migrate_or_at_start_when_that_is_allow
         admin::db_status(&place.settings(true), &NoExtensions)
             .await
             .unwrap(),
-        "database at 7; this server needs 7"
+        "database at 8; this server needs 8"
     );
     let ext = Ext(vec![FIRST, SECOND]);
     assert_eq!(
         admin::db_status(&place.settings(false), &ext)
             .await
             .unwrap(),
-        "database at 7; this server needs 7; extension migrations at 0, this server needs 2"
+        "database at 8; this server needs 8; extension migrations at 0, this server needs 2"
     );
     // A server that may not upgrade by itself does not start, and says what to do.
     let refused = schema_error(start(&place, false, &ext).await);
@@ -282,13 +282,13 @@ async fn an_older_database_gets_them_from_migrate_or_at_start_when_that_is_allow
     // `migrate` applies them whatever the setting says.
     assert_eq!(
         admin::migrate(&place.settings(false), &ext).await.unwrap(),
-        "schema 7: up to date; extension migrations 0 -> 2"
+        "schema 8: up to date; extension migrations 0 -> 2"
     );
     assert_eq!(place.recorded().await, vec![1, 2]);
     start(&place, false, &ext).await.unwrap();
     assert_eq!(
         admin::migrate(&place.settings(false), &ext).await.unwrap(),
-        "schema 7: up to date; extension migrations 2: up to date"
+        "schema 8: up to date; extension migrations 2: up to date"
     );
 
     // A later version of the extension brings a third: only that one is applied (the first two
@@ -316,7 +316,7 @@ async fn migrate_builds_an_empty_database_with_both() {
     place.nothing_yet(&ext).await;
     assert_eq!(
         admin::migrate(&place.settings(false), &ext).await.unwrap(),
-        "schema none -> 7; extension migrations 0 -> 2"
+        "schema none -> 8; extension migrations 0 -> 2"
     );
     assert_eq!(place.recorded().await, vec![1, 2]);
     // Without an extension nothing is said of extensions.
@@ -326,13 +326,13 @@ async fn migrate_builds_an_empty_database_with_both() {
         admin::migrate(&plain.settings(false), &NoExtensions)
             .await
             .unwrap(),
-        "schema none -> 7"
+        "schema none -> 8"
     );
     assert_eq!(
         admin::migrate(&plain.settings(false), &NoExtensions)
             .await
             .unwrap(),
-        "schema 7: up to date"
+        "schema 8: up to date"
     );
 }
 
@@ -423,7 +423,7 @@ async fn a_database_an_extension_cannot_stand_on_is_refused() {
         admin::db_status(&place.settings(false), &NoExtensions)
             .await
             .unwrap(),
-        "database at 7; this server needs 7; extension migrations at 2, this server needs 0"
+        "database at 8; this server needs 8; extension migrations at 2, this server needs 0"
     );
 
     // A record with a gap, or one somebody wrote by hand.
@@ -879,28 +879,47 @@ async fn an_extension_whose_dialects_have_different_steps_is_refused_before_anyt
 
 // ------------------------------------------------------------------ events and disabling
 
+/// The events waiting in the outbox of the database at `settings`, in the order they were
+/// written. (The commands deliver nothing: a running server does.)
+async fn waiting(settings: &Settings) -> Vec<(oswx_server::ext::Context, oswx_server::ext::Event)> {
+    let db = Db::connect(settings).await.unwrap();
+    let rows = db.store().outbox_after(&["event"], 0, 100).await.unwrap();
+    db.close().await;
+    rows.iter()
+        .map(|row| {
+            let payload: serde_json::Value = serde_json::from_str(&row.payload).unwrap();
+            (
+                serde_json::from_value(payload["ctx"].clone()).unwrap(),
+                serde_json::from_value(payload["event"].clone()).unwrap(),
+            )
+        })
+        .collect()
+}
+
 /// An extension that keeps what it is told.
 #[derive(Default)]
 struct Seen(std::sync::Mutex<Vec<(oswx_server::ext::Context, oswx_server::ext::Event)>>);
 
 #[async_trait::async_trait]
 impl Extensions for Seen {
-    async fn on_event(&self, ctx: &oswx_server::ext::Context, event: &oswx_server::ext::Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let ctx = &delivery.ctx;
+        let event = &delivery.event;
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((ctx.clone(), event.clone()));
+        Ok(())
     }
 }
 
 #[tokio::test]
-async fn cli_commands_emit_events() {
+async fn cli_commands_record_events() {
     use oswx_server::ext::Event;
     let place = Place::new().await;
     let settings = place.settings(true);
     let seen = Arc::new(Seen::default());
     let ext: Arc<dyn Extensions> = seen.clone();
-    let events = || seen.0.lock().unwrap().clone();
 
     admin::create_admin(&settings, &ext, "ada@example.com", None, PASSWORD)
         .await
@@ -944,7 +963,7 @@ async fn cli_commands_emit_events() {
         .unwrap();
     assert_eq!(said, "account ada@example.com enabled");
 
-    let got = events();
+    let got = waiting(&settings).await;
     let kinds: Vec<Event> = got.iter().map(|(_, e)| e.clone()).collect();
     assert_eq!(
         kinds,
@@ -978,7 +997,8 @@ async fn cli_commands_emit_events() {
     admin::create_admin(&settings, &ext, "bob@example.com", None, PASSWORD)
         .await
         .unwrap();
-    assert_eq!(events().len(), got.len() + 1);
+    assert_eq!(waiting(&settings).await.len(), got.len() + 1);
+    assert!(seen.0.lock().unwrap().is_empty(), "no server delivers");
 }
 
 #[tokio::test]
@@ -990,7 +1010,7 @@ async fn cli_disable_refuses_the_last_admin() {
     admin::create_admin(&settings, &ext, "ada@example.com", None, PASSWORD)
         .await
         .unwrap();
-    let before = seen.0.lock().unwrap().len();
+    let before = waiting(&settings).await.len();
     let refused = admin::disable_account(&settings, &ext, "ada@example.com")
         .await
         .unwrap_err();
@@ -1009,7 +1029,11 @@ async fn cli_disable_refuses_the_last_admin() {
         .await
         .unwrap_err();
     assert_eq!(bad.to_string(), "not an email address");
-    assert_eq!(seen.0.lock().unwrap().len(), before, "nothing was emitted");
+    assert_eq!(
+        waiting(&settings).await.len(),
+        before,
+        "nothing was recorded"
+    );
     let db = Db::connect(&settings).await.unwrap();
     let ada = db
         .store()

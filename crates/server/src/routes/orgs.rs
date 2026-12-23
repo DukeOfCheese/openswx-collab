@@ -33,9 +33,10 @@ use serde_json::{Value, json};
 use crate::access::{CurrentUser, parse_role, recheck_org, require_org};
 use crate::error::{ApiError, ApiJson, ApiPath};
 use crate::ext::{
-    Context, Event, Extensions, check_seat, emit, notify_member_added, notify_member_removed,
+    Context, Event, Extensions, check_seat, notify_member_added, notify_member_removed,
 };
 use crate::mail::{Mailed, invite_text, send_after_commit};
+use crate::outbox;
 use crate::routes::RequestMeta;
 use crate::security::{OrgRole, ProjectRole, RateLimit, clean_email, new_token, token_hash};
 use crate::state::AppState;
@@ -214,14 +215,8 @@ async fn create_org(
         org: org.id.clone(),
         by: user.id,
     };
-    let ext = state.ext.clone();
-    state
-        .commit_then(
-            tx,
-            |_| async {},
-            async move { emit(&ext, &ctx, event).await },
-        )
-        .await?;
+    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &event).await?;
+    state.commit(tx).await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({"id": org.id, "name": org.name, "role": "owner", "members": 1})),
@@ -246,12 +241,8 @@ async fn rename_org(
         org: org_id.clone(),
         by: user.id,
     };
-    let ext = state.ext.clone();
-    state
-        .commit_then((tx, turn), |_| async {}, async move {
-            emit(&ext, &ctx, event).await
-        })
-        .await?;
+    outbox::record_all(&mut *tx, &state, &ctx, &[event]).await?;
+    state.commit((tx, turn)).await?;
     Ok(Json(json!({"id": org_id, "name": name})))
 }
 
@@ -314,18 +305,18 @@ async fn set_member_role(
     let event = Event::MemberRoleChanged {
         org: org_id.clone(),
         user: user_id.clone(),
-        role: role.as_str(),
+        role: role.as_str().into(),
         by: user.id,
     };
     let (revoker, member) = (state.clone(), user_id.clone());
-    let ext = state.ext.clone();
+    outbox::record_all(&mut *tx, &state, &ctx, &[event]).await?;
     state
         .commit_then(
             (tx, turn),
             |_| async move {
                 revoker.everywhere().drop_user(&member, &org_id).await;
             },
-            async move { emit(&ext, &ctx, event).await },
+            async {},
         )
         .await?;
     Ok(Json(json!({"user_id": user_id, "role": role.as_str()})))
@@ -366,8 +357,10 @@ async fn remove_member(
         by: user.id,
     };
     let (revoker, member, org) = (state.clone(), user_id.clone(), org_id.clone());
+    outbox::record_all(&mut *tx, &state, &ctx, &[event]).await?;
     let ext = state.ext.clone();
-    // Access goes first: their open documents close before any extension hears of it.
+    // Access goes first: their open documents close before the `member_removed` hook is called.
+    // (The event is delivered by the outbox, in its own time.)
     state
         .commit_then(
             (tx, turn),
@@ -376,7 +369,6 @@ async fn remove_member(
             },
             async move {
                 notify_member_removed(&ext, &ctx, &org_id, &user_id).await;
-                emit(&ext, &ctx, event).await;
             },
         )
         .await?;
@@ -577,6 +569,7 @@ async fn create_invite(
         invite: invite.id.clone(),
         by: user.id,
     };
+    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &event).await?;
     let after = state.clone();
     let emailed = state
         .commit_then((tx, turn), |_| async {}, async move {
@@ -587,7 +580,6 @@ async fn create_invite(
                 // the answer.
                 emailed = send_after_commit(&after, to, subject, text).await == Mailed::Sent;
             }
-            emit(&after.ext, &ctx, event).await;
             emailed
         })
         .await?;
@@ -635,12 +627,8 @@ async fn revoke_invite(
         invite: invite_id,
         by: user.id,
     };
-    let ext = state.ext.clone();
-    state
-        .commit_then((tx, turn), |_| async {}, async move {
-            emit(&ext, &ctx, event).await
-        })
-        .await?;
+    outbox::record_all(&mut *tx, &state, &ctx, &[event]).await?;
+    state.commit((tx, turn)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -750,8 +738,8 @@ pub(crate) async fn approve_invite_by_hash(
     }))
 }
 
-/// What accepting an invite did, to report once the transaction is committed
-/// ([`Accepted::announce`]).
+/// What accepting an invite did, to record in its transaction ([`Accepted::record`]) and to tell
+/// the hook once that is committed ([`Accepted::notify`]).
 #[derive(Debug)]
 pub(crate) struct Accepted {
     org: Id,
@@ -771,32 +759,36 @@ impl Approval {
 }
 
 impl Accepted {
-    /// Tells the extensions: `member_added` and the events. Run after the commit
+    /// Writes the events to the outbox in `tx`, the transaction that accepted the invite.
+    pub(crate) async fn record(
+        &self,
+        tx: &mut dyn Tx,
+        ext: &dyn Extensions,
+        now: f64,
+        ctx: &Context,
+    ) -> anyhow::Result<()> {
+        if self.joined {
+            let added = Event::MemberAdded {
+                org: self.org.clone(),
+                user: self.user.clone(),
+                role: self.role.as_str().into(),
+            };
+            outbox::record(tx, ext, now, ctx, &added).await?;
+        }
+        let accepted = Event::InviteAccepted {
+            org: self.org.clone(),
+            invite: self.invite.clone(),
+            by: self.user.clone(),
+        };
+        outbox::record(tx, ext, now, ctx, &accepted).await
+    }
+
+    /// The `member_added` hook, if they joined. Run after the commit
     /// ([`AppState::commit_then`]).
-    pub(crate) async fn announce(self, ext: Arc<dyn Extensions>, ctx: Context) {
+    pub(crate) async fn notify(self, ext: Arc<dyn Extensions>, ctx: Context) {
         if self.joined {
             notify_member_added(&ext, &ctx, &self.org, &self.user).await;
-            emit(
-                &ext,
-                &ctx,
-                Event::MemberAdded {
-                    org: self.org.clone(),
-                    user: self.user.clone(),
-                    role: self.role.as_str(),
-                },
-            )
-            .await;
         }
-        emit(
-            &ext,
-            &ctx,
-            Event::InviteAccepted {
-                org: self.org,
-                invite: self.invite,
-                by: self.user,
-            },
-        )
-        .await;
     }
 }
 
@@ -923,11 +915,14 @@ async fn accept(
         "org": {"id": invite.org_id, "name": approval.org_name},
         "role": accepted.role.as_str(),
     });
+    accepted
+        .record(&mut *tx, state.ext.as_ref(), now, &ctx)
+        .await?;
     state
         .commit_then(
             (tx, turn),
             |_| async {},
-            accepted.announce(state.ext.clone(), ctx),
+            accepted.notify(state.ext.clone(), ctx),
         )
         .await?;
     Ok(Json(answer))

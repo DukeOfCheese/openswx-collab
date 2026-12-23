@@ -10,6 +10,7 @@ use std::sync::Arc;
 use common::*;
 use oswx_core::wire::{ChangeEvent, ClientMsg, RejectCode, ServerMsg};
 use oswx_core::{Op, Rules, Seq, Value};
+use oswx_server::room::{ServerChangeError, ServerChangeOptions};
 use oswx_server::store::Id;
 use serde_json::{Value as Json, json};
 
@@ -1752,11 +1753,13 @@ struct Recorder(std::sync::Mutex<Vec<Json>>);
 
 #[async_trait::async_trait]
 impl oswx_server::ext::Extensions for Recorder {
-    async fn on_event(&self, _ctx: &oswx_server::ext::Context, event: &oswx_server::ext::Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let event = &delivery.event;
         self.0
             .lock()
             .unwrap()
             .push(serde_json::to_value(event).unwrap());
+        Ok(())
     }
 }
 
@@ -1829,6 +1832,8 @@ async fn a_restore_that_finds_the_target_being_written_answers_once_it_is_durabl
         assert_eq!((*status, body.clone()), (200, json!({"seq": 2})));
         assert!(*head >= 2, "answered before seq 2 was durable: {answers:?}");
     }
+    server.release_outbox();
+    server.drained().await;
     let events = recorder.restores();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["seq"], 2);
@@ -1852,12 +1857,167 @@ async fn when_the_restore_being_waited_for_is_refused_the_other_one_is_written()
     );
     assert_eq!(answers[1].0, 500);
     assert!(answers[0].2 >= 2);
+    server.release_outbox();
+    server.drained().await;
     let events = recorder.restores();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(
         depth(&content(&server, &doc, &world.admin, "?seq=2").await),
         10
     );
+}
+
+/// The `document_restored` rows waiting in the outbox.
+async fn restored_rows(server: &TestServer) -> usize {
+    let rows = server
+        .db()
+        .store()
+        .outbox_after(&["event"], 0, 10_000)
+        .await;
+    rows.unwrap()
+        .iter()
+        .filter(|r| r.payload.contains("\"document_restored\""))
+        .count()
+}
+
+#[tokio::test]
+async fn a_restore_and_its_event_are_one_write() {
+    let before = Arc::new(Recorder::default());
+    let after = Arc::new(Recorder::default());
+    let ext = before.clone();
+    let first = TestServer::start_custom(|_| {}, move |s| s.ext = ext).await;
+    let world = World::new(&first).await.unwrap();
+    let doc = world.document(&first, None, None, None).await;
+    let mut a = Live::connect(&first, &doc, &world.admin).await;
+    assert_eq!(a.change(vec![set_depth(20)], vec![], vec![]).await.seq(), 1);
+    // The first node delivers nothing; the second is another process, with its own memory.
+    first.hold_outbox().await;
+    let second = first.second_node_ext(after.clone(), |_| {}).await;
+    assert_eq!(
+        restore(&first, &doc, &world.admin, json!({"seq": 0})).await,
+        (200, json!({"seq": 2}))
+    );
+    let gone = first.state.node_id.clone();
+    first.crash().await;
+    // (The dead node's row is made old, rather than waiting `dead_after` out.)
+    second
+        .sql(&format!(
+            "UPDATE nodes SET seen_at = 0 WHERE node_id = '{gone}'"
+        ))
+        .await;
+    second.drained().await;
+    let events = after.restores();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["seq"], 2);
+    assert!(before.restores().is_empty());
+}
+
+#[tokio::test]
+async fn a_restore_the_journal_refuses_leaves_no_event() {
+    let (server, flaky, recorder, world, doc) = slow_journal_server(0).await;
+    let mut a = Live::connect(&server, &doc, &world.admin).await;
+    assert_eq!(a.change(vec![set_depth(20)], vec![], vec![]).await.seq(), 1);
+    flaky.refuse_server_change_once();
+    let (status, body) = restore(&server, &doc, &world.admin, json!({"seq": 0})).await;
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(restored_rows(&server).await, 0);
+    server.release_outbox();
+    server.drained().await;
+    assert!(recorder.restores().is_empty());
+}
+
+#[tokio::test]
+async fn a_restore_judged_again_says_its_new_seq_in_its_event() {
+    let (server, flaky, recorder, world, doc) = slow_journal_server(0).await;
+    let mut a = Live::connect(&server, &doc, &world.admin).await;
+    assert_eq!(a.change(vec![set_depth(20)], vec![], vec![]).await.seq(), 1);
+    // Ada's next change is being written (its batch's commit is slow) with the restore behind it,
+    // and the journal then refuses that change.
+    let change = a.make_change(1, vec![set_depth(30)]);
+    flaky.refuse_change_once(&change.change_id);
+    flaky.commit_delay(std::time::Duration::from_millis(1500));
+    a.send_change(&change).await;
+    until_tentative(&server, &doc).await;
+    let restoring = {
+        let url = server.url(&format!("/api/documents/{doc}/restore"));
+        let token = world.admin.clone();
+        tokio::spawn(async move {
+            let request = reqwest::Client::new().post(url).bearer_auth(token);
+            let answer = request.json(&json!({"seq": 0})).send().await.unwrap();
+            answer.json::<Json>().await.unwrap()
+        })
+    };
+    // The restore was judged as seq 3, behind the change.
+    let mut waited = 0;
+    while server.room_status(&doc).await.tentative < 2 {
+        assert!(waited < 100, "the restore was not judged in time");
+        waited += 1;
+        pause(std::time::Duration::from_millis(10)).await;
+    }
+    let body = restoring.await.unwrap();
+    flaky.commit_delay(std::time::Duration::ZERO);
+    assert_eq!(body, json!({"seq": 2}));
+    server.release_outbox();
+    server.drained().await;
+    let events = recorder.restores();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["seq"], 2);
+}
+
+#[tokio::test]
+async fn a_restore_that_changes_nothing_leaves_no_event() {
+    let ext = Arc::new(Recorder::default());
+    let server = TestServer::start_custom(|_| {}, move |s| s.ext = ext).await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut a = Live::connect(&server, &doc, &world.admin).await;
+    assert_eq!(a.change(vec![set_depth(20)], vec![], vec![]).await.seq(), 1);
+    server.hold_outbox().await;
+    assert_eq!(
+        restore(&server, &doc, &world.admin, json!({"seq": 1})).await,
+        (200, json!({"seq": 1}))
+    );
+    assert_eq!(restored_rows(&server).await, 0);
+}
+
+#[tokio::test]
+async fn a_server_that_wants_no_events_writes_none() {
+    let (server, world) = world().await;
+    let doc = world.document(&server, None, None, None).await;
+    let mut a = Live::connect(&server, &doc, &world.admin).await;
+    assert_eq!(a.change(vec![set_depth(20)], vec![], vec![]).await.seq(), 1);
+    assert_eq!(
+        restore(&server, &doc, &world.admin, json!({"seq": 0})).await,
+        (200, json!({"seq": 2}))
+    );
+    let rows = server
+        .db()
+        .store()
+        .outbox_after(&["event"], 0, 10_000)
+        .await;
+    assert!(rows.unwrap().is_empty());
+}
+
+/// A row that cannot be written refuses its own change before the journal has it: nothing is
+/// written, and the room goes on.
+#[tokio::test]
+async fn a_change_whose_event_cannot_be_built_is_not_written() {
+    let (server, world) = world().await;
+    let doc = world.document(&server, None, None, None).await;
+    let mut a = Live::connect(&server, &doc, &world.admin).await;
+    assert_eq!(a.change(vec![set_depth(20)], vec![], vec![]).await.seq(), 1);
+    let options = ServerChangeOptions {
+        event: Some(Arc::new(|_| anyhow::bail!("no row"))),
+        ..Default::default()
+    };
+    let refused = server
+        .room(&doc)
+        .server_change(vec![set_depth(30)], "x", &world.admin_id, "Ada", options)
+        .await;
+    assert_eq!(refused, Err(ServerChangeError::NotWritten));
+    assert_eq!(a.change(vec![set_depth(40)], vec![], vec![]).await.seq(), 2);
+    let (_, page) = history(&server, &doc, &world.admin, "").await;
+    assert_eq!(seqs(&page), [2, 1]);
 }
 
 #[tokio::test]

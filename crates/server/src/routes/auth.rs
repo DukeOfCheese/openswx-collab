@@ -32,9 +32,10 @@ use crate::access::CurrentUser;
 use crate::client_addr::{ClientAddr, network_of};
 use crate::config::Settings;
 use crate::error::{ApiError, ApiJson};
-use crate::ext::{Event, MeView, emit};
+use crate::ext::{Event, MeView};
 use crate::limits::{self, Check, Verdict};
 use crate::mail::{Mailed, reset_text, send_after_commit};
+use crate::outbox;
 use crate::routes::RequestMeta;
 use crate::routes::meta::{Registration, registration_for};
 use crate::routes::orgs::{accept_invite, approve_invite, find_invite};
@@ -225,12 +226,17 @@ async fn register(
     let registered = Event::Registered {
         user: user.id.clone(),
     };
+    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &registered).await?;
+    if let Some(accepted) = &accepted {
+        accepted
+            .record(&mut *tx, state.ext.as_ref(), now, &ctx)
+            .await?;
+    }
     let ext = state.ext.clone();
     state
         .commit_then((tx, turn), |_| async {}, async move {
-            emit(&ext, &ctx, registered).await;
             if let Some(accepted) = accepted {
-                accepted.announce(ext, ctx).await;
+                accepted.notify(ext, ctx).await;
             }
         })
         .await?;
@@ -455,13 +461,9 @@ async fn login(
     let signed_in = Event::SignedIn {
         user: user.id.clone(),
     };
-    let ext = state.ext.clone();
     let ctx = meta.context(None).with_actor(&user.id);
-    state
-        .commit_then(tx, |_| async {}, async move {
-            emit(&ext, &ctx, signed_in).await
-        })
-        .await?;
+    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &signed_in).await?;
+    state.commit(tx).await?;
     // The session exists: what follows is housekeeping and never changes the answer.
     trail.forget_counts(&state).await;
     Ok(Json(json!({"token": token, "user": me_out(&user)})))
@@ -477,8 +479,10 @@ async fn logout(
     let mut tx = state.store.begin().await?;
     tx.delete_session(&user.token_hash).await?;
     let (revoker, hash) = (state.clone(), user.token_hash.clone());
-    let ext = state.ext.clone();
     let ctx = meta.context(Some(&user));
+    let signed_out = Event::SignedOut { user: user.id };
+    let now = state.clock.now();
+    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &signed_out).await?;
     state
         .commit_then(
             tx,
@@ -490,7 +494,7 @@ async fn logout(
                     .drop_session_with(&hash, code, reason)
                     .await;
             },
-            async move { emit(&ext, &ctx, Event::SignedOut { user: user.id }).await },
+            async {},
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -622,9 +626,14 @@ async fn update_me(
         tx.delete_user_password_resets(&user.id).await?;
     }
     let changed = password_hash.is_some();
-    let (revoker, ext) = (state.clone(), state.ext.clone());
-    let (revoked, announced) = (user.id.clone(), user.id.clone());
-    let ctx = meta.context(Some(&current));
+    if changed {
+        let event = Event::PasswordChanged {
+            user: user.id.clone(),
+        };
+        let (ctx, now) = (meta.context(Some(&current)), state.clock.now());
+        outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &event).await?;
+    }
+    let (revoker, revoked) = (state.clone(), user.id.clone());
     state
         .commit_then(
             tx,
@@ -638,11 +647,7 @@ async fn update_me(
                         .await;
                 }
             },
-            async move {
-                if changed {
-                    emit(&ext, &ctx, Event::PasswordChanged { user: announced }).await;
-                }
-            },
+            async {},
         )
         .await?;
     let user = User {
@@ -718,6 +723,11 @@ async fn request_reset(
         settings.public_url.trim_end_matches('/')
     );
     let (subject, text) = reset_text(&url, settings.reset_minutes);
+    let requested = Event::PasswordResetRequested {
+        user: user.id.clone(),
+    };
+    let ctx = meta.context(None);
+    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &requested).await?;
     let after = state.clone();
     state
         .commit_then(tx, |_| async {}, async move {
@@ -740,8 +750,6 @@ async fn request_reset(
                     tracing::warn!(user = %user.id, "password reset link not sent: no mail server");
                 }
             }
-            let requested = Event::PasswordResetRequested { user: user.id };
-            emit(&after.ext, &meta.context(None), requested).await;
         })
         .await?;
     Ok(answer)
@@ -825,8 +833,11 @@ async fn confirm_reset(
     let (revoker, revoked) = (state.clone(), user.id.clone());
     // (Stored as `clean_email` gives it, as sign-in keys it.)
     let signed_in_as = clean_email(&user.email).unwrap_or_else(|_| user.email.clone());
-    let ext = state.ext.clone();
+    let completed = Event::PasswordResetCompleted {
+        user: user.id.clone(),
+    };
     let ctx = meta.context(None).with_actor(&user.id);
+    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &completed).await?;
     state
         .commit_then(
             tx,
@@ -846,8 +857,6 @@ async fn confirm_reset(
             },
             async move {
                 tracing::info!(user = %user.id, "password set through a reset link");
-                let completed = Event::PasswordResetCompleted { user: user.id };
-                emit(&ext, &ctx, completed).await;
             },
         )
         .await?;

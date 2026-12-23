@@ -64,8 +64,11 @@ impl Extensions for Probe {
         seen.refusal.clone().map_or(Ok(()), Err)
     }
 
-    async fn on_event(&self, ctx: &Context, event: &Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let ctx = &delivery.ctx;
+        let event = &delivery.event;
         self.lock().events.push((ctx.clone(), event.clone()));
+        Ok(())
     }
 
     fn me_info(&self, me: &MeView<'_>) -> Value {
@@ -414,6 +417,7 @@ async fn events_carry_the_context() {
     let probe = Probe::default();
     let server = server_with(&probe).await;
     let (_, ada) = server.register("ada@example.com").await;
+    server.drained().await;
     eventually("the Registered event", || {
         probe
             .lock()
@@ -437,6 +441,7 @@ async fn events_carry_the_context() {
 
     // Signing in: the account itself acts (there is no session yet).
     server.login("ada@example.com", common::PASSWORD).await;
+    server.drained().await;
     eventually("the SignedIn event", || {
         probe
             .lock()

@@ -823,8 +823,10 @@ impl Extensions for Probe {
         }
     }
 
-    async fn on_event(&self, _ctx: &Context, event: &Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let event = &delivery.event;
         self.0.lock().unwrap().events.push(event.clone());
+        Ok(())
     }
 }
 
@@ -842,6 +844,7 @@ async fn the_copy_asks_the_quotas_and_emits_two_events() {
     let lib = library(&server, &world, "Lib").await;
     part_in(&server, &world, &lib, "P").await;
     asm_in(&server, &world, &lib, "A", vec![]).await;
+    server.drained().await;
     {
         let mut seen = probe.0.lock().unwrap();
         seen.quotas.clear();
@@ -849,6 +852,7 @@ async fn the_copy_asks_the_quotas_and_emits_two_events() {
     }
     let answer = copy_ok(&server, &world, &lib, "Copy").await;
     let new = answer["project"]["id"].as_str().unwrap().to_owned();
+    server.drained().await;
     {
         let seen = probe.0.lock().unwrap();
         assert_eq!(seen.quotas, [Quota::Projects, Quota::MoreDocuments(2)]);

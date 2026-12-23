@@ -233,11 +233,14 @@ struct Seen(Mutex<Vec<(Context, Event)>>);
 
 #[async_trait]
 impl Extensions for Seen {
-    async fn on_event(&self, ctx: &Context, event: &Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let ctx = &delivery.ctx;
+        let event = &delivery.event;
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((ctx.clone(), event.clone()));
+        Ok(())
     }
 }
 
@@ -251,6 +254,7 @@ async fn disabling_emits_an_event_with_the_admin_as_actor() {
     // Asked twice: the second changes nothing and says nothing.
     disable(&server, &world.admin, &bob_id, true).await;
     disable(&server, &world.admin, &bob_id, false).await;
+    server.drained().await;
     let events: Vec<(Context, Event)> = seen
         .0
         .lock()

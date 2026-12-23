@@ -166,6 +166,15 @@ macro_rules! store_impl {
                 q::job_lease(&mut *self.reader().await?, name).await
             }
 
+            async fn outbox_after(
+                &self,
+                kinds: &[&str],
+                after: i64,
+                limit: i64,
+            ) -> Result<Vec<OutboxRow>> {
+                q::outbox_after(&mut *self.reader().await?, kinds, after, limit).await
+            }
+
             async fn begin(&self) -> Result<Box<dyn Tx>> {
                 Ok(Box::new(self.begin_tx().await?))
             }
@@ -1179,6 +1188,14 @@ macro_rules! store_impl {
 
             async fn release_job_leases(&mut self, node_id: &str) -> Result<()> {
                 q::release_job_leases(self.conn(), node_id).await
+            }
+
+            async fn insert_outbox(&mut self, row: &NewOutboxRow) -> Result<bool> {
+                q::insert_outbox(self.conn(), row).await
+            }
+
+            async fn delete_outbox(&mut self, ids: &[i64]) -> Result<u64> {
+                q::delete_outbox(self.conn(), ids).await
             }
 
             async fn lock_room_lease(&mut self, document_id: &str) -> Result<Option<i64>> {
@@ -2987,6 +3004,50 @@ macro_rules! store_impl {
                     .execute(c)
                     .await?;
                 Ok(())
+            }
+
+            pub async fn outbox_after(
+                c: &mut $Conn,
+                kinds: &[&str],
+                after: i64,
+                limit: i64,
+            ) -> Result<Vec<OutboxRow>> {
+                if kinds.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let text = sql::outbox_after(kinds.len());
+                let mut query = sqlx::query_as::<_, OutboxRow>(sqlx::AssertSqlSafe(text.as_str()))
+                    .persistent(false);
+                for kind in kinds {
+                    query = query.bind(*kind);
+                }
+                Ok(query.bind(after).bind(limit).fetch_all(c).await?)
+            }
+
+            pub async fn insert_outbox(c: &mut $Conn, row: &NewOutboxRow) -> Result<bool> {
+                let done = sqlx::query(sql::INSERT_OUTBOX)
+                    .bind(row.created_at)
+                    .bind(&row.org_id)
+                    .bind(row.kind)
+                    .bind(&row.payload)
+                    .bind(row.source_id)
+                    .execute(c)
+                    .await?;
+                Ok(done.rows_affected() == 1)
+            }
+
+            pub async fn delete_outbox(c: &mut $Conn, ids: &[i64]) -> Result<u64> {
+                let mut removed = 0;
+                for chunk in ids.chunks(IDS_PER_QUERY) {
+                    let text = sql::in_list(sql::DELETE_OUTBOX, chunk.len());
+                    let mut query =
+                        sqlx::query(sqlx::AssertSqlSafe(text.as_str())).persistent(false);
+                    for id in chunk {
+                        query = query.bind(*id);
+                    }
+                    removed += query.execute(&mut *c).await?.rows_affected();
+                }
+                Ok(removed)
             }
 
             pub async fn release_job_leases(c: &mut $Conn, node_id: &str) -> Result<()> {

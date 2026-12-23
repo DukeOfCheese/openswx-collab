@@ -263,8 +263,11 @@ struct Probe(Arc<Mutex<Vec<(Context, Event)>>>);
 
 #[async_trait]
 impl Extensions for Probe {
-    async fn on_event(&self, ctx: &Context, event: &Event) {
+    async fn on_event(&self, delivery: &oswx_server::ext::Delivery) -> anyhow::Result<()> {
+        let ctx = &delivery.ctx;
+        let event = &delivery.event;
         self.0.lock().unwrap().push((ctx.clone(), event.clone()));
+        Ok(())
     }
 }
 
@@ -306,13 +309,14 @@ async fn the_kind_change_emits_an_event() {
     let w = World::new(&server).await.unwrap();
     let (s, _) = patch(&server, &w.project, &w.admin, json!({"kind": "library"})).await;
     assert_eq!(s, StatusCode::OK);
+    server.drained().await;
     let seen = probe.project_events(&w.project, 1).await;
     assert_eq!(
         seen,
         vec![Event::ProjectKindChanged {
             org: w.org.clone(),
             project: w.project.clone(),
-            kind: "library",
+            kind: "library".into(),
             by: w.admin_id.clone(),
         }]
     );
@@ -333,23 +337,21 @@ async fn the_kind_change_emits_an_event() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
+    server.drained().await;
     let seen = probe.project_events(&w.project, 3).await;
     assert_eq!(seen.len(), 3, "{seen:?}");
     assert!(matches!(seen[1], Event::ProjectRenamed { .. }), "{seen:?}");
     assert!(
         matches!(
             &seen[2],
-            Event::ProjectKindChanged {
-                kind: "project",
-                ..
-            }
+            Event::ProjectKindChanged { kind, .. } if kind == "project"
         ),
         "{seen:?}"
     );
     // a rename alone emits only the rename
     patch(&server, &w.project, &w.admin, json!({"name": "Rover"})).await;
+    server.drained().await;
     let seen = probe.project_events(&w.project, 4).await;
-    pause(Duration::from_millis(200)).await;
     assert_eq!(probe.project_events(&w.project, 4).await.len(), seen.len());
     assert_eq!(seen.len(), 4);
 }
