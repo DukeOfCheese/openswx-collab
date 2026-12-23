@@ -113,7 +113,8 @@ async fn set_account_disabled(
         } else {
             Event::AccountEnabled { user, by }
         };
-        outbox::record_account(&state, &mut *tx, &ctx, &event).await?;
+        let now = state.clock.now();
+        outbox::record_account(&state, &mut *tx, now, &ctx, &event).await?;
     }
     let revoker = state.clone();
     state

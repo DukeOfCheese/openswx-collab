@@ -140,10 +140,11 @@ pub async fn record(
 pub async fn record_account(
     state: &AppState,
     tx: &mut dyn AccountTx,
+    now: f64,
     ctx: &Context,
     event: &Event,
 ) -> anyhow::Result<()> {
-    record_account_at(tx, state.ext.as_ref(), state.clock.now(), ctx, event).await
+    record_account_at(tx, state.ext.as_ref(), now, ctx, event).await
 }
 
 /// [`record_account`] for the operator's commands, which have no [`AppState`].

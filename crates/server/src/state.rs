@@ -187,7 +187,9 @@ impl Pending {
             Self::Accounts(tx) => tx.commit().await,
             Self::Pair(pair) => match pair.commit().await? {
                 PairCommitted::Both => Ok(()),
-                PairCommitted::AccountsOnly(e) => Err(e),
+                PairCommitted::AccountsOnly(e) => {
+                    Err(e.context("the accounts committed, the region did not"))
+                }
             },
         }
     }

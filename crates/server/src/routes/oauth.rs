@@ -818,7 +818,7 @@ async fn sign_in_once(
             user: user.id.clone(),
             provider: provider.name().to_owned(),
         };
-        outbox::record_account(state, tx.accounts(), &ctx, &registered).await?;
+        outbox::record_account(state, tx.accounts(), now, &ctx, &registered).await?;
         if let Some(accepted) = &accepted {
             accepted
                 .record(tx.region(), state.ext.as_ref(), now, &ctx)
@@ -830,7 +830,7 @@ async fn sign_in_once(
             user: user.id.clone(),
             provider: provider.name().to_owned(),
         };
-        outbox::record_account(state, tx.accounts(), &ctx, &linked).await?;
+        outbox::record_account(state, tx.accounts(), now, &ctx, &linked).await?;
     }
     let ext = state.ext.clone();
     state
@@ -1039,7 +1039,7 @@ async fn exchange_for_session(
         user: user.id.clone(),
     };
     let ctx = meta.context(None).with_actor(&user.id);
-    outbox::record_account(&state, &mut *tx, &ctx, &signed_in).await?;
+    outbox::record_account(&state, &mut *tx, now, &ctx, &signed_in).await?;
     state.commit(tx).await?;
     // The session exists: what follows is housekeeping and never changes the answer.
     let cleared = state
@@ -1132,7 +1132,7 @@ async fn link_finish(
             provider: provider.clone(),
         };
         let ctx = meta.context(Some(&current));
-        outbox::record_account(&state, &mut *tx, &ctx, &linked).await?;
+        outbox::record_account(&state, &mut *tx, now, &ctx, &linked).await?;
     }
     state.commit(tx).await?;
     Ok(Json(json!({"linked": provider, "user": me_out(&account)})))
@@ -1206,8 +1206,8 @@ async fn unlink(
         user: user.id.clone(),
         provider: name,
     };
-    let ctx = meta.context(Some(&current));
-    outbox::record_account(&state, &mut *tx, &ctx, &unlinked).await?;
+    let (ctx, now) = (meta.context(Some(&current)), state.clock.now());
+    outbox::record_account(&state, &mut *tx, now, &ctx, &unlinked).await?;
     state.commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

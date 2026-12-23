@@ -32,7 +32,8 @@ pub const INSERT_USER: &str = concat!(
     ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
 );
 
-/// [`super::AccountStore::user_by_id`], [`super::AccountTx::user_by_id`].
+/// [`super::AccountStore::user_by_id`], [`super::AccountTx::user_by_id`],
+/// [`super::Store::person_by_id`], [`super::Tx::person_by_id`].
 pub const USER_BY_ID: &str = concat!("SELECT ", user_columns!(), " FROM users WHERE id = $1");
 
 /// [`super::AccountStore::user_by_email`], [`super::AccountTx::user_by_email`].
@@ -941,14 +942,14 @@ dialects! {
          WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' \
          AND table_name <> '_sqlx_migrations'";
 
-    /// [`crate::store::Tx::lock_accounts`]: on PostgreSQL an advisory lock held until the transaction
-    /// ends (the key is the bytes of `oswxacct`).
+    /// [`crate::store::AccountTx::lock_accounts`]: on PostgreSQL an advisory lock held until the
+    /// transaction ends (the key is the bytes of `oswxacct`).
     LOCK_ACCOUNTS:
         "SELECT 1",
         "SELECT pg_advisory_xact_lock(8030893919445410676)";
 
-    /// [`crate::store::Tx::lock_user`]. `NO KEY`: a row that only refers to the account (a session, a
-    /// membership) can still be inserted meanwhile.
+    /// [`crate::store::AccountTx::lock_user`], [`crate::store::Tx::lock_person`]. `NO KEY`: a row
+    /// that only refers to the account (a session, a membership) can still be inserted meanwhile.
     LOCK_USER:
         "SELECT id FROM users WHERE id = $1",
         "SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE";

@@ -687,12 +687,15 @@ async fn sessions_and_password_resets_are_written_read_back_and_deleted() {
     }
     let mut tx = store.begin_accounts().await.unwrap();
     tx.insert_session(&session("s5", &a, 100.0)).await.unwrap();
-    tx.delete_other_user_sessions(&a, "s5").await.unwrap();
+    assert_eq!(
+        tx.delete_other_user_sessions(&a, "s5").await.unwrap(),
+        ["s2"]
+    );
     tx.commit().await.unwrap();
     assert!(store.session_by_hash("s2").await.unwrap().is_none());
     assert!(store.session_by_hash("s5").await.unwrap().is_some());
     let mut tx = store.begin_accounts().await.unwrap();
-    tx.delete_user_sessions(&a).await.unwrap();
+    assert_eq!(tx.delete_user_sessions(&a).await.unwrap(), ["s5"]);
     tx.commit().await.unwrap();
     assert!(store.session_by_hash("s5").await.unwrap().is_none());
     assert!(
@@ -1941,6 +1944,11 @@ fn the_region_store_names_no_account_table() {
                 "oauth",
                 "rate_",
                 "sign_in",
+                "user_by_email",
+                "insert_user",
+                "user_count",
+                "lock_accounts",
+                "lock_user",
             ] {
                 assert!(!name.contains(table), "{header} {name} is over {table}");
             }

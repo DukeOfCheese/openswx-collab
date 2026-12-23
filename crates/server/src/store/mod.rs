@@ -941,7 +941,6 @@ pub struct AuthoredChange {
     pub command: String,
 }
 
-/// The database. One method per query; see the module documentation for how to add one.
 /// Accounts, sessions, sign-in codes, password resets and sign-in limits: everything that lives in
 /// the directory ([`crate::AppState::accounts`]). With one database it is the same store as
 /// [`Store`].
@@ -1205,6 +1204,7 @@ pub trait WholeTx: Tx + AccountTx {}
 
 impl<T: Tx + AccountTx + ?Sized> WholeTx for T {}
 
+/// The database. One method per query; see the module documentation for how to add one.
 #[async_trait]
 pub trait Store: Send + Sync + 'static {
     /// Answers when the database does (`GET /api/ready`).

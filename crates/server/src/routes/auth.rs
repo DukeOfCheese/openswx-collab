@@ -226,7 +226,7 @@ async fn register(
     let registered = Event::Registered {
         user: user.id.clone(),
     };
-    outbox::record_account(&state, tx.accounts(), &ctx, &registered).await?;
+    outbox::record_account(&state, tx.accounts(), now, &ctx, &registered).await?;
     if let Some(accepted) = &accepted {
         accepted
             .record(tx.region(), state.ext.as_ref(), now, &ctx)
@@ -462,7 +462,7 @@ async fn login(
         user: user.id.clone(),
     };
     let ctx = meta.context(None).with_actor(&user.id);
-    outbox::record_account(&state, &mut *tx, &ctx, &signed_in).await?;
+    outbox::record_account(&state, &mut *tx, now, &ctx, &signed_in).await?;
     state.commit(tx).await?;
     // The session exists: what follows is housekeeping and never changes the answer.
     trail.forget_counts(&state).await;
@@ -481,7 +481,8 @@ async fn logout(
     let (revoker, hash) = (state.clone(), user.token_hash.clone());
     let ctx = meta.context(Some(&user));
     let signed_out = Event::SignedOut { user: user.id };
-    outbox::record_account(&state, &mut *tx, &ctx, &signed_out).await?;
+    let now = state.clock.now();
+    outbox::record_account(&state, &mut *tx, now, &ctx, &signed_out).await?;
     state
         .commit_then(
             tx,
@@ -629,8 +630,8 @@ async fn update_me(
         let event = Event::PasswordChanged {
             user: user.id.clone(),
         };
-        let ctx = meta.context(Some(&current));
-        outbox::record_account(&state, &mut *tx, &ctx, &event).await?;
+        let (ctx, now) = (meta.context(Some(&current)), state.clock.now());
+        outbox::record_account(&state, &mut *tx, now, &ctx, &event).await?;
     }
     let (revoker, revoked) = (state.clone(), user.id.clone());
     state
@@ -726,7 +727,7 @@ async fn request_reset(
         user: user.id.clone(),
     };
     let ctx = meta.context(None);
-    outbox::record_account(&state, &mut *tx, &ctx, &requested).await?;
+    outbox::record_account(&state, &mut *tx, now, &ctx, &requested).await?;
     let after = state.clone();
     state
         .commit_then(tx, |_| async {}, async move {
@@ -836,7 +837,7 @@ async fn confirm_reset(
         user: user.id.clone(),
     };
     let ctx = meta.context(None).with_actor(&user.id);
-    outbox::record_account(&state, &mut *tx, &ctx, &completed).await?;
+    outbox::record_account(&state, &mut *tx, now, &ctx, &completed).await?;
     state
         .commit_then(
             tx,

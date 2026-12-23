@@ -196,7 +196,7 @@ async fn delete_account(
     let gone = Event::AccountDeleted {
         user: me.id.clone(),
     };
-    outbox::record_account(&state, tx.accounts(), &ctx, &gone).await?;
+    outbox::record_account(&state, tx.accounts(), now, &ctx, &gone).await?;
 
     let (revoker, revoked) = (state.clone(), me.id.clone());
     let (ext, user) = (state.ext.clone(), me.id.clone());
