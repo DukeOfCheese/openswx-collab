@@ -104,7 +104,7 @@ which speaks only protocol 1, and is changed only for fixes to that line.
    `commit_then` and must not be able to undo or fail the request; a request with nothing to follow commits
    with `AppState::commit`. `access::require_org` may ask the directory, so never call it inside a
    transaction; over the two databases, nobody who holds a lock in a region waits for one in the directory
-   (the whole order: `directory/mod.rs`).
+   (but for registering and browser sign-in; the whole order: `directory/mod.rs`).
 3. **State is shared between versions.** Documents, the conflict index and the room's heads are
    persistent values: a change makes a new version that shares what it did not touch. Never mutate one in
    place. If you add or change an operation, `writes()`, `removed()` and `apply()` must agree about

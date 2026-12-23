@@ -23,6 +23,9 @@ protocol or the database; the change is listed here).
     all the same.
   - On a split server an account's own events reach the extension after the region's events of the same
     request.
+  - The server and its commands refuse split settings pointed at a database that belongs to a server with one
+    database (a region's with accounts of its own, a directory with organisations of its own), before anything
+    is written.
 - Two migrations, `0009_directory` and `0010_directory_cursor`, which one database gets too.
 
 ### Changed: with one database
@@ -41,6 +44,9 @@ protocol or the database; the change is listed here).
 - **Breaking.** `access::require_org` takes the `AppState` (it may ask the directory: do not call it inside a
   transaction), and what worked on accounts through a `Store` or `Tx` (`Sessions::get`, `Limits`,
   `accounts::set_disabled`) takes an `AccountStore` or `AccountTx`.
+- An extension that changes organisations or memberships through `Tx` itself now records it with
+  `directory::index::index` in the same transaction; without it, on a split server, the lists, the 421 answer
+  and the only-owner check go wrong.
 - On a split server `AppState::ext_db(Scope::Directory)` is the directory's database.
 - An extension that changes accounts through `AccountTx` itself tells no other region: write the
   `DirectoryEvent` with `directory::events::push_event`, as the last write before the commit.

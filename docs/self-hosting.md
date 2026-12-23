@@ -674,8 +674,10 @@ under [Several servers](#several-servers); no region reads another's database. E
 directory's credentials, so whoever controls one region's server can reach every account.
 
 **Turning an existing one-database server into a split one is not supported yet.** Start a split server with
-new databases. A database that was set up with split settings, even only by `migrate` or `region add`, is half
-of a split server: the server refuses it once the settings are removed again.
+new databases. Never point these settings at a database already in use: the server and its commands refuse one
+that belongs to a server with one database. A database that was set up with split settings, even only by
+`migrate` or `region add`, is half of a split server: once the settings are removed again it is refused for
+good, and only a backup from before goes back.
 
 ### Settings
 
@@ -693,15 +695,18 @@ own.
 
 Set `OSWX_COLLAB_PUBLIC_URL` to the region's address (the one given to `region add`): invite links use the
 address in the directory, password reset links and OAuth callbacks the `PUBLIC_URL` of the server that made
-them. Give each region its own file storage. A server holds up to `OSWX_COLLAB_DATABASE_POOL` connections to
-the directory besides those to its region's database: set the directory's `max_connections` for every server
-of every region. Back up the directory and every region's database.
+them. Give each region its own file storage. A server holds up to `OSWX_COLLAB_DATABASE_POOL` + 2 connections
+to the directory besides those to its region's database: set the directory's `max_connections` for every
+server of every region. Back up the directory and every region's database.
 
 ### Setting it up
 
 1. Make the directory database and one database per region.
 2. Set the settings above on each region's servers.
-3. Add every region to the directory, from any server with the settings:
+3. **Make the server admin first:** `openswx-collab-server create-admin you@example.org`. No server can start
+   until its region is added, so nobody can register before you. (On a server with no accounts, the first to
+   register becomes the admin.)
+4. Add every region to the directory, from any server with the settings:
 
    ```
    openswx-collab-server region add eu --api-base https://eu.collab.example.org --name Europe
@@ -710,11 +715,20 @@ of every region. Back up the directory and every region's database.
    ```
 
    `--api-base` is `https://host[:port]` (`http://` only for a loopback host), with nothing after it. Running
-   `region add` again for a region changes what you name. A server whose region is not listed does not start.
-4. **Make the server admin now, before any server can be reached:**
-   `openswx-collab-server create-admin you@example.org`. On a server with no accounts, the first to register
-   becomes the admin.
+   `region add` again for a region changes what you name. A server whose region is not listed does not start,
+   and one that waits to be restarted starts as soon as it is.
 5. Start the servers.
+
+**With Docker Compose** the Compose files do not pass these four settings on: add them in an override file (see
+[Docker Compose](#docker-compose)). Put only in `deploy/.env`, they never reach the server, which then starts
+with one database and says nothing. Run the commands of steps 3 and 4 with `run`, as `exec` needs a container
+that is running:
+
+```
+docker compose -f deploy/docker-compose.rust.yml -f deploy/docker-compose.rust-postgres.yml \
+  -f deploy/docker-compose.override.yml --env-file deploy/.env \
+  run --rm server openswx-collab-server create-admin you@example.org
+```
 
 A server refuses to start when the two URLs reach the same database and schema, when either is the other kind,
 or when the region's database belongs to another region. `db-status` prints a line for the directory and one
@@ -722,11 +736,12 @@ for the region.
 
 `serve` upgrades both databases, as `OSWX_COLLAB_AUTO_MIGRATE` allows. By hand it is
 `openswx-collab-server migrate --scope directory|region|all`; without `--scope` only this server's region is
-upgraded (and with `AUTO_MIGRATE=false`, a new setup needs `migrate --scope all` before step 3). Upgrade all
-regions together: once one server has upgraded the directory, an older server cannot start against it.
+upgraded. Upgrade all regions together: once one server has upgraded the directory, an older server cannot
+start against it.
 
 Organisations are made in the region of the server asked, unless the request names another. `region add <id>
---api-base <url> --accepting false` stops new ones in a region.
+--api-base <url> --accepting false` stops new ones in a region. That, and a changed address, take up to a
+minute to reach running servers.
 
 ### When the directory cannot be reached
 
@@ -735,22 +750,25 @@ close the documents open on them. The log says the directory does not answer, at
 
 **Goes on:** open documents, with changes saved in the region's database and roles still checked; requests and
 new connections with a session this server saw the directory confirm within `OSWX_COLLAB_DIRECTORY_GRACE`
-seconds, for what needs only the region (projects, documents, blobs, history).
+seconds, for what needs only the region (projects, documents, blobs, history, exporting an organisation).
 
 **Stops (503 `busy`; a WebSocket closes 4408, which clients retry):** signing in, registering and signing out;
 sessions this server has not seen confirmed, or whose grace is over; the lists of organisations and
-`/api/server`; making, deleting and exporting organisations; invites (making and accepting); changes to
+`/api/server`; making and deleting organisations; invites (making and accepting); changes to
 accounts, including the account commands. Nobody is signed out by it. What happened in other regions (a
 sign-out, a disabled or deleted account) reaches this region when the directory is back.
 
+- **An open document stays open for the whole outage**, not only for the grace, even if its account was signed
+  out or disabled elsewhere, until its session expires; `disable-account` does not work meanwhile. To cut
+  someone off, remove them from the organisation or the project in this region: roles are still checked.
 - The grace is per server and in memory. A restart loses it, and **a server cannot start while the directory is
   down**. A server that may have missed a message from its cluster loses it too: it forgets every session, and
   answers them 503 until the directory answers.
 - To users a wrong directory password, or a directory database that is not there, looks the same as an outage
   once the server runs. The warning in the log says which it is.
-- A sign-out (or password change, or disabling) whose message a server never received, followed by an outage,
-  stays trusted on that server for up to the grace. A longer grace rides out longer outages and keeps such a
-  session alive longer.
+- A sign-out (or password change, or disabling) whose message a server never received, followed by an outage:
+  that server still takes the session's requests and new connections for up to the grace. A longer grace rides
+  out longer outages and keeps such a session usable longer.
 
 ### Watching a split server
 
@@ -760,7 +778,8 @@ others). Alert on either when it stays above a few seconds.
 - `oswx_collab_directory_index_oldest_seconds`: how long the oldest change of this region's organisations and
   memberships had waited to reach the directory. While it grows, other regions list them as they were. Look
   for: the directory not reachable; a row written by a newer version during a rolling upgrade (the log names
-  it: finish the upgrade); a region the directory no longer lists (`region add` it).
+  it: finish the upgrade); a region the directory no longer lists (`region add` it, unless you retired it: see
+  [Retiring a region](#retiring-a-region)).
 - `oswx_collab_directory_tail_oldest_seconds`: how long the oldest thing that happened to accounts has waited
   to be applied in this region. While it grows, sign-outs, disabled and deleted accounts from elsewhere are
   not applied here (and account events wait for this region's extension). Look for: the directory not
@@ -768,16 +787,32 @@ others). Alert on either when it stays above a few seconds.
 
 ### Retiring a region
 
-The directory keeps each event until every region has read it, so a region that is gone holds back that
-pruning (its row in `region_cursors`) and the table grows. To retire a region: stop new organisations in it
-(`--accepting false`), delete its organisations while its servers run, give them a minute to tell the
-directory (the first gauge at 0), stop them, then run in the directory's database (and schema):
+The directory keeps each event until every region has read it, so a region that is only switched off holds
+back that pruning and the table grows. To retire a region, `us` here:
 
-```sql
-DELETE FROM region_cursors WHERE region = 'us';
-DELETE FROM account_regions WHERE region = 'us';
-DELETE FROM regions WHERE id = 'us';
-```
+1. `openswx-collab-server region add us --api-base <its address> --accepting false`, and wait a minute.
+2. Have the owners of its organisations delete them. Only an owner can: there is no command for the operator,
+   and an organisation without an owner cannot be deleted. In the directory's database,
+   `SELECT org_id, name, state FROM org_directory WHERE region = 'us';` should then find nothing (one that was
+   half made takes up to 11 minutes to go). Any that are left are lost to their members in step 5.
+3. Wait until `oswx_collab_directory_index_oldest_seconds`, `oswx_collab_directory_tail_oldest_seconds` and
+   `oswx_collab_outbox_oldest_seconds` are 0 on every server of the region.
+4. Stop its servers, and make sure they cannot restart.
+5. In the directory's database (and schema):
+
+   ```sql
+   BEGIN;
+   DELETE FROM region_cursors WHERE region = 'us';
+   DELETE FROM account_orgs WHERE org_id IN (SELECT org_id FROM org_directory WHERE region = 'us');
+   DELETE FROM org_directory WHERE region = 'us';
+   DELETE FROM account_regions WHERE region = 'us';
+   DELETE FROM regions WHERE id = 'us';
+   COMMIT;
+   ```
+
+6. Destroy the region's database, file storage and backups: they still hold names, addresses and history, and
+   an account deleted later is never emptied there. Never add the id again with the old database; the same id
+   with a new, empty one is fine.
 
 ## Seat limits and other extensions
 
