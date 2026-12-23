@@ -89,9 +89,10 @@ which speaks only protocol 1, and is changed only for fixes to that line.
    to the journal; only when the journal reports it durable does the durable head move, then the change is
    broadcast and its sender told `change.accepted`. Nothing that can fail runs after that report. In REST,
    everything that can fail happens before the commit, and that includes the events: write them in the
-   change's transaction with `outbox::record`, never in `commit_then`. What follows the commit (revoking
-   connections, mail, the member hooks) goes in `commit_then` and must not be able to undo or fail the
-   request.
+   change's transaction with `outbox::record` (`outbox::record_all` for several), never in `commit_then`.
+   What follows the commit (revoking connections, notices to open rooms, mail, the member hooks) goes in
+   `commit_then` and must not be able to undo or fail the request; a request with nothing to follow commits
+   with `AppState::commit`.
 3. **State is shared between versions.** Documents, the conflict index and the room's heads are
    persistent values: a change makes a new version that shares what it did not touch. Never mutate one in
    place. If you add or change an operation, `writes()`, `removed()` and `apply()` must agree about

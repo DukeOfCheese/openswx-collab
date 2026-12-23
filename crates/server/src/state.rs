@@ -300,9 +300,9 @@ impl AppState {
     ///   took effect: a connection lost during `COMMIT`). That is safe: [`Hub::drop_user`] reads
     ///   the roles again and drops nobody whose role did not change, and the other drops cost at
     ///   worst a reconnect.
-    /// - `announcing`: mail and the extension's member hooks. They run only after a commit
-    ///   that succeeded; their answer is the request's. (Events are not among them: they are
-    ///   written in `tx` itself, [`crate::outbox`].)
+    /// - `announcing`: notices to open rooms, mail and the extension's member hooks. They run only
+    ///   after a commit that succeeded; their answer is the request's. (Events are not among them:
+    ///   they are written in `tx` itself, [`crate::outbox`].)
     ///
     /// A commit error is answered as the error (500) after the revoking steps.
     ///

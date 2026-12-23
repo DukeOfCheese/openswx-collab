@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use common::{LogCapture, TestServer};
+use oswx_server::clock::Clock;
 use oswx_server::ext::{Context, Delivery, Event, Extensions};
 use oswx_server::jobs::{self, JobLease, LostJobLease};
 use oswx_server::outbox::{self, OUTBOX_BATCH, OUTBOX_PAYLOAD_MAX, WARNED_MAX};
@@ -135,6 +136,8 @@ struct Recorder {
     refused: Mutex<Option<Event>>,
     closed: AtomicBool,
     gate: Gate,
+    /// The calls that got past the gate.
+    passed: AtomicUsize,
 }
 
 impl Recorder {
@@ -160,6 +163,7 @@ impl Extensions for Recorder {
     async fn on_event(&self, delivery: &Delivery) -> anyhow::Result<()> {
         self.seen.lock().unwrap().push(delivery.clone());
         self.gate.pass().await;
+        self.passed.fetch_add(1, Ordering::SeqCst);
         if self.closed.load(Ordering::SeqCst) {
             anyhow::bail!("closed");
         }
@@ -530,6 +534,96 @@ async fn a_node_that_finds_the_job_held_elsewhere_reports_nothing_waiting() {
     .expect("the second node takes the job");
     until("the first node's gauge to clear", || oldest(&first) == 0.0).await;
     assert_eq!(rows(&first).await, 1);
+}
+
+// ------------------------------------------------------------------ a run that is ended
+
+#[tokio::test]
+async fn a_run_that_is_ended_ends_its_delivery() {
+    let recorder = Arc::new(Recorder::default());
+    let server = TestServer::start_ext(recorder.clone(), common::clustered).await;
+    recorder.gate.shut();
+    record(&server, &event(1)).await;
+    recorder.gate.until_waiting(1).await;
+    // (Ends the jobs and releases their leases: another node may deliver the row from here on.)
+    assert!(server.state.begin_drain().await);
+    recorder.gate.open();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(recorder.passed.load(Ordering::SeqCst), 0);
+    assert_eq!(rows(&server).await, 1);
+}
+
+// ------------------------------------------------------------------ a stopped row
+
+/// A server with a [`Recorder`], a clock the test moves and a held job: the test drains.
+async fn start_timed() -> (TestServer, Arc<Recorder>, Clock, JobLease) {
+    let recorder = Arc::new(Recorder::default());
+    let clock = Clock::manual(Clock::system().now());
+    let (ext, for_state) = (recorder.clone(), clock.clone());
+    let server = TestServer::start_custom(
+        |_| {},
+        move |s| {
+            s.ext = ext;
+            s.clock = for_state;
+        },
+    )
+    .await;
+    server.hold_outbox().await;
+    let lease = lease(&server).await;
+    (server, recorder, clock, lease)
+}
+
+fn lines(logs: &LogCapture, saying: &str) -> Vec<String> {
+    logs.text()
+        .lines()
+        .filter(|l| l.contains(saying))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_stopped_row_is_warned_about_at_most_once_a_minute() {
+    const STOPPED: &str = "did not take an outbox row";
+    let logs = LogCapture::start();
+    let (server, recorder, clock, lease) = start_timed().await;
+    recorder.closed.store(true, Ordering::SeqCst);
+    record(&server, &event(1)).await;
+    record(&server, &event(2)).await;
+    let drain = || async { outbox::drain(&server.state, &lease).await.unwrap() };
+    for _ in 0..3 {
+        drain().await;
+    }
+    assert_eq!(lines(&logs, STOPPED).len(), 1);
+    clock.advance(59.0);
+    drain().await;
+    assert_eq!(lines(&logs, STOPPED).len(), 1);
+    clock.advance(1.0);
+    drain().await;
+    drain().await;
+    assert_eq!(lines(&logs, STOPPED).len(), 2);
+    // Another row stops it: said at once.
+    recorder.closed.store(false, Ordering::SeqCst);
+    *recorder.refused.lock().unwrap() = Some(event(2));
+    assert_eq!(drain().await, 1);
+    let warned = lines(&logs, STOPPED);
+    assert_eq!(warned.len(), 3, "{warned:?}");
+}
+
+#[tokio::test]
+async fn a_delivery_that_keeps_panicking_is_logged_at_most_once_a_minute() {
+    const PANICKED: &str = "an extension hook panicked";
+    let logs = LogCapture::start();
+    let (server, recorder, clock, lease) = start_timed().await;
+    record(&server, &event(1)).await;
+    for _ in 0..3 {
+        recorder.refuse_next(Refuse::Panic);
+        outbox::drain(&server.state, &lease).await.unwrap();
+    }
+    assert_eq!(lines(&logs, PANICKED).len(), 1);
+    clock.advance(60.0);
+    recorder.refuse_next(Refuse::Panic);
+    outbox::drain(&server.state, &lease).await.unwrap();
+    assert_eq!(lines(&logs, PANICKED).len(), 2);
 }
 
 // ------------------------------------------------------------------ unreadable rows

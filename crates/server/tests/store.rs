@@ -1531,6 +1531,7 @@ versions.created_at DOUBLE PRECISION NN";
         "documents (folder_id) ix_documents_folder_id",
         "documents (project_id) ix_documents_project_id",
         "documents unique (id) pk",
+        "event_outbox (kind, id) ix_event_outbox_kind_id",
         "event_outbox unique (source_id) u",
         "extension_migrations unique (version) pk",
         "folders (parent_id) ix_folders_parent_id",

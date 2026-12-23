@@ -17,7 +17,7 @@ protocol or the database; the change is listed here).
   - New: `Extensions::wants_events`, `true` by default. When `false`, no event is written or delivered.
   - The `role` and `kind` fields of `Event` are `Cow<'static, str>` (they were `&'static str`), and `Event` and
     `Context` now implement `Deserialize`.
-  - `ext::emit` is gone.
+  - `ext::emit` is gone, and `AppState::after_commit` too.
   - `member_added` and `member_removed` are still called after the commit, and are not ordered against events.
   - The commands (`create-admin`, `disable-account` and the others) only record their events; a running server
     delivers them.

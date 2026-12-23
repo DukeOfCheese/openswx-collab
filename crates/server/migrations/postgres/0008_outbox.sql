@@ -19,3 +19,5 @@ CREATE TABLE event_outbox (
     payload TEXT COLLATE "C" NOT NULL,
     source_id BIGINT UNIQUE
 );
+
+CREATE INDEX ix_event_outbox_kind_id ON event_outbox (kind, id);

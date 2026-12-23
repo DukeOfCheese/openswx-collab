@@ -163,9 +163,9 @@ impl JobSet {
 }
 
 /// Ends the task it holds when dropped (so that aborting a job's loop ends the run it is in).
-struct AbortOnDrop(JoinHandle<()>);
+pub(crate) struct AbortOnDrop<T>(pub(crate) JoinHandle<T>);
 
-impl Drop for AbortOnDrop {
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }

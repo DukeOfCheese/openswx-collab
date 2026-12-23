@@ -49,8 +49,10 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::task::JoinHandle;
 
 use crate::error::ApiError;
+use crate::jobs::AbortOnDrop;
 use crate::state::AppState;
 use crate::store::Id;
 
@@ -63,6 +65,11 @@ pub const HOOK_FAILED: &str =
 
 /// Something that happened, for an audit log ([`Extensions::on_event`]). Events carry ids and the
 /// acting account, never names, email addresses, tokens or content. `by` is the account that did it.
+///
+/// **A stored format** ([`crate::outbox`]): an event waits in the database as JSON and is read back
+/// by whichever version runs then, newer or (in a rolling upgrade) older. A new field is an
+/// `Option` or has a `#[serde(default)]`; a variant or a field is never renamed (nor a field
+/// removed); a newer node's row must stay readable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -465,6 +472,9 @@ pub const REFUSAL_URL_MAX: usize = 2_048;
 
 /// Who acts and from where, for every hook. What the server could read of the request is here
 /// bounded and never trusted further than that; a field the request did not give is `None`.
+///
+/// **A stored format** ([`crate::outbox`]), as [`Event`] is: a new field is an `Option` or has a
+/// `#[serde(default)]`; a field is never renamed or removed; a newer node's row must stay readable.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Context {
     /// The account that acts (the one registering or signing in, for those requests).
@@ -742,11 +752,19 @@ pub trait Extensions: Send + Sync + 'static {
         true
     }
 
-    /// Something happened (an audit sink). Delivered after the change is committed, by one node
-    /// at a time, in id order among the rows committed when a run reads them ([`crate::outbox`]).
-    /// An `Err` (or a panic, or no answer within [`Extensions::hook_timeout`]) is tried again, and
-    /// later events wait; a delivery can also be repeated after a crash, with the same
-    /// [`Delivery::id`].
+    /// Something happened (an audit sink). Delivered after the change is committed, by the node
+    /// that holds the job, in id order among the rows committed when a run reads them
+    /// ([`crate::outbox`]). An `Err` (or a panic, or no answer within
+    /// [`Extensions::hook_timeout`]) is tried again, and later events wait; a delivery can also
+    /// be repeated after a crash, with the same [`Delivery::id`].
+    ///
+    /// A call is aborted when its time is up or its run ends (the node drains, stops or is out of
+    /// place), but that takes effect only where the call awaits: in a failure, two deliveries of
+    /// one id can overlap. Recognise a repeat with a unique key (an insert that cannot be made
+    /// twice), not with a check followed by an insert.
+    ///
+    /// The server does not log the error this returns (it could say what was in the event): log
+    /// your own reason, without personal data.
     async fn on_event(&self, _delivery: &Delivery) -> anyhow::Result<()> {
         Ok(())
     }
@@ -792,6 +810,28 @@ impl Extensions for NoExtensions {
     }
 }
 
+/// Why a hook call gave no answer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Unanswered {
+    Panicked,
+    TimedOut(Duration),
+}
+
+impl Unanswered {
+    /// Logs it, with the hook's name and the organisation's id, if any.
+    pub(crate) fn log(self, hook: &'static str, org: &str) {
+        match self {
+            Self::Panicked => tracing::error!(hook, org, "an extension hook panicked"),
+            Self::TimedOut(timeout) => tracing::error!(
+                hook,
+                org,
+                ?timeout,
+                "an extension hook did not answer in time"
+            ),
+        }
+    }
+}
+
 /// How a hook call ended.
 enum Outcome<T> {
     Answered(T),
@@ -800,8 +840,9 @@ enum Outcome<T> {
 }
 
 /// Runs one hook call on a task of its own and waits at most the extension's timeout for it. A
-/// call that takes longer is cancelled. A timeout or panic is logged (with the hook's name and the
-/// organisation's id, if any) and reported as [`Outcome::Failed`].
+/// call that takes longer is aborted (where it next awaits). A timeout or panic is logged (with
+/// the hook's name and the organisation's id, if any) and reported as [`Outcome::Failed`]. The
+/// call goes on if this future is dropped.
 async fn run<T, F, Fut>(
     ext: &Arc<dyn Extensions>,
     hook: &'static str,
@@ -813,24 +854,24 @@ where
     F: FnOnce(Arc<dyn Extensions>) -> Fut,
     Fut: Future<Output = T> + Send + 'static,
 {
-    let timeout = ext.hook_timeout();
-    let task = tokio::spawn(call(ext.clone()));
-    let abort = task.abort_handle();
-    match tokio::time::timeout(timeout, task).await {
-        Ok(Ok(answer)) => Outcome::Answered(answer),
-        Ok(Err(_)) => {
-            tracing::error!(hook, org, "an extension hook panicked");
+    let mut task = tokio::spawn(call(ext.clone()));
+    match wait(ext.hook_timeout(), &mut task).await {
+        Ok(answer) => Outcome::Answered(answer),
+        Err(why) => {
+            why.log(hook, org);
             Outcome::Failed
         }
+    }
+}
+
+/// Waits at most `timeout` for a hook call's task, and aborts one that takes longer.
+async fn wait<T>(timeout: Duration, task: &mut JoinHandle<T>) -> Result<T, Unanswered> {
+    match tokio::time::timeout(timeout, &mut *task).await {
+        Ok(Ok(answer)) => Ok(answer),
+        Ok(Err(_)) => Err(Unanswered::Panicked),
         Err(_) => {
-            abort.abort();
-            tracing::error!(
-                hook,
-                org,
-                ?timeout,
-                "an extension hook did not answer in time"
-            );
-            Outcome::Failed
+            task.abort();
+            Err(Unanswered::TimedOut(timeout))
         }
     }
 }
@@ -936,15 +977,22 @@ pub async fn notify_member_removed(ext: &Arc<dyn Extensions>, ctx: &Context, org
     .await;
 }
 
-/// One call of [`Extensions::on_event`]; `false` when the extension did not take the delivery
-/// (it answered an error, panicked or did not answer in time). Its error is not logged: it could
-/// say what was in the event.
-pub(crate) async fn deliver(ext: &Arc<dyn Extensions>, delivery: Delivery) -> bool {
-    let outcome = run(ext, "on_event", "", move |e| async move {
-        e.on_event(&delivery).await
-    })
-    .await;
-    matches!(outcome, Outcome::Answered(Ok(())))
+/// One call of [`Extensions::on_event`], on a task of its own, which is aborted when its time is
+/// up and when this future is dropped (the run ended: another node may deliver the same event).
+/// Errs when the extension did not take the delivery: with `None` when it answered an error,
+/// which is not passed on (it could say what was in the event). Nothing is logged here: the
+/// caller, which tries again, says it ([`crate::outbox`]).
+pub(crate) async fn deliver(
+    ext: &Arc<dyn Extensions>,
+    delivery: Delivery,
+) -> Result<(), Option<Unanswered>> {
+    let e = ext.clone();
+    let mut task = AbortOnDrop(tokio::spawn(async move { e.on_event(&delivery).await }));
+    match wait(ext.hook_timeout(), &mut task.0).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(None),
+        Err(why) => Err(Some(why)),
+    }
 }
 
 /// [`Extensions::me_info`]: what the extension adds to `GET /api/me`. A panic is logged (its
@@ -1191,6 +1239,53 @@ mod tests {
         std::iter::successors(Some(Event::Registered { user: id() }), next).collect()
     }
 
+    /// Rows written by earlier versions are still read: these strings are as they were written,
+    /// and are not changed when a type is.
+    #[test]
+    fn stored_events_and_contexts_are_still_read() {
+        let event = |text: &str| serde_json::from_str::<Event>(text).unwrap();
+        assert_eq!(
+            event(
+                r#"{"type":"project_member_set","org":"o","project":"p","user":"u","role":"viewer","by":"a"}"#
+            ),
+            Event::ProjectMemberSet {
+                org: "o".into(),
+                project: "p".into(),
+                user: "u".into(),
+                role: "viewer".into(),
+                by: "a".into(),
+            }
+        );
+        assert_eq!(
+            event(
+                r#"{"type":"project_kind_changed","org":"o","project":"p","kind":"library","by":"a"}"#
+            ),
+            Event::ProjectKindChanged {
+                org: "o".into(),
+                project: "p".into(),
+                kind: "library".into(),
+                by: "a".into(),
+            }
+        );
+        assert_eq!(
+            event(r#"{"type":"account_disabled","user":"u","by":null}"#),
+            Event::AccountDisabled {
+                user: "u".into(),
+                by: None,
+            }
+        );
+        let context: Context = serde_json::from_str(
+            r#"{"actor":"u","session_hash":"h","address":"192.0.2.1","user_agent":"agent","client":null,"request_id":"r"}"#,
+        )
+        .unwrap();
+        assert_eq!(context.actor.as_deref(), Some("u"));
+        assert_eq!(context.session_hash.as_deref(), Some("h"));
+        assert_eq!(context.address.as_deref(), Some("192.0.2.1"));
+        assert_eq!(context.user_agent.as_deref(), Some("agent"));
+        assert_eq!(context.client, None);
+        assert_eq!(context.request_id.as_deref(), Some("r"));
+    }
+
     #[test]
     fn every_event_survives_the_round_trip() {
         let events = every_event();
@@ -1388,7 +1483,7 @@ mod tests {
             ctx: Context::default(),
             event: Event::SignedIn { user: "u".into() },
         };
-        assert!(!deliver(&ext, delivery).await);
+        assert!(deliver(&ext, delivery).await.is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 

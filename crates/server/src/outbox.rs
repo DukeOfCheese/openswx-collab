@@ -31,6 +31,8 @@ pub const OUTBOX_PAYLOAD_MAX: usize = 16_384;
 pub const OUTBOX_BATCH: i64 = 200;
 /// The most unreadable rows that are warned about by id ([`Status`]).
 pub const WARNED_MAX: usize = 1024;
+/// How often it is said again that the same row stops the delivery, in seconds.
+const STOPPED_AGAIN: f64 = 60.0;
 /// The `kind` of a row that holds an [`Event`].
 const EVENT: &str = "event";
 
@@ -44,6 +46,8 @@ pub struct Status {
     warned: Mutex<HashSet<i64>>,
     /// Set once it has been said that more rows than that are unreadable; they are not named.
     full: AtomicBool,
+    /// The row last said to stop the delivery, and when.
+    stopped: Mutex<Option<(i64, f64)>>,
 }
 
 impl Status {
@@ -62,6 +66,19 @@ impl Status {
     /// This node does not hold the job: what waits is another's to report.
     pub(crate) fn not_holding(&self) {
         self.waiting(None, 0.0);
+    }
+
+    /// Whether to say now that the row `id` stops the delivery: when it is not the row last said
+    /// to, and every [`STOPPED_AGAIN`] seconds while it is.
+    fn say_stopped(&self, id: i64, now: f64) -> bool {
+        let mut stopped = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
+        // (A clock set back says it again rather than falling silent.)
+        let said = stopped
+            .is_some_and(|(last, at)| last == id && (0.0..STOPPED_AGAIN).contains(&(now - at)));
+        if !said {
+            *stopped = Some((id, now));
+        }
+        !said
     }
 
     /// Warns that `row` cannot be read, once for each row.
@@ -210,18 +227,23 @@ pub async fn drain(state: &AppState, lease: &JobLease) -> anyhow::Result<u64> {
                 left.get_or_insert(row.created_at);
                 continue;
             };
-            if ext::deliver(&state.ext, delivery).await {
+            let Err(why) = ext::deliver(&state.ext, delivery).await else {
                 done.push(row.id);
-            } else {
+                continue;
+            };
+            if state.outbox.say_stopped(row.id, state.clock.now()) {
+                if let Some(why) = why {
+                    why.log("on_event", "");
+                }
                 tracing::warn!(
                     id = row.id,
                     kind = %row.kind,
                     "the extension did not take an outbox row; it is tried again"
                 );
-                left.get_or_insert(row.created_at);
-                refused = true;
-                break;
             }
+            left.get_or_insert(row.created_at);
+            refused = true;
+            break;
         }
         if !done.is_empty() {
             state.room_hooks.outbox_before_delete.pass().await;
