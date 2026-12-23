@@ -161,6 +161,8 @@ pub struct TestServer {
     task: Option<JoinHandle<()>>,
     /// Held: the outbox's job waits ([`TestServer::hold_outbox`]).
     outbox_held: Mutex<Option<tokio::sync::OwnedRwLockWriteGuard<()>>>,
+    /// The same for the reading of the directory's events (a split flaky server).
+    tail_held: Mutex<Option<tokio::sync::OwnedRwLockWriteGuard<()>>>,
 }
 
 #[derive(Clone)]
@@ -799,6 +801,9 @@ impl TestServer {
         // The outbox is held from the start: its job commits (to claim its lease, every second),
         // and a test that shuts or fails commits means the requests' own.
         let mut held = None;
+        // And a split server's reading of the directory's events, until the test waits for it
+        // (`tailed`, `drained`).
+        let mut tail_held = None;
         let mut server = Self::start_inner(
             Arc::new(NoExtensions),
             split,
@@ -814,6 +819,9 @@ impl TestServer {
                 s.store = flaky;
                 state(s);
                 held = s.room_hooks.outbox_hold.clone().try_write_owned().ok();
+                if s.directory.is_some() {
+                    tail_held = s.room_hooks.tail_hold.clone().try_write_owned().ok();
+                }
             },
             journal,
         )
@@ -821,6 +829,7 @@ impl TestServer {
         let flaky = handle.expect("the state function ran");
         server.store_kind = StoreKind::Flaky(flaky.clone());
         server.outbox_held = Mutex::new(held);
+        server.tail_held = Mutex::new(tail_held);
         (server, flaky)
     }
 
@@ -1192,6 +1201,7 @@ impl TestServer {
             stop: Some(stop),
             task: Some(task),
             outbox_held: Mutex::default(),
+            tail_held: Mutex::default(),
         }
     }
 
@@ -1284,6 +1294,14 @@ impl TestServer {
             .unwrap_or_else(PoisonError::into_inner) = Some(guard);
     }
 
+    /// Lets the job that reads the directory's events run.
+    fn release_tail(&self) {
+        self.tail_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
     /// Lets the outbox's job deliver again.
     pub fn release_outbox(&self) {
         self.outbox_held
@@ -1296,6 +1314,7 @@ impl TestServer {
     /// and, on a split server, every row for the directory's index applied and every event of
     /// the directory read by this region.
     pub async fn drained(&self) {
+        self.release_tail();
         let delivered = async {
             // (Each job makes work for the other: looked at until both are done at once.)
             while !(self.outbox_empty().await
@@ -1320,6 +1339,7 @@ impl TestServer {
     /// Waits (10 s at most) until this region has applied every event of the directory. At once
     /// with one database.
     pub async fn tailed(&self) {
+        self.release_tail();
         let read = async {
             while !self.caught_up().await {
                 tokio::time::sleep(Duration::from_millis(20)).await;

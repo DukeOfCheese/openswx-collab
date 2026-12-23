@@ -14,12 +14,17 @@
 //! region's place is behind, which the next run puts right. The closing is published before the
 //! cursor commits: the other order could lose it.
 //!
+//! The extension's `member_removed` calls of a batch follow the region's commit in a task of
+//! their own, which a stopping server waits for: neither the directory nor the next events wait
+//! for them.
+//!
 //! The job holds no lock of the directory, and reads what it needs there before its transaction
 //! begins. Its transaction locks the accounts it writes, then their organisations, each in id
 //! order ([`crate::store`]).
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -62,6 +67,56 @@ pub struct Status {
     stopped: outbox::Status,
     /// The place last written to `region_cursors`.
     told: AtomicI64,
+    behind: Mutex<Behind>,
+}
+
+/// How far behind the region is, as far as this node knows.
+#[derive(Debug, Default)]
+struct Behind {
+    /// The time the oldest event not yet applied was written; when the directory could not be
+    /// read since, the time it was last read.
+    since: Option<f64>,
+    /// When the directory was last asked and answered.
+    read: Option<f64>,
+}
+
+impl Status {
+    /// How long the oldest event this region has not applied has waited, at `now`; 0 when none is
+    /// known of. It grows by itself until a run applies the event.
+    #[must_use]
+    pub fn oldest_seconds(&self, now: f64) -> f64 {
+        self.behind()
+            .since
+            .map_or(0.0, |since| (now - since).max(0.0))
+    }
+
+    fn behind(&self) -> MutexGuard<'_, Behind> {
+        self.behind.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The directory answered at `now`: `oldest` is the oldest event still to be applied.
+    fn read(&self, oldest: Option<f64>, now: f64) {
+        *self.behind() = Behind {
+            since: oldest,
+            read: Some(now),
+        };
+    }
+
+    /// The directory did not answer at `now`: anything may wait since it last did.
+    fn unread(&self, now: f64) {
+        let mut behind = self.behind();
+        let read = behind.read.unwrap_or(now);
+        behind.since.get_or_insert(read);
+    }
+
+    fn applied(&self) {
+        self.behind().since = None;
+    }
+
+    /// This node does not hold the job: what waits is another's to report.
+    pub(crate) fn not_holding(&self) {
+        *self.behind() = Behind::default();
+    }
 }
 
 /// One event of this region, with what had to be read of the directory for it.
@@ -100,18 +155,23 @@ pub async fn tail(state: &AppState, lease: &JobLease) -> anyhow::Result<u64> {
             .directory_cursor(region)
             .await?
             .with_context(|| format!("this database has no cursor for the region `{region}`"))?;
+        let status = &state.directory_tail;
+        let asked = state.clock.now();
         let rows = state
             .accounts
             .directory_events_after(from, TAIL_BATCH)
-            .await?;
+            .await;
+        let rows = rows.inspect_err(|_| status.unread(state.clock.now()))?;
+        let mine = |row: &&DirectoryEventRow| row.region.as_deref().is_none_or(|r| r == region);
+        status.read(rows.iter().find(mine).map(|row| row.created_at), asked);
         let mut to = from;
         let mut steps = Vec::new();
-        let mut stopped = false;
+        let mut stopped = None;
         for row in &rows {
-            if row.region.as_deref().is_none_or(|r| r == region) {
+            if mine(&row) {
                 let Some(step) = step(state, row).await? else {
                     stop_at(state, row);
-                    stopped = true;
+                    stopped = Some(row.created_at);
                     break;
                 };
                 steps.push(step);
@@ -129,20 +189,38 @@ pub async fn tail(state: &AppState, lease: &JobLease) -> anyhow::Result<u64> {
                 return Ok(applied);
             };
             applied += count;
+            status.applied();
+            // (Before anything that can fail: the cursor has passed these for good.)
+            tell_extension(state, removed);
             state.room_hooks.tail_before_cursor.pass().await;
             tell(state, region, to).await?;
-            for (org, user) in removed {
-                let ctx = Context::default().with_actor(&user);
-                notify_member_removed(&state.ext, &ctx, &org, &user).await;
-            }
         } else {
             // (A run that stopped before it could say so.)
             tell(state, region, to).await?;
         }
-        if stopped || i64::try_from(rows.len())? < TAIL_BATCH {
+        if let Some(written) = stopped {
+            status.read(Some(written), asked);
+        }
+        if stopped.is_some() || i64::try_from(rows.len())? < TAIL_BATCH {
             return Ok(applied);
         }
     }
+}
+
+/// Calls the extension's `member_removed` for each `(organisation, account)` of `removed`, in a
+/// task of its own that a stopping server waits for.
+fn tell_extension(state: &AppState, removed: Vec<(Id, Id)>) {
+    if removed.is_empty() {
+        return;
+    }
+    let (ext, running) = (state.ext.clone(), state.after_commits.start());
+    tokio::spawn(async move {
+        let _running = running;
+        for (org, user) in removed {
+            let ctx = Context::default().with_actor(&user);
+            notify_member_removed(&ext, &ctx, &org, &user).await;
+        }
+    });
 }
 
 /// What `row` asks for; `None` when this version cannot read it.
@@ -254,17 +332,28 @@ async fn apply(
     for org in &orgs {
         tx.lock_org(org).await?;
     }
-    let mut removed = Vec::new();
+    // Every account is brought up to date, the deleted ones emptied, before any membership goes:
+    // the promotion must not choose an account this same batch deletes.
     for step in &steps {
         match step {
-            Step::Sessions { .. } | Step::Nothing => {}
             Step::Changed(account) => {
                 tx.free_address_of_other_copies(&account.id, &account.email)
                     .await?;
                 tx.update_user_copy(account).await?;
             }
             Step::Deleted(user) => {
-                for org in empty(state, tx.as_mut(), user).await? {
+                let now = state.clock.now();
+                tx.empty_user_copy(user, &freed_address(user), DELETED_NAME, now)
+                    .await?;
+            }
+            Step::Sessions { .. } | Step::Audit(_) | Step::Nothing => {}
+        }
+    }
+    let mut removed = Vec::new();
+    for step in &steps {
+        match step {
+            Step::Deleted(user) => {
+                for org in leave(state, tx.as_mut(), user).await? {
                     removed.push((org, user.clone()));
                 }
             }
@@ -273,15 +362,16 @@ async fn apply(
                     tx.insert_outbox(row).await?;
                 }
             }
+            Step::Sessions { .. } | Step::Changed(_) | Step::Nothing => {}
         }
     }
     tx.commit().await?;
     Ok(Some(removed))
 }
 
-/// Empties the region's copy of the deleted account `user`, removes its memberships and sees to
-/// the organisations it was the last owner of. Answers the organisations it was in.
-async fn empty(state: &AppState, tx: &mut dyn Tx, user: &str) -> anyhow::Result<Vec<Id>> {
+/// Removes the memberships of the deleted account `user` and sees to the organisations it was the
+/// last owner of. Answers the organisations it was in.
+async fn leave(state: &AppState, tx: &mut dyn Tx, user: &str) -> anyhow::Result<Vec<Id>> {
     let now = state.clock.now();
     let mut owned = BTreeSet::new();
     for org in tx.user_org_ids(user).await? {
@@ -290,8 +380,6 @@ async fn empty(state: &AppState, tx: &mut dyn Tx, user: &str) -> anyhow::Result<
             owned.insert(org);
         }
     }
-    tx.empty_user_copy(user, &freed_address(user), DELETED_NAME, now)
-        .await?;
     let orgs = tx.remove_memberships(user).await?;
     for org in &orgs {
         let left = IndexChange::Member {

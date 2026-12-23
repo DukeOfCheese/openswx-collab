@@ -28,6 +28,10 @@ pub enum AccountRefusal {
 /// `by == Some(user)` and the last active server admin, and ends every session of the account.
 /// Answers whether anything changed (an account that already was as asked is left alone).
 ///
+/// **It tells no region of a split server.** The sessions it ends are deleted and not returned,
+/// so their open connections to the other regions stay until the sessions' next check. The
+/// server's own route and command use a form that returns them and write the directory's events.
+///
 /// # Errors
 ///
 /// The outer error is the database's; the inner one is the refusal.

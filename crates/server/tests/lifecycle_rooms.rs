@@ -912,7 +912,8 @@ async fn a_room_that_does_not_answer_does_not_stop_the_others_unloading() {
         .await
         .expect("the stuck room stopped");
     let deadline = Instant::now() + WAIT;
-    while server.state.hub.loaded(&fine).is_some() {
+    // (An unloading room is not "loaded" before it has left the hub.)
+    while server.state.hub.loaded(&fine).is_some() || server.state.hub.gauges().rooms != 1 {
         assert!(Instant::now() < deadline, "the other room did not unload");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

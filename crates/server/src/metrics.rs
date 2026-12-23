@@ -1033,6 +1033,12 @@ pub fn render(state: &AppState) -> String {
         state.directory_index.oldest_seconds(),
     );
     t.gauge(
+        "directory_tail_oldest_seconds",
+        "How long the oldest event of the directory this region has not applied has waited, as \
+         far as this node knows (0: none, another node applies them, or one database).",
+        state.directory_tail.oldest_seconds(state.clock.now()),
+    );
+    t.gauge(
         "mail_sending",
         "Messages on their way to the mail server.",
         state.mail.sending(),

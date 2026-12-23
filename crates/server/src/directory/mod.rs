@@ -116,13 +116,16 @@ pub(crate) fn start(state: &AppState) {
         },
         |state| state.directory_index.not_holding(),
     );
-    state
-        .jobs()
-        .run_once(tail::JOB, tail::EVERY, |state, lease| async move {
+    state.jobs().run_once_or_else(
+        tail::JOB,
+        tail::EVERY,
+        |state, lease| async move {
             let _running = state.room_hooks.tail_hold.read().await;
             tail::tail(&state, &lease).await?;
             Ok(())
-        });
+        },
+        |state| state.directory_tail.not_holding(),
+    );
     state.jobs().run_once(
         tail::PRUNE_JOB,
         tail::PRUNE_EVERY,
