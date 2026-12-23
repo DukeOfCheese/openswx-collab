@@ -610,6 +610,14 @@ impl Limits {
     }
 }
 
+/// Says that the alarm could not be read; nothing when the directory is down, which its pool says
+/// once a minute.
+fn say_unread(e: &anyhow::Error) {
+    if !e.is::<crate::sessions::DirectoryDown>() {
+        tracing::warn!("the sign-in alarm could not be read: {e:#}");
+    }
+}
+
 /// Starts the task that reads the alarm every [`ALARM_REREAD`] and sweeps every [`SWEEP_EVERY`], at
 /// most once per [`Limits`]. It logs an error at warn and goes on, and stops when the hub does.
 pub fn start(state: &AppState) {
@@ -629,7 +637,7 @@ pub fn start(state: &AppState) {
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // (A node that starts into an alarm knows it at once.)
         if let Err(e) = this.refresh_alarm(store.as_ref(), clock.now()).await {
-            tracing::warn!("the sign-in alarm could not be read: {e:#}");
+            say_unread(&e);
         }
         loop {
             if hub.is_closing() {
@@ -641,7 +649,7 @@ pub fn start(state: &AppState) {
                         break;
                     }
                     if let Err(e) = this.refresh_alarm(store.as_ref(), clock.now()).await {
-                        tracing::warn!("the sign-in alarm could not be read: {e:#}");
+                        say_unread(&e);
                     }
                 }
                 _ = sweep.tick() => {

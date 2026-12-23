@@ -2243,10 +2243,18 @@ fn impatient(server: &TestServer) {
     server.state.sessions.set_waits(wait, wait);
 }
 
+/// Opens the directory's pools anew, to reach `base` (`http://host:port`) instead.
+fn reopen_at(state: &mut AppState, base: &str, password: Option<&str>, acquire: Duration) {
+    let url = url::Url::parse(base).unwrap();
+    let db = state.directory.as_ref().expect("a split server").db();
+    let db = db.reopened(url.host_str(), url.port(), password, acquire);
+    state.use_directory(db);
+}
+
 /// Opens the directory's pools anew: a connection is waited `acquire` for, at `host` if given.
 fn reopen_directory(state: &mut AppState, host: Option<&str>, acquire: Duration) {
     let db = state.directory.as_ref().expect("a split server").db();
-    let db = db.reopened(host, None, acquire);
+    let db = db.reopened(host, None, None, acquire);
     state.use_directory(db);
 }
 
@@ -2331,21 +2339,16 @@ async fn signing_in_behind_a_proxy_that_closes_at_once_is_busy() {
     const SENTINEL: &str = "sentinel-directory-password";
     // (From before the start, so that every warning is seen: one is said a minute.)
     let log = LogCapture::start();
-    let cut = std::cell::OnceCell::new();
+    // The server starts on its directory as it is; what it serves with from then on goes to a
+    // proxy that closes at once, with a password of this test's own to look for in the log. (No
+    // database is asked about that password: one that asks would refuse it.)
+    let dead = TcpCut::start("http://127.0.0.1:1");
+    dead.slam();
     let server = TestServer::start_split_custom(
-        |s| {
-            s.access_recheck = 3600.0;
-            cut.set(through_a_cut(s)).ok();
-        },
-        |s| {
-            // A password of this test's own, to look for in the log.
-            let db = s.directory.as_ref().expect("a split server").db();
-            let db = db.reopened(None, Some(SENTINEL), Duration::from_secs(8));
-            s.use_directory(db);
-        },
+        |s| s.access_recheck = 3600.0,
+        |s| reopen_at(s, &dead.base(), Some(SENTINEL), Duration::from_secs(8)),
     )
     .await;
-    cut.get().unwrap().slam();
     let body = json!({"email": "ada@example.com", "password": PASSWORD});
     for _ in 0..3 {
         let answered = server.post("/api/auth/login", None, body.clone()).await;
@@ -2677,4 +2680,97 @@ async fn wait_until(done: impl Fn() -> bool) {
     })
     .await
     .expect("it happens");
+}
+
+/// A server that answers every PostgreSQL client as one that refuses its password does, naming
+/// `role`. Answers its port.
+async fn refusing_postgres(role: &'static str) -> u16 {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                loop {
+                    let mut length = [0; 4];
+                    socket.read_exact(&mut length).await?;
+                    let mut rest = vec![0; u32::from_be_bytes(length).saturating_sub(4) as usize];
+                    socket.read_exact(&mut rest).await?;
+                    // (A request for TLS, its code alone, is answered "no".)
+                    if rest == 80_877_103_u32.to_be_bytes() {
+                        socket.write_all(b"N").await?;
+                        continue;
+                    }
+                    let fields = format!(
+                        "SFATAL\0VFATAL\0C28P01\0Mpassword authentication failed for user \
+                         \"{role}\"\0\0"
+                    );
+                    let mut error = vec![b'E'];
+                    error.extend(u32::try_from(fields.len() + 4).unwrap().to_be_bytes());
+                    error.extend(fields.as_bytes());
+                    socket.write_all(&error).await?;
+                    return socket.shutdown().await;
+                }
+                #[allow(unreachable_code)]
+                Ok::<(), std::io::Error>(())
+            });
+        }
+    });
+    port
+}
+
+/// Jobs that need the directory run every second: an outage is said once, not by each of them,
+/// and never with what the database said of the user.
+#[tokio::test]
+async fn an_outage_of_several_ticks_is_warned_of_once_and_without_the_user() {
+    if !on_postgres() {
+        return;
+    }
+    const ROLE: &str = "sentinel_role";
+    let base = format!("http://127.0.0.1:{}", refusing_postgres(ROLE).await);
+    let log = LogCapture::start();
+    let server = TestServer::start_split_custom(
+        |s| s.access_recheck = 3600.0,
+        |s| reopen_at(s, &base, None, Duration::from_secs(1)),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let ticked = log.text();
+    let said: Vec<&str> = ticked
+        .lines()
+        .filter(|l| l.contains("WARN") || l.contains("ERROR"))
+        .filter(|l| l.contains("directory"))
+        .collect();
+    assert_eq!(said.len(), 1, "{said:#?}");
+    let (status, body) = server.get("/api/ready", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["directory"], false, "{body}");
+    log.assert_never_logged(&[ROLE]);
+    assert!(!body.to_string().contains(ROLE), "{body}");
+}
+
+/// The harness's end check of a half catches a row where there must be none.
+#[tokio::test]
+async fn the_end_check_of_a_half_catches_a_row() {
+    if !on_postgres() {
+        return;
+    }
+    let server = TestServer::start_split(|_| {}).await;
+    server
+        .sql(
+            "INSERT INTO users (id, email, name, password_hash, is_server_admin, disabled, \
+             email_verified, created_at) VALUES ('u1', 'u1@example.com', 'u', NULL, FALSE, FALSE, \
+             FALSE, 1)",
+        )
+        .await;
+    server
+        .sql(
+            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at) \
+             VALUES ('t', 'u1', 1, 2)",
+        )
+        .await;
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(server)));
+    let said = dropped.expect_err("the check passed");
+    let said = said.downcast_ref::<String>().unwrap();
+    assert!(said.contains("sessions (1)"), "{said}");
 }

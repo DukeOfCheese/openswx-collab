@@ -245,7 +245,9 @@ async fn link_base(state: &AppState) -> Result<String, ApiError> {
     };
     let region = directory.region();
     let regions = state.regions().await.map_err(|e| {
-        tracing::warn!("the directory could not be asked for a region: {e:#}");
+        if !e.is::<crate::sessions::DirectoryDown>() {
+            tracing::warn!("the directory could not be asked for a region: {e:#}");
+        }
         ApiError::Unavailable(BUSY)
     })?;
     let listed = regions.into_iter().find(|r| r.id == region);

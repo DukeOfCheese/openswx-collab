@@ -69,12 +69,12 @@ use sqlx::{Acquire, ConnectOptions, Connection, Postgres, Transaction};
 
 use super::{
     AccountStore, AccountTx, AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow,
-    ChangeRow, ChangeSize, DirectoryEventRow, DirectoryOrg, Document, ExtensionSchema, Folder,
-    HistoryRow, Holds, Id, Invite, JobLeaseRow, LoginCode, Member, Membership, NestedRef,
-    NewChange, NewOutboxRow, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary,
-    OutboxRow, OwnedOrg, PartRow, PasswordReset, PinnedComponent, Project, ProjectKind,
-    ProjectMember, ProjectWithRole, RoomLease, SchemaError, SchemaStatus, Scope, Session,
-    SnapshotRow, Store, Tx, UndoTarget, User, Version, VersionWithAuthor, WholeTx, sql,
+    ChangeRow, ChangeSize, DirectoryEventRow, DirectoryOrg, Document,
+    ExtensionSchema, Folder, HistoryRow, Holds, Id, Invite, JobLeaseRow, LoginCode, Member,
+    Membership, NestedRef, NewChange, NewOutboxRow, NodeRow, OAuthIdentity, OAuthState, Org,
+    OrgMember, OrgSummary, OutboxRow, OwnedOrg, PartRow, PasswordReset, PinnedComponent, Project,
+    ProjectKind, ProjectMember, ProjectWithRole, RoomLease, SchemaError, SchemaStatus, Scope,
+    Session, SnapshotRow, Store, Tx, UndoTarget, User, Version, VersionWithAuthor, WholeTx, sql,
 };
 use crate::config::{Database, parse_database_url, url_is_unambiguous};
 use crate::directory::index::IndexChange;
@@ -495,11 +495,20 @@ impl PgStore {
     /// that cannot be reached).
     #[doc(hidden)]
     #[must_use]
-    pub fn reopened(&self, host: Option<&str>, password: Option<&str>, acquire: Duration) -> Self {
+    pub fn reopened(
+        &self,
+        host: Option<&str>,
+        port: Option<u16>,
+        password: Option<&str>,
+        acquire: Duration,
+    ) -> Self {
         let again = |of: &PgPool| {
             let mut options = (*of.connect_options()).clone();
             if let Some(host) = host {
                 options = options.host(host);
+            }
+            if let Some(port) = port {
+                options = options.port(port);
             }
             if let Some(password) = password {
                 options = options.password(password);
@@ -544,7 +553,9 @@ impl PgStore {
                 // (A fixed phrase and where it is: never the URL, the user or the password.)
                 tracing::warn!("the directory: {}", cannot_connect(&self.place, &e));
             }
-            anyhow::Error::new(e).context(DirectoryDown)
+            // (The driver's error goes no further: whoever logs this one would log what the
+            // database said, which names the user.)
+            anyhow::Error::new(DirectoryDown)
         })
     }
 

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use crate::config::Settings;
 use crate::error::ApiError;
+use crate::sessions::DirectoryDown;
 use crate::state::AppState;
 use crate::store::{AccountStore, Store};
 
@@ -177,7 +178,12 @@ async fn check_ready(state: &AppState) -> (bool, Option<bool>, Vec<String>) {
     let directory = directory.map(|outcome| match outcome {
         Ok(Ok(())) => true,
         Ok(Err(err)) => {
-            problems.push(format!("the directory failed: {err:#}"));
+            // (Down: what the database said of the connection may name the user.)
+            problems.push(if err.is::<DirectoryDown>() {
+                "the directory cannot be reached".to_owned()
+            } else {
+                format!("the directory failed: {err:#}")
+            });
             false
         }
         Err(_) => {
