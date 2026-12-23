@@ -1276,3 +1276,37 @@ fn a_misspelt_parameter_of_a_database_url_is_named_without_its_value() {
         );
     }
 }
+
+/// `region` and `migrate --scope` as they are typed. With one database there are no regions and
+/// no halves: each is refused (1), not misread (2), and nothing is made.
+#[test]
+fn region_and_scope_need_a_split_server() {
+    let dir = TempDir::new().unwrap();
+    for args in [
+        &[
+            "region",
+            "add",
+            "us-1",
+            "--api-base",
+            "https://us.example.com",
+            "--name",
+            "United States",
+            "--accepting",
+            "false",
+        ][..],
+        &["region", "list"],
+        &["migrate", "--scope", "directory"],
+        &["migrate", "--scope", "region"],
+    ] {
+        let ran = run(dir.path(), args, &[]);
+        assert_eq!(ran.code, Some(1), "{args:?}: {}", ran.err);
+        assert!(
+            ran.err.contains("OSWX_COLLAB_DIRECTORY_DATABASE_URL"),
+            "{args:?}: {}",
+            ran.err
+        );
+    }
+    assert!(!dir.path().join("collab.db").exists());
+    let ran = run(dir.path(), &["migrate", "--scope", "all"], &[]);
+    assert_eq!((ran.code, ran.out.trim()), (Some(0), "schema none -> 10"));
+}

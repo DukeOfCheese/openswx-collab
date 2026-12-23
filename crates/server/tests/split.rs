@@ -361,3 +361,48 @@ async fn an_account_event_is_refused_rather_than_lost() {
         0
     );
 }
+
+/// A region's database written by a newer server is refused before the directory is upgraded.
+#[tokio::test]
+async fn a_newer_region_is_refused_before_the_directory_is_upgraded() {
+    if !on_postgres() {
+        return;
+    }
+    let empty = Empty::new().await;
+    empty.add_region("us-1").await;
+    let settings = empty.settings("us-1");
+    admin::migrate(&settings, &oswx_server::ext::NoExtensions)
+        .await
+        .unwrap();
+    use sqlx::Connection as _;
+    let mut conn = sqlx::PgConnection::connect(&empty.region.url)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (9999, 'newer', TRUE, decode('00', 'hex'), 0)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    // The directory as an older server left it: without the record of its last migration.
+    let mut conn = sqlx::PgConnection::connect(&empty.directory.url)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 5")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    let said = refused(settings).await;
+    assert!(said.contains("newer version"), "{said}");
+    assert_eq!(
+        query(
+            &empty.directory.url,
+            "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 5"
+        )
+        .await,
+        0
+    );
+}

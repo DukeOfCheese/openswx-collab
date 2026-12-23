@@ -273,6 +273,17 @@ pub async fn open_server(settings: &Settings, ext: &dyn Extensions) -> anyhow::R
              `openswx-collab-server region add {id} --api-base <url>`"
         );
     }
+    // (A database this server cannot use is refused before the other is upgraded.)
+    let (directory_db, region_db) = (
+        Db::Postgres(directory.clone()),
+        Db::Postgres(region.clone()),
+    );
+    described(&directory_db, ext)
+        .await
+        .context("the directory's database")?;
+    described(&region_db, ext)
+        .await
+        .context("this region's database")?;
     bring_up_to_date(&directory, settings, ext).await?;
     bring_up_to_date(&region, settings, ext).await?;
     directory::claim(&region, id).await?;
