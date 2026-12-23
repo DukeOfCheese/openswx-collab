@@ -787,6 +787,78 @@ others). Alert on either when it stays above a few seconds.
   not applied here (and account events wait for this region's extension). Look for: the directory not
   reachable; an event this version cannot read (the log has its id and kind: upgrade this region).
 
+### Restoring
+
+A directory that is restored from a backup, or fails over to a replica that lags, gives event ids it has given
+before. A region that had read them would pass the new events by: sign-outs, disabled and deleted accounts.
+So a server whose region has read past the last id the directory has given **does not start**, and one that is
+running stops applying the directory's events, says so in the log once a minute and lets
+`oswx_collab_directory_tail_oldest_seconds` grow. Do the steps below after **any** restore or failover that lost
+writes, on either side, whether or not anything was refused.
+
+1. Stop the servers of **every** region. (This closes every open document and forgets every cached session.)
+2. Restore the database. A region added to the directory after its backup has to be added again
+   (`region add`).
+3. **After restoring the directory** (skip this step for a region's database), have it give ids past what any
+   region has read. In each region's database (and schema), note `last_id`:
+
+   ```sql
+   SELECT region, last_id FROM directory_cursor;
+   ```
+
+   In the directory's database, note the last id it has given:
+
+   ```sql
+   SELECT CASE WHEN is_called THEN last_value ELSE last_value - 1 END FROM directory_events_id_seq;
+   ```
+
+   Take the largest of all these numbers, add 1, and put it in place of `5001` here, in the directory's
+   database. Never give it a smaller number than the directory's own, plus 1:
+
+   ```sql
+   ALTER TABLE directory_events ALTER COLUMN id RESTART WITH 5001;
+   ```
+
+4. In the database of each affected region (every region after restoring the directory; the restored one
+   after restoring a region), have the region ask about every account it holds a copy of:
+
+   ```sql
+   INSERT INTO event_outbox (created_at, kind, payload)
+   SELECT extract(epoch FROM now()), 'account_region',
+          json_build_object('kind', 'account_region', 'user', id)::text
+   FROM users;
+   ```
+
+5. Start the servers. Each region writes itself down as holding these copies again, and is told what became of
+   each account: a changed one is copied anew, and one the directory has deleted, or does not have, is emptied
+   as a deleted account is. Wait until `oswx_collab_directory_index_oldest_seconds` and
+   `oswx_collab_directory_tail_oldest_seconds` are 0.
+
+**What a restored directory has lost, nothing brings back.** An account made after the backup is gone, and step 4
+**empties its copies for good**: its memberships go, and an organisation it alone owned gets another owner or
+none. Back up the regions first if you may want to undo that. Sessions begun after the backup are gone (sign
+in again) and sessions that ended since work again. Accounts deleted or disabled and passwords changed since are
+as they were before: do those again (the memberships a deletion removed in a region stay removed). Audit
+events that had not yet reached a region do not arrive.
+
+**What stays behind in the directory's list of organisations.** It is only written when something changes.
+By itself the server repairs just this: an organisation the directory holds as still being made is listed, if
+its region has it, or removed, if not (`directory.reconcile`, after 10 minutes). The rest stays until the same
+thing changes again, and in the other regions only: the region that has an organisation serves it all along.
+
+- After the **directory** is restored: organisations made after the backup are not listed, and later changes to
+  them do not add them (a sole owner of one can delete their account). Organisations deleted since are listed
+  again. Renames and changes of members or roles since are undone in the lists: someone who joined since is
+  missing until their role changes, someone removed since stays listed, and a name is put right when the
+  organisation is next renamed.
+- After a **region** is restored: organisations made since its backup stay listed and cannot be opened.
+  Organisations deleted since are back in the region and not listed. Memberships, roles and names changed since
+  are as they were in the region and as they are now in the lists, until changed again. Changes that had not
+  reached the directory when the backup was made are sent again, and can put an older name or role in the
+  lists.
+- Events the directory had already removed (7 days old and read by every region) are not sent again to a
+  restored region; step 4 makes up for those about accounts.
+
 ### Retiring a region
 
 The directory keeps each event until every region has read it, so a region that is only switched off holds

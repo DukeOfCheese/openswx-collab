@@ -26,6 +26,12 @@ protocol or the database; the change is listed here).
   - The server and its commands refuse split settings pointed at a database that belongs to a server with one
     database (a region's with accounts of its own, a directory with organisations of its own), before anything
     is written.
+  - A directory that went back (restored from a backup, or a replica that lagged) is noticed: a server whose
+    region has read past it does not start, and a running one stops applying the directory's events. See
+    "Restoring" in the guide.
+  - A request that waits too long to tell the other regions of a change is answered 503 `busy`.
+  - While the directory cannot be reached, the log does not repeat it with every job, and never holds what
+    the database said of the connection.
 - Two migrations, `0009_directory` and `0010_directory_cursor`, which one database gets too.
 
 ### Changed: with one database
@@ -33,6 +39,9 @@ protocol or the database; the change is listed here).
 - `GET /api/me` has `orgs`; organisations in it and in `GET /api/orgs` have `region` and `api_base` (`null`);
   `GET /api/server` has `regions: []`.
 - `GET /api/me/export` has `regions: []`, and there is `GET /api/me/export/region`.
+- A server with one PostgreSQL database refuses to start on, migrate or run account commands against a
+  database that is half of a split server.
+- The database driver's warning about unknown URL parameters is replaced by one that names only the parameter.
 - The access recheck of open documents now forgets a session it finds gone, expired or disabled (refused at
   once, not within 30 s), and renews one it confirms.
 
@@ -47,6 +56,7 @@ protocol or the database; the change is listed here).
 - An extension that changes organisations or memberships through `Tx` itself now records it with
   `directory::index::index` in the same transaction; without it, on a split server, the lists, the 421 answer
   and the only-owner check go wrong.
+- `admin::Db::accounts()` returns a `Result`, and fails on a region's half of a split server.
 - On a split server `AppState::ext_db(Scope::Directory)` is the directory's database.
 - An extension that changes accounts through `AccountTx` itself tells no other region: write the
   `DirectoryEvent` with `directory::events::push_event`, as the last write before the commit.
