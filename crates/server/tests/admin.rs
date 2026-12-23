@@ -541,7 +541,7 @@ async fn create_admin_makes_the_account_or_takes_an_existing_one_over() {
     assert_eq!(said, "created the server admin ada@example.com");
     assert!(!said.contains(PASSWORD));
     let db = Db::connect(&settings).await.unwrap();
-    let store = db.accounts();
+    let store = db.accounts().unwrap();
     let ada = store
         .user_by_email("ada@example.com")
         .await
@@ -633,6 +633,7 @@ async fn create_admin_makes_the_account_or_takes_an_existing_one_over() {
     let db = Db::connect(&settings).await.unwrap();
     let cy = db
         .accounts()
+        .unwrap()
         .user_by_email("cy@example.com")
         .await
         .unwrap()
@@ -927,6 +928,7 @@ async fn cli_commands_record_events() {
     let db = Db::connect(&settings).await.unwrap();
     let ada = db
         .accounts()
+        .unwrap()
         .user_by_email("ada@example.com")
         .await
         .unwrap()
@@ -938,6 +940,7 @@ async fn cli_commands_record_events() {
         .unwrap();
     let bob = db
         .accounts()
+        .unwrap()
         .user_by_email("bob@example.com")
         .await
         .unwrap()
@@ -1037,6 +1040,7 @@ async fn cli_disable_refuses_the_last_admin() {
     let db = Db::connect(&settings).await.unwrap();
     let ada = db
         .accounts()
+        .unwrap()
         .user_by_email("ada@example.com")
         .await
         .unwrap()
@@ -1067,14 +1071,6 @@ impl Halves {
             directory_database_url: self.directory.url.clone(),
             directory_secret: common::TEST_DIRECTORY_SECRET.to_owned(),
             region: "us-1".into(),
-            ..self.region.settings(true)
-        }
-    }
-
-    /// The directory, opened as one database (to look at it).
-    fn directory_as_one(&self) -> Settings {
-        Settings {
-            database_url: self.directory.url.clone(),
             ..self.region.settings(true)
         }
     }
@@ -1188,7 +1184,7 @@ async fn migrate_upgrades_the_database_its_scope_names() {
 }
 
 #[tokio::test]
-async fn a_step_below_the_newest_is_not_called_up_to_date() {
+async fn a_half_taken_as_one_database_is_told_and_left_alone() {
     if !on_postgres() {
         return;
     }
@@ -1196,15 +1192,17 @@ async fn a_step_below_the_newest_is_not_called_up_to_date() {
     admin::migrate(&halves.settings(), &NoExtensions)
         .await
         .unwrap();
-    // The region's database taken as one database lacks 0009, below its 0010.
+    // The region's database taken for both halves of another lacks 0009, below its 0010: a
+    // half, which one database's `migrate` leaves alone.
     let whole = halves.region.settings(true);
     assert_eq!(
         admin::db_status(&whole, &NoExtensions).await.unwrap(),
-        "database at 10; this server needs 10 (not applied: 9)"
+        "database at 10; this server needs 10; it is a split server's region"
     );
-    assert_eq!(
-        admin::migrate(&whole, &NoExtensions).await.unwrap(),
-        "schema 10: applied 9"
+    let said = admin::migrate(&whole, &NoExtensions).await.unwrap_err();
+    assert!(
+        format!("{said:#}").contains("a split server's region"),
+        "{said:#}"
     );
 }
 
@@ -1386,11 +1384,15 @@ async fn the_account_commands_work_on_the_directory() {
     // The count of failed sign-ins of the address, in the directory and keyed by its secret.
     let key = oswx_server::limits::Limits::with_secret(0, &settings.directory_secret)
         .key(&["ada@example.com"]);
-    let directory = Db::open(&halves.directory_as_one(), &NoExtensions)
-        .await
-        .unwrap();
+    // A region's half has no accounts to give; the directory is opened for them.
+    let region = Db::connect(&settings).await.unwrap();
+    let said = region.accounts().map(drop).unwrap_err();
+    assert!(said.to_string().contains("open_accounts"), "{said}");
+    region.close().await;
+    let directory = Db::open_accounts(&settings, &NoExtensions).await.unwrap();
     directory
         .accounts()
+        .unwrap()
         .add_rate_count("L2", &key, 1)
         .await
         .unwrap();

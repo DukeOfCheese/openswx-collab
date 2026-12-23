@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 
-use crate::store::{PgStore, sql};
+use crate::store::{Holds, PgStore, sql};
 
 /// How long the list of regions is given again before it is read anew.
 pub const REGIONS_FRESH: Duration = Duration::from_secs(60);
@@ -103,6 +103,50 @@ async fn cursors(db: &PgStore) -> anyhow::Result<Vec<String>> {
         .await?)
 }
 
+/// The half of a split server `db` shows it is, if it does: by its record of migrations, or by
+/// the rows only a split server writes (a whole database that became one half has every
+/// migration).
+pub(crate) async fn half(db: &PgStore) -> anyhow::Result<Option<Holds>> {
+    if let Some(half) = db.half_by_record().await? {
+        return Ok(Some(half));
+    }
+    Ok(if !cursors(db).await?.is_empty() {
+        Some(Holds::Region)
+    } else if !regions(db).await?.is_empty() {
+        Some(Holds::Directory)
+    } else {
+        None
+    })
+}
+
+/// What a database that is a half is called.
+pub(crate) fn half_name(half: Holds) -> &'static str {
+    match half {
+        Holds::Directory => "a split server's directory",
+        _ => "a split server's region",
+    }
+}
+
+/// Refuses, for a server with one database, a database that is half of a split server: what it
+/// lacks is the other half's, which must not be made in it.
+pub(crate) async fn refuse_half(db: &PgStore) -> anyhow::Result<()> {
+    let Some(half) = half(db).await? else {
+        return Ok(());
+    };
+    let use_it = match half {
+        Holds::Directory => {
+            "to use it, set OSWX_COLLAB_DIRECTORY_DATABASE_URL to it and \
+             OSWX_COLLAB_DATABASE_URL to a region's database"
+        }
+        _ => "to use it, set OSWX_COLLAB_DIRECTORY_DATABASE_URL to its directory",
+    };
+    bail!(
+        "the database OSWX_COLLAB_DATABASE_URL names is {}: {use_it}, with OSWX_COLLAB_REGION \
+         and OSWX_COLLAB_DIRECTORY_SECRET",
+        half_name(half)
+    );
+}
+
 /// Whether `directory` and `region` may be used as what the settings call them, for the region
 /// `id`. Only reads (and takes an advisory lock that it gives back), so that nothing has been
 /// written when it refuses.
@@ -119,6 +163,13 @@ pub(crate) async fn check_halves(
         );
     }
     if !regions(region).await?.is_empty() {
+        bail!("OSWX_COLLAB_DATABASE_URL names a directory, not a region's database");
+    }
+    // (Before any row was written, the record of migrations tells them apart.)
+    if directory.half_by_record().await? == Some(Holds::Region) {
+        bail!("OSWX_COLLAB_DIRECTORY_DATABASE_URL names a region's database, not a directory");
+    }
+    if region.half_by_record().await? == Some(Holds::Directory) {
         bail!("OSWX_COLLAB_DATABASE_URL names a directory, not a region's database");
     }
     let others = cursors(region).await?;

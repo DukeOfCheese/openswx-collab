@@ -207,7 +207,13 @@ async fn disable_and_enable_account_commands() {
         let settings = settings(dir.path());
         async move {
             let db = Db::connect(&settings).await.unwrap();
-            let user = db.accounts().user_by_email(email).await.unwrap().unwrap();
+            let user = db
+                .accounts()
+                .unwrap()
+                .user_by_email(email)
+                .await
+                .unwrap()
+                .unwrap();
             db.close().await;
             user.disabled
         }
@@ -384,6 +390,7 @@ async fn create_admin_and_reset_password_set_what_they_say() {
     let db = Db::connect(&settings(dir.path())).await.unwrap();
     let ada = db
         .accounts()
+        .unwrap()
         .user_by_email("ada@example.com")
         .await
         .unwrap()
@@ -411,7 +418,7 @@ async fn create_admin_and_reset_password_set_what_they_say() {
          (set OSWX_COLLAB_CLUSTER_SECRET, the same as the server's, to lift it from here)"
     );
     let db = Db::connect(&settings(dir.path())).await.unwrap();
-    let store = db.accounts();
+    let store = db.accounts().unwrap();
     assert_eq!(store.user_count().await.unwrap(), 1);
     let ada = store
         .user_by_email("ada@example.com")

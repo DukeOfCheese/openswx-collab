@@ -296,6 +296,17 @@ impl CommandEnv {
         })
         .await?
     }
+
+    /// [`CommandEnv::open`] for the database that holds the accounts: the directory on a split
+    /// server ([`admin::Db::open_accounts`]).
+    pub async fn open_accounts(&self) -> anyhow::Result<admin::Db> {
+        let (settings, ext) = (Arc::clone(&self.settings), Arc::clone(&self.ext));
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            handle.block_on(admin::Db::open_accounts(&settings, ext.as_ref()))
+        })
+        .await?
+    }
 }
 
 /// A command an edition adds to the program: its `clap` definition (its name is the

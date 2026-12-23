@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::{
@@ -404,5 +405,395 @@ async fn a_newer_region_is_refused_before_the_directory_is_upgraded() {
         )
         .await,
         0
+    );
+}
+
+// ------------------------------------------------------------------ halves told apart
+
+fn none() -> Arc<dyn Extensions> {
+    Arc::new(oswx_server::ext::NoExtensions)
+}
+
+async fn exec(url: &str, sql: &'static str) {
+    use sqlx::Connection as _;
+    let mut conn = sqlx::PgConnection::connect(url).await.unwrap();
+    sqlx::raw_sql(sql).execute(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+}
+
+async fn text(url: &str, sql: String) -> String {
+    use sqlx::Connection as _;
+    let mut conn = sqlx::PgConnection::connect(url).await.unwrap();
+    let got = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    got
+}
+
+/// What a command could have written to the database at `url`: its tables, the migrations it
+/// records and the rows of accounts, regions and cursors.
+async fn state(url: &str) -> String {
+    let mut said = format!("tables {}", tables(url).await);
+    for (table, column) in [
+        ("_sqlx_migrations", "version"),
+        ("extension_migrations", "version"),
+        ("users", "email"),
+        ("regions", "id"),
+        ("directory_cursor", "region"),
+    ] {
+        let there = format!("SELECT COALESCE(to_regclass('{table}')::text, '')");
+        if text(url, there).await.is_empty() {
+            continue;
+        }
+        let rows = format!(
+            "SELECT COALESCE(string_agg({column}::text, ',' ORDER BY {column}), '') FROM {table}"
+        );
+        said.push_str(&format!("; {table}: {}", text(url, rows).await));
+    }
+    said
+}
+
+impl Empty {
+    async fn migrate_both(&self) {
+        admin::migrate_scope(
+            &self.settings(TEST_REGION),
+            none().as_ref(),
+            Some(admin::MigrateScope::All),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn states(&self) -> [String; 2] {
+        [
+            state(&self.directory.url).await,
+            state(&self.region.url).await,
+        ]
+    }
+
+    /// The settings of a one-database server on `url`.
+    fn one(&self, url: &str) -> Settings {
+        Settings {
+            database_url: url.to_owned(),
+            directory_database_url: String::new(),
+            directory_secret: String::new(),
+            region: String::new(),
+            ..self.settings(TEST_REGION)
+        }
+    }
+}
+
+/// What a start, `migrate` and each account command answer: every one must be refused.
+async fn all_refused(settings: &Settings, scopes: &[Option<admin::MigrateScope>]) -> Vec<String> {
+    let ext = none();
+    let email = "ada@example.com";
+    let mut said = vec![refused(settings.clone()).await];
+    let mut done = vec![
+        admin::create_admin(settings, &ext, email, None, PASSWORD).await,
+        admin::reset_password(settings, &ext, email, PASSWORD).await,
+        admin::disable_account(settings, &ext, email).await,
+        admin::enable_account(settings, &ext, email).await,
+    ];
+    for scope in scopes {
+        done.push(admin::migrate_scope(settings, ext.as_ref(), *scope).await);
+    }
+    for done in done {
+        said.push(format!("{:#}", done.expect_err("refused")));
+    }
+    for said in &said {
+        assert!(!said.contains("postgres://"), "{said}");
+    }
+    said
+}
+
+#[tokio::test]
+async fn swapped_urls_are_refused_before_a_region_was_added() {
+    if !on_postgres() {
+        return;
+    }
+    use admin::MigrateScope::{All, Directory, Region};
+    let empty = Empty::new().await;
+    empty.migrate_both().await;
+    let before = empty.states().await;
+    let mut swapped = empty.settings(TEST_REGION);
+    std::mem::swap(
+        &mut swapped.database_url,
+        &mut swapped.directory_database_url,
+    );
+    let mut said = all_refused(&swapped, &[None, Some(Directory), Some(Region), Some(All)]).await;
+    let added = admin::region_add(
+        &swapped,
+        none().as_ref(),
+        TEST_REGION,
+        None,
+        "https://us.example.com",
+        None,
+    )
+    .await;
+    said.push(format!("{:#}", added.expect_err("refused")));
+    for said in said {
+        assert!(said.contains("not a "), "{said}");
+    }
+    assert_eq!(empty.states().await, before, "nothing was written");
+}
+
+/// With the split settings left out, a half is not taken for a whole database.
+async fn a_half_is_refused_as_one_database(empty: &Empty, url: &str, what: &str) {
+    let settings = empty.one(url);
+    let before = state(url).await;
+    for said in all_refused(&settings, &[None, Some(admin::MigrateScope::All)]).await {
+        assert!(said.contains(what), "{said}");
+        for setting in [
+            "OSWX_COLLAB_DIRECTORY_DATABASE_URL",
+            "OSWX_COLLAB_REGION",
+            "OSWX_COLLAB_DIRECTORY_SECRET",
+        ] {
+            assert!(said.contains(setting), "{said}");
+        }
+    }
+    let status = admin::db_status(&settings, none().as_ref()).await.unwrap();
+    assert!(status.contains(what), "{status}");
+    assert_eq!(state(url).await, before, "nothing was written");
+}
+
+const A_DIRECTORY: &str = "a split server's directory";
+const A_REGION: &str = "a split server's region";
+
+#[tokio::test]
+async fn a_half_by_its_migrations_is_not_opened_as_one_database() {
+    if !on_postgres() {
+        return;
+    }
+    let empty = Empty::new().await;
+    empty.migrate_both().await;
+    a_half_is_refused_as_one_database(&empty, &empty.directory.url, A_DIRECTORY).await;
+    a_half_is_refused_as_one_database(&empty, &empty.region.url, A_REGION).await;
+}
+
+#[tokio::test]
+async fn a_half_by_its_rows_is_not_opened_as_one_database() {
+    if !on_postgres() {
+        return;
+    }
+    // Two whole databases that a split server then uses: they have every migration.
+    let empty = Empty::new().await;
+    for url in [&empty.directory.url, &empty.region.url] {
+        admin::migrate(&empty.one(url), none().as_ref())
+            .await
+            .unwrap();
+    }
+    empty.add_region(TEST_REGION).await;
+    open_server(&empty.settings(TEST_REGION), none().as_ref())
+        .await
+        .unwrap();
+    a_half_is_refused_as_one_database(&empty, &empty.directory.url, A_DIRECTORY).await;
+    a_half_is_refused_as_one_database(&empty, &empty.region.url, A_REGION).await;
+}
+
+/// Takes the directory's last migration out of a database again.
+const WITHOUT_0009: &str = "DROP TABLE directory_events, account_regions, account_orgs, \
+     org_directory, region_cursors, regions CASCADE; \
+     DELETE FROM _sqlx_migrations WHERE version = 9";
+
+#[tokio::test]
+async fn a_whole_database_stopped_between_two_migrations_still_upgrades() {
+    if !on_postgres() {
+        return;
+    }
+    let empty = Empty::new().await;
+    let settings = empty.one(&empty.region.url);
+    admin::migrate(&settings, none().as_ref()).await.unwrap();
+    exec(
+        &empty.region.url,
+        "DROP TABLE directory_cursor; DELETE FROM _sqlx_migrations WHERE version = 10",
+    )
+    .await;
+    assert_eq!(
+        admin::migrate(&settings, none().as_ref()).await.unwrap(),
+        "schema 9 -> 10"
+    );
+    AppState::from_settings(settings).await.unwrap();
+}
+
+/// An extension with one step, for the directory.
+struct Planned;
+
+impl Extensions for Planned {
+    fn migrations(&self, _dialect: oswx_server::ext::Dialect) -> Vec<oswx_server::ext::Migration> {
+        vec![oswx_server::ext::Migration {
+            id: "plans",
+            scope: Scope::Directory,
+            sql: "CREATE TABLE ext_plans (id BIGINT)",
+        }]
+    }
+}
+
+/// A region the server cannot use is refused while the directory, which other regions share,
+/// is as it was: by a start and by `migrate --scope all`.
+async fn refused_with_the_directory_untouched(spoil: &'static str, fresh: bool, why: &str) {
+    let empty = Empty::new().await;
+    if !fresh {
+        empty.migrate_both().await;
+    }
+    empty.add_region(TEST_REGION).await;
+    exec(&empty.region.url, spoil).await;
+    let settings = empty.settings(TEST_REGION);
+
+    // A start: the directory lacks the extension's step.
+    let before = empty.states().await;
+    let Err(e) = open_server(&settings, &Planned).await else {
+        panic!("the server started")
+    };
+    assert!(format!("{e:#}").contains(why), "{e:#}");
+    assert_eq!(empty.states().await, before, "a start wrote something");
+
+    // `migrate --scope all`: the directory is a migration behind as well.
+    exec(&empty.directory.url, WITHOUT_0009).await;
+    let before = empty.states().await;
+    let e = admin::migrate_scope(&settings, &Planned, Some(admin::MigrateScope::All))
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains(why), "{e:#}");
+    assert_eq!(empty.states().await, before, "migrate wrote something");
+}
+
+#[tokio::test]
+async fn another_applications_region_is_refused_before_the_directory_is_upgraded() {
+    if !on_postgres() {
+        return;
+    }
+    refused_with_the_directory_untouched(
+        "CREATE TABLE theirs (id BIGINT)",
+        true,
+        "was not written by this server",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_changed_region_is_refused_before_the_directory_is_upgraded() {
+    if !on_postgres() {
+        return;
+    }
+    refused_with_the_directory_untouched(
+        "UPDATE _sqlx_migrations SET checksum = decode('00', 'hex') WHERE version = 1",
+        false,
+        "has changed since it was applied",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_old_directory_is_to_be_migrated_by_its_scope() {
+    if !on_postgres() {
+        return;
+    }
+    let empty = Empty::new().await;
+    empty.migrate_both().await;
+    empty.add_region(TEST_REGION).await;
+    let mut settings = empty.settings(TEST_REGION);
+    settings.auto_migrate = false;
+    let mut said = Vec::new();
+    // (An extension's step the directory lacks, then a migration of the server's own.)
+    let e = open_server(&settings, &Planned).await.unwrap_err();
+    said.push(format!("{e:#}"));
+    exec(&empty.directory.url, WITHOUT_0009).await;
+    let ext = none();
+    let e = admin::create_admin(&settings, &ext, "ada@example.com", None, PASSWORD)
+        .await
+        .unwrap_err();
+    said.push(format!("{e:#}"));
+    let said_old = said[1].clone();
+    for said in said {
+        assert!(said.contains("migrate --scope directory"), "{said}");
+    }
+    // The version is a number, not the program's way of writing one that may be missing.
+    assert!(
+        said_old
+            .starts_with("the directory's schema is at version 5, this server needs version 9;"),
+        "{said_old}"
+    );
+}
+
+/// The end check of a split server's half fails a test when it cannot be made.
+#[tokio::test]
+async fn the_end_check_of_a_half_fails_when_it_cannot_finish() {
+    if !on_postgres() {
+        return;
+    }
+    let mut half = PgSchema::create().await;
+    half.empty_at_the_end = &["no_such_table"];
+    let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(half)));
+    let said = dropped.expect_err("the check passed");
+    let said = said.downcast_ref::<String>().unwrap();
+    assert!(said.contains("no_such_table"), "{said}");
+}
+
+/// Passes connections on to `to`; while `stalled`, holds back every byte, the connections open.
+async fn stalling_proxy(to: String, stalled: Arc<AtomicBool>) -> u16 {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((near, _)) = listener.accept().await {
+            let far = tokio::net::TcpStream::connect(&to).await.unwrap();
+            let (near_in, near_out) = near.into_split();
+            let (far_in, far_out) = far.into_split();
+            for (mut from, mut into) in [(near_in, far_out), (far_in, near_out)] {
+                let stalled = stalled.clone();
+                tokio::spawn(async move {
+                    let mut bytes = [0; 4096];
+                    while let Ok(n @ 1..) = from.read(&mut bytes).await {
+                        while stalled.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        if into.write_all(&bytes[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn ready_answers_while_the_directory_hangs() {
+    if !on_postgres() {
+        return;
+    }
+    let database = url::Url::parse(&PgSchema::create().await.url).unwrap();
+    let to = format!(
+        "{}:{}",
+        database.host_str().unwrap(),
+        database.port().unwrap_or(5432)
+    );
+    let stalled = Arc::new(AtomicBool::new(false));
+    let port = stalling_proxy(to, stalled.clone()).await;
+    let server = TestServer::start_split_custom(
+        |s| {
+            let mut url = url::Url::parse(&s.directory_database_url).unwrap();
+            url.set_host(Some("127.0.0.1")).unwrap();
+            url.set_port(Some(port)).unwrap();
+            s.directory_database_url = url.into();
+        },
+        |s| s.ready_cache = Duration::ZERO,
+    )
+    .await;
+    assert_eq!(
+        server.get("/api/ready", None).await,
+        (StatusCode::OK, json!({"ok": true, "directory": true}))
+    );
+    stalled.store(true, Ordering::SeqCst);
+    let answered = tokio::time::timeout(Duration::from_secs(10), server.get("/api/ready", None))
+        .await
+        .expect("no answer while the directory hangs");
+    stalled.store(false, Ordering::SeqCst);
+    assert_eq!(
+        answered,
+        (StatusCode::OK, json!({"ok": true, "directory": false}))
     );
 }

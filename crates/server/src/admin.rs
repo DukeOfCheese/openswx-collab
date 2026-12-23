@@ -15,6 +15,10 @@
 //! refuses, before anything is written, one database for both, either used as the other, and
 //! another region's ([`crate::directory`]). The account commands work on the directory.
 //!
+//! With one database, one that is half of a split server (by its record of migrations, or by
+//! rows only a split server writes) is refused before anything is written: the split settings
+//! were left out. `db-status` still answers, and says which half it is.
+//!
 //! # Extension migrations
 //!
 //! An extension's migrations ([`Extensions::migrations`]: `(id, sql)` pairs for each kind of
@@ -57,7 +61,9 @@ impl Db {
     /// (on a split server: after the checks that it and the directory are what they are called).
     pub async fn connect(settings: &Settings) -> anyhow::Result<Self> {
         if settings.is_split() {
-            return Ok(Self::Postgres(halves(settings).await?.region));
+            let Halves { directory, region } = halves(settings).await?;
+            directory.close().await;
+            return Ok(Self::Postgres(region));
         }
         Ok(match settings.database()? {
             Database::Sqlite(_) => {
@@ -72,11 +78,14 @@ impl Db {
     /// Opens the database for a server with the extension `ext` and brings its schema up to date
     /// as `settings.auto_migrate` allows: the server's own migrations, then the extension's.
     ///
-    /// On a split server this is the region's database; the directory's schema is not touched.
+    /// On a split server this is the region's database; the directory's schema is not touched,
+    /// and the accounts are not in it ([`Db::open_accounts`]). With one database, one that is half
+    /// of a split server is refused before anything is written.
     pub async fn open(settings: &Settings, ext: &dyn Extensions) -> anyhow::Result<Self> {
         if settings.is_split() {
             check_migrations(ext)?;
-            let region = halves(settings).await?.region;
+            let Halves { directory, region } = halves(settings).await?;
+            directory.close().await;
             bring_up_to_date(&region, settings, ext).await?;
             return Ok(Self::Postgres(region));
         }
@@ -88,20 +97,23 @@ impl Db {
             }
             Database::Postgres(_) => {
                 let extension = migrations_of(ext, Dialect::Postgres)?;
-                let config = PgConfig::from_settings(settings);
-                Self::Postgres(PgStore::open_with_extension(url, auto, config, &extension).await?)
+                let db = PgStore::connect(url, PgConfig::from_settings(settings)).await?;
+                directory::refuse_half(&db).await?;
+                db.bring_up_to_date(auto, &extension).await?;
+                Self::Postgres(db)
             }
         })
     }
 
     /// Opens the database that holds the accounts, as [`Db::open`] does: the directory on a
     /// split server (the region's schema is not touched), else the one database.
-    async fn open_accounts(settings: &Settings, ext: &dyn Extensions) -> anyhow::Result<Self> {
+    pub async fn open_accounts(settings: &Settings, ext: &dyn Extensions) -> anyhow::Result<Self> {
         if !settings.is_split() {
             return Self::open(settings, ext).await;
         }
         check_migrations(ext)?;
-        let directory = halves(settings).await?.directory;
+        let Halves { directory, region } = halves(settings).await?;
+        region.close().await;
         bring_up_to_date(&directory, settings, ext).await?;
         Ok(Self::Postgres(directory))
     }
@@ -159,16 +171,17 @@ impl Db {
 
     /// The database as the store of accounts.
     ///
-    /// # Panics
+    /// # Errors
     ///
     /// On a region's half of a split server, which holds no accounts: writing them there would
-    /// make accounts the directory does not know.
-    pub fn accounts(&self) -> Arc<dyn AccountStore> {
-        assert!(
+    /// make accounts the directory does not know ([`Db::open_accounts`] opens theirs).
+    pub fn accounts(&self) -> anyhow::Result<Arc<dyn AccountStore>> {
+        anyhow::ensure!(
             self.holds() != Holds::Region,
-            "a region's database holds no accounts: they are in the directory's"
+            "a region's database holds no accounts: they are in the directory's, which \
+             `Db::open_accounts` opens (`CommandEnv::open_accounts` in a command)"
         );
-        self.store().account_store()
+        Ok(self.store().account_store())
     }
 
     /// The database as the server uses it.
@@ -233,10 +246,42 @@ async fn bring_up_to_date(
     let extension = migrations_of(ext, Dialect::Postgres)?;
     db.bring_up_to_date(settings.auto_migrate, &extension)
         .await
-        .with_context(|| match db.holds() {
-            Holds::Directory => "the directory's database",
-            _ => "this region's database",
-        })
+        .map_err(|e| of_half(db.holds(), e))
+}
+
+/// An error of bringing one half up to date, saying which. A directory that is behind is told the
+/// command that upgrades it: `migrate` alone upgrades the region.
+fn of_half(holds: Holds, e: anyhow::Error) -> anyhow::Error {
+    if holds != Holds::Directory {
+        return e.context("this region's database");
+    }
+    let behind = match e.downcast_ref::<SchemaError>() {
+        Some(SchemaError::Outdated { current, latest }) => format!(
+            "the directory's schema is at {}, this server needs version {latest}",
+            current.map_or_else(|| "no version".to_owned(), |v| format!("version {v}"))
+        ),
+        Some(SchemaError::ExtensionOutdated { applied, known }) => format!(
+            "the directory's database has had {applied} of this server's {known} extension \
+             migrations"
+        ),
+        _ => return e.context("the directory's database"),
+    };
+    anyhow::anyhow!(
+        "{behind}; run `openswx-collab-server migrate --scope directory` (or set \
+         OSWX_COLLAB_AUTO_MIGRATE=1) to upgrade it"
+    )
+}
+
+/// Refuses either half before the other is written ([`PgStore::check_usable`]).
+async fn check_usable(
+    db: &PgStore,
+    auto_migrate: bool,
+    ext: &dyn Extensions,
+) -> anyhow::Result<()> {
+    let extension = migrations_of(ext, Dialect::Postgres)?;
+    db.check_usable(auto_migrate, &extension)
+        .await
+        .map_err(|e| of_half(db.holds(), e))
 }
 
 /// The databases of a server that is about to start.
@@ -274,16 +319,8 @@ pub async fn open_server(settings: &Settings, ext: &dyn Extensions) -> anyhow::R
         );
     }
     // (A database this server cannot use is refused before the other is upgraded.)
-    let (directory_db, region_db) = (
-        Db::Postgres(directory.clone()),
-        Db::Postgres(region.clone()),
-    );
-    described(&directory_db, ext)
-        .await
-        .context("the directory's database")?;
-    described(&region_db, ext)
-        .await
-        .context("this region's database")?;
+    check_usable(&directory, settings.auto_migrate, ext).await?;
+    check_usable(&region, settings.auto_migrate, ext).await?;
     bring_up_to_date(&directory, settings, ext).await?;
     bring_up_to_date(&region, settings, ext).await?;
     directory::claim(&region, id).await?;
@@ -329,7 +366,13 @@ pub async fn migrate_scope(
             );
         }
         let db = Db::connect(settings).await?;
-        let done = upgrade(&db, ext).await;
+        let done = async {
+            if let Db::Postgres(db) = &db {
+                directory::refuse_half(db).await?;
+            }
+            upgrade(&db, ext).await
+        }
+        .await;
         db.close().await;
         return done;
     }
@@ -342,8 +385,10 @@ pub async fn migrate_scope(
     };
     let done = async {
         // A database this server cannot use is refused before the other is upgraded.
-        for (what, db) in chosen {
-            described(db, ext).await.context(format!("the {what}"))?;
+        for (_, db) in chosen {
+            if let Db::Postgres(db) = db {
+                check_usable(db, true, ext).await?;
+            }
         }
         let mut lines = Vec::new();
         for (what, db) in chosen {
@@ -459,7 +504,23 @@ pub async fn db_status(settings: &Settings, ext: &dyn Extensions) -> anyhow::Res
         _ => {}
     }
     let db = Db::connect(settings).await?;
-    let told = described(&db, ext).await;
+    let told = async {
+        let half = match &db {
+            Db::Postgres(db) => directory::half(db)
+                .await?
+                .map(|half| (half, db.holding(half))),
+            Db::Sqlite(_) => None,
+        };
+        // (A half is described as the half it is: it lacks the other's steps on purpose.)
+        match half {
+            Some((half, db)) => {
+                let line = described(&Db::Postgres(db), ext).await?;
+                Ok(format!("{line}; it is {}", directory::half_name(half)))
+            }
+            None => described(&db, ext).await,
+        }
+    }
+    .await;
     db.close().await;
     told
 }
@@ -606,7 +667,7 @@ pub async fn create_admin(
     let hash = hash_password(password).await;
     let db = Db::open_accounts(settings, ext.as_ref()).await?;
     let done = async {
-        let mut tx = db.accounts().begin_accounts().await?;
+        let mut tx = db.accounts()?.begin_accounts().await?;
         let (line, id, was_admin) = match tx.user_by_email(&email).await? {
             Some(user) => {
                 tx.lock_user(&user.id).await?;
@@ -672,7 +733,7 @@ pub async fn reset_password(
     let hash = hash_password(password).await;
     let db = Db::open_accounts(settings, ext.as_ref()).await?;
     let done = async {
-        let store = db.accounts();
+        let store = db.accounts()?;
         let mut tx = store.begin_accounts().await?;
         let Some(user) = tx.user_by_email(&email).await? else {
             bail!("no account with the address {email}");
@@ -744,7 +805,7 @@ async fn set_account_disabled(
     let email = checked_email(email)?;
     let db = Db::open_accounts(settings, ext.as_ref()).await?;
     let done = async {
-        let mut tx = db.accounts().begin_accounts().await?;
+        let mut tx = db.accounts()?.begin_accounts().await?;
         let Some(user) = tx.user_by_email(&email).await? else {
             bail!("no account with the address {email}");
         };

@@ -245,7 +245,7 @@ pub struct PgSchema {
     /// The database URL whose connections work in this schema.
     pub url: String,
     /// Tables of a half of a split server that must be empty when the schema is dropped.
-    empty_at_the_end: &'static [&'static str],
+    pub empty_at_the_end: &'static [&'static str],
 }
 
 impl PgSchema {
@@ -277,57 +277,82 @@ impl PgSchema {
     }
 }
 
+impl PgSchema {
+    /// Which of the tables that must be empty hold rows. An error when that could not be found
+    /// out: each of them must be there to be asked.
+    async fn held(&self) -> Result<Vec<String>, sqlx::Error> {
+        use sqlx::Connection as _;
+        let mut conn = sqlx::PgConnection::connect(&self.admin).await?;
+        let mut held = Vec::new();
+        for table in self.empty_at_the_end {
+            let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {}.{table}",
+                self.name
+            )))
+            .fetch_one(&mut conn)
+            .await?;
+            if rows > 0 {
+                held.push(format!("{table} ({rows})"));
+            }
+        }
+        conn.close().await?;
+        Ok(held)
+    }
+
+    async fn drop_schema(&self) -> Result<(), sqlx::Error> {
+        use sqlx::Connection as _;
+        let mut conn = sqlx::PgConnection::connect(&self.admin).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS {} CASCADE",
+            self.name
+        )))
+        .execute(&mut conn)
+        .await?;
+        conn.close().await
+    }
+}
+
 impl Drop for PgSchema {
     fn drop(&mut self) {
+        const LIMIT: Duration = Duration::from_secs(20);
         // (`Drop` cannot await, and the test's runtime is busy running this.)
-        let mut held = Vec::new();
+        let mut wrong = None;
         std::thread::scope(|s| {
             s.spawn(|| {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .expect("a runtime to drop the schema");
-                let dropping = async {
-                    use sqlx::Connection as _;
-                    let mut conn = sqlx::PgConnection::connect(&self.admin).await?;
-                    for table in self.empty_at_the_end {
-                        // (A test that never built the schema has no such table.)
-                        let rows: Result<i64, _> = sqlx::query_scalar(sqlx::AssertSqlSafe(
-                            format!("SELECT COUNT(*) FROM {}.{table}", self.name),
-                        ))
-                        .fetch_one(&mut conn)
-                        .await;
-                        match rows {
-                            Ok(0) => {}
-                            Ok(rows) => held.push(format!("{table} ({rows})")),
-                            Err(e)
-                                if e.as_database_error()
-                                    .is_some_and(|e| e.code().as_deref() == Some("42P01")) => {}
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "DROP SCHEMA IF EXISTS {} CASCADE",
-                        self.name
-                    )))
-                    .execute(&mut conn)
-                    .await?;
-                    conn.close().await
-                };
-                let dropped = rt.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), dropping).await
-                });
+                if !self.empty_at_the_end.is_empty() {
+                    let checked =
+                        rt.block_on(async { tokio::time::timeout(LIMIT, self.held()).await });
+                    wrong = match checked {
+                        Ok(Ok(held)) if held.is_empty() => None,
+                        Ok(Ok(held)) => Some(format!(
+                            "a half of a split server holds what is the other's: {}",
+                            held.join(", ")
+                        )),
+                        Ok(Err(e)) => Some(format!(
+                            "the end check of a split server's half ({:?}) could not be made: {e}",
+                            self.empty_at_the_end
+                        )),
+                        Err(_) => Some(format!(
+                            "the end check of a split server's half did not finish in {LIMIT:?}"
+                        )),
+                    };
+                }
+                let dropped =
+                    rt.block_on(async { tokio::time::timeout(LIMIT, self.drop_schema()).await });
                 if !matches!(dropped, Ok(Ok(()))) {
                     eprintln!("the test schema {} was not dropped", self.name);
                 }
             });
         });
         // (A test that is failing already says why itself.)
-        if !held.is_empty() && !std::thread::panicking() {
-            panic!(
-                "a half of a split server holds what is the other's: {}",
-                held.join(", ")
-            );
+        if let Some(wrong) = wrong
+            && !std::thread::panicking()
+        {
+            panic!("{wrong}");
         }
     }
 }

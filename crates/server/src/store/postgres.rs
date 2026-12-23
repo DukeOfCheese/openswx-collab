@@ -73,8 +73,8 @@ use super::{
     JobLeaseRow, LoginCode, Member, Membership, NestedRef, NewChange, NewOutboxRow, NodeRow,
     OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, OutboxRow, PartRow, PasswordReset,
     PinnedComponent, Project, ProjectKind, ProjectMember, ProjectWithRole, RoomLease, SchemaError,
-    SchemaStatus, Session, SnapshotRow, Store, Tx, UndoTarget, User, Version, VersionWithAuthor,
-    WholeTx, sql,
+    SchemaStatus, Scope, Session, SnapshotRow, Store, Tx, UndoTarget, User, Version,
+    VersionWithAuthor, WholeTx, sql,
 };
 use crate::config::{Database, parse_database_url, url_is_unambiguous};
 use crate::metrics::{self, DbPool};
@@ -380,6 +380,77 @@ impl PgStore {
     /// What the database is for.
     pub(crate) fn holds(&self) -> Holds {
         self.holds
+    }
+
+    /// Refuses, without writing anything, a database that
+    /// [`Self::bring_up_to_date`] would refuse ([`SchemaError`]): for a server with two
+    /// databases to look at both before it upgrades either.
+    pub(crate) async fn check_usable(
+        &self,
+        auto_migrate: bool,
+        extension: &[crate::ext::Migration],
+    ) -> Result<()> {
+        self.check_unchanged().await?;
+        let status = self.schema_status().await?;
+        if !status.unknown.is_empty() {
+            bail!(SchemaError::Newer {
+                unknown: status.unknown,
+                latest: status.latest,
+            });
+        }
+        if status.current.is_none() {
+            // (An empty database is built whole, whatever `auto_migrate` says.)
+            if q::has_tables(&mut *self.reader().await?).await? {
+                bail!(SchemaError::Foreign);
+            }
+            return Ok(());
+        }
+        if !status.pending.is_empty() && !auto_migrate {
+            bail!(SchemaError::Outdated {
+                current: status.current,
+                latest: status.latest,
+            });
+        }
+        let ours = self.extension_schema(extension).await?;
+        if ours.pending() > 0 && !auto_migrate {
+            bail!(SchemaError::ExtensionOutdated {
+                applied: ours.applied,
+                known: ours.known,
+            });
+        }
+        Ok(())
+    }
+
+    /// The same database, taken to hold `holds` (to look at a database that turned out to be
+    /// half of a split server).
+    pub(crate) fn holding(&self, holds: Holds) -> Self {
+        Self {
+            holds,
+            ..self.clone()
+        }
+    }
+
+    /// The half of a split server that the record of migrations shows this database to be: one
+    /// applied above one that is missing, whose scope says which half never gets it. A whole
+    /// database, also one stopped between two migrations, has none missing below its newest.
+    pub(crate) async fn half_by_record(&self) -> Result<Option<Holds>> {
+        let applied: Vec<i64> = q::applied_checksums(&mut *self.reader().await?)
+            .await?
+            .into_iter()
+            .map(|(version, _)| version)
+            .collect();
+        let newest = applied.iter().copied().max().unwrap_or(0);
+        for migration in super::held(self.migrator, Holds::All)? {
+            if migration.version >= newest || applied.contains(&migration.version) {
+                continue;
+            }
+            match super::scope_of(migration.sql.as_str(), migration.version)? {
+                Scope::Region => return Ok(Some(Holds::Directory)),
+                Scope::Directory => return Ok(Some(Holds::Region)),
+                Scope::Both => {}
+            }
+        }
+        Ok(None)
     }
 
     /// Whether the migration `version` has been applied to this database (to the schema in use).
