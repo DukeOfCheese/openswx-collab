@@ -31,8 +31,9 @@ import tempfile
 
 import pixeltable_pgserver as pgserver
 
-# Tests run many at once, each with a few connections of its own.
-MAX_CONNECTIONS = 400
+# Tests run many at once, as many as the machine has cores, each with a few connections of its own. A split
+# test that starts two servers holds about 33: sixteen at once were seen to use 447.
+MAX_CONNECTIONS = 1000
 
 
 def setting(server: pgserver.PostgresServer, name: str) -> str:

@@ -138,7 +138,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Allow the connections of split servers
         # As tools/test_postgres_rust.py does: a split server holds the directory's connections
-        # besides its region's, and some tests start several servers. (Read at PostgreSQL's start.)
+        # besides its region's, and some tests start several servers (about 33 connections for two,
+        # so 400 is ample for three tests at a time). (Read at PostgreSQL's start.)
         run: |
           docker exec "${{ job.services.postgres.id }}" \
             psql -U collab -c "ALTER SYSTEM SET max_connections = 400"
