@@ -674,10 +674,10 @@ under [Several servers](#several-servers); no region reads another's database. E
 directory's credentials, so whoever controls one region's server can reach every account.
 
 **Turning an existing one-database server into a split one is not supported yet.** Start a split server with
-new databases. Never point these settings at a database already in use: the server and its commands refuse one
-that belongs to a server with one database. A database that was set up with split settings, even only by
-`migrate` or `region add`, is half of a split server: once the settings are removed again it is refused for
-good, and only a backup from before goes back.
+new databases. Never point these settings at a database already in use: the server and its commands refuse a
+region's database that has accounts of its own, and a directory that has organisations of its own. A database
+that was set up with split settings, even only by `migrate` or `region add`, is half of a split server: once
+the settings are removed again it is refused for good, and only a backup from before goes back.
 
 ### Settings
 
@@ -760,7 +760,9 @@ sign-out, a disabled or deleted account) reaches this region when the directory 
 
 - **An open document stays open for the whole outage**, not only for the grace, even if its account was signed
   out or disabled elsewhere, until its session expires; `disable-account` does not work meanwhile. To cut
-  someone off, remove them from the organisation or the project in this region: roles are still checked.
+  someone off, have an admin remove them from the organisation or the project in this region: roles are still
+  checked. That works only while the admin's own session has its grace. After that, only stopping the region's
+  servers closes the document, and they cannot start again until the directory is back.
 - The grace is per server and in memory. A restart loses it, and **a server cannot start while the directory is
   down**. A server that may have missed a message from its cluster loses it too: it forgets every session, and
   answers them 503 until the directory answers.
