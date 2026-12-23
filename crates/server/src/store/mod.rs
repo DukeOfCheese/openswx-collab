@@ -183,6 +183,7 @@ use std::sync::Arc;
 
 use sqlx::migrate::{Migration, Migrator};
 
+use crate::directory::index::IndexChange;
 use crate::ext::Scope;
 
 pub use postgres::{PgStore, PgTx};
@@ -640,6 +641,19 @@ pub struct OrgSummary {
     /// The account's role in it.
     pub role: String,
     /// How many members it has.
+    pub members: i64,
+}
+
+/// An organisation of an account, as the directory's index has it.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct DirectoryOrg {
+    pub id: Id,
+    pub name: String,
+    /// The account's role in it.
+    pub role: String,
+    /// The region it is in; `None` for one from before the server was split.
+    pub region: Option<String>,
+    /// How many members the index gives it.
     pub members: i64,
 }
 
@@ -1164,6 +1178,21 @@ pub trait AccountStore: Send + Sync + 'static {
 
     /// An account's sessions, expired ones included, oldest first.
     async fn user_sessions(&self, user_id: &str) -> anyhow::Result<Vec<Session>>;
+
+    /// The organisations of an account as the directory's index has them, by name then id:
+    /// those that are not `creating`. (A split server's list; with one database the memberships
+    /// themselves are read, [`Store::orgs_of_user`].)
+    async fn directory_orgs(&self, user_id: &str) -> anyhow::Result<Vec<DirectoryOrg>>;
+
+    /// Up to `limit` organisations of `region` that are `creating` and were made before
+    /// `before`, by id, after `after`.
+    async fn creating_orgs(
+        &self,
+        region: &str,
+        before: f64,
+        after: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<Id>>;
 }
 
 /// A write transaction over the account tables. Dropping it without [`AccountTx::commit`] rolls it
@@ -1183,6 +1212,40 @@ pub trait AccountTx: Send {
     /// [`Tx::insert_outbox`], for the event of an account ([`crate::outbox::record_account`]): with
     /// one database it is written in the transaction of its change.
     async fn insert_outbox(&mut self, row: &NewOutboxRow) -> anyhow::Result<bool>;
+
+    /// [`Tx::apply_index`], in the directory.
+    async fn apply_index(
+        &mut self,
+        change: &IndexChange,
+        region: Option<&str>,
+        now: f64,
+    ) -> anyhow::Result<()>;
+
+    /// Notes that `region` keeps a copy of the account (again changes nothing).
+    async fn add_account_region(&mut self, user_id: &str, region: &str) -> anyhow::Result<()>;
+
+    /// Locks a region's `region_cursors` row until the transaction ends; `false` when there is
+    /// none (the region is not listed).
+    async fn lock_region_cursor(&mut self, region: &str) -> anyhow::Result<bool>;
+
+    /// Takes the lock under which directory events are inserted, one transaction at a time.
+    async fn lock_directory_events(&mut self) -> anyhow::Result<()>;
+
+    /// Adds a `directory_events` row (under [`AccountTx::lock_directory_events`]).
+    async fn insert_directory_event(
+        &mut self,
+        region: Option<&str>,
+        kind: &str,
+        payload: &str,
+        now: f64,
+    ) -> anyhow::Result<()>;
+
+    /// Marks an organisation `active` if it is `creating`.
+    async fn activate_org(&mut self, org_id: &str) -> anyhow::Result<()>;
+
+    /// Removes an organisation that is `creating`, and its members, from the index; an
+    /// organisation in any other state is left alone.
+    async fn forget_creating_org(&mut self, org_id: &str) -> anyhow::Result<()>;
 
     /// [`AccountStore::user_count`], serialised with this transaction's writes (registration decides who
     /// becomes the server admin from it): when there is no account yet, the accounts lock
@@ -2010,6 +2073,28 @@ pub trait Tx: Send {
 
     /// Writes an outbox row. A `source_id` the outbox already holds is ignored: `false`.
     async fn insert_outbox(&mut self, row: &NewOutboxRow) -> anyhow::Result<bool>;
+
+    /// Writes one change to the directory's index ([`crate::directory::index`]) where this
+    /// database holds it: with one database. An organisation's row made here is in `region` and
+    /// dated `now`. An `account_region` change writes nothing.
+    async fn apply_index(
+        &mut self,
+        change: &IndexChange,
+        region: Option<&str>,
+        now: f64,
+    ) -> anyhow::Result<()>;
+
+    /// Gives every copy of another account that has this address the address
+    /// `stale-<id>@deleted.invalid`.
+    async fn free_address_of_other_copies(
+        &mut self,
+        user_id: &str,
+        email: &str,
+    ) -> anyhow::Result<()>;
+
+    /// Adds or updates a region's copy of an account ([`crate::directory::projection`]); a copy
+    /// that has been emptied is left as it is.
+    async fn put_user_copy(&mut self, account: &User) -> anyhow::Result<()>;
 
     /// Removes the outbox rows `ids`; answers how many there were.
     async fn delete_outbox(&mut self, ids: &[i64]) -> anyhow::Result<u64>;

@@ -5,11 +5,17 @@
 //! databases (or two schemas), neither is the other kind, and a region's database belongs to one
 //! region.
 
+pub mod events;
+pub mod index;
+pub mod projection;
+pub mod reconcile;
+
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 
+use crate::state::AppState;
 use crate::store::{Holds, PgStore, sql};
 
 /// How long the list of regions is given again before it is read anew.
@@ -77,6 +83,30 @@ impl Directory {
         *self.regions.lock().unwrap_or_else(PoisonError::into_inner) = Some((asked, rows.clone()));
         Ok(rows)
     }
+}
+
+/// Registers, on a split server, the jobs that keep the directory and its region in step. With one
+/// database there are none.
+pub(crate) fn start(state: &AppState) {
+    if state.directory.is_none() {
+        return;
+    }
+    state
+        .jobs()
+        .run_once(index::JOB, index::EVERY, |state, lease| async move {
+            // (Held with the outbox's other job, so that a test can look at the rows.)
+            let _running = state.room_hooks.outbox_hold.read().await;
+            index::drain_index(&state, &lease).await?;
+            Ok(())
+        });
+    state.jobs().run_once(
+        reconcile::JOB,
+        reconcile::EVERY,
+        |state, lease| async move {
+            reconcile::reconcile(&state, &lease).await?;
+            Ok(())
+        },
+    );
 }
 
 /// The migration that makes the directory's tables, and the one that makes a region's cursor.

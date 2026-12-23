@@ -28,6 +28,9 @@ pub enum ApiError {
     Forbidden(&'static str),
     /// 409 with the message.
     Conflict(String),
+    /// 421 `wrong_region`: what was asked for is another region's, whose servers are at
+    /// `api_base`. Only for what the caller may know of.
+    WrongRegion { api_base: String },
     /// 409 whose `detail` is this JSON object rather than a string (as some Python 409s are, e.g.
     /// `{"message": "upload these blobs first", "blobs": [...]}`). Its [`ApiError::detail`] is the
     /// object's `message`.
@@ -71,6 +74,7 @@ impl ApiError {
             Self::Unauthorized | Self::WrongCredentials => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::Conflict(_) | Self::ConflictWith(_) => StatusCode::CONFLICT,
+            Self::WrongRegion { .. } => StatusCode::MISDIRECTED_REQUEST,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::PaymentRequired(_) => StatusCode::PAYMENT_REQUIRED,
@@ -96,6 +100,7 @@ impl ApiError {
             Self::WrongCredentials => "wrong_credentials",
             Self::Forbidden(_) => "forbidden",
             Self::Conflict(_) | Self::ConflictWith(_) => "conflict",
+            Self::WrongRegion { .. } => "wrong_region",
             Self::BadRequest(_) => "bad_request",
             Self::Unprocessable(_) => "unprocessable",
             Self::PaymentRequired(_) | Self::Refused(_) => "refused_by_extension",
@@ -113,6 +118,7 @@ impl ApiError {
     pub fn detail(&self) -> &str {
         match self {
             Self::Unauthorized => "sign in first",
+            Self::WrongRegion { .. } => WRONG_REGION,
             Self::WrongCredentials => "wrong email address or password",
             Self::NotFound(m) | Self::Forbidden(m) | Self::Busy(m) | Self::Unavailable(m) => m,
             Self::Conflict(m)
@@ -142,6 +148,9 @@ impl ApiError {
 /// What a request is told whose text holds the zero character (U+0000), which PostgreSQL cannot
 /// store: refused on both databases, so that they hold the same.
 pub const ZERO_CHARACTER: &str = "text must not contain the zero character";
+
+/// The message of 421 `wrong_region`.
+pub const WRONG_REGION: &str = "this is in another region; send the request there";
 
 /// What a request is told when the database ended its transaction in favour of another one.
 pub const TRY_AGAIN: &str = "another request changed the same thing at the same moment; try again";
@@ -202,6 +211,16 @@ impl IntoResponse for ApiError {
                 return (
                     refusal.status,
                     Json(serde_json::json!({ "detail": detail })),
+                )
+                    .into_response();
+            }
+            Self::WrongRegion { api_base } => {
+                return (
+                    self.status(),
+                    Json(serde_json::json!({
+                        "detail": {"code": "wrong_region", "message": WRONG_REGION,
+                                   "api_base": api_base}
+                    })),
                 )
                     .into_response();
             }

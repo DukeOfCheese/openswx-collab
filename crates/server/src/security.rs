@@ -6,6 +6,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine;
@@ -363,7 +365,8 @@ pub fn colour_for(user_id: &str, taken: &[String]) -> String {
 pub struct UnknownRole;
 
 /// A role in an organisation, lowest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OrgRole {
     Member,
     Admin,

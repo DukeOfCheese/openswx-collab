@@ -134,6 +134,75 @@ pub const INSERT_OUTBOX: &str = "INSERT INTO event_outbox \
 /// [`super::Tx::delete_outbox`], completed by [`in_list`] with one placeholder per id.
 pub const DELETE_OUTBOX: &str = "DELETE FROM event_outbox WHERE id IN ";
 
+// ------------------------------------------------------------------ the directory's index
+
+/// [`super::Tx::apply_index`]: a member.
+pub const PUT_ACCOUNT_ORG: &str = "INSERT INTO account_orgs (user_id, org_id, role) \
+     VALUES ($1, $2, $3) ON CONFLICT (user_id, org_id) DO UPDATE SET role = excluded.role";
+
+/// ... one removed ...
+pub const DELETE_ACCOUNT_ORG: &str = "DELETE FROM account_orgs WHERE user_id = $1 AND org_id = $2";
+
+/// ... an organisation with its name and state ...
+pub const PUT_ORG_DIRECTORY: &str = "INSERT INTO org_directory (org_id, region, name, state, \
+     created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (org_id) \
+     DO UPDATE SET name = excluded.name, state = excluded.state";
+
+/// ... its name alone ...
+pub const SET_ORG_DIRECTORY_NAME: &str = "UPDATE org_directory SET name = $2 WHERE org_id = $1";
+
+/// ... its state alone ...
+pub const SET_ORG_DIRECTORY_STATE: &str = "UPDATE org_directory SET state = $2 WHERE org_id = $1";
+
+/// ... and one deleted: its members' rows and its own.
+pub const DELETE_ACCOUNT_ORGS_OF_ORG: &str = "DELETE FROM account_orgs WHERE org_id = $1";
+pub const DELETE_ORG_DIRECTORY: &str = "DELETE FROM org_directory WHERE org_id = $1";
+
+/// [`super::AccountTx::activate_org`].
+pub const ACTIVATE_ORG: &str =
+    "UPDATE org_directory SET state = 'active' WHERE org_id = $1 AND state = 'creating'";
+
+/// [`super::AccountTx::forget_creating_org`].
+pub const DELETE_CREATING_ORG: &str =
+    "DELETE FROM org_directory WHERE org_id = $1 AND state = 'creating'";
+
+/// [`super::AccountStore::creating_orgs`].
+pub const CREATING_ORGS: &str = "SELECT org_id FROM org_directory WHERE state = 'creating' \
+     AND region = $1 AND created_at < $2 AND org_id > $3 ORDER BY org_id LIMIT $4";
+
+/// [`super::AccountStore::directory_orgs`].
+pub const DIRECTORY_ORGS: &str = "SELECT o.org_id AS id, o.name, mine.role, o.region, \
+     COUNT(everyone.user_id) AS members \
+     FROM org_directory o \
+     JOIN account_orgs mine ON mine.org_id = o.org_id \
+     JOIN account_orgs everyone ON everyone.org_id = o.org_id \
+     WHERE mine.user_id = $1 AND o.state <> 'creating' \
+     GROUP BY o.org_id, o.name, mine.role, o.region \
+     ORDER BY o.name, o.org_id";
+
+/// [`super::AccountTx::add_account_region`].
+pub const INSERT_ACCOUNT_REGION: &str =
+    "INSERT INTO account_regions (user_id, region) VALUES ($1, $2) ON CONFLICT DO NOTHING";
+
+/// [`super::AccountTx::insert_directory_event`].
+pub const INSERT_DIRECTORY_EVENT: &str = "INSERT INTO directory_events \
+     (region, kind, payload, created_at) VALUES ($1, $2, $3, $4)";
+
+/// [`super::Tx::free_address_of_other_copies`].
+pub const FREE_COPY_ADDRESS: &str = "UPDATE users \
+     SET email = 'stale-' || id || '@deleted.invalid' WHERE email = $2 AND id <> $1";
+
+/// [`super::Tx::put_user_copy`]: the row, if there is none (two that copy one account at once
+/// make one) ...
+pub const INSERT_USER_COPY: &str = "INSERT INTO users (id, email, name, password_hash, \
+     is_server_admin, disabled, email_verified, created_at, deleted_at) \
+     VALUES ($1, $2, $3, NULL, $4, $5, $4, $6, $7) ON CONFLICT DO NOTHING";
+
+/// ... and what it says now.
+pub const UPDATE_USER_COPY: &str = "UPDATE users \
+     SET email = $2, name = $3, disabled = $4, deleted_at = $5 \
+     WHERE id = $1 AND deleted_at IS NULL";
+
 /// [`super::AccountTx::insert_session`].
 pub const INSERT_SESSION: &str = "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, label) \
      VALUES ($1, $2, $3, $4, $5)";
@@ -989,6 +1058,16 @@ dialects! {
     LOCK_USER:
         "SELECT id FROM users WHERE id = $1",
         "SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE";
+
+    /// [`crate::store::AccountTx::lock_region_cursor`].
+    LOCK_REGION_CURSOR:
+        "SELECT region FROM region_cursors WHERE region = $1",
+        "SELECT region FROM region_cursors WHERE region = $1 FOR NO KEY UPDATE";
+
+    /// [`crate::store::AccountTx::lock_directory_events`].
+    LOCK_DIRECTORY_EVENTS:
+        "SELECT name FROM server_locks WHERE name = 'directory_events'",
+        "SELECT name FROM server_locks WHERE name = 'directory_events' FOR UPDATE";
 
     /// [`crate::store::Tx::lock_org`].
     LOCK_ORG:

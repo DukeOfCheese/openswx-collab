@@ -192,6 +192,13 @@ async fn check_ready(state: &AppState) -> (bool, Option<bool>, Vec<String>) {
 
 async fn server(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let registration = registration_mode(state.accounts.as_ref(), &state.settings).await?;
+    // (None with one database.)
+    let regions: Vec<Value> = state
+        .regions()
+        .await?
+        .into_iter()
+        .map(|r| json!({"id": r.id, "name": r.name, "api_base": r.api_base}))
+        .collect();
     let mut info = json!({
         "name": "openswx-collab",
         "version": crate::VERSION,
@@ -200,6 +207,7 @@ async fn server(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
         "oauth": state.settings.oauth_providers(),
         "email": state.mailer.configured(),
         "edition": "core",
+        "regions": regions,
     });
     if let (Some(info), Value::Object(extra)) =
         (info.as_object_mut(), crate::ext::server_info(&state.ext))

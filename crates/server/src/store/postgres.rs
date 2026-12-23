@@ -69,14 +69,15 @@ use sqlx::{Acquire, ConnectOptions, Connection, Postgres, Transaction};
 
 use super::{
     AccountStore, AccountTx, AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow,
-    ChangeRow, ChangeSize, Document, ExtensionSchema, Folder, HistoryRow, Holds, Id, Invite,
-    JobLeaseRow, LoginCode, Member, Membership, NestedRef, NewChange, NewOutboxRow, NodeRow,
-    OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, OutboxRow, PartRow, PasswordReset,
-    PinnedComponent, Project, ProjectKind, ProjectMember, ProjectWithRole, RoomLease, SchemaError,
-    SchemaStatus, Scope, Session, SnapshotRow, Store, Tx, UndoTarget, User, Version,
-    VersionWithAuthor, WholeTx, sql,
+    ChangeRow, ChangeSize, DirectoryOrg, Document, ExtensionSchema, Folder, HistoryRow, Holds, Id,
+    Invite, JobLeaseRow, LoginCode, Member, Membership, NestedRef, NewChange, NewOutboxRow,
+    NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, OutboxRow, PartRow,
+    PasswordReset, PinnedComponent, Project, ProjectKind, ProjectMember, ProjectWithRole,
+    RoomLease, SchemaError, SchemaStatus, Scope, Session, SnapshotRow, Store, Tx, UndoTarget, User,
+    Version, VersionWithAuthor, WholeTx, sql,
 };
 use crate::config::{Database, parse_database_url, url_is_unambiguous};
+use crate::directory::index::IndexChange;
 use crate::metrics::{self, DbPool};
 
 /// The migrations in `migrations/postgres/`, embedded in the binary.

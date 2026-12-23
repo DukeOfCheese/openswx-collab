@@ -80,6 +80,8 @@ async fn test_invite_joins_org_and_project_once() {
     let (bob, _) = server
         .register_invited("bob@example.com", None, &token)
         .await;
+    // (A split server's list is the directory's index.)
+    server.drained().await;
     assert_eq!(
         roles(&server.get("/api/orgs", Some(&bob)).await.1),
         ["member"]
@@ -150,6 +152,7 @@ async fn test_existing_account_accepts_a_link_invite() {
         accept(&server, &bob, link_token).await.0,
         StatusCode::NOT_FOUND
     );
+    server.drained().await;
     let orgs = server.get("/api/orgs", Some(&bob)).await.1;
     let by_name: Vec<(&str, &str)> = orgs
         .as_array()
@@ -354,12 +357,20 @@ async fn organisations_are_listed_with_their_members_and_only_owners_rename_them
         .post("/api/orgs", Some(&w.admin), json!({"name": "  Alpha  "}))
         .await;
     assert_eq!(second["name"], "Alpha", "the name is trimmed");
+    server.drained().await;
     let list = server.get("/api/orgs", Some(&w.admin)).await.1;
+    // (One database has no regions.)
+    let (region, api_base) = match &server.state.directory {
+        None => (Value::Null, Value::Null),
+        Some(_) => (json!("us-1"), json!(server.base)),
+    };
     assert_eq!(
         list,
         json!([
-            {"id": second["id"], "name": "Alpha", "role": "owner", "members": 1},
-            {"id": w.org, "name": "Robotics", "role": "owner", "members": 2},
+            {"id": second["id"], "name": "Alpha", "role": "owner", "members": 1,
+             "region": region, "api_base": api_base},
+            {"id": w.org, "name": "Robotics", "role": "owner", "members": 2,
+             "region": region, "api_base": api_base},
         ])
     );
     let members = server
@@ -845,6 +856,7 @@ async fn in_open_registration_an_invite_for_another_address_is_ignored() {
     let (bob, _) = server
         .register_invited("bob@example.com", None, inv["token"].as_str().unwrap())
         .await;
+    server.drained().await;
     assert_eq!(
         roles(&server.get("/api/orgs", Some(&bob)).await.1),
         ["member"]
@@ -1154,6 +1166,7 @@ async fn another_organisations_ids_answer_exactly_as_missing_ones() {
             .unwrap()
             .is_some()
     );
+    server.drained().await;
     let orgs = server.get("/api/orgs", Some(&eve)).await.1;
     assert_eq!(orgs.as_array().unwrap().len(), 1);
 }
@@ -1472,7 +1485,9 @@ async fn a_request_that_rolls_back_leaves_no_event() {
     let begins = flaky.begins();
     assert_eq!(rename().await.0, StatusCode::OK);
     assert_eq!(flaky.begins() - begins, 1, "its one transaction");
-    assert_eq!(server.scalar::<i64>(rows).await, 1);
+    // (A split server writes a row for the directory's index beside it.)
+    let events = "SELECT COUNT(*) FROM event_outbox WHERE kind = 'event'";
+    assert_eq!(server.scalar::<i64>(events).await, 1);
 }
 
 #[tokio::test]
@@ -2562,4 +2577,113 @@ async fn the_members_quota_is_asked_when_an_invite_is_made_and_when_one_is_used(
         server.state.store.org_member_count(&w.org).await.unwrap(),
         2
     );
+}
+
+/// The index's tables are true with one database too, and nothing of a split server's is
+/// written: the server would refuse its own database at the next start.
+#[tokio::test]
+async fn one_database_has_no_regions() {
+    let server = TestServer::start_with(|s| s.open_registration = true).await;
+    if server.state.directory.is_some() {
+        return;
+    }
+    assert_eq!(
+        server.get("/api/server", None).await.1["regions"],
+        json!([])
+    );
+    let (ada, _) = server.register("ada@example.com").await;
+    let (bob, bob_id) = server.register("bob@example.com").await;
+    // Nothing to list: the account is answered as before.
+    assert_eq!(server.get("/api/me", Some(&ada)).await.1.get("orgs"), None);
+    for region in [json!("us-1"), json!(""), json!(7), json!("x".repeat(33))] {
+        let (status, body) = server
+            .post(
+                "/api/orgs",
+                Some(&ada),
+                json!({"name": "No", "region": region}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{region} {body}");
+    }
+    let (status, body) = server
+        .post(
+            "/api/orgs",
+            Some(&ada),
+            json!({"name": "Robotics", "region": null}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let org = body["id"].as_str().unwrap().to_owned();
+    let listed = json!([{"id": org, "name": "Robotics", "role": "owner", "members": 1,
+        "region": null, "api_base": null}]);
+    assert_eq!(server.get("/api/orgs", Some(&ada)).await.1, listed);
+    assert_eq!(server.get("/api/me", Some(&ada)).await.1["orgs"], listed);
+
+    // The index is written with each change.
+    let index = async |server: &TestServer| {
+        server
+            .scalar::<String>(
+                "SELECT COALESCE((SELECT name || ':' || state FROM org_directory \
+                 WHERE region IS NULL), '') || ';' || COALESCE((SELECT SUM(CASE role \
+                 WHEN 'owner' THEN 100 WHEN 'admin' THEN 10 ELSE 1 END) FROM account_orgs), 0)",
+            )
+            .await
+    };
+    assert_eq!(index(&server).await, "Robotics:active;100");
+    let (_, invite) = server
+        .post(&format!("/api/orgs/{org}/invites"), Some(&ada), json!({}))
+        .await;
+    let (status, body) = accept(&server, &bob, invite["token"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(index(&server).await, "Robotics:active;101");
+    let member = format!("/api/orgs/{org}/members/{bob_id}");
+    server
+        .patch(&member, Some(&ada), json!({"role": "admin"}))
+        .await;
+    assert_eq!(index(&server).await, "Robotics:active;110");
+    server
+        .patch(
+            &format!("/api/orgs/{org}"),
+            Some(&ada),
+            json!({"name": "Rovers"}),
+        )
+        .await;
+    assert_eq!(index(&server).await, "Rovers:active;110");
+    server.delete(&member, Some(&ada)).await;
+    assert_eq!(index(&server).await, "Rovers:active;100");
+    // An account that deletes itself leaves it.
+    let (_, invite) = server
+        .post(&format!("/api/orgs/{org}/invites"), Some(&ada), json!({}))
+        .await;
+    accept(&server, &bob, invite["token"].as_str().unwrap()).await;
+    let (status, body) = server
+        .call(
+            reqwest::Method::DELETE,
+            "/api/me",
+            Some(&bob),
+            Some(json!({"current_password": PASSWORD})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(index(&server).await, "Rovers:active;100");
+    let (status, body) = server
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/api/orgs/{org}"),
+            Some(&ada),
+            Some(json!({"current_password": PASSWORD, "confirm_name": "Rovers"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(index(&server).await, ";0");
+    for table in [
+        "directory_events",
+        "regions",
+        "directory_cursor",
+        "account_regions",
+        "event_outbox",
+    ] {
+        let rows = format!("SELECT COUNT(*) FROM {table}");
+        assert_eq!(server.scalar::<i64>(&rows).await, 0, "{table}");
+    }
 }

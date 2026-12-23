@@ -285,6 +285,20 @@ macro_rules! store_impl {
             async fn user_sessions(&self, user_id: &str) -> Result<Vec<Session>> {
                 q::user_sessions(&mut *self.reader().await?, user_id).await
             }
+
+            async fn directory_orgs(&self, user_id: &str) -> Result<Vec<DirectoryOrg>> {
+                q::directory_orgs(&mut *self.reader().await?, user_id).await
+            }
+
+            async fn creating_orgs(
+                &self,
+                region: &str,
+                before: f64,
+                after: &str,
+                limit: i64,
+            ) -> Result<Vec<Id>> {
+                q::creating_orgs(&mut *self.reader().await?, region, before, after, limit).await
+            }
         }
 
         #[async_trait]
@@ -303,6 +317,45 @@ macro_rules! store_impl {
 
             async fn insert_outbox(&mut self, row: &NewOutboxRow) -> Result<bool> {
                 q::insert_outbox(self.conn(), row).await
+            }
+
+            async fn apply_index(
+                &mut self,
+                change: &IndexChange,
+                region: Option<&str>,
+                now: f64,
+            ) -> Result<()> {
+                q::apply_index(self.conn(), change, region, now).await
+            }
+
+            async fn add_account_region(&mut self, user_id: &str, region: &str) -> Result<()> {
+                q::add_account_region(self.conn(), user_id, region).await
+            }
+
+            async fn lock_region_cursor(&mut self, region: &str) -> Result<bool> {
+                q::lock_region_cursor(self.conn(), region).await
+            }
+
+            async fn lock_directory_events(&mut self) -> Result<()> {
+                q::lock_directory_events(self.conn()).await
+            }
+
+            async fn insert_directory_event(
+                &mut self,
+                region: Option<&str>,
+                kind: &str,
+                payload: &str,
+                now: f64,
+            ) -> Result<()> {
+                q::insert_directory_event(self.conn(), region, kind, payload, now).await
+            }
+
+            async fn activate_org(&mut self, org_id: &str) -> Result<()> {
+                q::activate_org(self.conn(), org_id).await
+            }
+
+            async fn forget_creating_org(&mut self, org_id: &str) -> Result<()> {
+                q::forget_creating_org(self.conn(), org_id).await
             }
 
             async fn user_count(&mut self) -> Result<u64> {
@@ -1326,6 +1379,27 @@ macro_rules! store_impl {
 
             async fn insert_outbox(&mut self, row: &NewOutboxRow) -> Result<bool> {
                 q::insert_outbox(self.conn(), row).await
+            }
+
+            async fn apply_index(
+                &mut self,
+                change: &IndexChange,
+                region: Option<&str>,
+                now: f64,
+            ) -> Result<()> {
+                q::apply_index(self.conn(), change, region, now).await
+            }
+
+            async fn free_address_of_other_copies(
+                &mut self,
+                user_id: &str,
+                email: &str,
+            ) -> Result<()> {
+                q::free_address_of_other_copies(self.conn(), user_id, email).await
+            }
+
+            async fn put_user_copy(&mut self, account: &User) -> Result<()> {
+                q::put_user_copy(self.conn(), account).await
             }
 
             async fn delete_outbox(&mut self, ids: &[i64]) -> Result<u64> {
@@ -3096,6 +3170,192 @@ macro_rules! store_impl {
                     .bind(&row.node_id)
                     .bind(row.epoch)
                     .bind(row.expires_at)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn apply_index(
+                c: &mut $Conn,
+                change: &IndexChange,
+                region: Option<&str>,
+                now: f64,
+            ) -> Result<()> {
+                match change {
+                    IndexChange::Member { org, user, role } => {
+                        let query = match role {
+                            Some(role) => sqlx::query(sql::PUT_ACCOUNT_ORG)
+                                .bind(user)
+                                .bind(org)
+                                .bind(role.as_str()),
+                            None => sqlx::query(sql::DELETE_ACCOUNT_ORG).bind(user).bind(org),
+                        };
+                        query.execute(c).await?;
+                    }
+                    IndexChange::Org { org, name, state } => match (name, state) {
+                        (Some(name), Some(state)) => {
+                            sqlx::query(sql::PUT_ORG_DIRECTORY)
+                                .bind(org)
+                                .bind(region)
+                                .bind(name)
+                                .bind(state.as_str())
+                                .bind(now)
+                                .execute(c)
+                                .await?;
+                        }
+                        (Some(name), None) => {
+                            sqlx::query(sql::SET_ORG_DIRECTORY_NAME)
+                                .bind(org)
+                                .bind(name)
+                                .execute(c)
+                                .await?;
+                        }
+                        (None, Some(state)) => {
+                            sqlx::query(sql::SET_ORG_DIRECTORY_STATE)
+                                .bind(org)
+                                .bind(state.as_str())
+                                .execute(c)
+                                .await?;
+                        }
+                        // (The organisation's row first, as [`forget_creating_org`] takes them.)
+                        (None, None) => {
+                            sqlx::query(sql::DELETE_ORG_DIRECTORY)
+                                .bind(org)
+                                .execute(&mut *c)
+                                .await?;
+                            sqlx::query(sql::DELETE_ACCOUNT_ORGS_OF_ORG)
+                                .bind(org)
+                                .execute(c)
+                                .await?;
+                        }
+                    },
+                    IndexChange::AccountRegion { .. } => {}
+                }
+                Ok(())
+            }
+
+            pub async fn directory_orgs(c: &mut $Conn, user_id: &str) -> Result<Vec<DirectoryOrg>> {
+                Ok(sqlx::query_as(sql::DIRECTORY_ORGS)
+                    .bind(user_id)
+                    .fetch_all(c)
+                    .await?)
+            }
+
+            pub async fn creating_orgs(
+                c: &mut $Conn,
+                region: &str,
+                before: f64,
+                after: &str,
+                limit: i64,
+            ) -> Result<Vec<Id>> {
+                Ok(sqlx::query_scalar(sql::CREATING_ORGS)
+                    .bind(region)
+                    .bind(before)
+                    .bind(after)
+                    .bind(limit)
+                    .fetch_all(c)
+                    .await?)
+            }
+
+            pub async fn add_account_region(
+                c: &mut $Conn,
+                user_id: &str,
+                region: &str,
+            ) -> Result<()> {
+                sqlx::query(sql::INSERT_ACCOUNT_REGION)
+                    .bind(user_id)
+                    .bind(region)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn lock_region_cursor(c: &mut $Conn, region: &str) -> Result<bool> {
+                let found: Option<String> = sqlx::query_scalar(sql::$dialect::LOCK_REGION_CURSOR)
+                    .bind(region)
+                    .fetch_optional(c)
+                    .await?;
+                Ok(found.is_some())
+            }
+
+            pub async fn lock_directory_events(c: &mut $Conn) -> Result<()> {
+                sqlx::query(sql::$dialect::LOCK_DIRECTORY_EVENTS)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn insert_directory_event(
+                c: &mut $Conn,
+                region: Option<&str>,
+                kind: &str,
+                payload: &str,
+                now: f64,
+            ) -> Result<()> {
+                sqlx::query(sql::INSERT_DIRECTORY_EVENT)
+                    .bind(region)
+                    .bind(kind)
+                    .bind(payload)
+                    .bind(now)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn activate_org(c: &mut $Conn, org_id: &str) -> Result<()> {
+                sqlx::query(sql::ACTIVATE_ORG)
+                    .bind(org_id)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn forget_creating_org(c: &mut $Conn, org_id: &str) -> Result<()> {
+                let removed = sqlx::query(sql::DELETE_CREATING_ORG)
+                    .bind(org_id)
+                    .execute(&mut *c)
+                    .await?
+                    .rows_affected();
+                if removed > 0 {
+                    sqlx::query(sql::DELETE_ACCOUNT_ORGS_OF_ORG)
+                        .bind(org_id)
+                        .execute(c)
+                        .await?;
+                }
+                Ok(())
+            }
+
+            pub async fn free_address_of_other_copies(
+                c: &mut $Conn,
+                user_id: &str,
+                email: &str,
+            ) -> Result<()> {
+                sqlx::query(sql::FREE_COPY_ADDRESS)
+                    .bind(user_id)
+                    .bind(email)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn put_user_copy(c: &mut $Conn, u: &User) -> Result<()> {
+                // (A copy says nothing of being an admin or of a confirmed address: `false`.)
+                sqlx::query(sql::INSERT_USER_COPY)
+                    .bind(&u.id)
+                    .bind(&u.email)
+                    .bind(&u.name)
+                    .bind(false)
+                    .bind(u.disabled)
+                    .bind(u.created_at)
+                    .bind(u.deleted_at)
+                    .execute(&mut *c)
+                    .await?;
+                sqlx::query(sql::UPDATE_USER_COPY)
+                    .bind(&u.id)
+                    .bind(&u.email)
+                    .bind(&u.name)
+                    .bind(u.disabled)
+                    .bind(u.deleted_at)
                     .execute(c)
                     .await?;
                 Ok(())

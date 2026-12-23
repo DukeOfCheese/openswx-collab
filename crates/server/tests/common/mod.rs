@@ -39,6 +39,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use oswx_server::blobs::{Blobs, LocalBlobs, S3Blobs};
+use oswx_server::directory::index::IndexChange;
 use oswx_server::ext::{Extensions, NoExtensions};
 use oswx_server::hub::Hub;
 use oswx_server::journal::{self, JournalWriter};
@@ -47,11 +48,11 @@ use oswx_server::pgbus::PgBus;
 use oswx_server::sessions::Sessions;
 use oswx_server::store::{
     AccountStore, AccountTx, AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow,
-    ChangeRow, ChangeSize, Document, Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership,
-    NestedRef, NewChange, NewOutboxRow, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember,
-    OrgSummary, OutboxRow, PartRow, PasswordReset, PgStore, PinnedComponent, Project, ProjectKind,
-    ProjectMember, ProjectWithRole, RoomLease, SchemaStatus, Session, SnapshotRow, SqliteStore,
-    Store, Tx, UndoTarget, User, Version, VersionWithAuthor, WholeTx,
+    ChangeRow, ChangeSize, DirectoryOrg, Document, Folder, HistoryRow, Id, Invite, LoginCode,
+    Member, Membership, NestedRef, NewChange, NewOutboxRow, NodeRow, OAuthIdentity, OAuthState,
+    Org, OrgMember, OrgSummary, OutboxRow, PartRow, PasswordReset, PgStore, PinnedComponent,
+    Project, ProjectKind, ProjectMember, ProjectWithRole, RoomLease, SchemaStatus, Session,
+    SnapshotRow, SqliteStore, Store, Tx, UndoTarget, User, Version, VersionWithAuthor, WholeTx,
 };
 use oswx_server::{AppState, Settings};
 use reqwest::StatusCode;
@@ -1264,16 +1265,20 @@ impl TestServer {
             .take();
     }
 
-    /// Waits (10 s at most) until every readable `event` row of the outbox has been delivered.
+    /// Waits (10 s at most) until every readable `event` row of the outbox has been delivered,
+    /// and, on a split server, every row for the directory's index applied.
     pub async fn drained(&self) {
         let store = self.db.store();
         let delivered = async {
             loop {
                 let rows = store
-                    .outbox_after(&["event"], 0, 10_000)
+                    .outbox_after(&["event", "member", "org", "account_region"], 0, 10_000)
                     .await
                     .expect("the outbox is read");
-                if !rows.iter().any(oswx_server::outbox::readable) {
+                if !rows
+                    .iter()
+                    .any(|row| row.kind != "event" || oswx_server::outbox::readable(row))
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2331,6 +2336,22 @@ impl AccountStore for FlakyStore {
     async fn user_sessions(&self, user_id: &str) -> anyhow::Result<Vec<Session>> {
         self.accounts().user_sessions(user_id).await
     }
+
+    async fn directory_orgs(&self, user_id: &str) -> anyhow::Result<Vec<DirectoryOrg>> {
+        self.accounts().directory_orgs(user_id).await
+    }
+
+    async fn creating_orgs(
+        &self,
+        region: &str,
+        before: f64,
+        after: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<Id>> {
+        self.accounts()
+            .creating_orgs(region, before, after, limit)
+            .await
+    }
 }
 
 #[async_trait]
@@ -2906,6 +2927,47 @@ impl<T: AccountTx + ?Sized> AccountTx for FlakyTx<T> {
         self.inner.ext()
     }
 
+    async fn apply_index(
+        &mut self,
+        change: &IndexChange,
+        region: Option<&str>,
+        now: f64,
+    ) -> anyhow::Result<()> {
+        self.inner.apply_index(change, region, now).await
+    }
+
+    async fn add_account_region(&mut self, user_id: &str, region: &str) -> anyhow::Result<()> {
+        self.inner.add_account_region(user_id, region).await
+    }
+
+    async fn lock_region_cursor(&mut self, region: &str) -> anyhow::Result<bool> {
+        self.inner.lock_region_cursor(region).await
+    }
+
+    async fn lock_directory_events(&mut self) -> anyhow::Result<()> {
+        self.inner.lock_directory_events().await
+    }
+
+    async fn insert_directory_event(
+        &mut self,
+        region: Option<&str>,
+        kind: &str,
+        payload: &str,
+        now: f64,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .insert_directory_event(region, kind, payload, now)
+            .await
+    }
+
+    async fn activate_org(&mut self, org_id: &str) -> anyhow::Result<()> {
+        self.inner.activate_org(org_id).await
+    }
+
+    async fn forget_creating_org(&mut self, org_id: &str) -> anyhow::Result<()> {
+        self.inner.forget_creating_org(org_id).await
+    }
+
     async fn insert_outbox(&mut self, row: &NewOutboxRow) -> anyhow::Result<bool> {
         let written = self.inner.insert_outbox(row).await?;
         if self.fail_outbox_inserts.load(Ordering::SeqCst) {
@@ -3243,6 +3305,29 @@ impl<T: Tx + ?Sized> Tx for FlakyTx<T> {
 
     async fn release_job_leases(&mut self, node_id: &str) -> anyhow::Result<()> {
         self.inner.release_job_leases(node_id).await
+    }
+
+    async fn apply_index(
+        &mut self,
+        change: &IndexChange,
+        region: Option<&str>,
+        now: f64,
+    ) -> anyhow::Result<()> {
+        self.inner.apply_index(change, region, now).await
+    }
+
+    async fn free_address_of_other_copies(
+        &mut self,
+        user_id: &str,
+        email: &str,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .free_address_of_other_copies(user_id, email)
+            .await
+    }
+
+    async fn put_user_copy(&mut self, account: &User) -> anyhow::Result<()> {
+        self.inner.put_user_copy(account).await
     }
 
     async fn insert_outbox(&mut self, row: &NewOutboxRow) -> anyhow::Result<bool> {

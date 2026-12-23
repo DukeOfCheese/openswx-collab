@@ -11,11 +11,13 @@ use common::{
     PASSWORD, PgSchema, TEST_DIRECTORY_SECRET, TEST_REGION, TestServer, on_postgres, two_regions,
 };
 use oswx_server::admin::{self, open_server};
+use oswx_server::directory::{index, reconcile};
 use oswx_server::ext::{Extensions, Scope};
+use oswx_server::jobs::{self, JobLease};
 use oswx_server::state::PairTx;
-use oswx_server::{AppState, Settings};
+use oswx_server::{AppState, Clock, Settings};
 use reqwest::StatusCode;
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 /// Two empty schemas and the settings of a split server over them.
@@ -878,4 +880,612 @@ async fn a_database_that_is_behind_is_told_its_version_as_a_number() {
         said.contains("schema is at version 9, this server needs version 10;"),
         "{said}"
     );
+}
+
+// ------------------------------------------------------------------ the index, creating, joining
+
+/// A start time for manual clocks.
+const T0: f64 = 1_800_000_000.0;
+
+async fn create_org(server: &TestServer, token: &str, name: &str) -> String {
+    let (status, body) = server
+        .post("/api/orgs", Some(token), json!({"name": name}))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["id"].as_str().unwrap().to_owned()
+}
+
+/// An invite of `org` for anyone who has the link.
+async fn invite(server: &TestServer, token: &str, org: &str, role: &str) -> String {
+    let (status, body) = server
+        .post(
+            &format!("/api/orgs/{org}/invites"),
+            Some(token),
+            json!({ "role": role }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["token"].as_str().unwrap().to_owned()
+}
+
+async fn accept(server: &TestServer, token: &str, invite: &str) -> (StatusCode, Value) {
+    server
+        .post(
+            "/api/invites/accept",
+            Some(token),
+            json!({ "token": invite }),
+        )
+        .await
+}
+
+async fn lease(server: &TestServer, job: &str) -> JobLease {
+    let state = &server.state;
+    jobs::claim(
+        state.store.as_ref(),
+        job,
+        &state.node_id,
+        state.cluster.timing().clock.now(),
+        state.cluster.timing().dead_after,
+    )
+    .await
+    .unwrap()
+    .expect("this node holds the job")
+}
+
+async fn drain(server: &TestServer) -> anyhow::Result<u64> {
+    index::drain_index(&server.state, &lease(server, "outbox.index").await).await
+}
+
+/// Makes the region's commit fail for every transaction that writes a row into `table`.
+async fn break_commits(server: &TestServer, table: &str) {
+    server
+        .sql(
+            "CREATE OR REPLACE FUNCTION refuse_it() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$",
+        )
+        .await;
+    server
+        .sql(&format!(
+            "CREATE CONSTRAINT TRIGGER refuse_it AFTER INSERT ON {table} DEFERRABLE INITIALLY \
+             DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_it()"
+        ))
+        .await;
+}
+
+async fn mend_commits(server: &TestServer, table: &str) {
+    server
+        .sql(&format!("DROP TRIGGER refuse_it ON {table}"))
+        .await;
+}
+
+async fn count(server: &TestServer, table: &str, filter: &str) -> i64 {
+    server
+        .account_scalar(&format!("SELECT COUNT(*) FROM {table} WHERE {filter}"))
+        .await
+}
+
+/// The role the index gives `user` in `org`, `""` for none.
+async fn indexed_role(server: &TestServer, org: &str, user: &str) -> String {
+    server
+        .account_scalar(&format!(
+            "SELECT COALESCE(MAX(role), '') FROM account_orgs \
+             WHERE org_id = '{org}' AND user_id = '{user}'"
+        ))
+        .await
+}
+
+#[tokio::test]
+async fn a_half_created_organisation_is_removed() {
+    if !on_postgres() {
+        return;
+    }
+    let clock = Clock::manual(T0);
+    let server = {
+        let clock = clock.clone();
+        TestServer::start_split_custom(|_| {}, |s| s.clock = clock).await
+    };
+    let (ada, _) = server.register("ada@example.com").await;
+    let made = |name: &'static str| {
+        let (server, ada) = (&server, ada.clone());
+        async move {
+            server
+                .post("/api/orgs", Some(&ada), json!({ "name": name }))
+                .await
+                .0
+        }
+    };
+    // The directory's commit succeeds, the region's does not.
+    break_commits(&server, "orgs").await;
+    assert_eq!(made("Lost").await, StatusCode::INTERNAL_SERVER_ERROR);
+    mend_commits(&server, "orgs").await;
+    assert_eq!(
+        count(&server, "org_directory", "state = 'creating'").await,
+        1
+    );
+    assert_eq!(count(&server, "account_orgs", "TRUE").await, 1);
+    // It is not listed.
+    assert_eq!(server.get("/api/orgs", Some(&ada)).await.1, json!([]));
+    // One whose organisation exists, but which was never marked so.
+    server.hold_outbox().await;
+    let kept = create_org(&server, &ada, "Kept").await;
+    server
+        .account_sql(&format!(
+            "UPDATE org_directory SET state = 'creating' WHERE org_id = '{kept}'"
+        ))
+        .await;
+    clock.advance(2.0);
+    break_commits(&server, "orgs").await;
+    assert_eq!(made("Young").await, StatusCode::INTERNAL_SERVER_ERROR);
+    mend_commits(&server, "orgs").await;
+    // The first is 601 s old, the last 599 s.
+    clock.advance(599.0);
+    let lease = lease(&server, "directory.reconcile").await;
+    reconcile::reconcile(&server.state, &lease).await.unwrap();
+    assert_eq!(count(&server, "org_directory", "name = 'Lost'").await, 0);
+    assert_eq!(
+        count(
+            &server,
+            "org_directory",
+            "name = 'Young' AND state = 'creating'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &server,
+            "org_directory",
+            "name = 'Kept' AND state = 'active'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(count(&server, "account_orgs", "TRUE").await, 2);
+    // Again changes nothing; later the young one goes too.
+    reconcile::reconcile(&server.state, &lease).await.unwrap();
+    assert_eq!(count(&server, "org_directory", "TRUE").await, 2);
+    clock.advance(2.0);
+    reconcile::reconcile(&server.state, &lease).await.unwrap();
+    assert_eq!(count(&server, "org_directory", "TRUE").await, 1);
+    assert_eq!(count(&server, "account_orgs", "TRUE").await, 1);
+}
+
+#[tokio::test]
+async fn a_new_organisation_is_listed_at_once() {
+    if !on_postgres() {
+        return;
+    }
+    let server = TestServer::start_split(|_| {}).await;
+    let (ada, _) = server.register("ada@example.com").await;
+    server.hold_outbox().await;
+    let org = create_org(&server, &ada, "Robotics").await;
+    let listed = json!([{"id": org, "name": "Robotics", "role": "owner", "members": 1,
+        "region": "us-1", "api_base": server.base}]);
+    assert_eq!(server.get("/api/orgs", Some(&ada)).await.1, listed);
+    assert_eq!(server.get("/api/me", Some(&ada)).await.1["orgs"], listed);
+    assert_eq!(
+        server.get("/api/server", None).await.1["regions"],
+        json!([{"id": "us-1", "name": "us-1", "api_base": server.base}])
+    );
+}
+
+#[tokio::test]
+async fn organisations_of_every_region_are_listed() {
+    if !on_postgres() {
+        return;
+    }
+    let (us, eu) = two_regions().await;
+    let (ada, ada_id) = us.register("ada@example.com").await;
+    let west = create_org(&us, &ada, "West").await;
+    let east = create_org(&eu, &ada, "East").await;
+    let listed = us.get("/api/orgs", Some(&ada)).await.1;
+    assert_eq!(
+        listed,
+        json!([
+            {"id": east, "name": "East", "role": "owner", "members": 1,
+             "region": "eu-1", "api_base": eu.base},
+            {"id": west, "name": "West", "role": "owner", "members": 1,
+             "region": "us-1", "api_base": us.base},
+        ])
+    );
+    assert_eq!(eu.get("/api/orgs", Some(&ada)).await.1, listed);
+    assert_eq!(
+        eu.scalar::<i64>(&format!("SELECT COUNT(*) FROM users WHERE id = '{ada_id}'"))
+            .await,
+        1
+    );
+    // A row from before the split names no region; it is listed, and left alone.
+    drained(&us).await;
+    us.account_sql(&format!(
+        "UPDATE org_directory SET region = NULL, state = 'creating' WHERE org_id = '{west}'"
+    ))
+    .await;
+    reconcile::reconcile(&us.state, &lease(&us, "directory.reconcile").await)
+        .await
+        .unwrap();
+    us.account_sql("UPDATE org_directory SET state = 'active'")
+        .await;
+    let listed = us.get("/api/orgs", Some(&ada)).await.1;
+    assert_eq!(listed[1]["id"], json!(west));
+    assert_eq!(listed[1]["region"], Value::Null);
+    assert_eq!(listed[1]["api_base"], Value::Null);
+}
+
+async fn drained(server: &TestServer) {
+    server.drained().await;
+}
+
+#[tokio::test]
+async fn an_organisations_region_is_checked_before_anything_is_written() {
+    if !on_postgres() {
+        return;
+    }
+    let (us, eu) = two_regions().await;
+    let (ada, _) = us.register("ada@example.com").await;
+    us.account_sql("UPDATE regions SET accepting = FALSE WHERE id = 'eu-1'")
+        .await;
+    for bad in [
+        json!(1),
+        json!(true),
+        json!(["us-1"]),
+        json!({"id": "us-1"}),
+        json!("x".repeat(33)),
+        json!("x".repeat(100_000)),
+        json!("us-1\n"),
+        json!("us\u{0}1"),
+        json!(""),
+        json!(" us-1"),
+        json!("US-1"),
+        json!("ap-1"),
+        json!("us-1' OR '1'='1"),
+    ] {
+        let (status, body) = us
+            .post(
+                "/api/orgs",
+                Some(&ada),
+                json!({"name": "No", "region": bad}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad} {body}");
+    }
+    let (status, body) = us
+        .post(
+            "/api/orgs",
+            Some(&ada),
+            json!({"name": "No", "region": "eu-1"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(count(&us, "org_directory", "TRUE").await, 0);
+    assert_eq!(count(&us, "account_orgs", "TRUE").await, 0);
+    assert_eq!(us.scalar::<i64>("SELECT COUNT(*) FROM orgs").await, 0);
+    // (Nobody signed in learns anything.)
+    let (status, _) = us
+        .post("/api/orgs", None, json!({"name": "No", "region": "eu-1"}))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Named, or left out: this region.
+    for region in [json!("us-1"), Value::Null] {
+        let (status, body) = us
+            .post(
+                "/api/orgs",
+                Some(&ada),
+                json!({"name": "Yes", "region": region}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    // Another region's, when it takes new ones: go there. (A node reads the list again after a
+    // minute; this one has not read it since the change only if it is another.)
+    us.account_sql("UPDATE regions SET accepting = TRUE").await;
+    let (status, body) = eu
+        .post(
+            "/api/orgs",
+            Some(&ada),
+            json!({"name": "No", "region": "us-1"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::MISDIRECTED_REQUEST, "{body}");
+    assert_eq!(body["detail"]["code"], "wrong_region");
+    assert_eq!(body["detail"]["api_base"], json!(us.base));
+    assert_eq!(count(&us, "org_directory", "TRUE").await, 2);
+}
+
+#[tokio::test]
+async fn the_index_survives_a_crash_and_a_repeat() {
+    if !on_postgres() {
+        return;
+    }
+    let server = TestServer::start_split(|_| {}).await;
+    let (ada, _) = server.register("ada@example.com").await;
+    let org = create_org(&server, &ada, "Robotics").await;
+    let joining = invite(&server, &ada, &org, "member").await;
+    let (_, bob) = server
+        .register_invited("bob@example.com", None, &joining)
+        .await;
+    server.drained().await;
+    assert_eq!(indexed_role(&server, &org, &bob).await, "member");
+    server.hold_outbox().await;
+    let path = format!("/api/orgs/{org}/members/{bob}");
+    for role in ["owner", "member", "admin"] {
+        let (status, _) = server
+            .patch(&path, Some(&ada), json!({ "role": role }))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_eq!(indexed_role(&server, &org, &bob).await, "member");
+    // The directory takes the rows, and the node is gone before it could delete them.
+    server
+        .sql(
+            "CREATE FUNCTION refuse_delete() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'crashed'; END $$",
+        )
+        .await;
+    server
+        .sql(
+            "CREATE TRIGGER refuse_delete BEFORE DELETE ON event_outbox FOR EACH ROW \
+             EXECUTE FUNCTION refuse_delete()",
+        )
+        .await;
+    drain(&server).await.unwrap_err();
+    assert_eq!(indexed_role(&server, &org, &bob).await, "admin");
+    server
+        .sql("DROP TRIGGER refuse_delete ON event_outbox")
+        .await;
+    assert_eq!(drain(&server).await.unwrap(), 3);
+    assert_eq!(drain(&server).await.unwrap(), 0);
+    assert_eq!(indexed_role(&server, &org, &bob).await, "admin");
+}
+
+#[tokio::test]
+async fn the_index_follows_every_change_with_two_drains_at_once() {
+    if !on_postgres() {
+        return;
+    }
+    let server = TestServer::start_split(|_| {}).await;
+    let (ada, ada_id) = server.register("ada@example.com").await;
+    let org = create_org(&server, &ada, "Robotics").await;
+    let gone = create_org(&server, &ada, "Gone").await;
+    let joining = invite(&server, &ada, &org, "member").await;
+    let (_, bob) = server
+        .register_invited("bob@example.com", None, &joining)
+        .await;
+    server.drained().await;
+    server.hold_outbox().await;
+    let member = format!("/api/orgs/{org}/members/{bob}");
+    server
+        .patch(&member, Some(&ada), json!({"role": "admin"}))
+        .await;
+    assert_eq!(
+        server.delete(&member, Some(&ada)).await.0,
+        StatusCode::NO_CONTENT
+    );
+    server
+        .patch(
+            &format!("/api/orgs/{org}"),
+            Some(&ada),
+            json!({"name": "Rovers"}),
+        )
+        .await;
+    server
+        .patch(
+            &format!("/api/orgs/{gone}"),
+            Some(&ada),
+            json!({"name": "Going"}),
+        )
+        .await;
+    let (status, body) = server
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/api/orgs/{gone}"),
+            Some(&ada),
+            Some(json!({"current_password": PASSWORD, "confirm_name": "Going"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (one, two) = tokio::join!(drain(&server), drain(&server));
+    one.unwrap();
+    two.unwrap();
+    assert_eq!(indexed_role(&server, &org, &bob).await, "");
+    assert_eq!(indexed_role(&server, &org, &ada_id).await, "owner");
+    assert_eq!(count(&server, "org_directory", "name = 'Rovers'").await, 1);
+    assert_eq!(count(&server, "org_directory", "TRUE").await, 1);
+    assert_eq!(count(&server, "account_orgs", "TRUE").await, 1);
+}
+
+#[tokio::test]
+async fn two_joins_at_once_are_both_kept() {
+    if !on_postgres() {
+        return;
+    }
+    let server = TestServer::start_split(|s| s.open_registration = true).await;
+    let (ada, _) = server.register("ada@example.com").await;
+    let one = create_org(&server, &ada, "One").await;
+    let two = create_org(&server, &ada, "Two").await;
+    for round in 0..5 {
+        // One account into two organisations, not copied into the region before.
+        let (token, id) = server.register(&format!("p{round}@example.com")).await;
+        let (to_one, to_two) = (
+            invite(&server, &ada, &one, "member").await,
+            invite(&server, &ada, &two, "member").await,
+        );
+        let (first, second) = tokio::join!(
+            accept(&server, &token, &to_one),
+            accept(&server, &token, &to_two)
+        );
+        assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+        assert_eq!(second.0, StatusCode::OK, "{}", second.1);
+        server.drained().await;
+        assert_eq!(indexed_role(&server, &one, &id).await, "member");
+        assert_eq!(indexed_role(&server, &two, &id).await, "member");
+        assert_eq!(
+            count(&server, "account_regions", &format!("user_id = '{id}'")).await,
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_copy_of_an_account_is_told_to_its_region() {
+    if !on_postgres() {
+        return;
+    }
+    let server = TestServer::start_split(|_| {}).await;
+    let (ada, ada_id) = server.register("ada@example.com").await;
+    server.hold_outbox().await;
+    create_org(&server, &ada, "Robotics").await;
+    let events = |kind: &str| {
+        format!(
+            "kind = '{kind}' AND region = 'us-1' AND payload = \
+             '{{\"kind\":\"{kind}\",\"user\":\"{ada_id}\"}}'"
+        )
+    };
+    drain(&server).await.unwrap();
+    assert_eq!(
+        count(&server, "directory_events", &events("user_changed")).await,
+        1
+    );
+    // Deleted between the copy and the drain: the region is told to empty it.
+    create_org(&server, &ada, "Again").await;
+    server
+        .account_sql(&format!(
+            "UPDATE users SET deleted_at = 1 WHERE id = '{ada_id}'"
+        ))
+        .await;
+    drain(&server).await.unwrap();
+    assert_eq!(
+        count(&server, "directory_events", &events("user_deleted")).await,
+        1
+    );
+    assert_eq!(count(&server, "account_regions", "TRUE").await, 1);
+}
+
+#[tokio::test]
+async fn a_freed_address_can_join_before_the_old_copy_is_emptied() {
+    if !on_postgres() {
+        return;
+    }
+    let server = TestServer::start_split(|s| s.open_registration = true).await;
+    let (root, _) = server.register("root@example.com").await;
+    let org = create_org(&server, &root, "Robotics").await;
+    let empty_in_the_directory = |id: String| {
+        let server = &server;
+        async move {
+            server
+                .account_sql(&format!(
+                    "UPDATE users SET email = 'deleted-{id}@deleted.invalid', deleted_at = 1 \
+                     WHERE id = '{id}'"
+                ))
+                .await;
+        }
+    };
+    let joining = invite(&server, &root, &org, "member").await;
+    let (_, first) = server
+        .register_invited("ada@example.com", None, &joining)
+        .await;
+    empty_in_the_directory(first.clone()).await;
+    let (second_token, second) = server.register("ada@example.com").await;
+    let joining = invite(&server, &root, &org, "member").await;
+    let (status, body) = accept(&server, &second_token, &joining).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let address = |id: String| {
+        let server = &server;
+        async move {
+            server
+                .scalar::<String>(&format!("SELECT email FROM users WHERE id = '{id}'"))
+                .await
+        }
+    };
+    assert_eq!(
+        address(first.clone()).await,
+        format!("stale-{first}@deleted.invalid")
+    );
+    assert_eq!(address(second.clone()).await, "ada@example.com");
+    // And again, joining as the account is made.
+    empty_in_the_directory(second.clone()).await;
+    let joining = invite(&server, &root, &org, "member").await;
+    let (_, third) = server
+        .register_invited("ada@example.com", None, &joining)
+        .await;
+    assert_eq!(
+        address(second.clone()).await,
+        format!("stale-{second}@deleted.invalid")
+    );
+    assert_eq!(address(third).await, "ada@example.com");
+}
+
+#[tokio::test]
+async fn registering_with_an_invite_survives_a_lost_second_commit() {
+    if !on_postgres() {
+        return;
+    }
+    let server = TestServer::start_split(|_| {}).await;
+    let (ada, _) = server.register("ada@example.com").await;
+    let org = create_org(&server, &ada, "Robotics").await;
+    let joining = invite(&server, &ada, &org, "member").await;
+    break_commits(&server, "org_members").await;
+    let (status, body) = server
+        .post(
+            "/api/auth/register",
+            None,
+            json!({"email": "bob@example.com", "password": PASSWORD, "invite": joining}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["joined"], json!(false), "{body}");
+    mend_commits(&server, "org_members").await;
+    assert_eq!(
+        server
+            .scalar::<i64>("SELECT COUNT(*) FROM org_members")
+            .await,
+        1
+    );
+    let token = body["token"].as_str().unwrap();
+    assert_eq!(server.get("/api/orgs", Some(token)).await.1, json!([]));
+    server.login("bob@example.com", PASSWORD).await;
+    let (status, body) = accept(&server, token, &joining).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // One that joins says nothing about it.
+    let joining = invite(&server, &ada, &org, "member").await;
+    let (status, body) = server
+        .post(
+            "/api/auth/register",
+            None,
+            json!({"email": "cy@example.com", "password": PASSWORD, "invite": joining}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body.get("joined"), None, "{body}");
+}
+
+#[tokio::test]
+async fn a_deleted_account_cannot_be_made_owner() {
+    if !on_postgres() {
+        return;
+    }
+    let server = TestServer::start_split(|_| {}).await;
+    let (ada, _) = server.register("ada@example.com").await;
+    let org = create_org(&server, &ada, "Robotics").await;
+    let mut ids = Vec::new();
+    for email in ["bob@example.com", "cy@example.com"] {
+        let joining = invite(&server, &ada, &org, "admin").await;
+        ids.push(server.register_invited(email, None, &joining).await.1);
+    }
+    let bob = &ids[0];
+    server
+        .account_sql(&format!(
+            "UPDATE users SET deleted_at = 1 WHERE id = '{bob}'"
+        ))
+        .await;
+    let path = |id: &str| format!("/api/orgs/{org}/members/{id}");
+    let (status, body) = server
+        .patch(&path(bob), Some(&ada), json!({"role": "owner"}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let role = format!("SELECT role FROM org_members WHERE user_id = '{bob}'");
+    assert_eq!(server.scalar::<String>(&role).await, "admin");
+    let (status, body) = server
+        .patch(&path(&ids[1]), Some(&ada), json!({"role": "owner"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

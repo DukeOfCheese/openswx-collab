@@ -241,6 +241,7 @@ async fn test_oauth_sign_in() {
     );
     assert_eq!(exchange(&server, &back).await.0, StatusCode::BAD_REQUEST);
     let (bob, _) = sign_in(&server, "google", "bob").await;
+    server.drained().await;
     let orgs = server.get("/api/orgs", Some(&bob)).await.1;
     let ids: Vec<&str> = orgs
         .as_array()
@@ -1048,6 +1049,8 @@ async fn an_invite_carried_through_a_provider_gives_its_roles_once() {
     let (s, bob) = exchange(&server, &query(&location(&r))).await;
     assert_eq!(s, StatusCode::OK, "{bob}");
     let bob = bob["token"].as_str().unwrap();
+    // (A split server's list is the directory's index.)
+    server.drained().await;
     let orgs = server.get("/api/orgs", Some(bob)).await.1;
     assert_eq!(orgs[0]["role"], "admin");
     // (an organisation admin owns every project; the grant is kept as given)
@@ -2009,4 +2012,58 @@ async fn a_failed_or_refused_oauth_sign_in_lifts_nothing() {
         count(&server, "SELECT COUNT(*) FROM sign_in_networks").await,
         0
     );
+}
+
+/// A split server commits the account first: if the region's commit then fails, the sign-in still
+/// stands and the invite can still be used.
+#[tokio::test]
+async fn a_split_sign_in_with_an_invite_survives_a_lost_second_commit() {
+    if !common::on_postgres() {
+        return;
+    }
+    let server = TestServer::start_split(google).await;
+    server.providers.person("bob", "bob@example.com");
+    server.providers.person("cy", "cy@example.com");
+    let (ada, _) = server.register("ada@example.com").await;
+    let (_, org) = server
+        .post("/api/orgs", Some(&ada), json!({"name": "Robotics"}))
+        .await;
+    let path = format!("/api/orgs/{}/invites", org["id"].as_str().unwrap());
+    // A first sign-in with an invite joins.
+    let (_, invite) = server.post(&path, Some(&ada), json!({})).await;
+    let (back, _) = oauth(&server, "google", "cy", invite["token"].as_str()).await;
+    assert_eq!(exchange(&server, &back).await.0, StatusCode::OK);
+    assert_eq!(
+        server
+            .scalar::<i64>("SELECT COUNT(*) FROM org_members")
+            .await,
+        2
+    );
+
+    let (_, invite) = server.post(&path, Some(&ada), json!({})).await;
+    let invite = invite["token"].as_str().unwrap().to_owned();
+    server
+        .sql(
+            "CREATE FUNCTION refuse_it() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$",
+        )
+        .await;
+    server
+        .sql(
+            "CREATE CONSTRAINT TRIGGER refuse_it AFTER INSERT ON org_members DEFERRABLE \
+             INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_it()",
+        )
+        .await;
+    let (back, _) = oauth(&server, "google", "bob", Some(&invite)).await;
+    let (status, body) = exchange(&server, &back).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    server.sql("DROP TRIGGER refuse_it ON org_members").await;
+    let (status, body) = server
+        .post(
+            "/api/invites/accept",
+            body["token"].as_str(),
+            json!({ "token": invite }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

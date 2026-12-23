@@ -88,6 +88,7 @@ use url::Url;
 
 use crate::access::CurrentUser;
 use crate::client_addr::{ClientAddr, network_of};
+use crate::directory::projection::project;
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
 use crate::ext::Event;
 use crate::limits::{self, Check};
@@ -820,9 +821,7 @@ async fn sign_in_once(
         };
         outbox::record_account(state, tx.accounts(), now, &ctx, &registered).await?;
         if let Some(accepted) = &accepted {
-            accepted
-                .record(tx.region(), state.ext.as_ref(), now, &ctx)
-                .await?;
+            accepted.record(tx.region(), state, now, &ctx).await?;
         }
     }
     if attached {
@@ -833,9 +832,10 @@ async fn sign_in_once(
         outbox::record_account(state, tx.accounts(), now, &ctx, &linked).await?;
     }
     let ext = state.ext.clone();
+    // (If only the region's commit fails, the sign-in stands and the invite is unused.)
     state
-        .commit_then((tx, turn), |_| async {}, async move {
-            if let Some(accepted) = accepted {
+        .commit_joining((tx, turn), move |joined| async move {
+            if let Some(accepted) = accepted.filter(|_| joined) {
                 accepted.notify(ext, ctx).await;
             }
         })
@@ -914,6 +914,9 @@ async fn create_account(
         deleted_at: None,
     };
     tx.accounts().insert_user(&user).await?;
+    if invite.is_some() {
+        project(state, tx.region(), &user).await?;
+    }
     let accepted = match &invite {
         None => None,
         Some(invite) => match accept_invite(tx.region(), invite, approval, &user.id, now).await {

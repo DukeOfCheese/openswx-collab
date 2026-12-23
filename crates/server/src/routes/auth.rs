@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use crate::access::CurrentUser;
 use crate::client_addr::{ClientAddr, network_of};
 use crate::config::Settings;
+use crate::directory::projection::project;
 use crate::error::{ApiError, ApiJson};
 use crate::ext::{Event, MeView};
 use crate::limits::{self, Check, Verdict};
@@ -38,7 +39,7 @@ use crate::mail::{Mailed, reset_text, send_after_commit};
 use crate::outbox;
 use crate::routes::RequestMeta;
 use crate::routes::meta::{Registration, registration_for};
-use crate::routes::orgs::{accept_invite, approve_invite, find_invite};
+use crate::routes::orgs::{accept_invite, approve_invite, find_invite, listed_orgs};
 use crate::routes::reset_page::reset_page;
 use crate::security::{
     check_password_len, clean_email, hash_password, new_token, token_hash, verify_dummy,
@@ -210,6 +211,7 @@ async fn register(
     }
     let accepted = match &invite {
         Some(invite) => {
+            project(&state, tx.region(), &user).await?;
             Some(accept_invite(tx.region(), invite, approval.as_ref(), &user.id, now).await?)
         }
         None => None,
@@ -228,23 +230,24 @@ async fn register(
     };
     outbox::record_account(&state, tx.accounts(), now, &ctx, &registered).await?;
     if let Some(accepted) = &accepted {
-        accepted
-            .record(tx.region(), state.ext.as_ref(), now, &ctx)
-            .await?;
+        accepted.record(tx.region(), &state, now, &ctx).await?;
     }
     let ext = state.ext.clone();
-    state
-        .commit_then((tx, turn), |_| async {}, async move {
-            if let Some(accepted) = accepted {
+    let invited = accepted.is_some();
+    let joined = state
+        .commit_joining((tx, turn), move |joined| async move {
+            if let Some(accepted) = accepted.filter(|_| joined) {
                 accepted.notify(ext, ctx).await;
             }
         })
         .await?;
     tracing::info!(user = %user.id, server_admin = first, "account created");
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({"token": token, "user": me_out(&user)})),
-    ))
+    let mut answer = json!({"token": token, "user": me_out(&user)});
+    // (A split server only: the account was made, the invite is still to be accepted.)
+    if invited && !joined {
+        answer["joined"] = json!(false);
+    }
+    Ok((StatusCode::CREATED, Json(answer)))
 }
 
 // ------------------------------------------------------------------ sign-in
@@ -513,12 +516,8 @@ async fn load(state: &AppState, user: &CurrentUser) -> Result<User, ApiError> {
 
 async fn me(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
     let account = load(&state, &user).await?;
-    let owns_an_org = state
-        .store
-        .orgs_of_user(&account.id)
-        .await?
-        .iter()
-        .any(|org| org.role == "owner");
+    let orgs = listed_orgs(&state, &account.id).await?;
+    let owns_an_org = orgs.iter().any(|org| org["role"] == "owner");
     let extra = crate::ext::me_info(
         &state.ext,
         &MeView {
@@ -528,6 +527,10 @@ async fn me(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Val
         },
     );
     let mut out = me_out(&account);
+    // (Not there for an account that is in no organisation.)
+    if !orgs.is_empty() {
+        out["orgs"] = Value::Array(orgs);
+    }
     // The extension adds keys; the server's own are never replaced.
     if let (Some(out), Value::Object(extra)) = (out.as_object_mut(), extra) {
         for (key, value) in extra {

@@ -69,6 +69,7 @@ use tokio::io::AsyncWriteExt;
 use crate::access::{CurrentUser, NO_SUCH_ORG, recheck_org, require_org};
 use crate::blobs::{blob_key, is_sha256};
 use crate::content::{blob_refs, json_from_plain, ops_blob_refs};
+use crate::directory::index::{IndexChange, index};
 use crate::error::{ApiError, ApiJson, ApiPath, detail_response};
 use crate::export::{Archive, ExportKind, Pipe, close_entry, download};
 use crate::ext::{Event, check_org_delete, notify_member_removed};
@@ -186,6 +187,12 @@ async fn delete_account(
         .await?;
     let orgs = tx.region().remove_memberships(&me.id).await?;
     for org in &orgs {
+        let removed = IndexChange::Member {
+            org: org.clone(),
+            user: me.id.clone(),
+            role: None,
+        };
+        index(&state, tx.region(), &removed).await?;
         let left = Event::MemberRemoved {
             org: org.clone(),
             user: me.id.clone(),
@@ -409,6 +416,12 @@ async fn delete_org(
     let members = tx.org_member_ids(&org.id).await?;
     let now = state.clock.now();
     tx.mark_org_deleted(&org.id, now).await?;
+    let removed = IndexChange::Org {
+        org: org.id.clone(),
+        name: None,
+        state: None,
+    };
+    index(&state, &mut *tx, &removed).await?;
     let deleted = Event::OrgDeleted {
         org: org.id.clone(),
         by: user.id,

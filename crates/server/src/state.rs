@@ -186,18 +186,14 @@ enum Pending {
 }
 
 impl Pending {
-    /// Commits. A pair of which only the accounts committed is an error too.
-    async fn commit(self) -> anyhow::Result<()> {
+    /// Commits. Only a pair can have made less permanent than it holds.
+    async fn commit(self) -> anyhow::Result<PairCommitted> {
         match self {
-            Self::Region(tx) => tx.commit().await,
-            Self::Accounts(tx) => tx.commit().await,
-            Self::Pair(pair) => match pair.commit().await? {
-                PairCommitted::Both => Ok(()),
-                PairCommitted::AccountsOnly(e) => {
-                    Err(e.context("the accounts committed; the region's commit failed"))
-                }
-            },
+            Self::Region(tx) => tx.commit().await?,
+            Self::Accounts(tx) => tx.commit().await?,
+            Self::Pair(pair) => return pair.commit().await,
         }
+        Ok(PairCommitted::Both)
     }
 }
 
@@ -515,7 +511,13 @@ impl AppState {
         let gate = self.room_hooks.after_commit.clone();
         let Commit { tx, turn } = tx.into();
         self.detached(async move {
-            let committed = tx.commit().await;
+            // (A pair of which only the accounts committed is an error too.)
+            let committed = tx.commit().await.and_then(|committed| match committed {
+                PairCommitted::Both => Ok(()),
+                PairCommitted::AccountsOnly(e) => {
+                    Err(e.context("the accounts committed; the region's commit failed"))
+                }
+            });
             // The organisation's next request may begin: what follows holds no transaction.
             drop(turn);
             gate.pass().await;
@@ -529,6 +531,41 @@ impl AppState {
                 Ok(()) => Ok(announcing.await),
                 Err(e) => Err(ApiError::Internal(e)),
             }
+        })
+        .await
+    }
+
+    /// [`AppState::commit_then`] for a request whose account counts with or without what it
+    /// gains in the region (registering, a browser sign-in), and which revokes nothing: when, on
+    /// a split server, the accounts commit and the region's does not, that is a success too.
+    /// `announcing` is told whether the region's part was committed, and that is the answer.
+    pub(crate) async fn commit_joining<F, A>(
+        &self,
+        tx: impl Into<Commit>,
+        announcing: F,
+    ) -> Result<bool, ApiError>
+    where
+        F: FnOnce(bool) -> A + Send + 'static,
+        A: Future<Output = ()> + Send + 'static,
+    {
+        let gate = self.room_hooks.after_commit.clone();
+        let Commit { tx, turn } = tx.into();
+        self.detached(async move {
+            let committed = tx.commit().await;
+            drop(turn);
+            gate.pass().await;
+            let joined = match committed? {
+                PairCommitted::Both => true,
+                PairCommitted::AccountsOnly(e) => {
+                    tracing::warn!(
+                        "an account was made or signed in, but the region's commit failed; an \
+                         invite it carried can be used again: {e:#}"
+                    );
+                    false
+                }
+            };
+            announcing(joined).await;
+            Ok(joined)
         })
         .await
     }
@@ -789,6 +826,7 @@ pub fn app(state: AppState) -> axum::Router {
     // After `start`: rows left from before a restart are delivered only to an extension that has
     // had the chance to make itself ready.
     crate::outbox::start(&state);
+    crate::directory::start(&state);
     crate::routes::router(state)
 }
 

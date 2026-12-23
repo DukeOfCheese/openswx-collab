@@ -146,6 +146,7 @@ async fn server_info_has_the_python_shape_with_protocol_2() {
             "oauth": [],
             "email": false,
             "edition": "core",
+            "regions": [],
         })
     );
 }
