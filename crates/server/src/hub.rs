@@ -298,6 +298,9 @@ impl Registry {
 struct RecheckRounds {
     /// Every call numbered up to this one had its round begun.
     covered: u64,
+    /// The first session (by token hash) the last round that gave up did not ask about, where
+    /// the next one starts: an erratic directory skips each session no more than its turn.
+    from: String,
 }
 
 #[derive(Debug, Default)]
@@ -957,7 +960,9 @@ impl Hub {
         // Every call asked for before the round begins is covered by it, once it has run (a round
         // that is cancelled covers nobody).
         let upto = self.inner.rechecks_asked.load(Ordering::SeqCst);
-        let closed = self.recheck_round(accounts, store, now).await;
+        let closed = self
+            .recheck_round(accounts, store, now, &mut rounds.from)
+            .await;
         rounds.covered = upto;
         closed
     }
@@ -967,6 +972,7 @@ impl Hub {
         accounts: &dyn AccountStore,
         store: &dyn Store,
         now: f64,
+        from: &mut String,
     ) -> usize {
         use futures_util::StreamExt;
 
@@ -1007,29 +1013,39 @@ impl Hub {
         let mut tokens: Vec<String> = seen.iter().map(|s| s.token_hash.clone()).collect();
         tokens.sort_unstable();
         tokens.dedup();
+        let at = tokens.partition_point(|t| t < from);
+        tokens.rotate_left(at);
         let unanswered = &AtomicUsize::new(0);
-        let sessions: HashMap<String, SessionRead> = futures_util::stream::iter(tokens)
-            .map(|token: String| async move {
-                let works = match wait {
-                    None => session_works(accounts, &token, now).await,
-                    // (A split server. Those not asked count as not read.)
-                    Some(_) if unanswered.load(Ordering::Relaxed) >= RECHECK_GIVE_UP => None,
-                    Some(wait) => {
-                        let read = session_works(accounts, &token, now);
-                        let works = tokio::time::timeout(wait, read).await.ok().flatten();
-                        if works.is_some() {
-                            unanswered.store(0, Ordering::Relaxed);
-                        } else {
-                            unanswered.fetch_add(1, Ordering::Relaxed);
+        let skipped = &AtomicUsize::new(usize::MAX);
+        let sessions: HashMap<String, SessionRead> =
+            futures_util::stream::iter(tokens.iter().cloned().enumerate())
+                .map(|(n, token): (usize, String)| async move {
+                    let works = match wait {
+                        None => session_works(accounts, &token, now).await,
+                        // (A split server. Those not asked count as not read.)
+                        Some(_) if unanswered.load(Ordering::Relaxed) >= RECHECK_GIVE_UP => {
+                            skipped.fetch_min(n, Ordering::Relaxed);
+                            None
                         }
-                        works
-                    }
-                };
-                (token, works)
-            })
-            .buffer_unordered(RECHECK_AT_ONCE)
-            .collect()
-            .await;
+                        Some(wait) => {
+                            let read = session_works(accounts, &token, now);
+                            let works = tokio::time::timeout(wait, read).await.ok().flatten();
+                            if works.is_some() {
+                                unanswered.store(0, Ordering::Relaxed);
+                            } else {
+                                unanswered.fetch_add(1, Ordering::Relaxed);
+                            }
+                            works
+                        }
+                    };
+                    (token, works)
+                })
+                .buffer_unordered(RECHECK_AT_ONCE)
+                .collect()
+                .await;
+        if let Some(token) = tokens.get(skipped.load(Ordering::Relaxed)) {
+            from.clone_from(token);
+        }
         if let Some(cache) = cache {
             // (The confirmations first: a forget would make them count for nothing.)
             for (token, works) in &sessions {

@@ -491,14 +491,18 @@ impl PgStore {
     }
 
     /// This database again, with pools of its own that wait `acquire` for a connection and, if
-    /// `host` is given, connect there instead (for tests of a database that cannot be reached).
+    /// `host` is given, connect there instead, with `password` if given (for tests of a database
+    /// that cannot be reached).
     #[doc(hidden)]
     #[must_use]
-    pub fn reopened(&self, host: Option<&str>, acquire: Duration) -> Self {
+    pub fn reopened(&self, host: Option<&str>, password: Option<&str>, acquire: Duration) -> Self {
         let again = |of: &PgPool| {
             let mut options = (*of.connect_options()).clone();
             if let Some(host) = host {
                 options = options.host(host);
+            }
+            if let Some(password) = password {
+                options = options.password(password);
             }
             PgPoolOptions::new()
                 .max_connections(of.options().get_max_connections())

@@ -156,7 +156,10 @@ pub async fn require_org(
             }
             Ok(None) => {}
             Err(e) => {
-                tracing::warn!("the directory could not be asked for a region: {e:#}");
+                // (An unreachable directory is said once a minute where it is asked.)
+                if !e.is::<crate::sessions::DirectoryDown>() {
+                    tracing::warn!("the directory could not be asked for a region: {e:#}");
+                }
                 return Err(ApiError::Unavailable(BUSY));
             }
         }

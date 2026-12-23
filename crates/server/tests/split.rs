@@ -16,6 +16,7 @@ use oswx_server::directory::events::{DirectoryEvent, SESSIONS_PER_EVENT, push_ev
 use oswx_server::directory::{index, reconcile};
 use oswx_server::error::BUSY;
 use oswx_server::ext::{Extensions, Scope};
+use oswx_server::hub::RECHECK_AT_ONCE;
 use oswx_server::jobs::{self, JobLease};
 use oswx_server::security::token_hash;
 use oswx_server::sessions::{self, TRUST_SECS};
@@ -2102,7 +2103,7 @@ fn impatient(server: &TestServer) {
 /// Opens the directory's pools anew: a connection is waited `acquire` for, at `host` if given.
 fn reopen_directory(state: &mut AppState, host: Option<&str>, acquire: Duration) {
     let db = state.directory.as_ref().expect("a split server").db();
-    let db = db.reopened(host, acquire);
+    let db = db.reopened(host, None, acquire);
     state.use_directory(db);
 }
 
@@ -2184,17 +2185,64 @@ async fn signing_in_behind_a_proxy_that_closes_at_once_is_busy() {
     if !on_postgres() {
         return;
     }
-    let (server, cut) = cuttable().await;
-    server.register("ada@example.com").await;
-    let body = json!({"email": "ada@example.com", "password": PASSWORD});
-    cut.slam();
+    const SENTINEL: &str = "sentinel-directory-password";
+    // (From before the start, so that every warning is seen: one is said a minute.)
     let log = LogCapture::start();
+    let cut = std::cell::OnceCell::new();
+    let server = TestServer::start_split_custom(
+        |s| {
+            s.access_recheck = 3600.0;
+            cut.set(through_a_cut(s)).ok();
+        },
+        |s| {
+            // A password of this test's own, to look for in the log.
+            let db = s.directory.as_ref().expect("a split server").db();
+            let db = db.reopened(None, Some(SENTINEL), Duration::from_secs(8));
+            s.use_directory(db);
+        },
+    )
+    .await;
+    cut.get().unwrap().slam();
+    let body = json!({"email": "ada@example.com", "password": PASSWORD});
     for _ in 0..3 {
         let answered = server.post("/api/auth/login", None, body.clone()).await;
         assert_eq!(answered, busy());
     }
     let logged = log.text();
     assert!(!logged.contains("request failed"), "{logged}");
+    let warned = logged
+        .lines()
+        .filter(|l| l.contains("WARN") && l.contains("the directory: "))
+        .count();
+    assert_eq!(warned, 1, "{logged}");
+    log.assert_never_logged(&[SENTINEL]);
+}
+
+/// A request that needs the directory for an organisation's region says nothing of its own when
+/// the directory cannot be reached.
+#[tokio::test]
+async fn asking_for_an_organisations_region_in_an_outage_logs_nothing_per_request() {
+    if !on_postgres() {
+        return;
+    }
+    let (server, cut) = cuttable().await;
+    let (token, _) = server.register("ada@example.com").await;
+    assert_eq!(
+        server.get("/api/orgs/none/members", Some(&token)).await.0,
+        StatusCode::NOT_FOUND
+    );
+    impatient(&server);
+    cut.slam();
+    let log = LogCapture::start();
+    for _ in 0..3 {
+        let answered = server.get("/api/orgs/none/members", Some(&token)).await;
+        assert_eq!(answered, busy());
+    }
+    let logged = log.text();
+    assert!(
+        !logged.contains("could not be asked for a region"),
+        "{logged}"
+    );
 }
 
 #[tokio::test]
@@ -2300,6 +2348,48 @@ async fn a_recheck_in_an_outage_does_not_wait_for_every_session() {
     assert_eq!(closed, 1);
     assert_eq!(cid.closed().await.0, 4403);
     cut.cut().await;
+}
+
+/// An erratic directory: the sessions a round gave up before are asked first by the next one,
+/// rather than the same ones being skipped round after round.
+#[tokio::test]
+async fn a_recheck_that_gives_up_starts_the_next_round_where_it_stopped() {
+    if !on_postgres() {
+        return;
+    }
+    let (server, store) = TestServer::start_split_flaky(|s| s.access_recheck = 3600.0).await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let mut tokens = Vec::new();
+    for _ in 0..RECHECK_AT_ONCE + 4 {
+        tokens.push(server.login("ada@example.com", PASSWORD).await);
+    }
+    // In the order a first round asks about them.
+    tokens.sort_by_key(|t| token_hash(t));
+    let mut live = Vec::new();
+    for token in &tokens {
+        live.push(Live::connect(&server, &doc, token).await);
+    }
+    // The first ones are never answered, and the last has ended.
+    let hung = tokens[..RECHECK_AT_ONCE].iter().map(|t| token_hash(t));
+    store.hang_sessions(hung.collect());
+    server
+        .account_sql(&format!(
+            "DELETE FROM sessions WHERE token_hash = '{}'",
+            token_hash(tokens.last().unwrap())
+        ))
+        .await;
+    let wait = Duration::from_secs(2);
+    server.state.sessions.set_waits(wait, wait);
+    let state = &server.state;
+    let recheck = || {
+        state
+            .hub
+            .recheck_access(&*state.accounts, &*state.store, state.clock.now())
+    };
+    assert_eq!(recheck().await, 0, "given up before the last");
+    assert_eq!(recheck().await, 1);
+    assert_eq!(live.pop().unwrap().closed().await.0, 4401);
 }
 
 #[tokio::test]

@@ -1958,6 +1958,8 @@ pub struct FlakyStore {
     deleted_projects_calls: AtomicUsize,
     /// How many [`Store`] calls were made (each goes through `inner`; transactions count once).
     calls: AtomicUsize,
+    /// The token hashes [`AccountStore::session_by_hash`] never answers for.
+    hung_sessions: Mutex<Vec<String>>,
 }
 
 impl FlakyStore {
@@ -1965,6 +1967,7 @@ impl FlakyStore {
         Self {
             inner: RwLock::new(inner),
             directory: None,
+            hung_sessions: Mutex::new(Vec::new()),
             fail_health: AtomicBool::new(false),
             fail_commit: Arc::new(AtomicBool::new(false)),
             fail_reverted_by: Arc::new(AtomicBool::new(false)),
@@ -2082,6 +2085,15 @@ impl FlakyStore {
     /// until the call is dropped or this is turned off again.
     pub fn hang_heartbeats(&self, hang: bool) {
         self.hang_heartbeats.store(hang, Ordering::SeqCst);
+    }
+
+    /// Makes [`AccountStore::session_by_hash`] never answer for these token hashes (an erratic
+    /// directory).
+    pub fn hang_sessions(&self, token_hashes: Vec<String>) {
+        *self
+            .hung_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = token_hashes;
     }
 
     /// Makes [`Store::deleted_projects`] fail at once (`true`) or delegate again (`false`).
@@ -2362,6 +2374,15 @@ impl AccountStore for FlakyStore {
     }
 
     async fn session_by_hash(&self, token_hash: &str) -> anyhow::Result<Option<Session>> {
+        let hung = self
+            .hung_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|h| h == token_hash);
+        if hung {
+            std::future::pending::<()>().await;
+        }
         self.accounts().session_by_hash(token_hash).await
     }
 
