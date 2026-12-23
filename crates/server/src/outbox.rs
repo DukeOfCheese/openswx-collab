@@ -136,7 +136,9 @@ pub async fn record(
 }
 
 /// [`record`] for the event of an account (sign-in and out, password, providers, disabling), in
-/// the transaction of the accounts. With one database that is the same `event_outbox`.
+/// the transaction of the accounts. With one database that is the same `event_outbox`. A split
+/// server's directory has none, and nothing carries these events to a region yet: there it is an
+/// error when the extension wants events (and nothing to do when it does not).
 pub async fn record_account(
     state: &AppState,
     tx: &mut dyn AccountTx,
@@ -144,13 +146,15 @@ pub async fn record_account(
     ctx: &Context,
     event: &Event,
 ) -> anyhow::Result<()> {
-    record_account_at(tx, state.ext.as_ref(), now, ctx, event).await
+    let split = state.directory.is_some();
+    record_account_at(tx, state.ext.as_ref(), split, now, ctx, event).await
 }
 
 /// [`record_account`] for the operator's commands, which have no [`AppState`].
 pub(crate) async fn record_account_at(
     tx: &mut dyn AccountTx,
     ext: &dyn Extensions,
+    split: bool,
     now: f64,
     ctx: &Context,
     event: &Event,
@@ -158,6 +162,10 @@ pub(crate) async fn record_account_at(
     if !ext.wants_events() {
         return Ok(());
     }
+    anyhow::ensure!(
+        !split,
+        "a split server cannot record an account's event yet, and its extension wants events"
+    );
     tx.insert_outbox(&row(now, ctx, event)?).await?;
     Ok(())
 }

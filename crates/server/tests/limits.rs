@@ -34,7 +34,7 @@ fn store(server: &TestServer) -> &dyn AccountStore {
 
 async fn sum(server: &TestServer, kind: &str) -> i64 {
     server
-        .scalar::<i64>(&format!(
+        .account_scalar::<i64>(&format!(
             "SELECT CAST(COALESCE(SUM(count), 0) AS BIGINT) FROM rate_counts WHERE kind = '{kind}'"
         ))
         .await
@@ -42,7 +42,7 @@ async fn sum(server: &TestServer, kind: &str) -> i64 {
 
 async fn rows(server: &TestServer) -> i64 {
     server
-        .scalar::<i64>("SELECT COUNT(*) FROM rate_counts")
+        .account_scalar::<i64>("SELECT COUNT(*) FROM rate_counts")
         .await
 }
 
@@ -121,7 +121,7 @@ async fn c1_refuses_at_its_ceiling_and_says_no_wait() {
     let limits = Limits::new(300);
     let (_, id) = server.register("c1@example.com").await;
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE users SET failed_sign_ins = 99 WHERE id = '{id}'"
         ))
         .await;
@@ -287,7 +287,7 @@ async fn the_alarm_turns_on_at_the_threshold_and_off_below() {
     // The node's id is hashed in the table.
     assert_eq!(
         server
-            .scalar::<i64>("SELECT COUNT(*) FROM rate_counts WHERE key LIKE '%node-a%'")
+            .account_scalar::<i64>("SELECT COUNT(*) FROM rate_counts WHERE key LIKE '%node-a%'")
             .await,
         0
     );

@@ -1,0 +1,233 @@
+//! A split server's directory: the database that holds every region's accounts and what the
+//! regions agree on (the list of regions among it), beside this region's own database.
+//!
+//! Here is also what keeps the two apart, checked before either is written: they are two
+//! databases (or two schemas), neither is the other kind, and a region's database belongs to one
+//! region.
+
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, bail};
+
+use crate::store::{PgStore, sql};
+
+/// How long the list of regions is given again before it is read anew.
+pub const REGIONS_FRESH: Duration = Duration::from_secs(60);
+
+/// A region, as the directory names it.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct RegionRow {
+    pub id: String,
+    pub name: String,
+    /// Where its servers are reached: `https://host[:port]`, without a trailing slash.
+    pub api_base: String,
+    /// Whether new organisations may be made in it.
+    pub accepting: bool,
+}
+
+/// What a server of a split installation knows of the directory
+/// ([`crate::AppState::directory`]).
+#[derive(Debug)]
+pub struct Directory {
+    /// This server's region.
+    region: String,
+    db: PgStore,
+    /// The regions as last read, and when.
+    regions: Mutex<Option<(Instant, Vec<RegionRow>)>>,
+}
+
+impl Directory {
+    pub fn new(region: impl Into<String>, db: PgStore) -> Self {
+        Self {
+            region: region.into(),
+            db,
+            regions: Mutex::default(),
+        }
+    }
+
+    /// This server's region.
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
+    /// The directory's database.
+    pub fn db(&self) -> &PgStore {
+        &self.db
+    }
+
+    /// Every region, by id, as read at most [`REGIONS_FRESH`] ago.
+    ///
+    /// # Errors
+    ///
+    /// The database's.
+    pub async fn regions(&self) -> anyhow::Result<Vec<RegionRow>> {
+        let kept = self
+            .regions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some((at, rows)) = kept
+            && at.elapsed() < REGIONS_FRESH
+        {
+            return Ok(rows);
+        }
+        let asked = Instant::now();
+        let rows = regions(&self.db).await?;
+        *self.regions.lock().unwrap_or_else(PoisonError::into_inner) = Some((asked, rows.clone()));
+        Ok(rows)
+    }
+}
+
+/// The migration that makes the directory's tables, and the one that makes a region's cursor.
+const DIRECTORY_TABLES: i64 = 9;
+const CURSOR_TABLE: i64 = 10;
+
+/// The regions of the directory `db`; none when it has no table for them yet.
+pub(crate) async fn regions(db: &PgStore) -> anyhow::Result<Vec<RegionRow>> {
+    if !db.has_applied(DIRECTORY_TABLES).await? {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as(sql::REGIONS)
+        .fetch_all(&mut *db.reader().await?)
+        .await?)
+}
+
+/// The regions whose cursor `db` holds; none when it has no table for them yet.
+async fn cursors(db: &PgStore) -> anyhow::Result<Vec<String>> {
+    if !db.has_applied(CURSOR_TABLE).await? {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_scalar(sql::DIRECTORY_CURSOR_REGIONS)
+        .fetch_all(&mut *db.reader().await?)
+        .await?)
+}
+
+/// Whether `directory` and `region` may be used as what the settings call them, for the region
+/// `id`. Only reads (and takes an advisory lock that it gives back), so that nothing has been
+/// written when it refuses.
+pub(crate) async fn check_halves(
+    directory: &PgStore,
+    region: &PgStore,
+    id: &str,
+) -> anyhow::Result<()> {
+    check_two(directory, region).await?;
+    if let Some(other) = cursors(directory).await?.first() {
+        bail!(
+            "OSWX_COLLAB_DIRECTORY_DATABASE_URL names the database of the region `{other}`, not \
+             a directory"
+        );
+    }
+    if !regions(region).await?.is_empty() {
+        bail!("OSWX_COLLAB_DATABASE_URL names a directory, not a region's database");
+    }
+    let others = cursors(region).await?;
+    if let Some(other) = others.iter().find(|other| *other != id) {
+        bail!(belongs_to(other, id));
+    }
+    Ok(())
+}
+
+fn belongs_to(other: &str, id: &str) -> String {
+    format!(
+        "the database OSWX_COLLAB_DATABASE_URL names is the region `{other}`'s, and \
+         OSWX_COLLAB_REGION is `{id}`: each region has a database of its own"
+    )
+}
+
+/// Refuses one database for both, however the two URLs are spelled: they are the same database
+/// when an advisory lock with a random key, held on one connection, is refused on the other, and
+/// then their schemas must differ.
+async fn check_two(directory: &PgStore, region: &PgStore) -> anyhow::Result<()> {
+    let random = crate::store::new_id();
+    let key = i64::from_str_radix(&random[..15], 16).context("a random key")?;
+    let mut held = directory.begin_tx().await?;
+    sqlx::query(sql::HOLD_DATABASE_LOCK)
+        .bind(key)
+        .execute(held.conn())
+        .await?;
+    let mut tried = region.begin_tx().await?;
+    let free: bool = sqlx::query_scalar(sql::TRY_DATABASE_LOCK)
+        .bind(key)
+        .fetch_one(tried.conn())
+        .await?;
+    let same_schema = if free {
+        false
+    } else {
+        let one: Option<String> = sqlx::query_scalar(sql::CURRENT_SCHEMA)
+            .fetch_one(held.conn())
+            .await?;
+        let other: Option<String> = sqlx::query_scalar(sql::CURRENT_SCHEMA)
+            .fetch_one(tried.conn())
+            .await?;
+        // (A connection with no schema to work in cannot be told apart, and could not be used.)
+        one.is_none() || other.is_none() || one == other
+    };
+    tried.rollback_tx().await?;
+    held.rollback_tx().await?;
+    if same_schema {
+        bail!(
+            "OSWX_COLLAB_DIRECTORY_DATABASE_URL and OSWX_COLLAB_DATABASE_URL name the same \
+             database and schema: the directory needs one of its own"
+        );
+    }
+    Ok(())
+}
+
+/// Makes the region's database `db` the region `id`'s, or refuses it as another's. Of two servers
+/// of different regions that start at once on one database, one is refused.
+pub(crate) async fn claim(db: &PgStore, id: &str) -> anyhow::Result<()> {
+    let mut tx = db.begin_tx().await?;
+    sqlx::query(sql::LOCK_DIRECTORY_CURSOR)
+        .execute(tx.conn())
+        .await?;
+    let held: Vec<String> = sqlx::query_scalar(sql::DIRECTORY_CURSOR_REGIONS)
+        .fetch_all(tx.conn())
+        .await?;
+    if let Some(other) = held.iter().find(|other| *other != id) {
+        bail!(belongs_to(other, id));
+    }
+    sqlx::query(sql::INSERT_DIRECTORY_CURSOR)
+        .bind(id)
+        .execute(tx.conn())
+        .await?;
+    tx.commit_tx().await
+}
+
+/// Adds the region `id` to the directory, or changes it (what is `None` stays as it is; a new
+/// region is named after its id and accepts organisations). Answers whether it was new.
+pub(crate) async fn add_region(
+    db: &PgStore,
+    id: &str,
+    name: Option<&str>,
+    api_base: &str,
+    accepting: Option<bool>,
+    now: f64,
+) -> anyhow::Result<bool> {
+    let mut tx = db.begin_tx().await?;
+    let new = sqlx::query(sql::INSERT_REGION)
+        .bind(id)
+        .bind(name.unwrap_or(id))
+        .bind(api_base)
+        .bind(accepting.unwrap_or(true))
+        .execute(tx.conn())
+        .await?
+        .rows_affected()
+        == 1;
+    if !new {
+        sqlx::query(sql::UPDATE_REGION)
+            .bind(id)
+            .bind(name)
+            .bind(api_base)
+            .bind(accepting)
+            .execute(tx.conn())
+            .await?;
+    }
+    sqlx::query(sql::INSERT_REGION_CURSOR)
+        .bind(id)
+        .bind(now)
+        .execute(tx.conn())
+        .await?;
+    tx.commit_tx().await?;
+    Ok(new)
+}

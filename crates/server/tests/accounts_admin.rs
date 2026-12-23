@@ -140,7 +140,7 @@ async fn nobody_disables_themselves_or_the_last_admin() {
     // With another admin, one of them may be disabled by the other, then no more.
     let (bob, bob_id) = world.editor(&server, "bob@example.com").await;
     server
-        .sql("UPDATE users SET is_server_admin = TRUE WHERE email = 'bob@example.com'")
+        .account_sql("UPDATE users SET is_server_admin = TRUE WHERE email = 'bob@example.com'")
         .await;
     let (status, _) = disable(&server, &bob, &world.admin_id, true).await;
     assert_eq!(status, StatusCode::OK);

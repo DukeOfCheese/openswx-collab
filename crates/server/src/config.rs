@@ -53,7 +53,7 @@ fn node_address_fits(address: &str) -> bool {
 }
 
 /// A region's name: `^[a-z][a-z0-9-]{0,31}$`.
-fn region_fits(region: &str) -> bool {
+pub(crate) fn region_fits(region: &str) -> bool {
     region.len() <= 32
         && region.starts_with(|c: char| c.is_ascii_lowercase())
         && region
@@ -1042,6 +1042,67 @@ fn redact_url_password(url: &str) -> String {
     format!("{scheme}://{shown}")
 }
 
+/// Whether it can be told where the password of the database URL `url` ends: one with a
+/// character that should have been percent-encoded ends the host part early, and the rest of it
+/// reads as a port, a database name or a parameter, none of which may then be printed.
+pub(crate) fn url_is_unambiguous(url: &str) -> bool {
+    url.split_once("://")
+        .is_some_and(|(_, rest)| shown_after_scheme(rest).is_some())
+}
+
+/// The parameters sqlx takes in a PostgreSQL URL (besides `options[<name>]`).
+const PG_URL_PARAMETERS: &[&str] = &[
+    "sslmode",
+    "ssl-mode",
+    "sslrootcert",
+    "ssl-root-cert",
+    "ssl-ca",
+    "sslcert",
+    "ssl-cert",
+    "sslkey",
+    "ssl-key",
+    "statement-cache-capacity",
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "user",
+    "password",
+    "application_name",
+    "options",
+];
+
+/// The parameters of a PostgreSQL URL that the database driver does not know (a misspelt one is
+/// ignored), for a warning: `None` when there is none, or when the URL is not one. Each is named
+/// only if its name can be nothing but a name: letters, digits, `-` and `_`, followed by `=`, in
+/// a URL whose password is where it should be. (Anything else may be a piece of a password.)
+pub fn unknown_url_parameters(url: &str) -> Option<Vec<Option<String>>> {
+    let Ok(Database::Postgres(url)) = parse_database_url(url) else {
+        return None;
+    };
+    let parsed = url::Url::parse(&url).ok()?;
+    let plain = url_is_unambiguous(&url);
+    let unknown: Vec<Option<String>> = parsed
+        .query()?
+        .split('&')
+        .filter_map(|part| {
+            // (Decoded as the driver decodes it.)
+            let (key, _) = url::form_urlencoded::parse(part.as_bytes()).next()?;
+            if PG_URL_PARAMETERS.contains(&&*key) || key.starts_with("options[") {
+                return None;
+            }
+            let name = plain
+                && part.contains('=')
+                && (1..=64).contains(&key.len())
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            Some(name.then(|| key.into_owned()))
+        })
+        .collect();
+    (!unknown.is_empty()).then_some(unknown)
+}
+
 /// What is printed after `scheme://`, or `None` when it cannot be told where a password ends (a
 /// character in it that should have been percent-encoded): then nothing is.
 fn shown_after_scheme(rest: &str) -> Option<String> {
@@ -2012,6 +2073,27 @@ mod tests {
         {
             assert!(!said.contains(hidden), "{hidden} in {said}");
         }
+    }
+
+    #[test]
+    fn unknown_url_parameters_are_named_only_when_they_are_plainly_names() {
+        let unknown = |url: &str| unknown_url_parameters(url);
+        assert_eq!(unknown("sqlite://data/x.db"), None);
+        assert_eq!(
+            unknown("postgres://u:p@h/db?sslmode=require&options[search_path]=a&password=x"),
+            None
+        );
+        assert_eq!(
+            unknown("postgres://u@h/db?Password=s3cret&sslmode=require&pass%20word=s3cret"),
+            Some(vec![Some("Password".to_owned()), None])
+        );
+        // A part without `=` may be the end of a password with an unencoded `&`.
+        assert_eq!(
+            unknown("postgres://u@h/db?password=ab&s3cret"),
+            Some(vec![None])
+        );
+        // In a URL with an unencoded password nothing is named.
+        assert_eq!(unknown("postgres://u:1?s3cret=1@h/db"), Some(vec![None]));
     }
 
     #[test]

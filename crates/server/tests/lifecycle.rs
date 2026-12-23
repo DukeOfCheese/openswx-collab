@@ -805,7 +805,7 @@ async fn an_account_without_a_password_needs_a_recent_sign_in_to_be_deleted() {
     let world = World::new(&server).await.unwrap();
     let (bob, bob_id) = world.editor(&server, "bob@example.com").await;
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE users SET password_hash = NULL WHERE id = '{bob_id}'"
         ))
         .await;
@@ -820,7 +820,7 @@ async fn an_account_without_a_password_needs_a_recent_sign_in_to_be_deleted() {
     // A session of the last ten minutes will do (made by hand: the account has no password).
     let fresh = "a-fresh-session-token";
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, label) \
              VALUES ('{}', '{bob_id}', {}, {}, '')",
             token_hash(fresh),

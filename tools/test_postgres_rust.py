@@ -12,6 +12,11 @@ Arguments go to `cargo test -p oswx-server -j 2`, for example:
     tools/test_postgres_rust.py --test journal                 # one test file
     tools/test_postgres_rust.py --test orgs -- two_first       # tests whose names contain "two_first"
 
+With `--split` (not one of cargo's) every test server is split: accounts in a directory schema, organisations
+in a region's (OSWX_TEST_SPLIT=1):
+
+    tools/test_postgres_rust.py --split --test split --test accounts
+
 To use a server you already have, skip this script (the database is only added to: schemas named t_<id>):
 
     OSWX_TEST_DATABASE_URL=postgres://user:pw@host/db cargo test -p oswx-server
@@ -50,7 +55,15 @@ def main() -> int:
             flush=True,
         )
         env = dict(os.environ, OSWX_TEST_DATABASE_URL=uri)
-        return subprocess.call(["cargo", "test", "-p", "oswx-server", "-j", "2", *sys.argv[1:]], env=env, cwd=repo)
+        args = sys.argv[1:]
+        # `--split` is this script's, up to the `--` that begins the test binaries' own arguments.
+        own = args.index("--") if "--" in args else len(args)
+        if "--split" in args[:own]:
+            args = [a for a in args[:own] if a != "--split"] + args[own:]
+            env["OSWX_TEST_SPLIT"] = "1"
+        else:
+            env.pop("OSWX_TEST_SPLIT", None)
+        return subprocess.call(["cargo", "test", "-p", "oswx-server", "-j", "2", *args], env=env, cwd=repo)
     finally:
         server.cleanup()
         shutil.rmtree(data, ignore_errors=True)

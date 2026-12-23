@@ -175,8 +175,9 @@ fn error(back: &Back) -> &str {
     &back["error"][0]
 }
 
+/// A count of the account tables' rows.
 async fn count(server: &TestServer, sql: &str) -> i64 {
-    server.scalar(sql).await
+    server.account_scalar(sql).await
 }
 
 // ------------------------------------------------------------------ ported from test_accounts.py
@@ -902,7 +903,7 @@ async fn every_error_code_reaches_the_loopback_address() {
     assert_eq!(s, StatusCode::CREATED, "{inv}");
     let invite = inv["token"].as_str().unwrap().to_owned();
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "INSERT INTO users (id, email, name, password_hash, is_server_admin, disabled, \
              email_verified, created_at, deleted_at) VALUES ('{}', 'pwd@example.com', 'pwd', \
              'scrypt$x', FALSE, FALSE, FALSE, 0, NULL)",
@@ -923,18 +924,16 @@ async fn every_error_code_reaches_the_loopback_address() {
         0
     );
     assert_eq!(
-        count(
-            &server,
-            "SELECT COUNT(*) FROM invites WHERE accepted_by IS NULL"
-        )
-        .await,
+        server
+            .scalar::<i64>("SELECT COUNT(*) FROM invites WHERE accepted_by IS NULL")
+            .await,
         1
     );
     // (identity_in_use: test_oauth_does_not_join_an_account_nobody_verified, through the API)
     // account_disabled: a disabled account with a provider identity cannot sign in
     let (back, _) = oauth(&server, "google", "ada", None).await; // (a code from before)
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE users SET disabled = TRUE WHERE id = '{ada_id}'"
         ))
         .await;
@@ -1053,14 +1052,12 @@ async fn an_invite_carried_through_a_provider_gives_its_roles_once() {
     assert_eq!(orgs[0]["role"], "admin");
     // (an organisation admin owns every project; the grant is kept as given)
     assert_eq!(
-        count(
-            &server,
-            &format!(
+        server
+            .scalar::<i64>(&format!(
                 "SELECT COUNT(*) FROM project_members WHERE project_id = '{}' AND role = 'viewer'",
                 w.project
-            )
-        )
-        .await,
+            ))
+            .await,
         1
     );
     // used up
@@ -1264,20 +1261,20 @@ async fn a_store_error_after_the_state_is_taken_still_goes_back_to_the_app() {
     // Every insert of a login code fails in the database, each database in its own words.
     if common::on_postgres() {
         server
-            .sql(
+            .account_sql(
                 "CREATE FUNCTION no_codes() RETURNS trigger LANGUAGE plpgsql AS \
                  $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$",
             )
             .await;
         server
-            .sql(
+            .account_sql(
                 "CREATE TRIGGER no_codes BEFORE INSERT ON login_codes \
                  FOR EACH ROW EXECUTE FUNCTION no_codes()",
             )
             .await;
     } else {
         server
-            .sql(
+            .account_sql(
                 "CREATE TRIGGER no_codes BEFORE INSERT ON login_codes \
                  BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
             )
@@ -1378,7 +1375,7 @@ async fn a_link_whose_account_was_disabled_meanwhile_is_account_disabled() {
         .await;
     assert_eq!(s, StatusCode::OK);
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE users SET disabled = TRUE WHERE id = '{admin_id}'"
         ))
         .await;
@@ -1875,7 +1872,7 @@ async fn ada_with_a_password() -> (TestServer, Id) {
     server.providers.person("ada", "ada@example.com");
     let (_, id) = server.register("ada@example.com").await;
     server
-        .sql("UPDATE users SET email_verified = TRUE WHERE email = 'ada@example.com'")
+        .account_sql("UPDATE users SET email_verified = TRUE WHERE email = 'ada@example.com'")
         .await;
     (server, id)
 }
@@ -2000,7 +1997,7 @@ async fn a_failed_or_refused_oauth_sign_in_lifts_nothing() {
     // A disabled account's code is refused.
     let (back, _) = oauth(&server, "google", "ada", None).await;
     server
-        .sql("UPDATE users SET disabled = TRUE WHERE email = 'ada@example.com'")
+        .account_sql("UPDATE users SET disabled = TRUE WHERE email = 'ada@example.com'")
         .await;
     assert_eq!(
         exchange_from(&server, &back, "192.0.2.10").await.0,

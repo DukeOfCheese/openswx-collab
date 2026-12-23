@@ -26,7 +26,7 @@ macro_rules! store_impl {
             /// of them are applied to a database that was empty; the ones an older database has
             /// not had, only when `auto_migrate` is true
             /// ([`SchemaError::ExtensionOutdated`] otherwise).
-            async fn bring_up_to_date(
+            pub(crate) async fn bring_up_to_date(
                 &self,
                 auto_migrate: bool,
                 extension: &[crate::ext::Migration],

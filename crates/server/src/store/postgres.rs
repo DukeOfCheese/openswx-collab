@@ -52,7 +52,9 @@
 //!
 //! The URL is never logged or put in an error, and neither is what the database says about a
 //! failed connection (it names the user): connection errors are a fixed phrase and the host,
-//! port and database.
+//! port and database. Where a URL has a character that should have been percent-encoded, what
+//! reads as its host, port or database may be pieces of the password, and none of them is
+//! printed.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -74,7 +76,7 @@ use super::{
     SchemaStatus, Session, SnapshotRow, Store, Tx, UndoTarget, User, Version, VersionWithAuthor,
     WholeTx, sql,
 };
-use crate::config::{Database, parse_database_url};
+use crate::config::{Database, parse_database_url, url_is_unambiguous};
 use crate::metrics::{self, DbPool};
 
 /// The migrations in `migrations/postgres/`, embedded in the binary.
@@ -189,14 +191,15 @@ pub struct PgStore {
     migrator: &'static Migrator,
     /// What the database is for ([`PgConfig::holds`]).
     holds: Holds,
+    /// Where it is, as errors and `Debug` say it ([`place`]).
+    place: Arc<str>,
 }
 
 /// (Never the URL: it holds the password.)
 impl std::fmt::Debug for PgStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PgStore")
-            .field("host", &self.options.get_host())
-            .field("database", &self.options.get_database())
+            .field("database", &self.place)
             .field(
                 "connections",
                 &(self.transactions.size()
@@ -254,9 +257,17 @@ impl PgStore {
             Database::Postgres(url) => url,
             Database::Sqlite(_) => bail!("not a PostgreSQL database URL"),
         };
-        // (sqlx's error says what is wrong with the URL without repeating it.)
+        // (sqlx's error says what is wrong with the URL without repeating it: except for a value
+        // it could not take, which in a badly encoded URL may be a piece of the password.)
+        let plain = url_is_unambiguous(&url);
         let options = PgConnectOptions::from_str(&url)
-            .map_err(|e| anyhow!("the PostgreSQL database URL cannot be read: {e}"))?
+            .map_err(|e| {
+                if plain {
+                    anyhow!("the PostgreSQL database URL cannot be read: {e}")
+                } else {
+                    anyhow!("the PostgreSQL database URL cannot be read ({UNENCODED})")
+                }
+            })?
             .statement_cache_capacity(STATEMENT_CACHE)
             .options([("default_transaction_isolation", "read committed")])
             .options([
@@ -286,6 +297,11 @@ impl PgStore {
             "the journal's lock timeout is at most {MAX_JOURNAL_LOCK_TIMEOUT} s (a quarter of \
              the time a journal batch may take)"
         );
+        let place: Arc<str> = if plain {
+            place(&options).into()
+        } else {
+            UNENCODED.into()
+        };
         let lock_timeout_ms = config.lock_timeout.as_millis().max(1);
         let journal_lock_timeout_ms = config.journal_lock_timeout.as_millis().max(1);
         // One connection made here and now shows whether the database answers, and says why not
@@ -294,7 +310,7 @@ impl PgStore {
         let mut probe = options
             .connect()
             .await
-            .map_err(|e| cannot_connect(&options, &e))?;
+            .map_err(|e| cannot_connect(&place, &e))?;
         // The lock timeouts are tried on it: a database that will not take them says so now.
         for ms in [lock_timeout_ms, journal_lock_timeout_ms] {
             sqlx::query(sqlx::AssertSqlSafe(format!("SET lock_timeout = {ms}")))
@@ -323,6 +339,7 @@ impl PgStore {
             options: Arc::new(options),
             migrator: &MIGRATOR,
             holds: config.holds,
+            place,
         };
         store.warm().await;
         Ok(store)
@@ -357,12 +374,18 @@ impl PgStore {
         unhurried
             .connect()
             .await
-            .map_err(|e| cannot_connect(&self.options, &e))
+            .map_err(|e| cannot_connect(&self.place, &e))
     }
 
     /// What the database is for.
-    fn holds(&self) -> Holds {
+    pub(crate) fn holds(&self) -> Holds {
         self.holds
+    }
+
+    /// Whether the migration `version` has been applied to this database (to the schema in use).
+    pub(crate) async fn has_applied(&self, version: i64) -> Result<bool> {
+        let applied = q::applied_checksums(&mut *self.reader().await?).await?;
+        Ok(applied.iter().any(|m| m.0 == version))
     }
 
     /// Applies the pending migrations on a connection of their own.
@@ -441,6 +464,10 @@ impl PgStore {
     }
 }
 
+/// What is said in place of where a database is when its URL does not say that reliably.
+const UNENCODED: &str = "whose URL has a character that should be percent-encoded, so that where \
+     it is is not said";
+
 /// Where a database is, for an error message: never the user or the password.
 fn place(options: &PgConnectOptions) -> String {
     format!(
@@ -454,7 +481,7 @@ fn place(options: &PgConnectOptions) -> String {
 /// The error for a connection that could not be made: a fixed phrase for the kind of failure and
 /// where the database is. What the database or the driver said is left out: it names the user
 /// (`password authentication failed for user "…"`).
-fn cannot_connect(options: &PgConnectOptions, err: &sqlx::Error) -> anyhow::Error {
+fn cannot_connect(place: &str, err: &sqlx::Error) -> anyhow::Error {
     let code = err
         .as_database_error()
         .and_then(|e| e.code().map(|c| c.into_owned()));
@@ -467,7 +494,7 @@ fn cannot_connect(options: &PgConnectOptions, err: &sqlx::Error) -> anyhow::Erro
         (sqlx::Error::PoolTimedOut, _) => "the database server did not answer in time",
         _ => "the connection failed",
     };
-    anyhow!("cannot open the database {}: {why}", place(options))
+    anyhow!("cannot open the database {place}: {why}")
 }
 
 /// A transaction, or a savepoint within one.
@@ -505,6 +532,33 @@ super::shared::store_impl!(PgStore, PgTx, PgConnection, postgres);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A password with a character that should have been percent-encoded ends the URL's host
+    /// part early, and the rest of it reads as a port, a database or a parameter: neither the
+    /// error nor `Debug` says any of it. (Port 1: nothing listens.)
+    #[tokio::test]
+    async fn a_badly_encoded_password_is_in_no_error() {
+        for url in [
+            "postgres://ada:1/Hunter2@127.0.0.1:1/db",
+            "postgres://ada:1?Hunter2@127.0.0.1:1/db",
+            "postgres://ada:1#Hunter2@127.0.0.1:1/db",
+            "postgres://ada:Hunter2/x@127.0.0.1:1/db",
+            "postgres://ada:x@127.0.0.1:1/Hunter2@db",
+            "postgres://ada:p@127.0.0.1:1/Hunter2@127.0.0.1:1/db",
+            "postgres://ada:1/Hunter2@127.0.0.1:1/db?sslmode=Hunter2",
+        ] {
+            let said = match PgStore::connect(url, PgConfig::default()).await {
+                Ok(store) => format!("{store:?}"),
+                Err(e) => format!("{e:#} {e:?}"),
+            };
+            assert!(!said.contains("Hunter2"), "{url}: {said}");
+        }
+        // A URL that is as it should be still says where the database is.
+        let e = PgStore::connect("postgres://ada:p%2F1@127.0.0.1:1/db", PgConfig::default())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("db on 127.0.0.1:1"), "{e}");
+    }
 
     /// A database that takes the connection and never answers does not hold up the start: the
     /// first connections are given up after the wait.

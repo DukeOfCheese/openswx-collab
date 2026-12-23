@@ -456,7 +456,7 @@ async fn an_expired_link_is_refused_and_a_disabled_accounts_link_is_used_up() {
     reset(&server, "bob@example.com").await;
     let (_, token) = link_in(&mailer.sent()[1].text);
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE users SET disabled = TRUE WHERE id = '{bob_id}'"
         ))
         .await;
@@ -753,7 +753,9 @@ async fn two_reset_requests_at_once_leave_one_link() {
     for task in tasks {
         assert_eq!(task.await.unwrap().0, StatusCode::ACCEPTED);
     }
-    let links: i64 = server.scalar("SELECT COUNT(*) FROM password_resets").await;
+    let links: i64 = server
+        .account_scalar("SELECT COUNT(*) FROM password_resets")
+        .await;
     assert_eq!(links, 1);
 }
 

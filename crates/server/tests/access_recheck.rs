@@ -38,7 +38,7 @@ async fn a_session_ended_in_the_database_is_closed_by_a_recheck() {
     let (server, _flaky, world, doc) = setup().await;
     let mut ada = Live::connect(&server, &doc, &world.admin).await;
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "DELETE FROM sessions WHERE token_hash = '{}'",
             token_hash(&world.admin)
         ))
@@ -92,7 +92,7 @@ async fn a_recheck_that_cannot_read_closes_nobody() {
     assert_eq!(ada.change(edit(), vec![], vec![]).await.seq(), 1);
     flaky.fail_project_reads(false);
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "DELETE FROM sessions WHERE token_hash = '{}'",
             token_hash(&world.admin)
         ))
@@ -109,7 +109,7 @@ async fn an_expired_session_is_closed() {
     let (server, _flaky, world, doc) = setup().await;
     let mut ada = Live::connect(&server, &doc, &world.admin).await;
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE sessions SET expires_at = 1 WHERE token_hash = '{}'",
             token_hash(&world.admin)
         ))
@@ -124,7 +124,7 @@ async fn a_disabled_account_is_closed() {
     let (bob, _) = world.editor(&server, "bob@example.com").await;
     let mut bob = Live::connect(&server, &doc, &bob).await;
     server
-        .sql("UPDATE users SET disabled = TRUE WHERE email = 'bob@example.com'")
+        .account_sql("UPDATE users SET disabled = TRUE WHERE email = 'bob@example.com'")
         .await;
     assert_eq!(recheck(&server).await, 1);
     assert_eq!(bob.closed().await.0, 4401);
@@ -251,7 +251,7 @@ async fn access_is_rechecked_every_access_recheck_seconds() {
     let doc = world.document(&server, None, None, None).await;
     let mut ada = Live::connect(&server, &doc, &world.admin).await;
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "DELETE FROM sessions WHERE token_hash = '{}'",
             token_hash(&world.admin)
         ))

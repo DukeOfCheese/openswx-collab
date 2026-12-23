@@ -5,8 +5,10 @@
 //!
 //! ```text
 //! openswx-collab-server serve [--host 127.0.0.1] [--port 8787]
-//! openswx-collab-server migrate
+//! openswx-collab-server migrate [--scope directory|region|all]
 //! openswx-collab-server db-status
+//! openswx-collab-server region add <id> --api-base <url> [--name <text>] [--accepting true|false]
+//! openswx-collab-server region list
 //! openswx-collab-server create-admin <email> [name]
 //! openswx-collab-server reset-password <email>
 //! openswx-collab-server disable-account <email>
@@ -45,12 +47,12 @@ use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
-use oswx_server::config::Storage;
+use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum};
+use oswx_server::config::{Storage, unknown_url_parameters};
 use oswx_server::ext::Extensions;
 use oswx_server::serve::{Stopped, serve};
 use oswx_server::{AppState, Settings, admin};
-use tracing_subscriber::filter::Targets;
+use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt as _;
 
 /// Every setting, as `--help` shows them. (A test holds this against what the server reads.)
@@ -197,7 +199,15 @@ enum Command {
         port: u16,
     },
     /// Upgrade the database schema (whatever OSWX_COLLAB_AUTO_MIGRATE says)
-    Migrate,
+    Migrate {
+        /// Which database: the one database is `all`; a split server upgrades its region's unless
+        /// told (`directory`, or `all` for both)
+        #[arg(long)]
+        scope: Option<Scope>,
+    },
+    /// The regions of a split server's directory
+    #[command(subcommand)]
+    Region(RegionCommand),
     /// Show the database's schema version and the one this server needs
     DbStatus,
     /// Create a server admin, or make an existing account one and set its password
@@ -222,6 +232,44 @@ enum Command {
         /// The account's email address
         email: String,
     },
+}
+
+/// `migrate --scope`.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Scope {
+    Directory,
+    Region,
+    All,
+}
+
+impl From<Scope> for admin::MigrateScope {
+    fn from(scope: Scope) -> Self {
+        match scope {
+            Scope::Directory => Self::Directory,
+            Scope::Region => Self::Region,
+            Scope::All => Self::All,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum RegionCommand {
+    /// Add a region to the directory, or change one
+    Add {
+        /// Its id, as its servers' OSWX_COLLAB_REGION
+        id: String,
+        /// Where its servers are reached: https://host[:port]
+        #[arg(long)]
+        api_base: String,
+        /// Its name (the id, for a new region)
+        #[arg(long)]
+        name: Option<String>,
+        /// Whether new organisations may be made in it (true, for a new region)
+        #[arg(long)]
+        accepting: Option<bool>,
+    },
+    /// List the regions
+    List,
 }
 
 /// What a command of an edition answers: the line to print, or the error to end with.
@@ -264,6 +312,10 @@ const LOG_LEVEL: &str = "OSWX_COLLAB_LOG_LEVEL";
 /// What the names of this project's crates begin with, as log targets.
 const OUR_CRATES: &str = "oswx";
 const PASSWORD: &str = "OSWX_COLLAB_PASSWORD";
+/// Where the database driver warns of a parameter it does not know in a database URL, with its
+/// value: a misspelt `password=` would put the password in the log. Never logged, whatever the
+/// log level asks for ([`warn_of_unknown_parameters`] says it instead).
+const URL_PARSER: &str = "sqlx_postgres::options::parse";
 
 /// A command line or a setting that was wrong.
 const USAGE: u8 = 2;
@@ -311,6 +363,7 @@ pub fn run_with(ext: Arc<dyn Extensions>, commands: Vec<ExtCommand>) -> ExitCode
         return wrong(&e);
     }
     log_panics_without_their_messages();
+    warn_of_unknown_parameters(&settings);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -340,7 +393,19 @@ pub fn run_with(ext: Arc<dyn Extensions>, commands: Vec<ExtCommand>) -> ExitCode
         };
         let answer = match answer {
             Command::Serve { .. } => unreachable!("served above"),
-            Command::Migrate => admin::migrate(&settings, ext.as_ref()).await,
+            Command::Migrate { scope } => {
+                admin::migrate_scope(&settings, ext.as_ref(), scope.map(Into::into)).await
+            }
+            Command::Region(RegionCommand::Add {
+                id,
+                api_base,
+                name,
+                accepting,
+            }) => {
+                let name = name.as_deref();
+                admin::region_add(&settings, ext.as_ref(), &id, name, &api_base, accepting).await
+            }
+            Command::Region(RegionCommand::List) => admin::region_list(&settings).await,
             Command::DbStatus => admin::db_status(&settings, ext.as_ref()).await,
             Command::CreateAdmin { email, name } => match password() {
                 Ok(password) => {
@@ -427,6 +492,8 @@ fn log_targets(raw: &str) -> Result<Targets, String> {
             }
         }
     }
+    // (Added last: it replaces what the variable may have said of the same target.)
+    targets = targets.with_target(URL_PARSER, LevelFilter::OFF);
     // (A target is matched by its beginning: `oswx` is oswx_server, oswx_serverd, oswx_core. An
     // entry that names one of them more exactly wins over this one; one that names `oswx` itself
     // is this one.)
@@ -458,6 +525,30 @@ fn start_logging() -> Result<(), String> {
         _ => return Err(format!("{LOG} must be text or json")),
     };
     set.map_err(|e| format!("logging could not be started: {e}"))
+}
+
+/// Warns, once for each database URL, of parameters the database driver does not know (and so
+/// ignores), by name and never by value.
+fn warn_of_unknown_parameters(settings: &Settings) {
+    for (variable, url) in [
+        ("OSWX_COLLAB_DATABASE_URL", &settings.database_url),
+        (
+            "OSWX_COLLAB_DIRECTORY_DATABASE_URL",
+            &settings.directory_database_url,
+        ),
+    ] {
+        let Some(unknown) = unknown_url_parameters(url) else {
+            continue;
+        };
+        let named: Vec<&str> = unknown
+            .iter()
+            .map(|name| name.as_deref().unwrap_or("(a name that is not shown)"))
+            .collect();
+        tracing::warn!(
+            "{variable} has parameters the database driver does not know and ignores: {}",
+            named.join(", ")
+        );
+    }
 }
 
 /// Replaces the panic hook with one that logs where a panic was and nothing of its message
@@ -712,6 +803,26 @@ impl Signals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_drivers_url_warning_is_never_logged() {
+        let target = "sqlx_postgres::options::parse";
+        for raw in [
+            "",
+            "trace",
+            "sqlx_postgres=trace",
+            "sqlx_postgres::options=trace",
+            "sqlx_postgres::options::parse=trace",
+        ] {
+            let targets = log_targets(raw).unwrap();
+            assert!(
+                !targets.would_enable(target, &tracing::Level::ERROR),
+                "{raw}"
+            );
+            // Only that line: the rest of the driver still says what it has to.
+            assert!(targets.would_enable("sqlx_postgres", &tracing::Level::WARN));
+        }
+    }
 
     #[test]
     fn the_log_level_is_for_our_crates_and_others_stay_at_warn_unless_named() {

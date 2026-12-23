@@ -9,6 +9,11 @@
 //! `OSWX_TEST_STORAGE` is `s3`, in S3: an S3-compatible server of the test's own inside the test
 //! process ([`FakeS3`]), or the real endpoint `OSWX_TEST_S3_URL` names (each test server under a
 //! prefix of its own). Tests look at what is stored through [`TestServer::stored_under`].
+//!
+//! With `OSWX_TEST_SPLIT=1` (on PostgreSQL) every test server is split: its accounts are in a
+//! directory, a second schema, and its own schema is the region `us-1`'s. Each half is checked to
+//! hold nothing of the other's when its schema is dropped. [`TestServer::start_split`] and
+//! [`two_regions`] are split whatever the variable says.
 #![allow(dead_code)] // each test file uses part of the harness
 
 mod contract;
@@ -89,6 +94,30 @@ fn pg_bus_for(state: &mut AppState) -> Option<Arc<PgBus>> {
     Some(bus)
 }
 
+/// The databases of a test server, and the schemas they are in.
+struct Databases {
+    db: TestDb,
+    directory: Option<PgStore>,
+    schema: Option<Arc<PgSchema>>,
+    directory_schema: Option<Arc<PgSchema>>,
+}
+
+/// Two split servers on one directory, the regions `us-1` and `eu-1`, each with a database,
+/// storage and cluster of its own. PostgreSQL only.
+pub async fn two_regions() -> (TestServer, TestServer) {
+    let us = TestServer::start_split(|_| {}).await;
+    let directory = us.directory_schema.clone().expect("a split server");
+    let eu = TestServer::start_inner(
+        Arc::new(NoExtensions),
+        Split::Shared(directory, "eu-1"),
+        |_| {},
+        |_| {},
+        new_journal,
+    )
+    .await;
+    (us, eu)
+}
+
 /// A session token as the server hands it out.
 pub type Token = String;
 
@@ -108,9 +137,13 @@ pub struct TestServer {
     storage: TestStorage,
     /// The database and storage live here; kept across `restart`.
     dir: Arc<TempDir>,
+    /// The directory of a split server, as `state` uses it.
+    directory: Option<PgStore>,
     /// On PostgreSQL: the test's schema, kept across `restart` and dropped with the last server on
     /// it (declared after `db`, whose connections `Drop` closes first).
     schema: Option<Arc<PgSchema>>,
+    /// The directory's schema of a split server, shared by every server of that directory.
+    directory_schema: Option<Arc<PgSchema>>,
     /// Whether `node_address` was [`OWN_PORT`] (replaced by `base` once the port is known), so that
     /// `restart` and `second_node` put it back for the port they get.
     own_port: bool,
@@ -153,6 +186,41 @@ const PG_ENV: &str = "OSWX_TEST_DATABASE_URL";
 /// many at once, share one database server's `max_connections`.
 const PG_POOL: u32 = 4;
 
+/// The environment variable that makes every test server a split one.
+const SPLIT_ENV: &str = "OSWX_TEST_SPLIT";
+/// The directory secret of the tests' split servers (32 characters or more).
+pub const TEST_DIRECTORY_SECRET: &str = "directory-0123456789abcdef0123456789";
+/// The region of a split test server unless it is another.
+pub const TEST_REGION: &str = "us-1";
+/// What a region's database never holds: the accounts' tables but `users`, which from the first
+/// membership on holds copies of members.
+const NOT_IN_A_REGION: &[&str] = &[
+    "sessions",
+    "login_codes",
+    "oauth_states",
+    "oauth_identities",
+    "password_resets",
+    "rate_counts",
+    "sign_in_networks",
+];
+/// What a directory never holds.
+const NOT_IN_A_DIRECTORY: &[&str] = &["orgs", "org_members", "projects", "documents", "changes"];
+
+/// Whether `OSWX_TEST_SPLIT` asks for split servers (only PostgreSQL can be).
+fn split_asked() -> bool {
+    on_postgres() && std::env::var(SPLIT_ENV).is_ok_and(|v| v == "1")
+}
+
+/// Which directory a new test server has.
+enum Split {
+    /// None, or one of its own when `OSWX_TEST_SPLIT` asks.
+    AsAsked,
+    /// One of its own.
+    Own,
+    /// Another server's, for the region named.
+    Shared(Arc<PgSchema>, &'static str),
+}
+
 /// Whether the tests run against PostgreSQL (`OSWX_TEST_DATABASE_URL` is set) rather than SQLite.
 pub fn on_postgres() -> bool {
     std::env::var_os(PG_ENV).is_some_and(|url| !url.is_empty())
@@ -176,6 +244,8 @@ pub struct PgSchema {
     name: String,
     /// The database URL whose connections work in this schema.
     pub url: String,
+    /// Tables of a half of a split server that must be empty when the schema is dropped.
+    empty_at_the_end: &'static [&'static str],
 }
 
 impl PgSchema {
@@ -202,6 +272,7 @@ impl PgSchema {
             admin,
             name,
             url: url.into(),
+            empty_at_the_end: &[],
         }
     }
 }
@@ -209,6 +280,7 @@ impl PgSchema {
 impl Drop for PgSchema {
     fn drop(&mut self) {
         // (`Drop` cannot await, and the test's runtime is busy running this.)
+        let mut held = Vec::new();
         std::thread::scope(|s| {
             s.spawn(|| {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -218,6 +290,22 @@ impl Drop for PgSchema {
                 let dropping = async {
                     use sqlx::Connection as _;
                     let mut conn = sqlx::PgConnection::connect(&self.admin).await?;
+                    for table in self.empty_at_the_end {
+                        // (A test that never built the schema has no such table.)
+                        let rows: Result<i64, _> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+                            format!("SELECT COUNT(*) FROM {}.{table}", self.name),
+                        ))
+                        .fetch_one(&mut conn)
+                        .await;
+                        match rows {
+                            Ok(0) => {}
+                            Ok(rows) => held.push(format!("{table} ({rows})")),
+                            Err(e)
+                                if e.as_database_error()
+                                    .is_some_and(|e| e.code().as_deref() == Some("42P01")) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
                     sqlx::query(sqlx::AssertSqlSafe(format!(
                         "DROP SCHEMA IF EXISTS {} CASCADE",
                         self.name
@@ -234,6 +322,13 @@ impl Drop for PgSchema {
                 }
             });
         });
+        // (A test that is failing already says why itself.)
+        if !held.is_empty() && !std::thread::panicking() {
+            panic!(
+                "a half of a split server holds what is the other's: {}",
+                held.join(", ")
+            );
+        }
     }
 }
 
@@ -372,16 +467,28 @@ pub async fn history_matches(server: &TestServer, asm: &str) {
     );
 }
 
-/// Opens the database the settings name. This is the one place that decides what a test runs
-/// against: SQLite at `settings.database_url`, or the PostgreSQL schema it names.
-async fn open_store(settings: &Settings, ext: &dyn Extensions) -> TestDb {
-    match oswx_server::admin::Db::open(settings, ext)
+/// Opens the databases the settings name, as a server starts. This is the one place that decides
+/// what a test runs against: SQLite at `settings.database_url`, or the PostgreSQL schema it names
+/// (and, split, the directory's beside it, with the region added to it first).
+async fn open_store(settings: &Settings, ext: &dyn Extensions) -> (TestDb, Option<PgStore>) {
+    if settings.is_split() {
+        add_region(settings, ext, "http://127.0.0.1:1").await;
+    }
+    let opened = oswx_server::admin::open_server(settings, ext)
         .await
-        .expect("the test database opens")
-    {
+        .expect("the test database opens");
+    let db = match opened.region {
         oswx_server::admin::Db::Sqlite(db) => TestDb::Sqlite(db),
         oswx_server::admin::Db::Postgres(db) => TestDb::Postgres(db),
-    }
+    };
+    (db, opened.directory)
+}
+
+/// Adds or changes the settings' region in the directory.
+async fn add_region(settings: &Settings, ext: &dyn Extensions, api_base: &str) {
+    oswx_server::admin::region_add(settings, ext, &settings.region, None, api_base, None)
+        .await
+        .expect("the region is added");
 }
 
 /// The environment variable that says where the tests keep blobs and snapshots: `s3` for S3
@@ -501,41 +608,100 @@ impl TestServer {
         settings: impl FnOnce(&mut Settings),
         state: impl FnOnce(&mut AppState),
     ) -> Self {
-        Self::start_inner(Arc::new(NoExtensions), settings, state, new_journal).await
+        Self::start_inner(
+            Arc::new(NoExtensions),
+            Split::AsAsked,
+            settings,
+            state,
+            new_journal,
+        )
+        .await
+    }
+
+    /// [`TestServer::start_with`] for a split server, whatever `OSWX_TEST_SPLIT` says. PostgreSQL
+    /// only.
+    pub async fn start_split(settings: impl FnOnce(&mut Settings)) -> Self {
+        Self::start_split_ext(Arc::new(NoExtensions), settings).await
+    }
+
+    /// [`TestServer::start_custom`] for a split server.
+    pub async fn start_split_custom(
+        settings: impl FnOnce(&mut Settings),
+        state: impl FnOnce(&mut AppState),
+    ) -> Self {
+        Self::start_inner(
+            Arc::new(NoExtensions),
+            Split::Own,
+            settings,
+            state,
+            new_journal,
+        )
+        .await
+    }
+
+    /// [`TestServer::start_split`] with the extension `ext`.
+    pub async fn start_split_ext(
+        ext: Arc<dyn Extensions>,
+        settings: impl FnOnce(&mut Settings),
+    ) -> Self {
+        Self::start_inner(ext, Split::Own, settings, |_| {}, new_journal).await
     }
 
     /// Starts with the extension `ext`: the database is opened with its migrations
     /// (`Db::open(&settings, ext)`) and `state.ext` is `ext`; `restart` and `second_node` keep it.
     pub async fn start_ext(ext: Arc<dyn Extensions>, settings: impl FnOnce(&mut Settings)) -> Self {
-        Self::start_inner(ext, settings, |_| {}, new_journal).await
+        Self::start_inner(ext, Split::AsAsked, settings, |_| {}, new_journal).await
     }
 
     /// [`TestServer::start_custom`], with the journal (when the test put in a store of its own) made
     /// by `journal` on that store.
     async fn start_inner(
         ext: Arc<dyn Extensions>,
+        split: Split,
         settings: impl FnOnce(&mut Settings),
         state: impl FnOnce(&mut AppState),
         journal: impl FnOnce(&Arc<dyn Store>) -> JournalWriter,
     ) -> Self {
         let dir = Arc::new(TempDir::new().expect("a temporary directory"));
         let mut s = test_settings(dir.path());
-        let schema = if on_postgres() {
-            let schema = PgSchema::create().await;
-            s.database_url.clone_from(&schema.url);
+        let mut schema = None;
+        if on_postgres() {
+            let made = PgSchema::create().await;
+            s.database_url.clone_from(&made.url);
             s.database_pool = PG_POOL;
-            Some(Arc::new(schema))
-        } else {
-            None
+            schema = Some(made);
+        }
+        let split = match split {
+            Split::AsAsked if !split_asked() => None,
+            Split::AsAsked | Split::Own => {
+                let mut made = PgSchema::create().await;
+                made.empty_at_the_end = NOT_IN_A_DIRECTORY;
+                Some((Arc::new(made), TEST_REGION))
+            }
+            Split::Shared(directory, region) => Some((directory, region)),
         };
+        let directory_schema = split.map(|(directory, region)| {
+            s.directory_database_url.clone_from(&directory.url);
+            s.directory_secret = TEST_DIRECTORY_SECRET.to_owned();
+            s.region = region.to_owned();
+            schema
+                .as_mut()
+                .expect("a split server runs on PostgreSQL")
+                .empty_at_the_end = NOT_IN_A_REGION;
+            directory
+        });
+        let schema = schema.map(Arc::new);
         settings(&mut s);
-        let db = open_store(&s, ext.as_ref()).await;
+        let (db, directory) = open_store(&s, ext.as_ref()).await;
         let (blobs, storage) = open_blobs(&s, dir.path()).await;
         let plain: Arc<dyn Store> = db.store();
         let mut app_state = AppState::new(s, plain.clone(), blobs);
         let providers = Arc::new(FakeProviders::default());
         app_state.oauth = providers.clone();
         app_state.ext = ext;
+        if let Some(directory) = &directory {
+            app_state.use_directory(directory.clone());
+        }
         state(&mut app_state);
         if !std::ptr::addr_eq(Arc::as_ptr(&app_state.store), Arc::as_ptr(&plain)) {
             // The test put in a store of its own: the journal writes through it too.
@@ -546,7 +712,13 @@ impl TestServer {
         } else {
             StoreKind::Custom
         };
-        Self::serve(app_state, providers, db, store_kind, storage, dir, schema).await
+        let databases = Databases {
+            db,
+            directory,
+            schema,
+            directory_schema,
+        };
+        Self::serve(app_state, providers, databases, store_kind, storage, dir).await
     }
 
     /// Starts with the test settings changed by `settings` and the store wrapped in a [`FlakyStore`],
@@ -577,9 +749,14 @@ impl TestServer {
         let mut held = None;
         let mut server = Self::start_inner(
             Arc::new(NoExtensions),
+            Split::AsAsked,
             settings,
             |s| {
-                let flaky = Arc::new(FlakyStore::new(s.store.clone()));
+                let mut flaky = FlakyStore::new(s.store.clone());
+                if s.directory.is_some() {
+                    flaky.directory = Some(RwLock::new(s.accounts.clone()));
+                }
+                let flaky = Arc::new(flaky);
                 handle = Some(flaky.clone());
                 s.accounts = flaky.clone();
                 s.store = flaky;
@@ -609,6 +786,35 @@ impl TestServer {
         self.db.execute(statement).await
     }
 
+    /// The database that holds the accounts: the directory of a split server, else the one.
+    fn account_db(&self) -> TestDb {
+        match &self.directory {
+            Some(directory) => TestDb::Postgres(directory.clone()),
+            None => self.db.clone(),
+        }
+    }
+
+    /// [`TestServer::sql`] on the database that holds the accounts.
+    pub async fn account_sql(&self, statement: &str) {
+        self.account_db()
+            .execute(statement)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+
+    /// [`TestServer::scalar`] on the database that holds the accounts.
+    pub async fn account_scalar<T>(&self, query: &str) -> T
+    where
+        T: Send
+            + Unpin
+            + for<'r> sqlx::Decode<'r, sqlx::Sqlite>
+            + sqlx::Type<sqlx::Sqlite>
+            + for<'r> sqlx::Decode<'r, sqlx::Postgres>
+            + sqlx::Type<sqlx::Postgres>,
+    {
+        self.account_db().scalar(query).await
+    }
+
     /// The one value a query of the test's own answers.
     pub async fn scalar<T>(&self, query: &str) -> T
     where
@@ -629,6 +835,9 @@ impl TestServer {
     pub async fn restart(mut self) -> Self {
         self.shutdown().await;
         self.db.close().await;
+        if let Some(directory) = &self.directory {
+            directory.close().await;
+        }
         let mut state = self.state.clone();
         state.hub = Hub::default();
         // (Its own board, and its own "publisher started" flag: a node starts its own.)
@@ -643,14 +852,24 @@ impl TestServer {
         // (Its own jobs: the first's stay with the first.)
         state.job_set = Arc::default();
         state.outbox = Arc::default();
-        let db = open_store(&state.settings, state.ext.as_ref()).await;
+        let (db, directory) = open_store(&state.settings, state.ext.as_ref()).await;
         let reopened: Arc<dyn Store> = db.store();
         match &self.store_kind {
             StoreKind::Plain => {
                 state.accounts = reopened.clone().account_store();
                 state.store = reopened;
+                if let Some(directory) = &directory {
+                    state.use_directory(directory.clone());
+                }
             }
-            StoreKind::Flaky(flaky) => flaky.set_inner(reopened),
+            StoreKind::Flaky(flaky) => {
+                flaky.set_inner(reopened);
+                if let Some(directory) = &directory {
+                    state.use_directory(directory.clone());
+                    flaky.set_directory(state.accounts.clone());
+                    state.accounts = flaky.clone();
+                }
+            }
             StoreKind::Custom => panic!("restart() cannot reopen a store the test put in itself"),
         }
         state.journal = new_journal(&state.store);
@@ -659,20 +878,25 @@ impl TestServer {
         state.node_task = Arc::default();
         state.limits = Arc::new(oswx_server::limits::Limits::with_secret(
             state.settings.sign_in_alarm,
-            &state.settings.cluster_secret,
+            state.settings.limits_secret(),
         ));
         if self.own_port {
             Arc::make_mut(&mut state.settings).node_address = OWN_PORT.to_owned();
         }
         let providers = self.providers.clone();
+        let databases = Databases {
+            db,
+            directory,
+            schema: self.schema.clone(),
+            directory_schema: self.directory_schema.clone(),
+        };
         Self::serve(
             state,
             providers,
-            db,
+            databases,
             self.store_kind.clone(),
             self.storage.clone(),
             self.dir.clone(),
-            self.schema.clone(),
         )
         .await
     }
@@ -719,11 +943,14 @@ impl TestServer {
             s.node_address = OWN_PORT.to_owned();
         }
         settings(&mut s);
-        let db = open_store(&s, ext.as_ref()).await;
+        let (db, directory) = open_store(&s, ext.as_ref()).await;
         let mut state = self.state.clone();
         state.ext = ext;
         state.store = db.store();
         state.accounts = state.store.clone().account_store();
+        if let Some(directory) = &directory {
+            state.use_directory(directory.clone());
+        }
         state.journal = new_journal(&state.store);
         state.node_id = oswx_server::store::new_id();
         state.cluster = self.state.cluster.renewed();
@@ -761,14 +988,19 @@ impl TestServer {
         state.exports = Arc::new(oswx_server::export::Exports::from_settings(&s));
         state.settings = Arc::new(s);
         state_fn(&mut state);
+        let databases = Databases {
+            db,
+            directory,
+            schema: self.schema.clone(),
+            directory_schema: self.directory_schema.clone(),
+        };
         Self::serve(
             state,
             self.providers.clone(),
-            db,
+            databases,
             StoreKind::Plain,
             self.storage.clone(),
             self.dir.clone(),
-            self.schema.clone(),
         )
         .await
     }
@@ -810,6 +1042,7 @@ impl TestServer {
         let mut buses = Vec::new();
         let first = Self::start_inner(
             first_ext,
+            Split::AsAsked,
             |s| {
                 clustered(s);
                 (settings.take().expect("called once"))(s);
@@ -855,11 +1088,10 @@ impl TestServer {
     async fn serve(
         state: AppState,
         providers: Arc<FakeProviders>,
-        db: TestDb,
+        databases: Databases,
         store_kind: StoreKind,
         storage: TestStorage,
         dir: Arc<TempDir>,
-        schema: Option<Arc<PgSchema>>,
     ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -882,6 +1114,16 @@ impl TestServer {
             })
             .await;
         });
+        // (The region's address is where this server turned out to listen.)
+        if state.directory.is_some() {
+            add_region(&state.settings, state.ext.as_ref(), &base).await;
+        }
+        let Databases {
+            db,
+            directory,
+            schema,
+            directory_schema,
+        } = databases;
         Self {
             base,
             state,
@@ -890,7 +1132,9 @@ impl TestServer {
             store_kind,
             storage,
             dir,
+            directory,
             schema,
+            directory_schema,
             own_port,
             stop: Some(stop),
             task: Some(task),
@@ -938,6 +1182,9 @@ impl TestServer {
         self.state.cluster.bus().stop();
         self.state.hub.fence_silently();
         self.db.close().await;
+        if let Some(directory) = &self.directory {
+            directory.close().await;
+        }
         self.stop.take();
     }
 
@@ -1468,6 +1715,7 @@ impl Drop for TestServer {
         // open files). `Drop` cannot await, and the test's runtime is busy running this, so the
         // closing runs on a runtime of its own on another thread.
         let db = self.db.clone();
+        let directory = self.directory.clone();
         std::thread::scope(|s| {
             s.spawn(|| {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -1476,6 +1724,10 @@ impl Drop for TestServer {
                     .expect("a runtime to close the database");
                 rt.block_on(async {
                     let _ = tokio::time::timeout(Duration::from_secs(5), db.close()).await;
+                    if let Some(directory) = directory {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), directory.close()).await;
+                    }
                 });
             });
         });
@@ -1486,6 +1738,8 @@ impl Drop for TestServer {
 /// never takes. Every [`Store`] method delegates; add yours when you add one to the trait.
 pub struct FlakyStore {
     inner: RwLock<Arc<dyn Store>>,
+    /// The accounts, when they are not `inner`'s (a split server's).
+    directory: Option<RwLock<Arc<dyn AccountStore>>>,
     fail_health: AtomicBool,
     fail_commit: Arc<AtomicBool>,
     fail_reverted_by: Arc<AtomicBool>,
@@ -1577,6 +1831,7 @@ impl FlakyStore {
     pub fn new(inner: Arc<dyn Store>) -> Self {
         Self {
             inner: RwLock::new(inner),
+            directory: None,
             fail_health: AtomicBool::new(false),
             fail_commit: Arc::new(AtomicBool::new(false)),
             fail_reverted_by: Arc::new(AtomicBool::new(false)),
@@ -1865,7 +2120,22 @@ impl FlakyStore {
 
     /// The inner store's accounts (counted as a call, like [`FlakyStore::inner`]).
     fn accounts(&self) -> Arc<dyn AccountStore> {
-        self.inner().account_store()
+        // (Counted as a call either way.)
+        let inner = self.inner();
+        match &self.directory {
+            Some(directory) => directory
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            None => inner.account_store(),
+        }
+    }
+
+    /// The directory's accounts of a split server, after a restart.
+    fn set_directory(&self, accounts: Arc<dyn AccountStore>) {
+        if let Some(directory) = &self.directory {
+            *directory.write().unwrap_or_else(PoisonError::into_inner) = accounts;
+        }
     }
 
     /// Delegates to `inner` from now on (`TestServer::restart` puts the reopened database here).

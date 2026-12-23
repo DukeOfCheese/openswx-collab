@@ -449,7 +449,7 @@ async fn a_cached_session_is_trusted_for_at_most_30_seconds() {
     assert_eq!(server.get("/api/me", Some(&token)).await.0, StatusCode::OK);
     // Ended behind this node's back (as another node would): the cache still trusts it a while.
     server
-        .sql(&format!("DELETE FROM sessions WHERE user_id = '{id}'"))
+        .account_sql(&format!("DELETE FROM sessions WHERE user_id = '{id}'"))
         .await;
     server.state.clock.advance(TRUST_SECS - 1.0);
     assert_eq!(server.get("/api/me", Some(&token)).await.0, StatusCode::OK);
@@ -470,12 +470,12 @@ async fn a_disabled_or_deleted_account_cannot_sign_in_or_use_its_sessions() {
     assert_eq!(server.get("/api/me", Some(&cy)).await.0, StatusCode::OK);
 
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE users SET disabled = TRUE WHERE id = '{bob_id}'"
         ))
         .await;
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE users SET deleted_at = {T0} WHERE id = '{cy_id}'"
         ))
         .await;
@@ -510,7 +510,7 @@ async fn an_account_without_a_password_cannot_sign_in_with_one() {
     let server = TestServer::start().await;
     let (_, id) = server.register("ada@example.com").await;
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE users SET password_hash = NULL WHERE id = '{id}'"
         ))
         .await;
@@ -827,7 +827,7 @@ async fn an_account_without_a_password_sets_one_only_soon_after_signing_in() {
     let server = start_at_t0(|_| {}).await;
     let (token, id) = server.register("ada@example.com").await;
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE users SET password_hash = NULL WHERE id = '{id}'"
         ))
         .await;
@@ -843,7 +843,7 @@ async fn an_account_without_a_password_sets_one_only_soon_after_signing_in() {
     // A fresh session (made here directly: this account has no way to sign in yet).
     let fresh = "a-fresh-session-token";
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, label) \
              VALUES ('{}', '{id}', {}, {}, '')",
             oswx_server::security::token_hash(fresh),
@@ -956,7 +956,7 @@ async fn two_first_registrations_that_both_count_nobody_make_one_admin() {
     assert_eq!(codes, [StatusCode::CREATED, StatusCode::FORBIDDEN]);
     assert_eq!(server.state.accounts.user_count().await.unwrap(), 1);
     let admins: i64 = server
-        .scalar("SELECT COUNT(*) FROM users WHERE is_server_admin")
+        .account_scalar("SELECT COUNT(*) FROM users WHERE is_server_admin")
         .await;
     assert_eq!(admins, 1);
 }

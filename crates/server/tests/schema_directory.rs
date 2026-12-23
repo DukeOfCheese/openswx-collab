@@ -696,3 +696,52 @@ async fn a_directory_event_id_is_never_given_again() {
         db.close().await;
     }
 }
+
+/// An extension whose one step is [`A`] (the first an older server applied).
+struct OneStep;
+
+impl oswx_server::ext::Extensions for OneStep {
+    fn migrations(&self, _dialect: oswx_server::ext::Dialect) -> Vec<Migration> {
+        vec![Migration {
+            id: "one",
+            scope: Scope::Both,
+            sql: A.sql,
+        }]
+    }
+}
+
+/// The record of a database from before there were scopes (0004) is read without the column that
+/// 0005 adds, rows and all.
+#[tokio::test]
+async fn an_extension_record_from_before_scopes_is_read() {
+    for postgres in dialects() {
+        let place = Place::new(postgres).await;
+        let db = place.open_at(4).await;
+        db.sql(&format!(
+            "INSERT INTO extension_migrations (version, checksum, applied_at) VALUES (1, '{}', 0)",
+            ExtensionSchema::checksum(A.sql)
+        ))
+        .await;
+        let settings = oswx_server::Settings {
+            database_url: match &place.schema {
+                Some(schema) => schema.url.clone(),
+                None => place.sqlite_url(),
+            },
+            ..oswx_server::Settings::default()
+        };
+        let said = oswx_server::admin::db_status(&settings, &OneStep)
+            .await
+            .unwrap();
+        assert!(
+            said.ends_with("extension migrations at 1, this server needs 1"),
+            "{said}"
+        );
+        oswx_server::admin::migrate(&settings, &OneStep)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.strings("SELECT scope FROM extension_migrations").await,
+            ["both"]
+        );
+    }
+}

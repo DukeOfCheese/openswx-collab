@@ -1244,3 +1244,35 @@ async fn a_second_signal_stops_the_server_at_once() {
     );
     drop(stuck);
 }
+
+/// A misspelt parameter of a database URL is warned about by name; its value (a password, as
+/// often as not) is nowhere, though the driver logs it itself. (Port 1: nothing listens.)
+#[test]
+fn a_misspelt_parameter_of_a_database_url_is_named_without_its_value() {
+    let dir = TempDir::new().unwrap();
+    let url = "postgres://ada@127.0.0.1:1/db?Password=Hunter2Hunter2";
+    for level in ["info", "trace,sqlx_postgres::options::parse=trace"] {
+        let ran = run(
+            dir.path(),
+            &["db-status"],
+            &[
+                ("OSWX_COLLAB_DATABASE_URL", url),
+                ("OSWX_COLLAB_LOG_LEVEL", level),
+            ],
+        );
+        assert_eq!(ran.code, Some(1), "{}", ran.err);
+        assert!(!ran.err.contains("Hunter2"), "{}", ran.err);
+        assert!(!ran.out.contains("Hunter2"), "{}", ran.out);
+        let warned: Vec<_> = ran
+            .err
+            .lines()
+            .filter(|l| l.contains("does not know"))
+            .collect();
+        assert_eq!(warned.len(), 1, "{}", ran.err);
+        assert!(
+            warned[0].contains("OSWX_COLLAB_DATABASE_URL") && warned[0].ends_with("Password"),
+            "{}",
+            warned[0]
+        );
+    }
+}

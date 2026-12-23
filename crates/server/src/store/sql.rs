@@ -67,6 +67,37 @@ pub const EXTENSION_MIGRATIONS_UNSCOPED: &str =
 pub const INSERT_EXTENSION_MIGRATION: &str = "INSERT INTO extension_migrations (version, checksum, \
      applied_at, scope) VALUES ($1, $2, $3, $4)";
 
+/// [`crate::directory`]: every region, by id.
+pub const REGIONS: &str = "SELECT id, name, api_base, accepting FROM regions ORDER BY id";
+
+/// A new region; no row when there is one with this id.
+pub const INSERT_REGION: &str = "INSERT INTO regions (id, name, api_base, accepting) VALUES \
+     ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING";
+
+/// Changes a region: what is NULL stays.
+pub const UPDATE_REGION: &str = "UPDATE regions SET name = COALESCE($2, name), api_base = $3, \
+     accepting = COALESCE($4, accepting) WHERE id = $1";
+
+/// How far a region has read the directory's events, from the start when it is new.
+pub const INSERT_REGION_CURSOR: &str = "INSERT INTO region_cursors (region, last_id, moved_at) \
+     VALUES ($1, 0, $2) ON CONFLICT (region) DO NOTHING";
+
+/// The regions a database holds the cursor of (a region's own database: its one region).
+pub const DIRECTORY_CURSOR_REGIONS: &str = "SELECT region FROM directory_cursor ORDER BY region";
+
+/// (PostgreSQL only, as a split server is.) Held while a database is claimed for a region.
+pub const LOCK_DIRECTORY_CURSOR: &str = "LOCK TABLE directory_cursor IN EXCLUSIVE MODE";
+
+/// A region's cursor, from the start.
+pub const INSERT_DIRECTORY_CURSOR: &str = "INSERT INTO directory_cursor (region, last_id) VALUES \
+     ($1, 0) ON CONFLICT (region) DO NOTHING";
+
+/// (PostgreSQL only.) The two halves of the question whether two connections are to one database.
+pub const HOLD_DATABASE_LOCK: &str = "SELECT pg_advisory_xact_lock($1)";
+pub const TRY_DATABASE_LOCK: &str = "SELECT pg_try_advisory_xact_lock($1)";
+/// (PostgreSQL only.) The schema a connection's unqualified tables are made in.
+pub const CURRENT_SCHEMA: &str = "SELECT CAST(current_schema() AS text)";
+
 /// [`super::Store::job_lease`].
 pub const JOB_LEASE: &str =
     "SELECT name, node_id, epoch, expires_at FROM job_leases WHERE name = $1";

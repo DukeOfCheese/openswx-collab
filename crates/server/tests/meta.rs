@@ -35,7 +35,7 @@ async fn add_users(server: &TestServer, n: usize) {
     for _ in 0..n {
         let id = oswx_server::store::new_id();
         server
-            .sql(&format!(
+            .account_sql(&format!(
                 "INSERT INTO users (id, email, name, created_at) VALUES ('{id}', '{id}@example.com', 'U', 0)"
             ))
             .await;

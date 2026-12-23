@@ -255,11 +255,11 @@ async fn what_the_limits_store_is_hashed() {
             "network"
         };
         let rows: i64 = server
-            .scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .account_scalar(&format!("SELECT COUNT(*) FROM {table}"))
             .await;
         assert!(rows > 0, "{table}");
         let raw: i64 = server
-            .scalar(&format!(
+            .account_scalar(&format!(
                 "SELECT COUNT(*) FROM {table} WHERE {column} LIKE '%example.com%' \
                  OR {column} LIKE '%192.0.2%' OR {column} LIKE '%203.0.113%' OR {column} LIKE '%/24%' \
                  OR LENGTH({column}) <> 64"
@@ -273,7 +273,7 @@ async fn what_the_limits_store_is_hashed() {
         let unkeyed = hex::encode(Sha256::digest(plain.as_bytes()));
         for (table, column) in [("rate_counts", "key"), ("sign_in_networks", "network")] {
             let found: i64 = server
-                .scalar(&format!(
+                .account_scalar(&format!(
                     "SELECT COUNT(*) FROM {table} WHERE {column} = '{unkeyed}'"
                 ))
                 .await;
@@ -281,7 +281,7 @@ async fn what_the_limits_store_is_hashed() {
         }
     }
     let known: i64 = server
-        .scalar(&format!(
+        .account_scalar(&format!(
             "SELECT COUNT(*) FROM sign_in_networks WHERE user_id = '{id}'"
         ))
         .await;
@@ -472,7 +472,7 @@ async fn a_failing_limit_check_refuses_the_sign_in() {
     let (_, id) = server.register("ada@example.com").await;
     let sessions = || async {
         server
-            .scalar::<i64>(&format!(
+            .account_scalar::<i64>(&format!(
                 "SELECT COUNT(*) FROM sessions WHERE user_id = '{id}'"
             ))
             .await
@@ -660,7 +660,7 @@ async fn the_operators_reset_deletes_the_l2_count_of_the_address() {
     let l2 = server.state.limits.key(&["ada@example.com"]);
     let count = || async {
         server
-            .scalar::<i64>(&format!(
+            .account_scalar::<i64>(&format!(
                 "SELECT COUNT(*) FROM rate_counts WHERE kind = 'L2' AND key = '{l2}'"
             ))
             .await

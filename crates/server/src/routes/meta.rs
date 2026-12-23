@@ -13,13 +13,16 @@ use serde_json::{Value, json};
 use crate::config::Settings;
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::store::AccountStore;
+use crate::store::{AccountStore, Store};
 
 /// The wire protocol this server speaks on the document WebSocket.
 pub const PROTOCOL: u32 = 2;
 
 /// How long `/api/ready` waits for the database or the storage to answer.
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long it waits for a split server's directory, which does not decide the answer: shorter,
+/// so that a directory that does not answer does not run out a proxy's patience.
+const DIRECTORY_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long an answer of `/api/ready` is given again to those who ask, rather than asking the
 /// database and the storage again (on S3 each check is a request).
 pub const READY_CACHE: Duration = Duration::from_secs(1);
@@ -31,7 +34,8 @@ const READY_WARN_EVERY: Duration = Duration::from_secs(60);
 /// answer.
 #[derive(Debug, Default)]
 struct Readiness {
-    last: Option<(Instant, bool)>,
+    /// When, whether ready, and (split) whether the directory answered.
+    last: Option<(Instant, bool, Option<bool>)>,
     warned_at: Option<Instant>,
 }
 
@@ -86,6 +90,9 @@ async fn health() -> Json<Value> {
 /// logged, not told: when the server stops being ready, then at most every
 /// [`READY_WARN_EVERY`] while it stays so. An answer is given again for
 /// [`AppState::ready_cache`] ([`READY_CACHE`]), and one check runs at a time.
+///
+/// A split server also says whether the directory answers (`"directory"`), and is ready without
+/// it: its open documents go on, and a balancer that took every node out would close them.
 async fn ready(
     State(state): State<AppState>,
     Extension(readiness): Extension<Arc<tokio::sync::Mutex<Readiness>>>,
@@ -104,27 +111,29 @@ async fn ready(
         }
     }
     let mut readiness = readiness.lock().await;
-    let ok = match readiness.last {
-        Some((at, ok)) if at.elapsed() < state.ready_cache => ok,
+    let (ok, directory) = match readiness.last {
+        Some((at, ok, directory)) if at.elapsed() < state.ready_cache => (ok, directory),
         last => {
-            let (ok, problems) = check_ready(&state).await;
+            let (ok, directory, problems) = check_ready(&state).await;
             let now = Instant::now();
-            let was = last.map(|(_, ok)| ok);
+            let was = last.map(|(_, ok, directory)| (ok, directory != Some(false)));
             let quiet = readiness
                 .warned_at
                 .is_some_and(|at| now.duration_since(at) < READY_WARN_EVERY);
-            if !ok && (was != Some(false) || !quiet) {
+            let well = (ok, directory != Some(false));
+            if well != (true, true) && (was != Some(well) || !quiet) {
+                let what = if ok { "ready" } else { "not ready" };
                 for problem in &problems {
-                    tracing::warn!("not ready: {problem}");
+                    tracing::warn!("{what}: {problem}");
                 }
                 readiness.warned_at = Some(now);
             }
-            if ok && was == Some(false) {
+            if well == (true, true) && was.is_some_and(|was| was != well) {
                 tracing::info!("ready again");
                 readiness.warned_at = None;
             }
-            readiness.last = Some((now, ok));
-            ok
+            readiness.last = Some((now, ok, directory));
+            (ok, directory)
         }
     };
     let status = if ok {
@@ -132,14 +141,27 @@ async fn ready(
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (status, Json(json!({"ok": ok})))
+    let mut answer = json!({"ok": ok});
+    if let Some(directory) = directory {
+        answer["directory"] = json!(directory);
+    }
+    (status, Json(answer))
 }
 
-/// Asks the database, the storage and the journal writer: whether all is well, and what is not.
-async fn check_ready(state: &AppState) -> (bool, Vec<String>) {
+/// Asks the database, the storage, the journal writer and, on a split server, the directory:
+/// whether this server is ready, whether the directory answers, and what is not well.
+async fn check_ready(state: &AppState) -> (bool, Option<bool>, Vec<String>) {
     let store = tokio::time::timeout(READY_TIMEOUT, state.store.health());
     let blobs = tokio::time::timeout(READY_TIMEOUT, state.blobs.health());
-    let (store, blobs) = tokio::join!(store, blobs);
+    let directory = async {
+        match &state.directory {
+            Some(directory) => {
+                Some(tokio::time::timeout(DIRECTORY_TIMEOUT, Store::health(directory.db())).await)
+            }
+            None => None,
+        }
+    };
+    let (store, blobs, directory) = tokio::join!(store, blobs, directory);
     let mut problems = Vec::new();
     if !state.journal.healthy() {
         problems.push("the journal writer is not running".to_owned());
@@ -151,7 +173,21 @@ async fn check_ready(state: &AppState) -> (bool, Vec<String>) {
             Err(_) => problems.push(format!("the {what} did not answer in {READY_TIMEOUT:?}")),
         }
     }
-    (problems.is_empty(), problems)
+    let ready = problems.is_empty();
+    let directory = directory.map(|outcome| match outcome {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            problems.push(format!("the directory failed: {err:#}"));
+            false
+        }
+        Err(_) => {
+            problems.push(format!(
+                "the directory did not answer in {DIRECTORY_TIMEOUT:?}"
+            ));
+            false
+        }
+    });
+    (ready, directory, problems)
 }
 
 async fn server(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {

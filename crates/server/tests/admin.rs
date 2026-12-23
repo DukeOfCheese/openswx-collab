@@ -7,7 +7,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{PgSchema, TestServer, on_postgres};
-use oswx_server::admin::{self, Db};
+use oswx_server::admin::{self, Db, MigrateScope};
 use oswx_server::ext::{
     Dialect, Extensions, Migration, MigrationsError, NoExtensions, Scope, check_migrations,
 };
@@ -1043,4 +1043,382 @@ async fn cli_disable_refuses_the_last_admin() {
         .unwrap();
     db.close().await;
     assert!(!ada.disabled);
+}
+
+// ------------------------------------------------------------------ a split server
+
+/// A directory and a region of the test's own, empty, and the settings of a server over them
+/// (PostgreSQL only).
+struct Halves {
+    directory: PgSchema,
+    region: Place,
+}
+
+impl Halves {
+    async fn new() -> Self {
+        Self {
+            directory: PgSchema::create().await,
+            region: Place::new().await,
+        }
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            directory_database_url: self.directory.url.clone(),
+            directory_secret: common::TEST_DIRECTORY_SECRET.to_owned(),
+            region: "us-1".into(),
+            ..self.region.settings(true)
+        }
+    }
+
+    /// The directory, opened as one database (to look at it).
+    fn directory_as_one(&self) -> Settings {
+        Settings {
+            database_url: self.directory.url.clone(),
+            ..self.region.settings(true)
+        }
+    }
+}
+
+/// The one value a query answers on the database at `url`.
+async fn value<T>(url: &str, query: &str) -> T
+where
+    T: Send + Unpin + for<'r> sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+{
+    use sqlx::Connection as _;
+    let mut conn = sqlx::PgConnection::connect(url).await.unwrap();
+    let got = sqlx::query_scalar(sqlx::AssertSqlSafe(query.to_owned()))
+        .fetch_one(&mut conn)
+        .await
+        .unwrap_or_else(|e| panic!("{query}: {e}"));
+    conn.close().await.unwrap();
+    got
+}
+
+/// The versions of the server's migrations the database at `url` has had; none when nothing has
+/// been made in it.
+async fn applied(url: &str) -> Vec<i64> {
+    let has: i64 = value(
+        url,
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() \
+         AND table_name = '_sqlx_migrations'",
+    )
+    .await;
+    if has == 0 {
+        return Vec::new();
+    }
+    value(
+        url,
+        "SELECT array_agg(version ORDER BY version) FROM _sqlx_migrations",
+    )
+    .await
+}
+
+const DIRECTORY_STEPS: [i64; 6] = [1, 2, 3, 4, 5, 9];
+const REGION_STEPS: [i64; 9] = [1, 2, 3, 4, 5, 6, 7, 8, 10];
+
+#[tokio::test]
+async fn migrate_upgrades_the_database_its_scope_names() {
+    // One database: `all`, and there is nothing else to name.
+    let place = Place::new().await;
+    let settings = place.settings(true);
+    for scope in [MigrateScope::Directory, MigrateScope::Region] {
+        let refused = admin::migrate_scope(&settings, &NoExtensions, Some(scope))
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("--scope all"), "{refused}");
+    }
+    place.nothing_yet(&NoExtensions).await;
+    assert_eq!(
+        admin::migrate_scope(&settings, &NoExtensions, Some(MigrateScope::All))
+            .await
+            .unwrap(),
+        "schema none -> 10"
+    );
+    assert_eq!(
+        admin::migrate(&settings, &NoExtensions).await.unwrap(),
+        "schema 10: up to date"
+    );
+    if !on_postgres() {
+        return;
+    }
+    // Split: the region unless told otherwise.
+    for (scope, directory, region, said) in [
+        (None, false, true, "region: schema none -> 10"),
+        (
+            Some(MigrateScope::Region),
+            false,
+            true,
+            "region: schema none -> 10",
+        ),
+        (
+            Some(MigrateScope::Directory),
+            true,
+            false,
+            "directory: schema none -> 9",
+        ),
+        (
+            Some(MigrateScope::All),
+            true,
+            true,
+            "directory: schema none -> 9\nregion: schema none -> 10",
+        ),
+    ] {
+        let halves = Halves::new().await;
+        let settings = halves.settings();
+        assert_eq!(
+            admin::migrate_scope(&settings, &NoExtensions, scope)
+                .await
+                .unwrap(),
+            said,
+            "{scope:?}"
+        );
+        let expected = |had: bool, steps: &[i64]| if had { steps.to_vec() } else { Vec::new() };
+        assert_eq!(
+            applied(&halves.directory.url).await,
+            expected(directory, &DIRECTORY_STEPS),
+            "{scope:?}"
+        );
+        assert_eq!(
+            applied(&settings.database_url).await,
+            expected(region, &REGION_STEPS),
+            "{scope:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_step_below_the_newest_is_not_called_up_to_date() {
+    if !on_postgres() {
+        return;
+    }
+    let halves = Halves::new().await;
+    admin::migrate(&halves.settings(), &NoExtensions)
+        .await
+        .unwrap();
+    // The region's database taken as one database lacks 0009, below its 0010.
+    let whole = halves.region.settings(true);
+    assert_eq!(
+        admin::db_status(&whole, &NoExtensions).await.unwrap(),
+        "database at 10; this server needs 10 (not applied: 9)"
+    );
+    assert_eq!(
+        admin::migrate(&whole, &NoExtensions).await.unwrap(),
+        "schema 10: applied 9"
+    );
+}
+
+/// An extension with a step for the directory and two for the regions.
+struct Scoped;
+
+impl Extensions for Scoped {
+    fn migrations(&self, _dialect: Dialect) -> Vec<Migration> {
+        [
+            (
+                "one",
+                Scope::Directory,
+                "CREATE TABLE ext_plans (id BIGINT)",
+            ),
+            ("two", Scope::Region, "CREATE TABLE ext_audit (id BIGINT)"),
+            ("three", Scope::Region, "CREATE TABLE ext_more (id BIGINT)"),
+        ]
+        .into_iter()
+        .map(|(id, scope, sql)| Migration { id, scope, sql })
+        .collect()
+    }
+}
+
+#[tokio::test]
+async fn db_status_of_a_split_server_counts_each_halfs_own_steps() {
+    if !on_postgres() {
+        return;
+    }
+    let halves = Halves::new().await;
+    let settings = halves.settings();
+    assert_eq!(
+        admin::db_status(&settings, &Scoped).await.unwrap(),
+        "directory: database at none (an empty database); this server needs 9; extension \
+         migrations at 0, this server needs 1\n\
+         region: database at none (an empty database); this server needs 10; extension \
+         migrations at 0, this server needs 2"
+    );
+    assert_eq!(applied(&halves.directory.url).await, Vec::<i64>::new());
+    assert_eq!(applied(&settings.database_url).await, Vec::<i64>::new());
+    admin::migrate_scope(&settings, &Scoped, Some(MigrateScope::All))
+        .await
+        .unwrap();
+    assert_eq!(
+        admin::db_status(&settings, &Scoped).await.unwrap(),
+        "directory: database at 9; this server needs 9; extension migrations at 1, this server \
+         needs 1\n\
+         region: database at 10; this server needs 10; extension migrations at 2, this server \
+         needs 2"
+    );
+}
+
+#[tokio::test]
+async fn region_add_adds_or_changes_a_region() {
+    let none = NoExtensions;
+    let place = Place::new().await;
+    let refused = admin::region_add(
+        &place.settings(true),
+        &none,
+        "us-1",
+        None,
+        "https://us.example.com",
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("OSWX_COLLAB_DIRECTORY_DATABASE_URL"),
+        "{refused}"
+    );
+    assert!(admin::region_list(&place.settings(true)).await.is_err());
+    place.nothing_yet(&none).await;
+    if !on_postgres() {
+        return;
+    }
+    let halves = Halves::new().await;
+    let settings = halves.settings();
+    assert_eq!(admin::region_list(&settings).await.unwrap(), "no regions");
+    assert_eq!(applied(&halves.directory.url).await, Vec::<i64>::new());
+    let add = async |id: &str, name: Option<&str>, api_base: &str, accepting: Option<bool>| {
+        admin::region_add(&settings, &none, id, name, api_base, accepting).await
+    };
+    assert_eq!(
+        add("us-1", None, "https://US.example.com:443/", None)
+            .await
+            .unwrap(),
+        "added the region us-1 at https://us.example.com"
+    );
+    assert_eq!(
+        admin::region_list(&settings).await.unwrap(),
+        "us-1  https://us.example.com  accepting  us-1"
+    );
+    add(
+        "us-1",
+        Some("United States"),
+        "https://a.example.com:8443",
+        Some(false),
+    )
+    .await
+    .unwrap();
+    // What is not given stays.
+    assert_eq!(
+        add("us-1", None, "http://127.0.0.1:8787", None)
+            .await
+            .unwrap(),
+        "changed the region us-1: at http://127.0.0.1:8787"
+    );
+    assert_eq!(
+        admin::region_list(&settings).await.unwrap(),
+        "us-1  http://127.0.0.1:8787  not accepting  United States"
+    );
+    for base in ["http://localhost:1", "http://[::1]:1", "http://127.9.9.9"] {
+        add("eu-1", None, base, None).await.unwrap();
+    }
+    assert_eq!(
+        value::<i64>(
+            &halves.directory.url,
+            "SELECT COUNT(*) FROM region_cursors WHERE last_id = 0"
+        )
+        .await,
+        2
+    );
+
+    let long = format!("https://{}", "a".repeat(2049 - "https://".len()));
+    assert_eq!(long.len(), 2049);
+    for base in [
+        "ftp://x",
+        "https://u:p4ssword@x",
+        "https://u@x",
+        "https://x/path",
+        "https://x?q=1",
+        "https://x?",
+        "https://x#f",
+        "http://example.com",
+        "http://10.0.0.1",
+        "x.example.com",
+        "",
+        long.as_str(),
+    ] {
+        let refused = add("ap-1", None, base, None).await.unwrap_err().to_string();
+        assert!(
+            refused.starts_with("--api-base must be "),
+            "{base}: {refused}"
+        );
+        assert!(!refused.contains("p4ssword"), "{refused}");
+    }
+    for id in ["", "US-1", "1us", "us_1", "us 1", "a".repeat(33).as_str()] {
+        assert!(add(id, None, "https://x", None).await.is_err(), "{id:?}");
+    }
+    for name in ["", "  ", "a\nb", "a".repeat(201).as_str()] {
+        assert!(
+            add("ap-1", Some(name), "https://x", None).await.is_err(),
+            "{name:?}"
+        );
+    }
+    assert_eq!(
+        value::<i64>(&halves.directory.url, "SELECT COUNT(*) FROM regions").await,
+        2
+    );
+    // Nothing of it is in the region's database.
+    assert_eq!(applied(&settings.database_url).await, Vec::<i64>::new());
+}
+
+#[tokio::test]
+async fn the_account_commands_work_on_the_directory() {
+    if !on_postgres() {
+        return;
+    }
+    let halves = Halves::new().await;
+    let settings = halves.settings();
+    let none: Arc<dyn Extensions> = Arc::new(NoExtensions);
+    admin::create_admin(&settings, &none, "ada@example.com", None, PASSWORD)
+        .await
+        .unwrap();
+    admin::create_admin(&settings, &none, "bob@example.com", None, PASSWORD)
+        .await
+        .unwrap();
+    // The count of failed sign-ins of the address, in the directory and keyed by its secret.
+    let key = oswx_server::limits::Limits::with_secret(0, &settings.directory_secret)
+        .key(&["ada@example.com"]);
+    let directory = Db::open(&halves.directory_as_one(), &NoExtensions)
+        .await
+        .unwrap();
+    directory
+        .accounts()
+        .add_rate_count("L2", &key, 1)
+        .await
+        .unwrap();
+    directory.close().await;
+    let said = admin::reset_password(&settings, &none, "ada@example.com", PASSWORD)
+        .await
+        .unwrap();
+    assert!(!said.contains('\n'), "{said}");
+    let url = halves.directory.url.as_str();
+    assert_eq!(
+        value::<i64>(url, "SELECT COUNT(*) FROM rate_counts").await,
+        0
+    );
+    admin::disable_account(&settings, &none, "ada@example.com")
+        .await
+        .unwrap();
+    assert_eq!(
+        value::<i64>(url, "SELECT COUNT(*) FROM users WHERE disabled").await,
+        1
+    );
+    admin::enable_account(&settings, &none, "ada@example.com")
+        .await
+        .unwrap();
+    assert_eq!(
+        value::<i64>(url, "SELECT COUNT(*) FROM users WHERE disabled").await,
+        0
+    );
+    assert_eq!(value::<i64>(url, "SELECT COUNT(*) FROM users").await, 2);
+    // The region's database was never built.
+    assert_eq!(applied(&settings.database_url).await, Vec::<i64>::new());
 }

@@ -147,7 +147,7 @@ async fn an_issued_session_works_and_ends() {
     assert_eq!(body["id"], world.admin_id.as_str());
     let hash = token_hash(&token);
     let label: String = server
-        .scalar(&format!(
+        .account_scalar(&format!(
             "SELECT label FROM sessions WHERE token_hash = '{hash}'"
         ))
         .await;
@@ -213,7 +213,7 @@ async fn successful_check_passwords_leave_no_counts_behind() {
         assert_eq!(user.id, ada);
     }
     let failed: i64 = server
-        .scalar(&format!(
+        .account_scalar(&format!(
             "SELECT failed_sign_ins FROM users WHERE id = '{ada}'"
         ))
         .await;

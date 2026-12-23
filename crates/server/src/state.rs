@@ -9,6 +9,7 @@ use crate::blobs::{self, Blobs, LocalBlobs, S3Blobs, S3Config};
 use crate::clock::Clock;
 use crate::cluster::STOPPED;
 use crate::config::{Settings, Storage};
+use crate::directory::{Directory, RegionRow};
 use crate::error::ApiError;
 use crate::export::Exports;
 use crate::ext::{Extensions, NoExtensions};
@@ -20,7 +21,7 @@ use crate::oauth::{HttpProviders, NoProviders, OAuthHttp};
 use crate::org_queue::{OrgQueue, OrgTurn};
 use crate::purge::Purger;
 use crate::sessions::Sessions;
-use crate::store::{AccountStore, AccountTx, Store, Tx, WholeTx, new_id};
+use crate::store::{AccountStore, AccountTx, PgStore, Store, Tx, WholeTx, new_id};
 use crate::uploads::Uploads;
 
 /// The server's shared state. Cloning is cheap: every field is shared.
@@ -28,8 +29,12 @@ use crate::uploads::Uploads;
 pub struct AppState {
     pub store: Arc<dyn Store>,
     /// Accounts, sessions and sign-in ([`AccountStore`]): with one database, the same store as
-    /// `store`. A request that changes both takes [`AppState::begin_pair`].
+    /// `store`; on a split server, the directory's ([`AppState::use_directory`]). A request that
+    /// changes both takes [`AppState::begin_pair`].
     pub accounts: Arc<dyn AccountStore>,
+    /// The directory of a split server, beside which `store` is this region's database; `None`
+    /// with one database.
+    pub directory: Option<Arc<Directory>>,
     pub blobs: Arc<dyn Blobs>,
     pub hub: Hub,
     /// Who is online in the documents the other nodes hold ([`crate::online`]).
@@ -122,7 +127,8 @@ pub enum PairTx {
 #[derive(Debug)]
 pub enum PairCommitted {
     Both,
-    /// Two databases: the accounts committed and the region did not (with its error).
+    /// Two databases: the accounts committed and the region's commit failed (with its error; a
+    /// lost connection leaves it uncertain whether the region's took effect).
     AccountsOnly(anyhow::Error),
 }
 
@@ -188,7 +194,7 @@ impl Pending {
             Self::Pair(pair) => match pair.commit().await? {
                 PairCommitted::Both => Ok(()),
                 PairCommitted::AccountsOnly(e) => {
-                    Err(e.context("the accounts committed, the region did not"))
+                    Err(e.context("the accounts committed; the region's commit failed"))
                 }
             },
         }
@@ -319,7 +325,8 @@ impl AppState {
     /// [`MemoryMailer`] (which keeps messages rather than sending them; it reports itself as
     /// configured exactly when the settings name a mail server and a sender). Replace any public
     /// field afterwards to change it (after replacing `store`, start a new `journal` on it and
-    /// replace `accounts`). A running server is built with [`AppState::from_settings`].
+    /// replace `accounts`; on a split server `accounts` comes with the directory,
+    /// [`AppState::use_directory`]). A running server is built with [`AppState::from_settings`].
     ///
     /// Starts the journal writer, so it must be called inside a tokio runtime.
     pub fn new(settings: Settings, store: Arc<dyn Store>, blobs: Arc<dyn Blobs>) -> Self {
@@ -348,6 +355,7 @@ impl AppState {
             node_id: new_id(),
             node_task: Arc::default(),
             accounts: store.clone().account_store(),
+            directory: None,
             store,
             blobs,
             hub: Hub::default(),
@@ -397,13 +405,45 @@ impl AppState {
     ///
     /// The database's.
     pub async fn begin_pair(&self) -> anyhow::Result<PairTx> {
-        Ok(PairTx::One(self.store.begin_whole().await?))
+        if self.directory.is_none() {
+            return Ok(PairTx::One(self.store.begin_whole().await?));
+        }
+        // (The accounts first, as they are committed.)
+        Ok(PairTx::Two {
+            accounts: self.accounts.begin_accounts().await?,
+            region: self.store.begin().await?,
+        })
     }
 
-    /// The extension's access to the database for `scope`. (In 4a every scope is the one
-    /// database.)
+    /// Makes this the state of a split server whose directory is `db`: the accounts are its, and
+    /// `store` is the database of the settings' region.
+    pub fn use_directory(&mut self, db: PgStore) {
+        self.accounts = Arc::new(db.clone()).account_store();
+        self.directory = Some(Arc::new(Directory::new(self.settings.region.clone(), db)));
+    }
+
+    /// The regions of the directory (as read within the last minute); none with one database.
+    ///
+    /// # Errors
+    ///
+    /// The directory's database's.
+    pub async fn regions(&self) -> anyhow::Result<Vec<RegionRow>> {
+        match &self.directory {
+            Some(directory) => directory.regions().await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// The extension's access to the database for `scope`: the directory's for
+    /// [`Scope::Directory`](crate::ext::Scope::Directory) on a split server, else the region's
+    /// (with one database, every scope is it).
     pub fn ext_db(&self, scope: crate::ext::Scope) -> crate::ext_db::ExtDb {
-        self.store.ext_db().with_scope(scope)
+        match &self.directory {
+            Some(directory) if scope == crate::ext::Scope::Directory => {
+                Store::ext_db(directory.db()).with_scope(scope)
+            }
+            _ => self.store.ext_db().with_scope(scope),
+        }
     }
 
     /// Tells the purger that something was marked deleted (or that the server has just started).
@@ -512,7 +552,8 @@ impl AppState {
     }
 
     /// The state of a running server: the database `settings.database_url` names (opened, and its
-    /// schema brought up to date as [`SqliteStore::open`] and [`PgStore::open`] do), the blob storage
+    /// schema brought up to date as [`SqliteStore::open`] and [`PgStore::open`] do; on a split
+    /// server the directory too, [`crate::admin`]), the blob storage
     /// `settings.storage_url` names (a folder, [`LocalBlobs`], whose abandoned temporary files are
     /// swept now and every hour; or a bucket, [`S3Blobs`], which must take a write, a read and a
     /// removal before the server starts), mail through the operator's SMTP server ([`SmtpMailer`]) and the real Google and GitHub
@@ -528,9 +569,8 @@ impl AppState {
         settings: Settings,
         ext: Arc<dyn Extensions>,
     ) -> anyhow::Result<Self> {
-        let store = crate::admin::Db::open(&settings, ext.as_ref())
-            .await?
-            .store();
+        let opened = crate::admin::open_server(&settings, ext.as_ref()).await?;
+        let store = opened.region.store();
         let blobs: Arc<dyn Blobs> = match settings.storage()? {
             Storage::Local(folder) => {
                 let local = Arc::new(LocalBlobs::new(folder)?);
@@ -547,6 +587,9 @@ impl AppState {
         let mailer = Arc::new(SmtpMailer::new(&settings)?);
         let oauth = Arc::new(HttpProviders::new(&settings)?);
         let mut state = Self::new(settings, store, blobs);
+        if let Some(directory) = opened.directory {
+            state.use_directory(directory);
+        }
         // (A server that shares its database with others talks to them through it.)
         if !crate::cluster::one_server_only(&state.settings)
             && let Ok(crate::config::Database::Postgres(url)) = state.settings.database()
