@@ -1253,8 +1253,9 @@ impl TestServer {
 
     /// Stops the server as a signal stops the binary: it stops accepting and shuts the state down
     /// (the hub, then the journal, which writes what it has queued), within the settings'
-    /// `shutdown_timeout`. Whatever that left undone is then waited for without a limit.
-    async fn shutdown(&mut self) {
+    /// `shutdown_timeout`. Whatever that left undone is then waited for without a limit. The
+    /// databases stay until the value is dropped.
+    pub async fn shutdown(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }

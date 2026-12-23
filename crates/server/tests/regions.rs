@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use common::{Live, PASSWORD, TestServer, on_postgres, part, set_depth, two_regions_with};
+use oswx_server::AppState;
 use oswx_server::admin;
 use oswx_server::directory::events::{DirectoryEvent, push_event};
 use oswx_server::directory::index::{IndexChange, OrgState};
@@ -19,6 +20,7 @@ use oswx_server::security::OrgRole;
 use oswx_server::store::OrgMember;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
+use sqlx::Connection as _;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// Held by each test of two regions: each server has pools of its own, and as many tests at once
@@ -532,6 +534,115 @@ async fn pruning_waits_for_the_slowest_region() {
     .await;
     tail::prune(&a.state, &prune).await.unwrap();
     assert_eq!(in_directory(&a, "directory_events", "TRUE").await, 0);
+}
+
+/// The statements the self-hosting guide gives for retiring a region, run in the directory.
+const RETIRE_US_1: &str = "BEGIN;
+    DELETE FROM region_cursors WHERE region = 'us-1';
+    DELETE FROM account_orgs WHERE org_id IN
+        (SELECT org_id FROM org_directory WHERE region = 'us-1');
+    DELETE FROM org_directory WHERE region = 'us-1';
+    DELETE FROM account_regions WHERE region = 'us-1';
+    DELETE FROM regions WHERE id = 'us-1';
+    COMMIT;";
+
+#[tokio::test]
+async fn a_retired_region_holds_nobody_back() {
+    if !on_postgres() {
+        return;
+    }
+    let _slot = slot().await;
+    let (mut a, b) = regions().await;
+    // (The first account is the server's admin, who cannot be deleted while the only one.)
+    a.register("root@example.com").await;
+    let (ada, ada_id) = a.register("ada@example.com").await;
+    let (bob, _) = a.register("bob@example.com").await;
+    // Ada owns an organisation of us-1 alone, and is a member of one of eu-1.
+    create_org(&a, &ada, "Left behind").await;
+    let kept = create_org(&b, &bob, "Kept").await;
+    join(&b, &bob, &ada, &kept, "member", None).await;
+    settled(&a, &b).await;
+    let names = async |b: &TestServer| {
+        let (status, body) = b.get("/api/orgs", Some(&ada)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let orgs = body.as_array().unwrap().iter();
+        orgs.map(|o| o["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&b).await, ["Kept", "Left behind"]);
+    let (status, body) = delete_me(&b, &ada).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("Left behind"), "{body}");
+
+    a.shutdown().await;
+    // The region that is gone never passes this, so nothing after it is pruned.
+    push(
+        &b,
+        &[DirectoryEvent::UserChanged {
+            user: ada_id.clone(),
+        }],
+    )
+    .await;
+    b.tailed().await;
+    b.account_sql("UPDATE directory_events SET created_at = created_at - 8 * 86400")
+        .await;
+    let waiting: i64 = b
+        .account_scalar(
+            "SELECT COUNT(*) FROM directory_events WHERE id > \
+             (SELECT last_id FROM region_cursors WHERE region = 'us-1')",
+        )
+        .await;
+    assert!(waiting > 0);
+    let prune = lease(&b, tail::PRUNE_JOB).await;
+    tail::prune(&b.state, &prune).await.unwrap();
+    assert!(in_directory(&b, "directory_events", "TRUE").await >= waiting);
+
+    let directory = &b.state.settings.directory_database_url;
+    let mut conn = sqlx::PgConnection::connect(directory).await.unwrap();
+    sqlx::raw_sql(RETIRE_US_1).execute(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+
+    assert_eq!(names(&b).await, ["Kept"]);
+    // Events go on being applied, one still addressed to the region that is gone passed by.
+    b.account_sql(&format!(
+        "UPDATE users SET name = 'Countess' WHERE id = '{ada_id}'"
+    ))
+    .await;
+    let changed = DirectoryEvent::UserChanged {
+        user: ada_id.clone(),
+    };
+    let mut tx = b.state.accounts.begin_accounts().await.unwrap();
+    push_event(
+        &b.state,
+        &mut *tx,
+        Some("us-1"),
+        std::slice::from_ref(&changed),
+    )
+    .await
+    .unwrap();
+    push_event(&b.state, &mut *tx, None, &[changed])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    b.tailed().await;
+    let name = format!("SELECT name FROM users WHERE id = '{ada_id}'");
+    assert_eq!(text(&b, name.clone()).await, "Countess");
+
+    let (status, body) = delete_me(&b, &ada).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    b.drained().await;
+    assert_eq!(text(&b, name).await, "Deleted user");
+
+    b.account_sql("UPDATE directory_events SET created_at = created_at - 8 * 86400")
+        .await;
+    tail::prune(&b.state, &prune).await.unwrap();
+    assert_eq!(in_directory(&b, "directory_events", "TRUE").await, 0);
+
+    let Err(e) = AppState::from_settings((*a.state.settings).clone()).await else {
+        panic!("a server of the retired region started")
+    };
+    let said = format!("{e:#}");
+    assert!(said.contains("is not in the directory"), "{said}");
 }
 
 #[tokio::test]
