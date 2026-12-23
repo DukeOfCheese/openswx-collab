@@ -797,3 +797,85 @@ async fn ready_answers_while_the_directory_hangs() {
         (StatusCode::OK, json!({"ok": true, "directory": false}))
     );
 }
+
+#[tokio::test]
+async fn a_missing_migration_of_both_halves_does_not_make_a_half() {
+    if !on_postgres() {
+        return;
+    }
+    // Another application's sqlx database, and a record with a step of `both` halves missing:
+    // neither half ever lacks such a step.
+    for spoil in [
+        "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, \
+         installed_on TIMESTAMPTZ NOT NULL DEFAULT now(), success BOOLEAN NOT NULL, \
+         checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL); \
+         INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+         VALUES (20240101, 'theirs', TRUE, decode('00', 'hex'), 0)",
+        "DELETE FROM _sqlx_migrations WHERE version IN (5, 9)",
+    ] {
+        let empty = Empty::new().await;
+        let settings = empty.one(&empty.region.url);
+        if spoil.starts_with("DELETE") {
+            admin::migrate(&settings, none().as_ref()).await.unwrap();
+        }
+        exec(&empty.region.url, spoil).await;
+        // (Another application's database has not even the tables to report on.)
+        let status = match admin::db_status(&settings, none().as_ref()).await {
+            Ok(status) => status,
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(!status.contains("split server"), "{status}");
+        let said = refused(settings).await;
+        assert!(!said.contains("split server"), "{said}");
+    }
+}
+
+/// [`Planned`] after its step was edited.
+struct Replanned;
+
+impl Extensions for Replanned {
+    fn migrations(&self, _dialect: oswx_server::ext::Dialect) -> Vec<oswx_server::ext::Migration> {
+        vec![oswx_server::ext::Migration {
+            id: "plans",
+            scope: Scope::Directory,
+            sql: "CREATE TABLE ext_plans (id BIGINT, name TEXT)",
+        }]
+    }
+}
+
+/// An upgrade is refused for everything a check would refuse, before it writes anything.
+#[tokio::test]
+async fn an_upgrade_that_would_be_refused_writes_nothing() {
+    if !on_postgres() {
+        return;
+    }
+    let empty = Empty::new().await;
+    let settings = empty.one(&empty.region.url);
+    admin::migrate(&settings, &Planned).await.unwrap();
+    exec(&empty.region.url, WITHOUT_0010).await;
+    let before = state(&empty.region.url).await;
+    let e = open_server(&settings, &Replanned).await.unwrap_err();
+    assert!(format!("{e:#}").contains("has changed"), "{e:#}");
+    assert_eq!(state(&empty.region.url).await, before, "a start wrote");
+}
+
+/// Takes the region's cursor table out of a database again.
+const WITHOUT_0010: &str =
+    "DROP TABLE directory_cursor; DELETE FROM _sqlx_migrations WHERE version = 10";
+
+#[tokio::test]
+async fn a_database_that_is_behind_is_told_its_version_as_a_number() {
+    if !on_postgres() {
+        return;
+    }
+    let empty = Empty::new().await;
+    let mut settings = empty.one(&empty.region.url);
+    admin::migrate(&settings, none().as_ref()).await.unwrap();
+    exec(&empty.region.url, WITHOUT_0010).await;
+    settings.auto_migrate = false;
+    let said = refused(settings).await;
+    assert!(
+        said.contains("schema is at version 9, this server needs version 10;"),
+        "{said}"
+    );
+}

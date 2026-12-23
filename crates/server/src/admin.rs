@@ -258,7 +258,7 @@ fn of_half(holds: Holds, e: anyhow::Error) -> anyhow::Error {
     let behind = match e.downcast_ref::<SchemaError>() {
         Some(SchemaError::Outdated { current, latest }) => format!(
             "the directory's schema is at {}, this server needs version {latest}",
-            current.map_or_else(|| "no version".to_owned(), |v| format!("version {v}"))
+            crate::store::at_version(*current)
         ),
         Some(SchemaError::ExtensionOutdated { applied, known }) => format!(
             "the directory's database has had {applied} of this server's {known} extension \

@@ -31,30 +31,50 @@ macro_rules! store_impl {
                 auto_migrate: bool,
                 extension: &[crate::ext::Migration],
             ) -> Result<()> {
+                self.check_usable(auto_migrate, extension).await?;
+                if !self.schema_status().await?.is_current() {
+                    self.migrate().await?;
+                }
+                self.migrate_extension(extension).await?;
+                Ok(())
+            }
+
+            /// Refuses, without writing anything, a database that
+            /// [`Self::bring_up_to_date`] is not to change ([`SchemaError`]): what that starts
+            /// with, and what a server with two databases asks of both before it upgrades either.
+            pub(crate) async fn check_usable(
+                &self,
+                auto_migrate: bool,
+                extension: &[crate::ext::Migration],
+            ) -> Result<()> {
                 self.check_unchanged().await?;
                 let status = self.schema_status().await?;
-                let was_empty = status.current.is_none();
-                let upgrade = status.current.is_some()
-                    && status.unknown.is_empty()
-                    && !status.pending.is_empty();
-                if upgrade && !auto_migrate {
+                if !status.unknown.is_empty() {
+                    bail!(SchemaError::Newer {
+                        unknown: status.unknown,
+                        latest: status.latest,
+                    });
+                }
+                if status.current.is_none() {
+                    // (An empty database is built whole, whatever `auto_migrate` says.)
+                    if q::has_tables(&mut *self.reader().await?).await? {
+                        bail!(SchemaError::Foreign);
+                    }
+                    return Ok(());
+                }
+                if !status.pending.is_empty() && !auto_migrate {
                     bail!(SchemaError::Outdated {
                         current: status.current,
                         latest: status.latest,
                     });
                 }
-                if !status.is_current() {
-                    // Builds an empty database; refuses a newer or foreign one.
-                    self.migrate().await?;
-                }
                 let ours = self.extension_schema(extension).await?;
-                if ours.pending() > 0 && !(auto_migrate || was_empty) {
+                if ours.pending() > 0 && !auto_migrate {
                     bail!(SchemaError::ExtensionOutdated {
                         applied: ours.applied,
                         known: ours.known,
                     });
                 }
-                self.migrate_extension(extension).await?;
                 Ok(())
             }
 

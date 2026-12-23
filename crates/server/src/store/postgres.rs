@@ -382,45 +382,6 @@ impl PgStore {
         self.holds
     }
 
-    /// Refuses, without writing anything, a database that
-    /// [`Self::bring_up_to_date`] would refuse ([`SchemaError`]): for a server with two
-    /// databases to look at both before it upgrades either.
-    pub(crate) async fn check_usable(
-        &self,
-        auto_migrate: bool,
-        extension: &[crate::ext::Migration],
-    ) -> Result<()> {
-        self.check_unchanged().await?;
-        let status = self.schema_status().await?;
-        if !status.unknown.is_empty() {
-            bail!(SchemaError::Newer {
-                unknown: status.unknown,
-                latest: status.latest,
-            });
-        }
-        if status.current.is_none() {
-            // (An empty database is built whole, whatever `auto_migrate` says.)
-            if q::has_tables(&mut *self.reader().await?).await? {
-                bail!(SchemaError::Foreign);
-            }
-            return Ok(());
-        }
-        if !status.pending.is_empty() && !auto_migrate {
-            bail!(SchemaError::Outdated {
-                current: status.current,
-                latest: status.latest,
-            });
-        }
-        let ours = self.extension_schema(extension).await?;
-        if ours.pending() > 0 && !auto_migrate {
-            bail!(SchemaError::ExtensionOutdated {
-                applied: ours.applied,
-                known: ours.known,
-            });
-        }
-        Ok(())
-    }
-
     /// The same database, taken to hold `holds` (to look at a database that turned out to be
     /// half of a split server).
     pub(crate) fn holding(&self, holds: Holds) -> Self {
@@ -440,17 +401,20 @@ impl PgStore {
             .map(|(version, _)| version)
             .collect();
         let newest = applied.iter().copied().max().unwrap_or(0);
+        let mut half = None;
         for migration in super::held(self.migrator, Holds::All)? {
             if migration.version >= newest || applied.contains(&migration.version) {
                 continue;
             }
             match super::scope_of(migration.sql.as_str(), migration.version)? {
-                Scope::Region => return Ok(Some(Holds::Directory)),
-                Scope::Directory => return Ok(Some(Holds::Region)),
-                Scope::Both => {}
+                Scope::Region => half = Some(Holds::Directory),
+                Scope::Directory => half = Some(Holds::Region),
+                // Neither half lacks a step of both: this record is not a half's (another
+                // application's, say, or a damaged one).
+                Scope::Both => return Ok(None),
             }
         }
-        Ok(None)
+        Ok(half)
     }
 
     /// Whether the migration `version` has been applied to this database (to the schema in use).

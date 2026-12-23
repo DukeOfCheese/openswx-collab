@@ -467,12 +467,18 @@ impl ExtensionSchema {
 }
 
 /// Why a database cannot be used as it is.
+/// How a message says where a schema is.
+pub(crate) fn at_version(current: Option<i64>) -> String {
+    current.map_or_else(|| "no version".to_owned(), |v| format!("version {v}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SchemaError {
     /// The schema is older than this binary and upgrading on start is turned off.
     #[error(
-        "the database schema is at version {current:?}, this server needs version {latest}; run \
-         `openswx-collab-server migrate` (or set OSWX_COLLAB_AUTO_MIGRATE=1) to upgrade it"
+        "the database schema is at {}, this server needs version {latest}; run \
+         `openswx-collab-server migrate` (or set OSWX_COLLAB_AUTO_MIGRATE=1) to upgrade it",
+        at_version(*.current)
     )]
     Outdated { current: Option<i64>, latest: i64 },
     /// The database has migrations this binary does not know.
