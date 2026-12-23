@@ -991,6 +991,14 @@ async fn my_export(server: &TestServer, token: &str) -> (StatusCode, Value) {
         for key in ["projects", "versions_you_named", "changes_you_made"] {
             data[key] = part[key].clone();
         }
+        // Organisations are merged by id, the region's entry winning (it says since when).
+        let mine = data["organisations"].as_array_mut().expect("a list");
+        for org in part["organisations"].as_array().expect("a list") {
+            match mine.iter_mut().find(|held| held["id"] == org["id"]) {
+                Some(held) => *held = org.clone(),
+                None => mine.push(org.clone()),
+            }
+        }
     }
     (status, data)
 }

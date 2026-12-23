@@ -37,7 +37,7 @@ use crate::access::{CurrentUser, parse_role, recheck_org, require_org};
 use crate::directory::Directory;
 use crate::directory::index::{IndexChange, OrgState, index};
 use crate::directory::projection::project;
-use crate::error::{ApiError, ApiJson, ApiPath};
+use crate::error::{ApiError, ApiJson, ApiPath, BUSY, CREATED_THERE};
 use crate::ext::{
     Context, Event, Extensions, check_seat, notify_member_added, notify_member_removed,
 };
@@ -244,7 +244,11 @@ async fn link_base(state: &AppState) -> Result<String, ApiError> {
         return Ok(state.settings.public_url.trim_end_matches('/').to_owned());
     };
     let region = directory.region();
-    let listed = state.regions().await?.into_iter().find(|r| r.id == region);
+    let regions = state.regions().await.map_err(|e| {
+        tracing::warn!("the directory could not be asked for a region: {e:#}");
+        ApiError::Unavailable(BUSY)
+    })?;
+    let listed = regions.into_iter().find(|r| r.id == region);
     Ok(listed
         .map(|r| r.api_base)
         .with_context(|| format!("the directory does not list the region `{region}`"))?)
@@ -294,6 +298,7 @@ async fn check_new_region(state: &AppState, asked: Option<&str>) -> Result<(), A
     if region.id != directory.region() {
         return Err(ApiError::WrongRegion {
             api_base: region.api_base,
+            message: CREATED_THERE,
         });
     }
     Ok(())

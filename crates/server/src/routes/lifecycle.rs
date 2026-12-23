@@ -15,9 +15,13 @@
 //!   On a split server it holds what the directory holds: `{account, organisations, regions,
 //!   sessions, exported_at}`, the organisations of every region (`since` only for this
 //!   server's), and in `regions` (`[{id, api_base}]`) where to ask for the rest.
-//! - `GET /api/me/export/region` — this region's part of the caller's export: `{projects,
-//!   exported_at, versions_you_named, changes_you_made}`. With one database it answers the same
-//!   part of the whole.
+//!   That part is small and is read before the answer begins: when the directory cannot be asked
+//!   the answer is 503 `busy`, and no export is recorded.
+//! - `GET /api/me/export/region` — this region's part of the caller's export: `{organisations,
+//!   projects, exported_at, versions_you_named, changes_you_made}`, the organisations being
+//!   those of this database's memberships, with `since`. With one database it answers the same
+//!   part of the whole. Whoever gathers the parts merges organisations by id, the region's entry
+//!   winning.
 //! - `DELETE /api/orgs/{org}` (owner) — body `{current_password?, confirm_name}`. 204. Everything
 //!   in the organisation goes: projects, documents, history, versions, invites, and the stored
 //!   blobs and snapshots; its open documents close (4404 `the organisation was deleted`). There is
@@ -76,7 +80,7 @@ use crate::access::{CurrentUser, NO_SUCH_ORG, recheck_org, require_org};
 use crate::blobs::{blob_key, is_sha256};
 use crate::content::{blob_refs, json_from_plain, ops_blob_refs};
 use crate::directory::index::{IndexChange, index};
-use crate::error::{ApiError, ApiJson, ApiPath, detail_response};
+use crate::error::{ApiError, ApiJson, ApiPath, BUSY, detail_response};
 use crate::export::{Archive, ExportKind, Pipe, close_entry, download};
 use crate::ext::{Event, check_org_delete, notify_member_removed};
 use crate::outbox;
@@ -87,7 +91,7 @@ use crate::routes::orgs::{NAME_MAX, load_user, orgs_elsewhere};
 use crate::security::OrgRole;
 use crate::snapshot::{LoadError, state_at};
 use crate::state::{AppState, Committed};
-use crate::store::{Org, User};
+use crate::store::{Membership, Org, User};
 
 /// What a deleted account is called from then on.
 pub const DELETED_NAME: &str = "Deleted user";
@@ -279,6 +283,15 @@ async fn export_part(
     let ctx = meta.context(Some(&current));
     let me = load_user(&state, &current).await?;
     let place = state.exports.place(&me.id, ExportKind::Account)?;
+    // A split server's account part is small: it is read before the answer begins, so that a
+    // directory that cannot be asked is an answer of its own and nothing is recorded.
+    let ready = match part {
+        Part::Directory => Some(directory_part(&state, &me).await.map_err(|e| {
+            tracing::warn!("an account export could not be read: {e:#}");
+            ApiError::Unavailable(BUSY)
+        })?),
+        Part::Whole | Part::Region => None,
+    };
     let exported = Event::AccountExported {
         user: me.id.clone(),
     };
@@ -286,7 +299,7 @@ async fn export_part(
     outbox::record_alone(&state, &ctx, &exported).await?;
     let (writer, id) = (state.clone(), me.id.clone());
     let body = download(&state.exports, place, "account", id, move |pipe| {
-        write_account_export(writer, me, part, pipe)
+        write_account_export(writer, me, part, ready, pipe)
     });
     Ok((
         [
@@ -298,38 +311,51 @@ async fn export_part(
         .into_response())
 }
 
-/// Writes `part` of the account's export. The two lists that grow with use,
+/// A split server's answer to `GET /api/me/export`, whole.
+async fn directory_part(state: &AppState, me: &User) -> anyhow::Result<Vec<u8>> {
+    let mut part = about_the_account(state, me).await?;
+    part["exported_at"] = state.clock.now().into();
+    Ok(serde_json::to_vec(&part)?)
+}
+
+/// Writes `part` of the account's export (`ready`: what was read of it already). The two lists that grow with use,
 /// `versions_you_named` (by id) and `changes_you_made` (by document, then seq), are read a page
 /// at a time.
 async fn write_account_export(
     state: AppState,
     me: User,
     part: Part,
+    ready: Option<Vec<u8>>,
     mut out: Pipe,
 ) -> anyhow::Result<()> {
-    let store = state.store.as_ref();
-    let page_rows = state.exports.page_rows();
-    let mut head = match part {
-        Part::Region => json!({}),
-        Part::Whole | Part::Directory => about_the_account(&state, &me).await?,
-    };
-    if part != Part::Directory {
-        let projects: Vec<serde_json::Value> = store
-            .user_project_roles(&me.id)
-            .await?
-            .into_iter()
-            .map(|p| json!({"id": p.id, "name": p.name, "org_id": p.org_id, "role": p.role, "kind": p.kind, "org_visible": p.org_visible}))
-            .collect();
-        head["projects"] = projects.into();
-    }
-    head["exported_at"] = state.clock.now().into();
-    let mut head = serde_json::to_vec(&head)?;
-    if part == Part::Directory {
-        out.write_all(&head).await?;
+    if let Some(ready) = ready {
+        out.write_all(&ready).await?;
         out.flush().await?;
         out.shutdown().await?;
         return Ok(());
     }
+    let store = state.store.as_ref();
+    let page_rows = state.exports.page_rows();
+    let mut head = if part == Part::Region {
+        let organisations: Vec<serde_json::Value> = store
+            .user_memberships(&me.id)
+            .await?
+            .iter()
+            .map(membership)
+            .collect();
+        json!({"organisations": organisations})
+    } else {
+        about_the_account(&state, &me).await?
+    };
+    let projects: Vec<serde_json::Value> = store
+        .user_project_roles(&me.id)
+        .await?
+        .into_iter()
+        .map(|p| json!({"id": p.id, "name": p.name, "org_id": p.org_id, "role": p.role, "kind": p.kind, "org_visible": p.org_visible}))
+        .collect();
+    head["projects"] = projects.into();
+    head["exported_at"] = state.clock.now().into();
+    let mut head = serde_json::to_vec(&head)?;
     // One JSON object: this part without its closing brace, then the two long lists.
     head.pop();
     out.write_all(&head).await?;
@@ -371,6 +397,11 @@ async fn write_account_export(
     Ok(())
 }
 
+/// A membership of this database, as an export lists it.
+fn membership(o: &Membership) -> serde_json::Value {
+    json!({"id": o.id, "name": o.name, "role": o.role, "since": o.since})
+}
+
 /// The account, its sign-in providers, sessions and organisations, and the regions that hold
 /// more about it (none with one database).
 async fn about_the_account(state: &AppState, me: &User) -> anyhow::Result<serde_json::Value> {
@@ -388,10 +419,7 @@ async fn about_the_account(state: &AppState, me: &User) -> anyhow::Result<serde_
     let elsewhere = orgs_elsewhere(state, &me.id, &ids).await?;
     let mut organisations: Vec<((&str, &str), serde_json::Value)> = mine
         .iter()
-        .map(|o| {
-            let shown = json!({"id": o.id, "name": o.name, "role": o.role, "since": o.since});
-            ((o.name.as_str(), o.id.as_str()), shown)
-        })
+        .map(|o| ((o.name.as_str(), o.id.as_str()), membership(o)))
         .chain(elsewhere.iter().map(|o| {
             let shown = json!({"id": o.id, "name": o.name, "role": o.role});
             ((o.name.as_str(), o.id.as_str()), shown)
@@ -423,11 +451,15 @@ async fn about_the_account(state: &AppState, me: &User) -> anyhow::Result<serde_
             holding.insert(directory.region().to_owned());
         }
         let listed = state.regions().await?;
-        regions = holding
-            .iter()
-            .filter_map(|id| listed.iter().find(|r| &r.id == id))
-            .map(|r| json!({"id": r.id, "api_base": r.api_base}))
-            .collect();
+        for id in &holding {
+            match listed.iter().find(|r| &r.id == id) {
+                Some(r) => regions.push(json!({"id": r.id, "api_base": r.api_base})),
+                None => tracing::warn!(
+                    region = %id,
+                    "a region that holds part of an account is not in the list of regions"
+                ),
+            }
+        }
     }
     Ok(json!({
         "account": {

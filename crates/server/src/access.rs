@@ -21,7 +21,7 @@ use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 
-use crate::error::{ApiError, BUSY};
+use crate::error::{ApiError, BUSY, WRONG_REGION};
 use crate::security::{OrgRole, ProjectRole, token_hash};
 use crate::state::AppState;
 use crate::store::{Document, Id, Project, ProjectKind, ProjectWithRole, Store, Tx};
@@ -148,7 +148,12 @@ pub async fn require_org(
     let role = org_role(state.store.as_ref(), user, org).await?;
     if role.is_none() {
         match other_region(state, user, org).await {
-            Ok(Some(api_base)) => return Err(ApiError::WrongRegion { api_base }),
+            Ok(Some(api_base)) => {
+                return Err(ApiError::WrongRegion {
+                    api_base,
+                    message: WRONG_REGION,
+                });
+            }
             Ok(None) => {}
             Err(e) => {
                 tracing::warn!("the directory could not be asked for a region: {e:#}");
@@ -160,18 +165,17 @@ pub async fn require_org(
 }
 
 /// Where `org` is served, if the directory has it in another region with `user` a member; `None`
-/// with one database. The index is read by the account, so what it costs says nothing about
-/// organisations the account is not in. It lags its regions by about a second, and an
+/// with one database. The index is read by the account's membership of `org` first, so an
+/// organisation the account is not in is read no further than one there is not. It lags its regions by about a second, and an
 /// organisation still being made is not in what is read.
 async fn other_region(state: &AppState, user: &str, org: &str) -> anyhow::Result<Option<String>> {
     let Some(directory) = &state.directory else {
         return Ok(None);
     };
-    let listed = state.accounts.directory_orgs(user).await?;
-    let region = listed
-        .into_iter()
-        .find(|o| o.id == org)
-        .and_then(|o| o.region)
+    let region = state
+        .accounts
+        .member_org_region(user, org)
+        .await?
         .filter(|region| region != directory.region());
     let Some(region) = region else {
         return Ok(None);

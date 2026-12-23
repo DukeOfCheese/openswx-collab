@@ -6,8 +6,12 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use async_trait::async_trait;
 use common::{Live, TestServer, on_postgres, part, set_depth, two_regions};
+use oswx_server::ext::Extensions;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -62,7 +66,8 @@ async fn answer(
 }
 
 /// Every path under `/api/orgs/{…}` that a route of the server's source names: a route added
-/// later is asked about without anybody adding it here.
+/// later is asked about without anybody adding it here. Outside it: an extension's routes, and a
+/// path that is not written as a string literal in its `.route(` call.
 fn org_routes() -> BTreeSet<String> {
     fn read(dir: &Path, found: &mut BTreeSet<String>) {
         for entry in std::fs::read_dir(dir).expect("the source") {
@@ -197,6 +202,16 @@ async fn only_a_member_is_told_the_region() {
             assert!(asked > 0, "{route} was not asked about");
         }
     }
+    // Making one there is refused in words of its own, with the same code.
+    let new = json!({"name": "No", "region": "eu-1"});
+    let (status, body) = us.post("/api/orgs", Some(&ada), new).await;
+    assert_eq!(status, StatusCode::MISDIRECTED_REQUEST, "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": {"code": "wrong_region",
+                          "message": "organisations of that region are created there",
+                          "api_base": eu.base}})
+    );
     // In its own region a member is answered.
     let path = format!("/api/orgs/{west}/members");
     assert_eq!(eu.get(&path, Some(&bob)).await.0, StatusCode::OK);
@@ -410,13 +425,23 @@ async fn an_export_is_gathered_from_both_regions() {
         json!([{"id": "eu-1", "api_base": eu.base}, {"id": "us-1", "api_base": us.base}])
     );
 
-    for (server, org, (project, document)) in [(&us, &east, &there[0]), (&eu, &west, &there[1])] {
+    for (server, org, name, (project, document)) in [
+        (&us, &east, "East", &there[0]),
+        (&eu, &west, "West", &there[1]),
+    ] {
         let part = get(server, "/api/me/export/region", &ada).await;
+        let since = part["organisations"][0]["since"].clone();
+        assert!(since.is_f64(), "{part}");
+        assert_eq!(
+            part["organisations"],
+            json!([{"id": org, "name": name, "role": "owner", "since": since}])
+        );
         assert_eq!(
             keys(&part),
             [
                 "changes_you_made",
                 "exported_at",
+                "organisations",
                 "projects",
                 "versions_you_named"
             ]
@@ -465,7 +490,12 @@ async fn one_database_exports_everything_in_one() {
     );
     assert_eq!(whole["regions"], json!([]));
     let part = get(&server, "/api/me/export/region", &ada).await;
-    for key in ["projects", "versions_you_named", "changes_you_made"] {
+    for key in [
+        "organisations",
+        "projects",
+        "versions_you_named",
+        "changes_you_made",
+    ] {
         assert_eq!(part[key], whole[key], "{key}");
     }
     assert_eq!(
@@ -473,8 +503,107 @@ async fn one_database_exports_everything_in_one() {
         [
             "changes_you_made",
             "exported_at",
+            "organisations",
             "projects",
             "versions_you_named"
         ]
     );
+}
+
+#[tokio::test]
+async fn a_region_worked_in_and_left_is_still_named() {
+    if !on_postgres() {
+        return;
+    }
+    let (us, eu) = two_regions().await;
+    let (ada, _) = us.register("ada@example.com").await;
+    let west = create_org(&eu, &ada, "West").await;
+    let (bob, bob_id) = member(&eu, &ada, &west, "bob@example.com").await;
+    let path = format!("/api/orgs/{west}/members/{bob_id}");
+    assert_eq!(eu.delete(&path, Some(&ada)).await.0, StatusCode::NO_CONTENT);
+    eu.drained().await;
+    // Nothing lists an organisation there: only the note of the copy says there is one.
+    let whole = get(&us, "/api/me/export", &bob).await;
+    assert_eq!(whole["organisations"], json!([]));
+    assert_eq!(
+        whole["regions"],
+        json!([{"id": "eu-1", "api_base": eu.base}])
+    );
+}
+
+/// Wants events only once told to: a split server does not yet take an account's events.
+#[derive(Default)]
+struct Audit(Arc<AtomicBool>);
+
+#[async_trait]
+impl Extensions for Audit {
+    fn wants_events(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn an_export_the_directory_cannot_answer_is_busy_and_not_recorded() {
+    if !on_postgres() {
+        return;
+    }
+    let audit = Audit::default();
+    let wanted = audit.0.clone();
+    let server = TestServer::start_split_ext(Arc::new(audit), |_| {}).await;
+    let (ada, _) = server.register("ada@example.com").await;
+    server.hold_outbox().await;
+    wanted.store(true, Ordering::SeqCst);
+    let rows = "SELECT COUNT(*) FROM event_outbox WHERE kind = 'event'";
+    // What the account's part alone reads, and what names the regions.
+    for table in ["org_directory", "account_regions"] {
+        server
+            .account_sql(&format!("ALTER TABLE {table} RENAME TO {table}_away"))
+            .await;
+        assert_eq!(
+            server.get("/api/me/export", Some(&ada)).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"detail": "the server is busy; try again"})
+            ),
+            "{table}"
+        );
+        server
+            .account_sql(&format!("ALTER TABLE {table}_away RENAME TO {table}"))
+            .await;
+    }
+    assert_eq!(server.scalar::<i64>(rows).await, 0);
+    assert_eq!(server.state.exports.running(), 0);
+    get(&server, "/api/me/export", &ada).await;
+    assert_eq!(server.scalar::<i64>(rows).await, 1);
+}
+
+#[tokio::test]
+async fn an_invite_whose_link_cannot_be_built_is_busy() {
+    if !on_postgres() {
+        return;
+    }
+    let server = TestServer::start_split(|_| {}).await;
+    let (ada, _) = server.register("ada@example.com").await;
+    let org = create_org(&server, &ada, "Robotics").await;
+    // (A node that has not read the list of regions yet.)
+    let server = server.restart().await;
+    server
+        .account_sql("ALTER TABLE regions RENAME TO regions_away")
+        .await;
+    let invites = format!("/api/orgs/{org}/invites");
+    assert_eq!(
+        server.post(&invites, Some(&ada), json!({})).await,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"detail": "the server is busy; try again"})
+        )
+    );
+    server
+        .account_sql("ALTER TABLE regions_away RENAME TO regions")
+        .await;
+    assert_eq!(
+        server.scalar::<i64>("SELECT COUNT(*) FROM invites").await,
+        0
+    );
+    create(&server, &invites, &ada, json!({})).await;
 }

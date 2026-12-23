@@ -29,8 +29,12 @@ pub enum ApiError {
     /// 409 with the message.
     Conflict(String),
     /// 421 `wrong_region`: what was asked for is another region's, whose servers are at
-    /// `api_base`. Only for what the caller may know of.
-    WrongRegion { api_base: String },
+    /// `api_base`. Only for what the caller may know of. `message` is [`WRONG_REGION`] or
+    /// [`CREATED_THERE`].
+    WrongRegion {
+        api_base: String,
+        message: &'static str,
+    },
     /// 409 whose `detail` is this JSON object rather than a string (as some Python 409s are, e.g.
     /// `{"message": "upload these blobs first", "blobs": [...]}`). Its [`ApiError::detail`] is the
     /// object's `message`.
@@ -118,7 +122,7 @@ impl ApiError {
     pub fn detail(&self) -> &str {
         match self {
             Self::Unauthorized => "sign in first",
-            Self::WrongRegion { .. } => WRONG_REGION,
+            Self::WrongRegion { message, .. } => message,
             Self::WrongCredentials => "wrong email address or password",
             Self::NotFound(m) | Self::Forbidden(m) | Self::Busy(m) | Self::Unavailable(m) => m,
             Self::Conflict(m)
@@ -149,8 +153,11 @@ impl ApiError {
 /// store: refused on both databases, so that they hold the same.
 pub const ZERO_CHARACTER: &str = "text must not contain the zero character";
 
-/// The message of 421 `wrong_region`.
+/// The message of 421 `wrong_region` about an organisation there is.
 pub const WRONG_REGION: &str = "this organisation is in another region";
+
+/// The message of 421 `wrong_region` for making an organisation in another region.
+pub const CREATED_THERE: &str = "organisations of that region are created there";
 
 /// What a request is told when the database ended its transaction in favour of another one.
 pub const TRY_AGAIN: &str = "another request changed the same thing at the same moment; try again";
@@ -214,11 +221,11 @@ impl IntoResponse for ApiError {
                 )
                     .into_response();
             }
-            Self::WrongRegion { api_base } => {
+            Self::WrongRegion { api_base, message } => {
                 return (
                     self.status(),
                     Json(serde_json::json!({
-                        "detail": {"code": "wrong_region", "message": WRONG_REGION,
+                        "detail": {"code": "wrong_region", "message": message,
                                    "api_base": api_base}
                     })),
                 )
