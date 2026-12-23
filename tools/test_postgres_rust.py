@@ -32,7 +32,7 @@ import tempfile
 import pixeltable_pgserver as pgserver
 
 # Tests run many at once, as many as the machine has cores, each with a few connections of its own. A split
-# test that starts two servers holds about 33: sixteen at once were seen to use 447.
+# test that starts two servers holds 33 at its peak, while the second starts: sixteen at once were seen to use 447.
 MAX_CONNECTIONS = 1000
 
 

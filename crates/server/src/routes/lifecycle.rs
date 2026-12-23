@@ -402,9 +402,9 @@ async fn directory_part(state: &AppState, me: &User) -> anyhow::Result<Vec<u8>> 
     Ok(serde_json::to_vec(&part)?)
 }
 
-/// Writes `part` of the account's export (`ready`: what was read of it already). The two lists that grow with use,
-/// `versions_you_named` (by id) and `changes_you_made` (by document, then seq), are read a page
-/// at a time.
+/// Writes `part` of the account's export (`ready`: what was read of it already). The two lists
+/// that grow with use, `versions_you_named` (by id) and `changes_you_made` (by document, then
+/// seq), are read a page at a time.
 async fn write_account_export(
     state: AppState,
     me: User,

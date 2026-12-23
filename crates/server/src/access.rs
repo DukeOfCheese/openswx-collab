@@ -169,8 +169,8 @@ pub async fn require_org(
 
 /// Where `org` is served, if the directory has it in another region with `user` a member; `None`
 /// with one database. The index is read by the account's membership of `org` first, so an
-/// organisation the account is not in is read no further than one there is not. It lags its regions by about a second, and an
-/// organisation still being made is not in what is read.
+/// organisation the account is not in is read no further than one there is not. It lags its
+/// regions by about a second, and an organisation still being made is not in what is read.
 async fn other_region(state: &AppState, user: &str, org: &str) -> anyhow::Result<Option<String>> {
     let Some(directory) = &state.directory else {
         return Ok(None);
