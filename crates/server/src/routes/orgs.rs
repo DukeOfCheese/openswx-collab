@@ -21,6 +21,7 @@
 //! past either an invite is still made, its link in the answer, with `emailed: false`. An
 //! organisation has at most [`OPEN_INVITES_MAX`] unused, unexpired invites (409 beyond).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -42,7 +43,7 @@ use crate::mail::{Mailed, invite_text, send_after_commit};
 use crate::outbox;
 use crate::routes::RequestMeta;
 use crate::security::{OrgRole, ProjectRole, RateLimit, clean_email, new_token, token_hash};
-use crate::state::AppState;
+use crate::state::{AppState, Commit, HeldAccount};
 use crate::store::{Id, Invite, Org, OrgMember, ProjectMember, Tx, User, new_id};
 
 /// The longest organisation, project or account name (the columns' size).
@@ -173,35 +174,49 @@ struct NameIn {
 }
 
 /// The organisations of an account, each with the region it is in and where that is reached
-/// (both `null` with one database): what `GET /api/orgs` and `GET /api/me` answer. With one
-/// database these are the memberships themselves. A split server reads the directory's index,
-/// which has every region's (a change shows within seconds).
+/// (both `null` with one database): what `GET /api/orgs` and `GET /api/me` answer, by name. This
+/// database's are the memberships themselves. A split server adds the other regions' from the
+/// directory's index, where a change shows within seconds.
 pub(crate) async fn listed_orgs(state: &AppState, user: &str) -> Result<Vec<Value>, ApiError> {
-    if state.directory.is_none() {
-        return Ok(state
-            .store
-            .orgs_of_user(user)
-            .await?
-            .into_iter()
-            .map(|o| {
-                json!({"id": o.id, "name": o.name, "role": o.role, "members": o.members,
-                       "region": null, "api_base": null})
-            })
-            .collect());
-    }
-    let orgs = state.accounts.directory_orgs(user).await?;
-    let regions = state.regions().await?;
-    Ok(orgs
-        .into_iter()
+    let here = state.directory.as_ref().map(|directory| directory.region());
+    let regions = match here {
+        Some(_) => state.regions().await?,
+        None => Vec::new(),
+    };
+    let listed = |id: &str, name: &str, role: &str, members: i64, region: Option<&str>| {
+        let api_base = regions
+            .iter()
+            .find(|r| Some(r.id.as_str()) == region)
+            .map(|r| &r.api_base);
+        json!({"id": id, "name": name, "role": role, "members": members,
+               "region": region, "api_base": api_base})
+    };
+    let mine = state.store.orgs_of_user(user).await?;
+    // (With what each is sorted by: the name, then the id.)
+    let mut orgs: Vec<((String, String), Value)> = mine
+        .iter()
         .map(|o| {
-            let api_base = regions
-                .iter()
-                .find(|r| Some(&r.id) == o.region.as_ref())
-                .map(|r| &r.api_base);
-            json!({"id": o.id, "name": o.name, "role": o.role, "members": o.members,
-                   "region": o.region, "api_base": api_base})
+            let shown = listed(&o.id, &o.name, &o.role, o.members, here);
+            ((o.name.clone(), o.id.clone()), shown)
         })
-        .collect())
+        .collect();
+    if let Some(here) = here {
+        let mine: HashSet<&str> = mine.iter().map(|o| o.id.as_str()).collect();
+        for o in state.accounts.directory_orgs(user).await? {
+            // (A row can lack its region: then this database says whether it is its own.)
+            let ours = match o.region.as_deref() {
+                Some(region) => region == here,
+                None => state.store.org_by_id(&o.id).await?.is_some(),
+            };
+            if ours || mine.contains(o.id.as_str()) {
+                continue;
+            }
+            let shown = listed(&o.id, &o.name, &o.role, o.members, o.region.as_deref());
+            orgs.push(((o.name, o.id), shown));
+        }
+        orgs.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    Ok(orgs.into_iter().map(|(_, shown)| shown).collect())
 }
 
 async fn list_orgs(
@@ -315,39 +330,17 @@ async fn create_org(
         Some(directory) => announce_org(&state, directory, &org, &user.id).await?,
         None => me,
     };
-    let mut tx = state.store.begin().await?;
-    project(&state, &mut *tx, &account).await?;
-    // The account's row is locked while it gains a membership, so that its own deletion (which
-    // locks it first) either sees the membership or is seen here.
-    still_there(&mut *tx, &user.id).await?;
-    tx.insert_org(&org).await?;
-    tx.insert_org_member(&OrgMember {
-        org_id: org.id.clone(),
-        user_id: user.id.clone(),
-        role: OrgRole::Owner.as_str().to_owned(),
-        created_at: now,
-    })
-    .await?;
-    let made = IndexChange::Org {
-        org: org.id.clone(),
-        name: Some(org.name.clone()),
-        state: Some(OrgState::Active),
+    let (tx, held) = match found_org(&state, &ctx, &org, &user.id, account).await {
+        Ok(made) => made,
+        Err(e) => {
+            // Its commit was never tried: nothing of it can come.
+            forget(&state, &org.id).await;
+            return Err(e);
+        }
     };
-    let owner = IndexChange::Member {
-        org: org.id.clone(),
-        user: user.id.clone(),
-        role: Some(OrgRole::Owner),
-    };
-    index(&state, &mut *tx, &made).await?;
-    index(&state, &mut *tx, &owner).await?;
-    let event = Event::OrgCreated {
-        org: org.id.clone(),
-        by: user.id,
-    };
-    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &event).await?;
     let (after, made) = (state.clone(), org.id.clone());
     state
-        .commit_then(tx, |_| async {}, async move {
+        .commit_then(Commit::from(tx).holding(held), |_| async {}, async move {
             // Listed at once. (Should this fail, the job says so with the organisation's row.)
             if let Err(e) = activate(&after, &made).await {
                 tracing::warn!(org = %made, "a new organisation is not listed yet: {e:#}");
@@ -358,6 +351,67 @@ async fn create_org(
         StatusCode::CREATED,
         Json(json!({"id": org.id, "name": org.name, "role": "owner", "members": 1})),
     ))
+}
+
+/// The region's part of making an organisation, uncommitted, with the account held for its
+/// commit.
+async fn found_org(
+    state: &AppState,
+    ctx: &Context,
+    org: &Org,
+    user: &str,
+    account: User,
+) -> Result<(Box<dyn Tx>, Option<HeldAccount>), ApiError> {
+    // (The account as it is now, and locked until the region has committed.)
+    let held = state.hold_account(user).await?;
+    let account = held.as_ref().map_or(account, |held| held.account.clone());
+    let mut tx = state.store.begin().await?;
+    project(state, &mut *tx, &account).await?;
+    // The account's row is locked while it gains a membership, so that its own deletion (which
+    // locks it first) either sees the membership or is seen here.
+    still_there(&mut *tx, user).await?;
+    tx.insert_org(org).await?;
+    tx.insert_org_member(&OrgMember {
+        org_id: org.id.clone(),
+        user_id: user.to_owned(),
+        role: OrgRole::Owner.as_str().to_owned(),
+        created_at: org.created_at,
+    })
+    .await?;
+    let made = IndexChange::Org {
+        org: org.id.clone(),
+        name: Some(org.name.clone()),
+        state: Some(OrgState::Active),
+    };
+    let owner = IndexChange::Member {
+        org: org.id.clone(),
+        user: user.to_owned(),
+        role: Some(OrgRole::Owner),
+    };
+    index(state, &mut *tx, &made).await?;
+    index(state, &mut *tx, &owner).await?;
+    let event = Event::OrgCreated {
+        org: org.id.clone(),
+        by: user.to_owned(),
+    };
+    outbox::record(&mut *tx, state.ext.as_ref(), org.created_at, ctx, &event).await?;
+    Ok((tx, held))
+}
+
+/// On a split server, removes from the directory what announced an organisation that was not
+/// made. Should this fail, `directory.reconcile` does it.
+async fn forget(state: &AppState, org: &str) {
+    if state.directory.is_none() {
+        return;
+    }
+    let forgotten = async {
+        let mut tx = state.accounts.begin_accounts().await?;
+        tx.forget_creating_org(org).await?;
+        tx.commit().await
+    };
+    if let Err(e) = forgotten.await {
+        tracing::warn!(org = %org, "an organisation that was not made is still announced: {e:#}");
+    }
 }
 
 /// On a split server, marks in the directory an organisation that its region now has.
@@ -439,6 +493,16 @@ async fn set_member_role(
         .map_err(|_| ApiError::Unprocessable("role must be one of owner, admin, member".into()))?;
     require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Admin).await?;
     let turn = state.org_turn(&org_id).await?;
+    // The region's copy of an account can be behind: who may become an owner is asked of the
+    // directory, before the region's transaction holds any lock. (With one database a deleted
+    // account is nobody's member.)
+    let deleted = role == OrgRole::Owner
+        && state.directory.is_some()
+        && state
+            .accounts
+            .user_by_id(&user_id)
+            .await?
+            .is_none_or(|account| account.deleted_at.is_some());
     let mut tx = state.store.begin().await?;
     let mine = recheck_org(&mut *tx, &user.id, &org_id, OrgRole::Admin).await?;
     let Some(member) = tx.org_member(&org_id, &user_id).await? else {
@@ -453,17 +517,7 @@ async fn set_member_role(
     if old == OrgRole::Owner && role != OrgRole::Owner && tx.org_owner_count(&org_id).await? <= 1 {
         return Err(ApiError::Conflict(NEEDS_AN_OWNER.into()));
     }
-    // The region's copy of an account can be behind: who owns is asked of the directory. (With
-    // one database a deleted account is nobody's member.)
-    if role == OrgRole::Owner
-        && old != OrgRole::Owner
-        && state.directory.is_some()
-        && state
-            .accounts
-            .user_by_id(&user_id)
-            .await?
-            .is_none_or(|account| account.deleted_at.is_some())
-    {
+    if deleted && old != OrgRole::Owner {
         return Err(ApiError::Conflict(ACCOUNT_DELETED.into()));
     }
     tx.set_org_member_role(&org_id, &user_id, role.as_str())
@@ -1092,6 +1146,10 @@ async fn accept(
         return Err(ApiError::NotFound(INVITE_INVALID));
     };
     let turn = state.org_turn(approval.org()).await?;
+    // (The account as it is now, and locked until the region has committed: it may have been
+    // deleted since `me` was read, and its address taken by another.)
+    let held = state.hold_account(&me.id).await?;
+    let me = held.as_ref().map_or(me, |held| held.account.clone());
     let mut tx = state.store.begin().await?;
     let Some(invite) = find_invite(&mut *tx, Some(&body.token), &me.email, now).await? else {
         return Err(ApiError::NotFound(INVITE_INVALID));
@@ -1105,7 +1163,7 @@ async fn accept(
     accepted.record(&mut *tx, &state, now, &ctx).await?;
     state
         .commit_then(
-            (tx, turn),
+            Commit::from((tx, turn)).holding(held),
             |_| async {},
             accepted.notify(state.ext.clone(), ctx),
         )

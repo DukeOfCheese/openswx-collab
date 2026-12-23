@@ -1059,6 +1059,11 @@ dialects! {
         "SELECT id FROM users WHERE id = $1",
         "SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE";
 
+    /// [`crate::store::AccountTx::try_lock_user`].
+    TRY_LOCK_USER:
+        "SELECT id FROM users WHERE id = $1",
+        "SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE SKIP LOCKED";
+
     /// [`crate::store::AccountTx::lock_region_cursor`].
     LOCK_REGION_CURSOR:
         "SELECT region FROM region_cursors WHERE region = $1",

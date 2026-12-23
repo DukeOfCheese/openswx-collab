@@ -65,6 +65,14 @@ pub async fn push_event(
     if state.directory.is_none() || events.is_empty() {
         return Ok(());
     }
+    let too_many = |event: &DirectoryEvent| {
+        matches!(event, DirectoryEvent::SessionsEnded { tokens, .. }
+            if tokens.len() > SESSIONS_PER_EVENT)
+    };
+    anyhow::ensure!(
+        !events.iter().any(too_many),
+        "a directory event names at most {SESSIONS_PER_EVENT} sessions"
+    );
     tx.lock_directory_events().await?;
     let now = state.clock.now();
     for event in events {
@@ -73,4 +81,31 @@ pub async fn push_event(
             .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// The stored format: what one version wrote another must read, and write alike.
+    #[test]
+    fn every_variant_reads_and_writes_as_it_is_stored() {
+        let stored = [
+            json!({"kind": "sessions_ended", "tokens": ["ab", "cd"], "code": 4401,
+                   "reason": "signed out"}),
+            json!({"kind": "user_changed", "user": "u1"}),
+            json!({"kind": "user_deleted", "user": "u1"}),
+            json!({"kind": "audit",
+                   "ctx": {"actor": "u1", "session_hash": "ab", "address": "192.0.2.1",
+                           "user_agent": "openswx", "client": "cli", "request_id": "r1"},
+                   "event": {"type": "member_removed", "org": "o1", "user": "u1", "by": "u2"}}),
+        ];
+        for row in stored {
+            let event: DirectoryEvent = serde_json::from_value(row.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&event).unwrap(), row);
+            assert_eq!(row["kind"], Value::from(event.kind()));
+        }
+    }
 }

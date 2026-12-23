@@ -4,6 +4,14 @@
 //! Here is also what keeps the two apart, checked before either is written: they are two
 //! databases (or two schemas), neither is the other kind, and a region's database belongs to one
 //! region.
+//!
+//! **Lock order over both** (with [`crate::store`]'s). The organisation's turn; then the
+//! account's row in the directory, when the region is about to give the account something
+//! (accepting an invite, founding an organisation), held until the region has committed; then the
+//! region's transaction. Nobody who holds a lock in a region waits for one in the directory: a
+//! deletion locks its account there first, and [`index::drain_index`] reads its rows without
+//! locking them. An account made by the request itself (registering with an invite) has no row to
+//! lock until the accounts commit, which comes after the region's locks: it is then only tried.
 
 pub mod events;
 pub mod index;
@@ -91,14 +99,17 @@ pub(crate) fn start(state: &AppState) {
     if state.directory.is_none() {
         return;
     }
-    state
-        .jobs()
-        .run_once(index::JOB, index::EVERY, |state, lease| async move {
+    state.jobs().run_once_or_else(
+        index::JOB,
+        index::EVERY,
+        |state, lease| async move {
             // (Held with the outbox's other job, so that a test can look at the rows.)
             let _running = state.room_hooks.outbox_hold.read().await;
             index::drain_index(&state, &lease).await?;
             Ok(())
-        });
+        },
+        |state| state.directory_index.not_holding(),
+    );
     state.jobs().run_once(
         reconcile::JOB,
         reconcile::EVERY,

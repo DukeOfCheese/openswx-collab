@@ -241,7 +241,6 @@ async fn test_oauth_sign_in() {
     );
     assert_eq!(exchange(&server, &back).await.0, StatusCode::BAD_REQUEST);
     let (bob, _) = sign_in(&server, "google", "bob").await;
-    server.drained().await;
     let orgs = server.get("/api/orgs", Some(&bob)).await.1;
     let ids: Vec<&str> = orgs
         .as_array()
@@ -982,7 +981,8 @@ async fn the_first_account_made_through_a_provider_is_the_admin_with_a_confirmed
     let me = server.get("/api/me", Some(&token)).await.1;
     assert_eq!(
         me,
-        json!({"id": id, "email": "ada@example.com", "name": "ada", "is_server_admin": true})
+        json!({"id": id, "email": "ada@example.com", "name": "ada", "is_server_admin": true,
+               "orgs": []})
     );
     assert_eq!(
         count(
@@ -1049,8 +1049,6 @@ async fn an_invite_carried_through_a_provider_gives_its_roles_once() {
     let (s, bob) = exchange(&server, &query(&location(&r))).await;
     assert_eq!(s, StatusCode::OK, "{bob}");
     let bob = bob["token"].as_str().unwrap();
-    // (A split server's list is the directory's index.)
-    server.drained().await;
     let orgs = server.get("/api/orgs", Some(bob)).await.1;
     assert_eq!(orgs[0]["role"], "admin");
     // (an organisation admin owns every project; the grant is kept as given)

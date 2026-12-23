@@ -146,6 +146,8 @@
 //! A transaction that takes more than one of these takes them in this order, and several of one
 //! kind in ascending id order, so that no two transactions wait for each other:
 //!
+//! 0. on a split server's directory, the region's `region_cursors` row
+//!    ([`AccountTx::lock_region_cursor`]);
 //! 1. the accounts lock ([`AccountTx::lock_accounts`], or [`AccountTx::user_count`] counting
 //!    none);
 //! 2. account rows ([`AccountTx::lock_user`], [`Tx::lock_person`]);
@@ -154,7 +156,15 @@
 //!    [`Tx::mark_project_documents_deleted`], [`Tx::move_folder_documents`], or changing one);
 //! 5. room lease rows ([`Tx::lock_room_lease`], [`Tx::take_room_lease`]);
 //! 6. everything else (journal rows, references, versions, memberships, folders, sessions …):
-//!    rows no transaction holds while it waits for a lock above.
+//!    rows no transaction holds while it waits for a lock above;
+//! 7. the directory's events ([`AccountTx::lock_directory_events`]), last: who holds it waits
+//!    for nothing more.
+//!
+//! **Two databases** (a split server). Neither sees a deadlock that goes through both, so the
+//! order holds across them: a transaction never waits for a lock of the directory while one in a
+//! region holds a lock (it may only try, [`AccountTx::try_lock_user`]). A request that needs both
+//! locks the account in the directory first and keeps that until the region has committed
+//! ([`crate::directory`]).
 //!
 //! So a deletion that cascades (a project, an organisation) first locks every document row it
 //! will remove, in id order ([`Tx::lock_documents`]), and the journal first locks the rows of
@@ -467,12 +477,12 @@ impl ExtensionSchema {
     }
 }
 
-/// Why a database cannot be used as it is.
 /// How a message says where a schema is.
 pub(crate) fn at_version(current: Option<i64>) -> String {
     current.map_or_else(|| "no version".to_owned(), |v| format!("version {v}"))
 }
 
+/// Why a database cannot be used as it is.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SchemaError {
     /// The schema is older than this binary and upgrading on start is turned off.
@@ -1351,6 +1361,11 @@ pub trait AccountTx: Send {
     /// Locks an account's row until the transaction ends and answers whether it exists: for
     /// decisions about what one account has (its last way to sign in).
     async fn lock_user(&mut self, id: &str) -> anyhow::Result<bool>;
+
+    /// [`AccountTx::lock_user`] without waiting: `false` also when another transaction holds the
+    /// row. For a caller that holds a lock in another database, where waiting could not be seen
+    /// as a deadlock.
+    async fn try_lock_user(&mut self, id: &str) -> anyhow::Result<bool>;
 
     /// How many server admins are not disabled.
     async fn active_admin_count(&mut self) -> anyhow::Result<u64>;

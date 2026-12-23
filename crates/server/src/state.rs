@@ -21,7 +21,7 @@ use crate::oauth::{HttpProviders, NoProviders, OAuthHttp};
 use crate::org_queue::{OrgQueue, OrgTurn};
 use crate::purge::Purger;
 use crate::sessions::Sessions;
-use crate::store::{AccountStore, AccountTx, PgStore, Store, Tx, WholeTx, new_id};
+use crate::store::{AccountStore, AccountTx, Id, PgStore, Store, Tx, User, WholeTx, new_id};
 use crate::uploads::Uploads;
 
 /// The server's shared state. Cloning is cheap: every field is shared.
@@ -84,6 +84,9 @@ pub struct AppState {
     pub job_set: Arc<crate::jobs::JobSet>,
     /// What this node remembers of the outbox's deliveries ([`crate::outbox`]).
     pub outbox: Arc<crate::outbox::Status>,
+    /// The same of the job that applies the outbox's rows to the directory's index
+    /// ([`crate::directory::index`]).
+    pub directory_index: Arc<crate::outbox::Status>,
     /// How many project copies run at once ([`crate::project_copy::COPIES_AT_ONCE`] permits).
     pub copies: Arc<tokio::sync::Semaphore>,
     /// The organisations with a copy running: each has at most one ([`crate::project_copy::OrgCopy`]).
@@ -176,6 +179,88 @@ impl PairTx {
 pub struct Commit {
     tx: Pending,
     turn: Option<OrgTurn>,
+    /// Released once `tx` has committed.
+    held: Option<HeldAccount>,
+    /// The new account whose gains in the region depend on it ([`Commit::rechecking`]).
+    recheck: Option<Id>,
+}
+
+impl Commit {
+    fn new(tx: Pending, turn: Option<OrgTurn>) -> Self {
+        Self {
+            tx,
+            turn,
+            held: None,
+            recheck: None,
+        }
+    }
+
+    /// Keeps the account locked in the directory until the transaction has committed
+    /// ([`AppState::hold_account`]).
+    pub(crate) fn holding(mut self, held: Option<HeldAccount>) -> Self {
+        self.held = held;
+        self
+    }
+
+    /// For [`AppState::commit_joining`] with a pair that makes the account `user` and gives it
+    /// something in the region: on a split server the region commits only if, after the accounts
+    /// did, the account can still be locked and may still sign in.
+    pub(crate) fn rechecking(mut self, user: &str) -> Self {
+        self.recheck = Some(user.to_owned());
+        self
+    }
+}
+
+/// An account's row, locked in a split server's directory until this is dropped or released.
+pub(crate) struct HeldAccount {
+    tx: Box<dyn AccountTx>,
+    /// The account as read under the lock.
+    pub(crate) account: User,
+}
+
+impl HeldAccount {
+    async fn release(self) {
+        // (Nothing was written: a failure ends the transaction and with it the lock.)
+        if let Err(e) = self.tx.commit().await {
+            tracing::debug!("the lock on an account ended with an error: {e:#}");
+        }
+    }
+}
+
+/// Commits the pair of a new account that gains something in the region: the accounts first
+/// (until then nobody else sees the account), then the region's under the account's lock, if it
+/// may still sign in. The region's transaction holds organisations' locks here, so that lock is
+/// only tried: whoever has it may be waiting for one of them.
+async fn commit_new_account(
+    accounts: Box<dyn AccountTx>,
+    region: Box<dyn Tx>,
+    directory: &dyn AccountStore,
+    user: &str,
+) -> anyhow::Result<PairCommitted> {
+    accounts.commit().await?;
+    let held = async {
+        let mut tx = directory.begin_accounts().await?;
+        let locked = tx.try_lock_user(user).await?;
+        let account = tx.user_by_id(user).await?;
+        anyhow::ensure!(
+            locked && account.is_some_and(|account| account.active()),
+            "the new account is in use or may no longer sign in"
+        );
+        Ok(tx)
+    };
+    let held = match held.await {
+        Ok(held) => held,
+        // (Dropping the region's transaction undoes it.)
+        Err(e) => return Ok(PairCommitted::AccountsOnly(e)),
+    };
+    let done = region.commit().await;
+    if let Err(e) = held.commit().await {
+        tracing::debug!("the lock on an account ended with an error: {e:#}");
+    }
+    Ok(match done {
+        Ok(()) => PairCommitted::Both,
+        Err(e) => PairCommitted::AccountsOnly(e),
+    })
 }
 
 /// The transaction of a [`Commit`].
@@ -199,55 +284,37 @@ impl Pending {
 
 impl From<Box<dyn Tx>> for Commit {
     fn from(tx: Box<dyn Tx>) -> Self {
-        Self {
-            tx: Pending::Region(tx),
-            turn: None,
-        }
+        Self::new(Pending::Region(tx), None)
     }
 }
 
 impl From<Box<dyn AccountTx>> for Commit {
     fn from(tx: Box<dyn AccountTx>) -> Self {
-        Self {
-            tx: Pending::Accounts(tx),
-            turn: None,
-        }
+        Self::new(Pending::Accounts(tx), None)
     }
 }
 
 impl From<PairTx> for Commit {
     fn from(tx: PairTx) -> Self {
-        Self {
-            tx: Pending::Pair(tx),
-            turn: None,
-        }
+        Self::new(Pending::Pair(tx), None)
     }
 }
 
 impl From<(PairTx, Option<OrgTurn>)> for Commit {
     fn from((tx, turn): (PairTx, Option<OrgTurn>)) -> Self {
-        Self {
-            tx: Pending::Pair(tx),
-            turn,
-        }
+        Self::new(Pending::Pair(tx), turn)
     }
 }
 
 impl From<(Box<dyn Tx>, OrgTurn)> for Commit {
     fn from((tx, turn): (Box<dyn Tx>, OrgTurn)) -> Self {
-        Self {
-            tx: Pending::Region(tx),
-            turn: Some(turn),
-        }
+        Self::new(Pending::Region(tx), Some(turn))
     }
 }
 
 impl From<(Box<dyn Tx>, Option<OrgTurn>)> for Commit {
     fn from((tx, turn): (Box<dyn Tx>, Option<OrgTurn>)) -> Self {
-        Self {
-            tx: Pending::Region(tx),
-            turn,
-        }
+        Self::new(Pending::Region(tx), turn)
     }
 }
 
@@ -372,6 +439,7 @@ impl AppState {
             limits,
             job_set: Arc::default(),
             outbox: Arc::default(),
+            directory_index: Arc::default(),
             copies: Arc::new(tokio::sync::Semaphore::new(
                 crate::project_copy::COPIES_AT_ONCE,
             )),
@@ -509,7 +577,7 @@ impl AppState {
         A: Future<Output = T> + Send + 'static,
     {
         let gate = self.room_hooks.after_commit.clone();
-        let Commit { tx, turn } = tx.into();
+        let Commit { tx, turn, held, .. } = tx.into();
         self.detached(async move {
             // (A pair of which only the accounts committed is an error too.)
             let committed = tx.commit().await.and_then(|committed| match committed {
@@ -518,7 +586,11 @@ impl AppState {
                     Err(e.context("the accounts committed; the region's commit failed"))
                 }
             });
-            // The organisation's next request may begin: what follows holds no transaction.
+            // The account and then the organisation's next request are free: what follows
+            // holds no transaction.
+            if let Some(held) = held {
+                held.release().await;
+            }
             drop(turn);
             gate.pass().await;
             let outcome = if committed.is_ok() {
@@ -539,6 +611,9 @@ impl AppState {
     /// gains in the region (registering, a browser sign-in), and which revokes nothing: when, on
     /// a split server, the accounts commit and the region's does not, that is a success too.
     /// `announcing` is told whether the region's part was committed, and that is the answer.
+    ///
+    /// `false` (which a client is told as `"joined": false`) can be wrong when only the answer to
+    /// the region's commit was lost: a client should then read the list of its organisations.
     pub(crate) async fn commit_joining<F, A>(
         &self,
         tx: impl Into<Commit>,
@@ -549,9 +624,17 @@ impl AppState {
         A: Future<Output = ()> + Send + 'static,
     {
         let gate = self.room_hooks.after_commit.clone();
-        let Commit { tx, turn } = tx.into();
+        let Commit {
+            tx, turn, recheck, ..
+        } = tx.into();
+        let directory = self.directory.as_ref().map(|_| self.accounts.clone());
         self.detached(async move {
-            let committed = tx.commit().await;
+            let committed = match (tx, recheck, directory) {
+                (Pending::Pair(PairTx::Two { accounts, region }), Some(user), Some(store)) => {
+                    commit_new_account(accounts, region, store.as_ref(), &user).await
+                }
+                (tx, ..) => tx.commit().await,
+            };
             drop(turn);
             gate.pass().await;
             let joined = match committed? {
@@ -568,6 +651,22 @@ impl AppState {
             Ok(joined)
         })
         .await
+    }
+
+    /// On a split server, locks the account's row in the directory and reads it there anew; 401
+    /// if it may no longer sign in. `None` with one database, where the request's own
+    /// transaction locks the row. Taken after the organisation's turn and before the region's
+    /// transaction (the lock order of [`crate::directory`]).
+    pub(crate) async fn hold_account(&self, user: &str) -> Result<Option<HeldAccount>, ApiError> {
+        if self.directory.is_none() {
+            return Ok(None);
+        }
+        let mut tx = self.accounts.begin_accounts().await?;
+        tx.lock_user(user).await?;
+        match tx.user_by_id(user).await? {
+            Some(account) if account.active() => Ok(Some(HeldAccount { tx, account })),
+            _ => Err(ApiError::Unauthorized),
+        }
     }
 
     /// Runs `work` in a tracked task of its own, which a dropped caller does not cancel.
@@ -705,6 +804,7 @@ impl AppState {
         // the drain, which may be long.)
         self.job_set.stop().await;
         self.outbox.not_holding();
+        self.directory_index.not_holding();
         // One deadline for both writes, so the accept loop is held for `DRAIN_ROW_WAIT` at most.
         let both = tokio::time::timeout(DRAIN_ROW_WAIT, async {
             tokio::join!(

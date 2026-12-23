@@ -508,6 +508,10 @@ macro_rules! store_impl {
                 q::lock_user(self.conn(), id).await
             }
 
+            async fn try_lock_user(&mut self, id: &str) -> Result<bool> {
+                q::try_lock_user(self.conn(), id).await
+            }
+
             async fn active_admin_count(&mut self) -> Result<u64> {
                 q::active_admin_count(self.conn()).await
             }
@@ -3018,6 +3022,14 @@ macro_rules! store_impl {
             pub async fn lock_accounts(c: &mut $Conn) -> Result<()> {
                 sqlx::query(sql::$dialect::LOCK_ACCOUNTS).execute(c).await?;
                 Ok(())
+            }
+
+            pub async fn try_lock_user(c: &mut $Conn, id: &str) -> Result<bool> {
+                let found: Option<Id> = sqlx::query_scalar(sql::$dialect::TRY_LOCK_USER)
+                    .bind(id)
+                    .fetch_optional(c)
+                    .await?;
+                Ok(found.is_some())
             }
 
             pub async fn lock_user(c: &mut $Conn, id: &str) -> Result<bool> {

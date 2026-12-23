@@ -119,16 +119,18 @@ pub async fn index(state: &AppState, tx: &mut dyn Tx, change: &IndexChange) -> a
 
 /// The changes `rows` hold, up to the first this version cannot read (a newer node's): passing
 /// over it would apply what comes after it out of order.
-fn readable(rows: &[OutboxRow]) -> Vec<(i64, IndexChange)> {
+fn readable(state: &AppState, rows: &[OutboxRow]) -> Vec<(i64, IndexChange)> {
     let mut changes = Vec::new();
     for row in rows {
         let Ok(change) = serde_json::from_str(&row.payload) else {
-            tracing::warn!(
-                id = row.id,
-                kind = %row.kind,
-                "a row for the directory's index cannot be read by this version; it and those \
-                 after it wait for one that can"
-            );
+            if state.directory_index.say_stopped(row.id, state.clock.now()) {
+                tracing::warn!(
+                    id = row.id,
+                    kind = %row.kind,
+                    "a row for the directory's index cannot be read by this version; it and \
+                     those after it wait for one that can"
+                );
+            }
             break;
         };
         changes.push((row.id, change));
@@ -155,7 +157,11 @@ pub async fn drain_index(state: &AppState, lease: &JobLease) -> anyhow::Result<u
     let mut applied = 0;
     loop {
         // (Looked at first: an idle server opens no transaction in the directory.)
-        if state.store.outbox_after(&KINDS, 0, 1).await?.is_empty() {
+        let first = state.store.outbox_after(&KINDS, 0, 1).await?;
+        // (Told before the applying, which may fail.)
+        let oldest = first.first().map(|row| row.created_at);
+        state.directory_index.waiting(oldest, state.clock.now());
+        if first.is_empty() {
             break;
         }
         let mut tx = state.accounts.begin_accounts().await?;
@@ -166,7 +172,7 @@ pub async fn drain_index(state: &AppState, lease: &JobLease) -> anyhow::Result<u
         // Read under the lock: what another drain has applied and deleted is not applied again
         // after something newer.
         let rows = state.store.outbox_after(&KINDS, 0, OUTBOX_BATCH).await?;
-        let changes = readable(&rows);
+        let changes = readable(state, &rows);
         if changes.is_empty() {
             break;
         }
@@ -209,9 +215,39 @@ pub async fn drain_index(state: &AppState, lease: &JobLease) -> anyhow::Result<u
         tx.delete_outbox(&done).await?;
         tx.commit().await?;
         applied += done.len() as u64;
+        let left = rows.get(done.len()).map(|row| row.created_at);
+        state.directory_index.waiting(left, state.clock.now());
         if done.len() < rows.len() || i64::try_from(rows.len())? < OUTBOX_BATCH {
             break;
         }
     }
     Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// The stored format (the outbox's payloads).
+    #[test]
+    fn every_change_reads_and_writes_as_it_is_stored() {
+        let stored = [
+            json!({"kind": "member", "org": "o1", "user": "u1", "role": "owner"}),
+            json!({"kind": "member", "org": "o1", "user": "u1", "role": "admin"}),
+            json!({"kind": "member", "org": "o1", "user": "u1", "role": "member"}),
+            json!({"kind": "member", "org": "o1", "user": "u1", "role": null}),
+            json!({"kind": "org", "org": "o1", "name": "Robotics", "state": "creating"}),
+            json!({"kind": "org", "org": "o1", "name": null, "state": "active"}),
+            json!({"kind": "org", "org": "o1", "name": null, "state": "ownerless"}),
+            json!({"kind": "org", "org": "o1", "name": null, "state": null}),
+            json!({"kind": "account_region", "user": "u1"}),
+        ];
+        for row in stored {
+            let change: IndexChange = serde_json::from_value(row.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&change).unwrap(), row);
+            assert_eq!(row["kind"], change.kind());
+        }
+    }
 }

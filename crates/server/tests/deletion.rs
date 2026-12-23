@@ -168,10 +168,6 @@ async fn a_big_deletion_delays_nobody_elses_journal() {
         started.elapsed()
     );
     // Gone for everyone at once, with every row still there.
-    // (A split server's list is the directory's index.)
-    // (A flaky server holds the outbox from the start.)
-    server.release_outbox();
-    server.drained().await;
     let (status, orgs) = server.get("/api/orgs", Some(&w.admin)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(orgs.as_array().unwrap().len(), 1, "{orgs}");
@@ -514,10 +510,6 @@ async fn what_is_deleted_is_gone_at_once_on_every_route() {
             "{method} {path}"
         );
     }
-    // (A split server's list is the directory's index.)
-    // (A flaky server holds the outbox from the start.)
-    server.release_outbox();
-    server.drained().await;
     let (_, orgs) = server.get("/api/orgs", Some(&w.admin)).await;
     assert_eq!(orgs.as_array().unwrap().len(), 1, "{orgs}");
     let (status, _) = server
@@ -675,8 +667,6 @@ async fn the_purger_goes_on_after_a_restart_and_leaves_nothing() {
 
     let server = server.restart().await;
     // Still gone for everyone, before and after the new server has finished the work.
-    // (A split server's list is the directory's index.)
-    server.drained().await;
     let (_, orgs) = server.get("/api/orgs", Some(&w.admin)).await;
     assert_eq!(orgs.as_array().unwrap().len(), 1, "{orgs}");
     server.purged().await;
@@ -737,8 +727,6 @@ async fn rows_wait_for_their_files_when_storage_fails() {
     assert!(server.state.purger.busy());
     assert_eq!(count(&server, "SELECT COUNT(*) FROM documents").await, 1);
     assert_eq!(server.stored_under(&format!("docs/{doc}/")).await.len(), 1);
-    // (A split server's list is the directory's index.)
-    server.drained().await;
     let (_, orgs) = server.get("/api/orgs", Some(&w.admin)).await;
     assert_eq!(orgs, json!([]));
     blobs.fail_delete(false);

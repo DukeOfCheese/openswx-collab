@@ -104,7 +104,7 @@ use crate::routes::orgs::{
     Accepted, Approval, accept_invite, approve_invite_by_hash, find_invite_by_hash,
 };
 use crate::security::{clean_email, new_token, token_hash};
-use crate::state::{AppState, PairTx};
+use crate::state::{AppState, Commit, PairTx};
 use crate::store::{AccountTx, LoginCode, OAuthIdentity, OAuthState, User, new_id};
 
 /// How long a started sign-in waits for the browser to come back from the provider.
@@ -819,9 +819,16 @@ async fn sign_in_once(
             user: user.id.clone(),
             provider: provider.name().to_owned(),
         };
-        outbox::record_account(state, tx.accounts(), now, &ctx, &registered).await?;
+        // (The order as in registering with a password.)
+        let split = state.directory.is_some();
+        if !split {
+            outbox::record_account(state, tx.accounts(), now, &ctx, &registered).await?;
+        }
         if let Some(accepted) = &accepted {
             accepted.record(tx.region(), state, now, &ctx).await?;
+        }
+        if split {
+            outbox::record_account(state, tx.accounts(), now, &ctx, &registered).await?;
         }
     }
     if attached {
@@ -833,8 +840,12 @@ async fn sign_in_once(
     }
     let ext = state.ext.clone();
     // (If only the region's commit fails, the sign-in stands and the invite is unused.)
+    let mut commit = Commit::from((tx, turn));
+    if accepted.is_some() {
+        commit = commit.rechecking(&user.id);
+    }
     state
-        .commit_joining((tx, turn), move |joined| async move {
+        .commit_joining(commit, move |joined| async move {
             if let Some(accepted) = accepted.filter(|_| joined) {
                 accepted.notify(ext, ctx).await;
             }

@@ -58,7 +58,7 @@ impl Status {
     }
 
     /// Notes the oldest waiting row by when it was written.
-    fn waiting(&self, written: Option<f64>, now: f64) {
+    pub(crate) fn waiting(&self, written: Option<f64>, now: f64) {
         let age = written.map_or(0.0, |written| (now - written).max(0.0));
         self.oldest.store(age.to_bits(), Ordering::Relaxed);
     }
@@ -70,7 +70,7 @@ impl Status {
 
     /// Whether to say now that the row `id` stops the delivery: when it is not the row last said
     /// to, and every [`STOPPED_AGAIN`] seconds while it is.
-    fn say_stopped(&self, id: i64, now: f64) -> bool {
+    pub(crate) fn say_stopped(&self, id: i64, now: f64) -> bool {
         let mut stopped = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
         // (A clock set back says it again rather than falling silent.)
         let said = stopped

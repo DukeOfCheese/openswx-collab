@@ -584,7 +584,8 @@ async fn a_panicking_me_info_leaves_api_me_whole() {
     assert_eq!(status, StatusCode::OK, "{me}");
     assert_eq!(
         me,
-        json!({"id": id, "email": "ada@example.com", "name": "ada", "is_server_admin": true})
+        json!({"id": id, "email": "ada@example.com", "name": "ada", "is_server_admin": true,
+               "orgs": []})
     );
 }
 

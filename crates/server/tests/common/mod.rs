@@ -769,13 +769,30 @@ impl TestServer {
         journal: impl FnOnce(&Arc<dyn Store>) -> JournalWriter,
         state: impl FnOnce(&mut AppState),
     ) -> (Self, Arc<FlakyStore>) {
+        Self::start_flaky_split(Split::AsAsked, settings, journal, state).await
+    }
+
+    /// [`TestServer::start_flaky`] for a split server, whatever `OSWX_TEST_SPLIT` says.
+    /// PostgreSQL only.
+    pub async fn start_split_flaky(
+        settings: impl FnOnce(&mut Settings),
+    ) -> (Self, Arc<FlakyStore>) {
+        Self::start_flaky_split(Split::Own, settings, new_journal, |_| {}).await
+    }
+
+    async fn start_flaky_split(
+        split: Split,
+        settings: impl FnOnce(&mut Settings),
+        journal: impl FnOnce(&Arc<dyn Store>) -> JournalWriter,
+        state: impl FnOnce(&mut AppState),
+    ) -> (Self, Arc<FlakyStore>) {
         let mut handle = None;
         // The outbox is held from the start: its job commits (to claim its lease, every second),
         // and a test that shuts or fails commits means the requests' own.
         let mut held = None;
         let mut server = Self::start_inner(
             Arc::new(NoExtensions),
-            Split::AsAsked,
+            split,
             settings,
             |s| {
                 let mut flaky = FlakyStore::new(s.store.clone());
@@ -3122,6 +3139,10 @@ impl<T: AccountTx + ?Sized> AccountTx for FlakyTx<T> {
 
     async fn lock_user(&mut self, id: &str) -> anyhow::Result<bool> {
         self.inner.lock_user(id).await
+    }
+
+    async fn try_lock_user(&mut self, id: &str) -> anyhow::Result<bool> {
+        self.inner.try_lock_user(id).await
     }
 
     async fn active_admin_count(&mut self) -> anyhow::Result<u64> {

@@ -80,8 +80,6 @@ async fn test_invite_joins_org_and_project_once() {
     let (bob, _) = server
         .register_invited("bob@example.com", None, &token)
         .await;
-    // (A split server's list is the directory's index.)
-    server.drained().await;
     assert_eq!(
         roles(&server.get("/api/orgs", Some(&bob)).await.1),
         ["member"]
@@ -152,7 +150,6 @@ async fn test_existing_account_accepts_a_link_invite() {
         accept(&server, &bob, link_token).await.0,
         StatusCode::NOT_FOUND
     );
-    server.drained().await;
     let orgs = server.get("/api/orgs", Some(&bob)).await.1;
     let by_name: Vec<(&str, &str)> = orgs
         .as_array()
@@ -357,7 +354,6 @@ async fn organisations_are_listed_with_their_members_and_only_owners_rename_them
         .post("/api/orgs", Some(&w.admin), json!({"name": "  Alpha  "}))
         .await;
     assert_eq!(second["name"], "Alpha", "the name is trimmed");
-    server.drained().await;
     let list = server.get("/api/orgs", Some(&w.admin)).await.1;
     // (One database has no regions.)
     let (region, api_base) = match &server.state.directory {
@@ -856,7 +852,6 @@ async fn in_open_registration_an_invite_for_another_address_is_ignored() {
     let (bob, _) = server
         .register_invited("bob@example.com", None, inv["token"].as_str().unwrap())
         .await;
-    server.drained().await;
     assert_eq!(
         roles(&server.get("/api/orgs", Some(&bob)).await.1),
         ["member"]
@@ -1166,7 +1161,6 @@ async fn another_organisations_ids_answer_exactly_as_missing_ones() {
             .unwrap()
             .is_some()
     );
-    server.drained().await;
     let orgs = server.get("/api/orgs", Some(&eve)).await.1;
     assert_eq!(orgs.as_array().unwrap().len(), 1);
 }
@@ -1545,6 +1539,13 @@ async fn the_organisation_queries_read_back_what_they_wrote() {
     };
     let (a, b) = ("a".repeat(32), "b".repeat(32));
     let mut tx: Box<dyn Tx> = store.begin().await.unwrap();
+    // (A split server's region has a copy of each account that gains something in it.)
+    for user in [&ada, &bob] {
+        let account = server.state.accounts.user_by_id(user).await.unwrap();
+        oswx_server::directory::projection::project(&server.state, &mut *tx, &account.unwrap())
+            .await
+            .unwrap();
+    }
     tx.insert_org(&org("a", "Alpha")).await.unwrap();
     tx.insert_org(&org("b", "Beta")).await.unwrap();
     tx.insert_org_member(&member("a", &ada, "owner"))

@@ -44,7 +44,8 @@ async fn test_first_account_is_admin_then_invite_only() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         me,
-        json!({"id": admin_id, "email": "ada@example.com", "name": "ada", "is_server_admin": true})
+        json!({"id": admin_id, "email": "ada@example.com", "name": "ada", "is_server_admin": true,
+               "orgs": []})
     );
     assert_eq!(
         server.get("/api/server", None).await.1["registration"],
@@ -818,7 +819,10 @@ async fn a_patch_answers_the_account_as_it_now_is() {
         me,
         json!({"id": id, "email": "ada@example.com", "name": "Ada L", "is_server_admin": true})
     );
-    assert_eq!(server.get("/api/me", Some(&token)).await.1, me);
+    // (`GET` also says which organisations.)
+    let mut listed = me;
+    listed["orgs"] = json!([]);
+    assert_eq!(server.get("/api/me", Some(&token)).await.1, listed);
     server.login("ada@example.com", "a new password").await;
 }
 

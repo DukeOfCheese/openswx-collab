@@ -46,7 +46,7 @@ use crate::security::{
     verify_password,
 };
 use crate::sessions::LABEL_MAX;
-use crate::state::{AppState, Committed};
+use crate::state::{AppState, Commit, Committed};
 use crate::store::{AccountTx, PasswordReset, Session, User, new_id};
 
 /// The longest email address accepted (the column's size).
@@ -228,14 +228,26 @@ async fn register(
     let registered = Event::Registered {
         user: user.id.clone(),
     };
-    outbox::record_account(&state, tx.accounts(), now, &ctx, &registered).await?;
+    // With one database the account's event comes first. On a split server it is written in
+    // the directory, whose events' lock is the last to be taken.
+    let split = state.directory.is_some();
+    if !split {
+        outbox::record_account(&state, tx.accounts(), now, &ctx, &registered).await?;
+    }
     if let Some(accepted) = &accepted {
         accepted.record(tx.region(), &state, now, &ctx).await?;
     }
+    if split {
+        outbox::record_account(&state, tx.accounts(), now, &ctx, &registered).await?;
+    }
     let ext = state.ext.clone();
     let invited = accepted.is_some();
+    let mut commit = Commit::from((tx, turn));
+    if invited {
+        commit = commit.rechecking(&user.id);
+    }
     let joined = state
-        .commit_joining((tx, turn), move |joined| async move {
+        .commit_joining(commit, move |joined| async move {
             if let Some(accepted) = accepted.filter(|_| joined) {
                 accepted.notify(ext, ctx).await;
             }
@@ -527,10 +539,7 @@ async fn me(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Val
         },
     );
     let mut out = me_out(&account);
-    // (Not there for an account that is in no organisation.)
-    if !orgs.is_empty() {
-        out["orgs"] = Value::Array(orgs);
-    }
+    out["orgs"] = Value::Array(orgs);
     // The extension adds keys; the server's own are never replaced.
     if let (Some(out), Value::Object(extra)) = (out.as_object_mut(), extra) {
         for (key, value) in extra {
