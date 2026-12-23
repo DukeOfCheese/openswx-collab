@@ -140,8 +140,8 @@ pub(crate) fn clean_name(name: &str) -> Result<String, ApiError> {
 /// account that may sign in: one deleted (or disabled) while the request was on its way gains
 /// nothing.
 async fn still_there(tx: &mut dyn Tx, user: &str) -> Result<(), ApiError> {
-    tx.lock_user(user).await?;
-    match tx.user_by_id(user).await? {
+    tx.lock_person(user).await?;
+    match tx.person_by_id(user).await? {
         Some(account) if account.active() => Ok(()),
         _ => Err(ApiError::Unauthorized),
     }
@@ -150,7 +150,7 @@ async fn still_there(tx: &mut dyn Tx, user: &str) -> Result<(), ApiError> {
 /// The signed-in account's row (401 if it vanished since the session was checked).
 pub(crate) async fn load_user(state: &AppState, user: &CurrentUser) -> Result<User, ApiError> {
     state
-        .store
+        .accounts
         .user_by_id(&user.id)
         .await?
         .ok_or(ApiError::Unauthorized)

@@ -347,7 +347,7 @@ async fn create_version(
     }
     let author_name = state
         .store
-        .user_by_id(&user.id)
+        .person_by_id(&user.id)
         .await?
         .map(|u| u.name)
         .unwrap_or_default();
@@ -577,7 +577,7 @@ async fn restore(
     };
     let author_name = state
         .store
-        .user_by_id(&user.id)
+        .person_by_id(&user.id)
         .await?
         .map(|u| u.name)
         .unwrap_or_default();

@@ -15,7 +15,7 @@ pub const HEALTH: &str = "SELECT 1";
 pub const APPLIED_MIGRATIONS: &str =
     "SELECT version, checksum FROM _sqlx_migrations WHERE success = $1 ORDER BY version";
 
-/// [`super::Store::user_count`]: every account, deleted and disabled ones included.
+/// [`super::AccountStore::user_count`]: every account, deleted and disabled ones included.
 pub const USER_COUNT: &str = "SELECT COUNT(*) FROM users";
 
 /// The columns of a [`super::User`], in order.
@@ -25,32 +25,32 @@ macro_rules! user_columns {
     };
 }
 
-/// [`super::Tx::insert_user`].
+/// [`super::AccountTx::insert_user`].
 pub const INSERT_USER: &str = concat!(
     "INSERT INTO users (",
     user_columns!(),
     ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
 );
 
-/// [`super::Store::user_by_id`], [`super::Tx::user_by_id`].
+/// [`super::AccountStore::user_by_id`], [`super::AccountTx::user_by_id`].
 pub const USER_BY_ID: &str = concat!("SELECT ", user_columns!(), " FROM users WHERE id = $1");
 
-/// [`super::Store::user_by_email`], [`super::Tx::user_by_email`].
+/// [`super::AccountStore::user_by_email`], [`super::AccountTx::user_by_email`].
 pub const USER_BY_EMAIL: &str = concat!("SELECT ", user_columns!(), " FROM users WHERE email = $1");
 
-/// [`super::Tx::set_user_name`].
+/// [`super::AccountTx::set_user_name`].
 pub const SET_USER_NAME: &str = "UPDATE users SET name = $2 WHERE id = $1";
 
-/// [`super::Tx::set_user_password`].
+/// [`super::AccountTx::set_user_password`].
 pub const SET_USER_PASSWORD: &str = "UPDATE users SET password_hash = $2 WHERE id = $1";
 
-/// [`super::Tx::set_user_email_verified`].
+/// [`super::AccountTx::set_user_email_verified`].
 pub const SET_USER_EMAIL_VERIFIED: &str = "UPDATE users SET email_verified = $2 WHERE id = $1";
 
-/// [`super::Tx::set_user_disabled`].
+/// [`super::AccountTx::set_user_disabled`].
 pub const SET_USER_DISABLED: &str = "UPDATE users SET disabled = $2 WHERE id = $1";
 
-/// [`super::Tx::set_user_admin`].
+/// [`super::AccountTx::set_user_admin`].
 pub const SET_USER_ADMIN: &str = "UPDATE users SET is_server_admin = $2 WHERE id = $1";
 
 /// The extension's migrations a database has had, in order.
@@ -97,88 +97,89 @@ pub const INSERT_OUTBOX: &str = "INSERT INTO event_outbox \
 /// [`super::Tx::delete_outbox`], completed by [`in_list`] with one placeholder per id.
 pub const DELETE_OUTBOX: &str = "DELETE FROM event_outbox WHERE id IN ";
 
-/// [`super::Tx::insert_session`].
+/// [`super::AccountTx::insert_session`].
 pub const INSERT_SESSION: &str = "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, label) \
      VALUES ($1, $2, $3, $4, $5)";
 
-/// [`super::Store::session_by_hash`].
+/// [`super::AccountStore::session_by_hash`].
 pub const SESSION_BY_HASH: &str = "SELECT token_hash, user_id, created_at, expires_at, label FROM sessions \
      WHERE token_hash = $1";
 
-/// [`super::Tx::delete_session`].
+/// [`super::AccountTx::delete_session`].
 pub const DELETE_SESSION: &str = "DELETE FROM sessions WHERE token_hash = $1";
 
-/// [`super::Tx::delete_user_sessions`].
-pub const DELETE_USER_SESSIONS: &str = "DELETE FROM sessions WHERE user_id = $1";
+/// [`super::AccountTx::delete_user_sessions`].
+pub const DELETE_USER_SESSIONS: &str =
+    "DELETE FROM sessions WHERE user_id = $1 RETURNING token_hash";
 
-/// [`super::Tx::delete_other_user_sessions`].
+/// [`super::AccountTx::delete_other_user_sessions`].
 pub const DELETE_OTHER_USER_SESSIONS: &str =
-    "DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2";
+    "DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2 RETURNING token_hash";
 
-/// [`super::Tx::delete_expired_user_sessions`].
+/// [`super::AccountTx::delete_expired_user_sessions`].
 pub const DELETE_EXPIRED_USER_SESSIONS: &str =
     "DELETE FROM sessions WHERE user_id = $1 AND expires_at < $2";
 
-/// [`super::Tx::insert_password_reset`].
+/// [`super::AccountTx::insert_password_reset`].
 pub const INSERT_PASSWORD_RESET: &str =
     "INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES ($1, $2, $3)";
 
-/// [`super::Store::password_reset_by_hash`].
+/// [`super::AccountStore::password_reset_by_hash`].
 pub const PASSWORD_RESET_BY_HASH: &str =
     "SELECT token_hash, user_id, expires_at FROM password_resets WHERE token_hash = $1";
 
-/// [`super::Tx::take_password_reset`]: deletes the row and answers it (`RETURNING` is in both
+/// [`super::AccountTx::take_password_reset`]: deletes the row and answers it (`RETURNING` is in both
 /// SQLite 3.35+ and PostgreSQL).
 pub const TAKE_PASSWORD_RESET: &str = "DELETE FROM password_resets WHERE token_hash = $1 \
      RETURNING token_hash, user_id, expires_at";
 
-/// [`super::Tx::delete_user_password_resets`].
+/// [`super::AccountTx::delete_user_password_resets`].
 pub const DELETE_USER_PASSWORD_RESETS: &str = "DELETE FROM password_resets WHERE user_id = $1";
 
-/// [`super::Tx::delete_expired_password_resets`].
+/// [`super::AccountTx::delete_expired_password_resets`].
 pub const DELETE_EXPIRED_PASSWORD_RESETS: &str =
     "DELETE FROM password_resets WHERE expires_at < $1";
 
 // ------------------------------------------------------------------ sign-in through a provider
 
-/// [`super::Store::oauth_identity`], [`super::Tx::oauth_identity`].
+/// [`super::AccountStore::oauth_identity`], [`super::AccountTx::oauth_identity`].
 pub const OAUTH_IDENTITY: &str = "SELECT provider, subject, user_id FROM oauth_identities \
      WHERE provider = $1 AND subject = $2";
 
-/// [`super::Store::user_identities`], [`super::Tx::user_identities`].
+/// [`super::AccountStore::user_identities`], [`super::AccountTx::user_identities`].
 pub const USER_IDENTITIES: &str = "SELECT provider, subject, user_id FROM oauth_identities \
      WHERE user_id = $1 ORDER BY provider, subject";
 
-/// [`super::Tx::insert_oauth_identity`].
+/// [`super::AccountTx::insert_oauth_identity`].
 pub const INSERT_OAUTH_IDENTITY: &str =
     "INSERT INTO oauth_identities (provider, subject, user_id) VALUES ($1, $2, $3)";
 
-/// [`super::Tx::delete_user_identities`].
+/// [`super::AccountTx::delete_user_identities`].
 pub const DELETE_USER_IDENTITIES: &str =
     "DELETE FROM oauth_identities WHERE user_id = $1 AND provider = $2";
 
-/// [`super::Tx::insert_oauth_state`].
+/// [`super::AccountTx::insert_oauth_state`].
 pub const INSERT_OAUTH_STATE: &str = "INSERT INTO oauth_states \
      (state_hash, provider, redirect_uri, invite, challenge, link_user_id, expires_at) \
      VALUES ($1, $2, $3, $4, $5, $6, $7)";
 
-/// [`super::Tx::take_oauth_state`].
+/// [`super::AccountTx::take_oauth_state`].
 pub const TAKE_OAUTH_STATE: &str = "DELETE FROM oauth_states WHERE state_hash = $1 \
      RETURNING state_hash, provider, redirect_uri, invite, challenge, link_user_id, expires_at";
 
-/// [`super::Tx::delete_expired_oauth_states`].
+/// [`super::AccountTx::delete_expired_oauth_states`].
 pub const DELETE_EXPIRED_OAUTH_STATES: &str = "DELETE FROM oauth_states WHERE expires_at < $1";
 
-/// [`super::Tx::insert_login_code`].
+/// [`super::AccountTx::insert_login_code`].
 pub const INSERT_LOGIN_CODE: &str = "INSERT INTO login_codes \
      (code_hash, user_id, challenge, link_provider, link_subject, link_email, expires_at) \
      VALUES ($1, $2, $3, $4, $5, $6, $7)";
 
-/// [`super::Tx::take_login_code`].
+/// [`super::AccountTx::take_login_code`].
 pub const TAKE_LOGIN_CODE: &str = "DELETE FROM login_codes WHERE code_hash = $1 \
      RETURNING code_hash, user_id, challenge, link_provider, link_subject, link_email, expires_at";
 
-/// [`super::Tx::delete_expired_login_codes`].
+/// [`super::AccountTx::delete_expired_login_codes`].
 pub const DELETE_EXPIRED_LOGIN_CODES: &str = "DELETE FROM login_codes WHERE expires_at < $1";
 
 // ------------------------------------------------------------------ organisations
@@ -768,44 +769,44 @@ pub const LIVE_NODES: &str = "SELECT node_id, address, state, started_at, seen_a
 /// [`super::Store::forget_old_nodes`].
 pub const FORGET_OLD_NODES: &str = "DELETE FROM nodes WHERE seen_at < $1";
 
-/// [`super::Tx::add_rate_count`]: one more attempt in a bucket (bind kind, key, bucket).
+/// [`super::AccountTx::add_rate_count`]: one more attempt in a bucket (bind kind, key, bucket).
 pub const ADD_RATE_COUNT: &str = "INSERT INTO rate_counts (kind, key, bucket, count) \
      VALUES ($1, $2, $3, 1) \
      ON CONFLICT (kind, key, bucket) DO UPDATE SET count = rate_counts.count + 1";
 
-/// [`super::Tx::rate_buckets`]: the buckets of a key from one on, oldest first.
+/// [`super::AccountTx::rate_buckets`]: the buckets of a key from one on, oldest first.
 pub const RATE_BUCKETS: &str = "SELECT bucket, count FROM rate_counts \
      WHERE kind = $1 AND key = $2 AND bucket >= $3 AND count > 0 ORDER BY bucket";
 
-/// [`super::Store::take_back_rate_count`].
+/// [`super::AccountStore::take_back_rate_count`].
 pub const TAKE_BACK_RATE_COUNT: &str = "UPDATE rate_counts SET count = count - 1 \
      WHERE kind = $1 AND key = $2 AND bucket = $3 AND count > 0";
 
-/// [`super::Store::delete_rate_key`].
+/// [`super::AccountStore::delete_rate_key`].
 pub const DELETE_RATE_KEY: &str = "DELETE FROM rate_counts WHERE kind = $1 AND key = $2";
 
-/// [`super::Store::rate_total`].
+/// [`super::AccountStore::rate_total`].
 pub const RATE_TOTAL: &str = "SELECT CAST(COALESCE(SUM(count), 0) AS BIGINT) FROM rate_counts \
      WHERE kind = $1 AND bucket >= $2";
 
-/// [`super::Store::sweep_rate_counts`].
+/// [`super::AccountStore::sweep_rate_counts`].
 pub const SWEEP_RATE_COUNTS: &str = "DELETE FROM rate_counts WHERE kind = $1 AND bucket < $2";
 
-/// [`super::Store::rate_count_rows`].
+/// [`super::AccountStore::rate_count_rows`].
 pub const RATE_COUNT_ROWS: &str = "SELECT COUNT(*) FROM rate_counts";
 
-/// [`super::Tx::count_failed_sign_in`]: one more failure unless the account is at its ceiling
+/// [`super::AccountTx::count_failed_sign_in`]: one more failure unless the account is at its ceiling
 /// (bind the id, the ceiling).
 pub const COUNT_FAILED_SIGN_IN: &str = "UPDATE users SET failed_sign_ins = failed_sign_ins + 1 \
      WHERE id = $1 AND failed_sign_ins < $2";
 
-/// [`super::Tx::clear_failed_sign_ins`].
+/// [`super::AccountTx::clear_failed_sign_ins`].
 pub const CLEAR_FAILED_SIGN_INS: &str = "UPDATE users SET failed_sign_ins = 0 WHERE id = $1";
 
-/// [`super::Store::failed_sign_ins`].
+/// [`super::AccountStore::failed_sign_ins`].
 pub const FAILED_SIGN_INS: &str = "SELECT failed_sign_ins FROM users WHERE id = $1";
 
-/// [`super::Tx::remember_sign_in_network`]: the upsert (bind user, network, time) ...
+/// [`super::AccountTx::remember_sign_in_network`]: the upsert (bind user, network, time) ...
 pub const REMEMBER_SIGN_IN_NETWORK: &str = "INSERT INTO sign_in_networks \
      (user_id, network, last_success_at) VALUES ($1, $2, $3) \
      ON CONFLICT (user_id, network) DO UPDATE SET last_success_at = $3";
@@ -819,11 +820,11 @@ pub const KEEP_RECENT_NETWORKS: &str = "DELETE FROM sign_in_networks WHERE user_
      AND network NOT IN (SELECT network FROM sign_in_networks WHERE user_id = $1 \
      ORDER BY last_success_at DESC, network LIMIT $2)";
 
-/// [`super::Store::sign_in_network_known`] (bind user, network, since).
+/// [`super::AccountStore::sign_in_network_known`] (bind user, network, since).
 pub const SIGN_IN_NETWORK_KNOWN: &str = "SELECT COUNT(*) FROM sign_in_networks \
      WHERE user_id = $1 AND network = $2 AND last_success_at >= $3";
 
-/// [`super::Store::forget_sign_in_networks`].
+/// [`super::AccountStore::forget_sign_in_networks`].
 pub const FORGET_SIGN_IN_NETWORKS: &str = "DELETE FROM sign_in_networks WHERE last_success_at < $1";
 
 /// [`super::Tx::node`].
@@ -839,18 +840,18 @@ pub const ORGS_OWNED_ALONE: &str = "SELECT o.id, o.name, o.created_at FROM orgs 
      AND (SELECT COUNT(*) FROM org_members w WHERE w.org_id = o.id AND w.role = $2) <= 1 \
      ORDER BY o.name, o.id";
 
-/// [`super::Tx::active_admin_count`] (bind `true`, `false`).
+/// [`super::AccountTx::active_admin_count`] (bind `true`, `false`).
 pub const ACTIVE_ADMIN_COUNT: &str =
     "SELECT COUNT(*) FROM users WHERE is_server_admin = $1 AND disabled = $2";
 
-/// [`super::Tx::other_active_user_count`] (bind the account, then `false`).
+/// [`super::AccountTx::other_active_user_count`] (bind the account, then `false`).
 pub const OTHER_ACTIVE_USER_COUNT: &str =
     "SELECT COUNT(*) FROM users WHERE disabled = $2 AND id <> $1";
 
 /// [`super::Tx::user_org_ids`].
 pub const USER_ORG_IDS: &str = "SELECT org_id FROM org_members WHERE user_id = $1 ORDER BY org_id";
 
-/// [`super::Tx::erase_user`]: the account's sign-in providers ...
+/// [`super::AccountTx::empty_account`]: the account's sign-in providers ...
 pub const DELETE_ALL_USER_IDENTITIES: &str = "DELETE FROM oauth_identities WHERE user_id = $1";
 
 /// ... its unused login codes ...
@@ -860,7 +861,8 @@ pub const DELETE_USER_LOGIN_CODES: &str = "DELETE FROM login_codes WHERE user_id
 pub const DELETE_USER_SIGN_IN_NETWORKS: &str = "DELETE FROM sign_in_networks WHERE user_id = $1";
 
 /// ... its memberships ...
-pub const DELETE_USER_ORG_MEMBERS: &str = "DELETE FROM org_members WHERE user_id = $1";
+pub const DELETE_USER_ORG_MEMBERS: &str =
+    "DELETE FROM org_members WHERE user_id = $1 RETURNING org_id";
 
 /// ... its project roles ...
 pub const DELETE_USER_PROJECT_MEMBERS: &str = "DELETE FROM project_members WHERE user_id = $1";
@@ -892,7 +894,7 @@ pub const USER_PROJECT_ROLES: &str = "SELECT p.id, p.name, p.org_id, pm.role, p.
      JOIN project_members pm ON pm.project_id = p.id \
      WHERE pm.user_id = $1 AND p.deleted_at IS NULL ORDER BY p.name, p.id";
 
-/// [`super::Store::user_sessions`].
+/// [`super::AccountStore::user_sessions`].
 pub const USER_SESSIONS: &str = "SELECT token_hash, user_id, created_at, expires_at, label \
      FROM sessions WHERE user_id = $1 ORDER BY created_at, token_hash";
 

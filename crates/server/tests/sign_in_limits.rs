@@ -119,7 +119,7 @@ async fn many_emails_from_one_network_stop_at_n1_and_at_20_under_the_alarm() {
     assert!(
         state
             .limits
-            .refresh_alarm(&*state.store, state.clock.now())
+            .refresh_alarm(&*state.accounts, state.clock.now())
             .await
             .unwrap()
     );
@@ -213,7 +213,10 @@ async fn fill_c1(server: &TestServer, id: &str) {
             "try {k}"
         );
     }
-    assert_eq!(server.state.store.failed_sign_ins(id).await.unwrap(), 100);
+    assert_eq!(
+        server.state.accounts.failed_sign_ins(id).await.unwrap(),
+        100
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -236,7 +239,7 @@ async fn the_owner_gets_in_from_a_known_network_while_an_attacker_holds_l2_and_c
 
     let (status, _, body) = attempt(&server, "ada@example.com", PASSWORD, Some("192.0.2.11")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 0);
+    assert_eq!(server.state.accounts.failed_sign_ins(&id).await.unwrap(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -345,7 +348,7 @@ async fn c1_at_100_refuses_an_unknown_network_until_a_reset() {
         )
         .await;
     assert_eq!(s, StatusCode::OK, "{body}");
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 0);
+    assert_eq!(server.state.accounts.failed_sign_ins(&id).await.unwrap(), 0);
     let (status, _, body) = attempt(
         &server,
         "ada@example.com",
@@ -376,7 +379,7 @@ async fn c1_at_100_refuses_an_unknown_network_until_a_reset() {
     )
     .await
     .unwrap();
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 0);
+    assert_eq!(server.state.accounts.failed_sign_ins(&id).await.unwrap(), 0);
     let (status, _, body) = attempt(
         &server,
         "ada@example.com",
@@ -565,7 +568,7 @@ async fn reset_requests_stop_at_r1_and_n2() {
 async fn the_alarm_counts_only_failures() {
     let server = TestServer::start().await;
     server.register("ada@example.com").await;
-    let store = &server.state.store;
+    let store = &server.state.accounts;
     for _ in 0..5 {
         assert_eq!(
             attempt(&server, "ada@example.com", PASSWORD, None).await.0,
@@ -614,7 +617,7 @@ async fn a_failed_sign_in_from_a_known_network_does_not_count_in_c1_but_l1_and_n
             "{k}"
         );
     }
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 0);
+    assert_eq!(server.state.accounts.failed_sign_ins(&id).await.unwrap(), 0);
     // L1 of (ada, 192.0.2.10) holds.
     assert_eq!(
         wrong(&server, "ada@example.com", Some("192.0.2.10")).await,
@@ -633,7 +636,7 @@ async fn a_failed_sign_in_from_a_known_network_does_not_count_in_c1_but_l1_and_n
         attempt(&server, "ada@example.com", PASSWORD, Some("192.0.2.50")).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(retry.is_some());
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 0);
+    assert_eq!(server.state.accounts.failed_sign_ins(&id).await.unwrap(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

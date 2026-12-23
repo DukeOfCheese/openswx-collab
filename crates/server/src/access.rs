@@ -59,7 +59,7 @@ async fn lookup(parts: &Parts, state: &AppState) -> Result<Option<CurrentUser>, 
     let hash = token_hash(token);
     let found = state
         .sessions
-        .get(state.store.as_ref(), &hash, state.clock.now())
+        .get(state.accounts.as_ref(), &hash, state.clock.now())
         .await?;
     Ok(found.map(|id| CurrentUser {
         id,

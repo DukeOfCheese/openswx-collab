@@ -70,7 +70,7 @@ async fn find_user(
     let email = clean_email(&query.email)
         .map_err(|_| ApiError::Unprocessable("not an email address".into()))?;
     let user = state
-        .store
+        .accounts
         .user_by_email(&email)
         .await?
         .filter(|u| u.deleted_at.is_none())
@@ -99,7 +99,7 @@ async fn set_account_disabled(
 ) -> Result<axum::Json<Value>, ApiError> {
     require_admin(&state, &current).await?;
     let ctx = meta.context(Some(&current));
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.accounts.begin_accounts().await?;
     let changed = match set_disabled(&mut *tx, &user_id, body.disabled, Some(&current.id)).await? {
         Ok(changed) => changed,
         Err(AccountRefusal::NoSuchAccount) => return Err(ApiError::NotFound(NO_SUCH_ACCOUNT)),
@@ -113,8 +113,7 @@ async fn set_account_disabled(
         } else {
             Event::AccountEnabled { user, by }
         };
-        let now = state.clock.now();
-        outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &event).await?;
+        outbox::record_account(&state, &mut *tx, &ctx, &event).await?;
     }
     let revoker = state.clone();
     state

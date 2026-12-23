@@ -56,7 +56,7 @@ use crate::room::{self, ConnId, Outbox, RoomHandle, RoomInit, close};
 use crate::security::ProjectRole;
 use crate::snapshot::{LoadError, load_head};
 use crate::state::AppState;
-use crate::store::{Id, Store};
+use crate::store::{AccountStore, Id, Store};
 
 /// How many times a load that a fence made stale is made again.
 const STALE_LOADS: usize = 3;
@@ -221,7 +221,7 @@ type Revoked = (RoomHandle, ConnId, Id);
 
 /// Whether a session still works: it exists, has not expired and belongs to an account that may
 /// sign in (read from the database, never from the cache). `None`: it could not be read.
-async fn session_works(store: &dyn Store, token_hash: &str, now: f64) -> Option<bool> {
+async fn session_works(store: &dyn AccountStore, token_hash: &str, now: f64) -> Option<bool> {
     let session = match store.session_by_hash(token_hash).await {
         Ok(s) => s,
         Err(e) => {
@@ -922,7 +922,12 @@ impl Hub {
     ///
     /// Locks that wait detached are not released here (as [`Hub::drop_user`] does): this is the
     /// backstop for a missed revocation, and those locks expire with their grace period.
-    pub async fn recheck_access(&self, store: &dyn Store, now: f64) -> usize {
+    pub async fn recheck_access(
+        &self,
+        accounts: &dyn AccountStore,
+        store: &dyn Store,
+        now: f64,
+    ) -> usize {
         let ticket = self.inner.rechecks_asked.fetch_add(1, Ordering::SeqCst) + 1;
         let mut rounds = self.inner.recheck.lock().await;
         if rounds.covered >= ticket {
@@ -931,12 +936,17 @@ impl Hub {
         // Every call asked for before the round begins is covered by it, once it has run (a round
         // that is cancelled covers nobody).
         let upto = self.inner.rechecks_asked.load(Ordering::SeqCst);
-        let closed = self.recheck_round(store, now).await;
+        let closed = self.recheck_round(accounts, store, now).await;
         rounds.covered = upto;
         closed
     }
 
-    async fn recheck_round(&self, store: &dyn Store, now: f64) -> usize {
+    async fn recheck_round(
+        &self,
+        accounts: &dyn AccountStore,
+        store: &dyn Store,
+        now: f64,
+    ) -> usize {
         use futures_util::StreamExt;
 
         /// A settled connection: its account, session, project and role.
@@ -975,7 +985,7 @@ impl Hub {
         tokens.dedup();
         let sessions: HashMap<String, Option<bool>> = futures_util::stream::iter(tokens)
             .map(|token: String| async move {
-                let works = session_works(store, &token, now).await;
+                let works = session_works(accounts, &token, now).await;
                 (token, works)
             })
             .buffer_unordered(RECHECK_AT_ONCE)

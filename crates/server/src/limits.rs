@@ -30,7 +30,7 @@ use sha2::Sha256;
 use crate::error::ApiError;
 use crate::metrics::{self, LimitName};
 use crate::state::AppState;
-use crate::store::{Store, Tx};
+use crate::store::{AccountStore, AccountTx};
 
 /// One limit: at most `max` attempts per `window` seconds, counted under `kind`.
 #[derive(Clone, Copy, Debug)]
@@ -384,14 +384,14 @@ impl Limits {
     /// A database error: the caller refuses the request, it never skips a limit.
     pub async fn check(
         &self,
-        store: &dyn Store,
+        store: &dyn AccountStore,
         now: f64,
         checks: &[Check],
         c1_user: Option<&str>,
     ) -> anyhow::Result<(Verdict, Counted)> {
         let mut order: Vec<&Check> = checks.iter().collect();
         order.sort_by(|a, b| (a.rule.kind, &a.key).cmp(&(b.rule.kind, &b.key)));
-        let mut tx = store.begin().await?;
+        let mut tx = store.begin_accounts().await?;
         let outcome = self.run(&mut *tx, now, &order, c1_user).await;
         let (refusing, c1_full, counted) = match outcome {
             Ok(done) => done,
@@ -435,7 +435,7 @@ impl Limits {
     /// their waits), whether C1 is full, and what was counted.
     async fn run(
         &self,
-        tx: &mut dyn Tx,
+        tx: &mut dyn AccountTx,
         now: f64,
         order: &[&Check],
         c1_user: Option<&str>,
@@ -483,7 +483,7 @@ impl Limits {
     /// A database error.
     pub async fn take_back(
         &self,
-        store: &dyn Store,
+        store: &dyn AccountStore,
         counted: &Counted,
         kind: &str,
     ) -> anyhow::Result<()> {
@@ -504,7 +504,7 @@ impl Limits {
     /// A database error (nothing is forgotten then).
     pub async fn forget_after_sign_in(
         &self,
-        store: &dyn Store,
+        store: &dyn AccountStore,
         login_key: &str,
         email_key: &str,
         counted: &Counted,
@@ -525,7 +525,12 @@ impl Limits {
     /// # Errors
     ///
     /// A database error.
-    pub async fn clear(&self, store: &dyn Store, kind: &str, key: &str) -> anyhow::Result<()> {
+    pub async fn clear(
+        &self,
+        store: &dyn AccountStore,
+        kind: &str,
+        key: &str,
+    ) -> anyhow::Result<()> {
         store.delete_rate_key(kind, key).await?;
         Ok(())
     }
@@ -537,7 +542,7 @@ impl Limits {
     /// A database error.
     pub async fn count_failure(
         &self,
-        store: &dyn Store,
+        store: &dyn AccountStore,
         node_id: &str,
         now: f64,
     ) -> anyhow::Result<()> {
@@ -554,7 +559,7 @@ impl Limits {
     /// # Errors
     ///
     /// A database error (the alarm keeps its state).
-    pub async fn refresh_alarm(&self, store: &dyn Store, now: f64) -> anyhow::Result<bool> {
+    pub async fn refresh_alarm(&self, store: &dyn AccountStore, now: f64) -> anyhow::Result<bool> {
         let total = store
             .rate_total(ALARM_KIND, first_bucket(now, ALARM_WINDOW))
             .await?;
@@ -577,7 +582,7 @@ impl Limits {
     /// # Errors
     ///
     /// A database error.
-    pub async fn sweep(&self, store: &dyn Store, now: f64) -> anyhow::Result<()> {
+    pub async fn sweep(&self, store: &dyn AccountStore, now: f64) -> anyhow::Result<()> {
         for (kind, window) in KINDS {
             store
                 .sweep_rate_counts(kind, first_bucket(now, window) - 1)
@@ -609,7 +614,7 @@ pub fn start(state: &AppState) {
     if limits.started.swap(true, Ordering::SeqCst) {
         return;
     }
-    let store = state.store.clone();
+    let store = state.accounts.clone();
     let clock = state.clock.clone();
     let hub = state.hub.clone();
     let this = limits.clone();

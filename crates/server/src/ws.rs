@@ -201,7 +201,7 @@ async fn serve(
     drop(token);
     let session = match state
         .sessions
-        .session(state.store.as_ref(), &hash, state.clock.now())
+        .session(state.accounts.as_ref(), &hash, state.clock.now())
         .await
     {
         Ok(Some(session)) => session,
@@ -260,7 +260,7 @@ async fn serve(
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let name = state
             .store
-            .user_by_id(&user_id)
+            .person_by_id(&user_id)
             .await?
             .map(|u| u.name)
             .unwrap_or_default();
@@ -273,7 +273,7 @@ async fn serve(
             // live?
             match state
                 .sessions
-                .session(state.store.as_ref(), &hash, state.clock.now())
+                .session(state.accounts.as_ref(), &hash, state.clock.now())
                 .await
             {
                 Ok(Some(s)) if s.user_id == user_id => session_expires = s.expires_at,

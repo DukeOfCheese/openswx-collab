@@ -83,14 +83,14 @@ async fn test_first_account_is_admin_then_invite_only() {
     // What was stored: the operator's own account counts as confirmed; only the hash is kept.
     let user = server
         .state
-        .store
+        .accounts
         .user_by_email("ada@example.com")
         .await
         .unwrap()
         .unwrap();
     assert!(user.is_server_admin && user.email_verified && user.active());
     assert!(user.password_hash.unwrap().starts_with("scrypt$32768$8$1$"));
-    assert_eq!(server.state.store.user_count().await.unwrap(), 1);
+    assert_eq!(server.state.accounts.user_count().await.unwrap(), 1);
 }
 
 #[tokio::test]
@@ -211,7 +211,7 @@ async fn test_open_registration() {
     );
     let stored = server
         .state
-        .store
+        .accounts
         .user_by_email("bob@example.com")
         .await
         .unwrap()
@@ -426,7 +426,7 @@ async fn a_revoked_session_stops_at_once_and_an_expired_one_at_its_expiry() {
     assert!(
         server
             .state
-            .store
+            .accounts
             .session_by_hash(&hash)
             .await
             .unwrap()
@@ -559,7 +559,7 @@ async fn sessions_are_stored_hashed_with_their_label_and_lifetime() {
     assert_eq!(token.len(), 43);
     let stored = server
         .state
-        .store
+        .accounts
         .session_by_hash(&oswx_server::security::token_hash(token))
         .await
         .unwrap()
@@ -597,7 +597,7 @@ async fn two_first_registrations_at_once_make_one_admin() {
             StatusCode::FORBIDDEN
         ]
     );
-    assert_eq!(server.state.store.user_count().await.unwrap(), 1);
+    assert_eq!(server.state.accounts.user_count().await.unwrap(), 1);
 }
 
 #[tokio::test]
@@ -668,7 +668,7 @@ async fn hostile_registration_bodies_are_refused() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     assert!(r.json::<Value>().await.unwrap()["detail"].is_string());
-    assert_eq!(server.state.store.user_count().await.unwrap(), 0);
+    assert_eq!(server.state.accounts.user_count().await.unwrap(), 0);
 
     // At the limits, and with fields nobody asked for, it works; the name is trimmed, and a blank
     // one becomes the address's local part.
@@ -756,7 +756,7 @@ async fn the_name_and_password_change_by_patch() {
     assert_eq!(
         server
             .state
-            .store
+            .accounts
             .user_by_id(&id)
             .await
             .unwrap()
@@ -925,7 +925,7 @@ async fn two_registrations_with_one_address_at_once_make_one_account() {
             json!({"detail": "there is already an account with this email address"})
         )
     );
-    assert_eq!(server.state.store.user_count().await.unwrap(), 2);
+    assert_eq!(server.state.accounts.user_count().await.unwrap(), 2);
 }
 
 /// Two first registrations, both past the count of accounts before either commits (on SQLite the
@@ -954,7 +954,7 @@ async fn two_first_registrations_that_both_count_nobody_make_one_admin() {
     }
     codes.sort();
     assert_eq!(codes, [StatusCode::CREATED, StatusCode::FORBIDDEN]);
-    assert_eq!(server.state.store.user_count().await.unwrap(), 1);
+    assert_eq!(server.state.accounts.user_count().await.unwrap(), 1);
     let admins: i64 = server
         .scalar("SELECT COUNT(*) FROM users WHERE is_server_admin")
         .await;
@@ -1008,5 +1008,5 @@ async fn text_with_the_zero_character_is_refused_not_a_server_error() {
             "{path}: {status} {body}"
         );
     }
-    assert_eq!(server.state.store.user_count().await.unwrap(), 1);
+    assert_eq!(server.state.accounts.user_count().await.unwrap(), 1);
 }

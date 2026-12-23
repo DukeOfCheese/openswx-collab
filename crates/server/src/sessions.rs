@@ -24,7 +24,7 @@ use std::time::Duration;
 use crate::error::ApiError;
 use crate::routes::auth::start_session;
 use crate::state::{AppState, Committed};
-use crate::store::{Id, Store};
+use crate::store::{AccountStore, Id};
 
 /// The longest session label kept; longer ones are cut, as the Python server does.
 pub const LABEL_MAX: usize = 200;
@@ -87,7 +87,7 @@ impl Sessions {
     /// such session, it has expired, or its account is gone, disabled or deleted.
     pub async fn get(
         &self,
-        store: &dyn Store,
+        store: &dyn AccountStore,
         token_hash: &str,
         now: f64,
     ) -> anyhow::Result<Option<Id>> {
@@ -100,7 +100,7 @@ impl Sessions {
     /// [`Sessions::get`], with when the session expires (a document connection is closed then).
     pub async fn session(
         &self,
-        store: &dyn Store,
+        store: &dyn AccountStore,
         token_hash: &str,
         now: f64,
     ) -> anyhow::Result<Option<LiveSession>> {
@@ -201,7 +201,7 @@ pub async fn issue(
     lifetime: Duration,
 ) -> anyhow::Result<String> {
     let now = state.clock.now();
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.accounts.begin_accounts().await?;
     let token = start_session(&mut *tx, &state.settings, user, label, now, lifetime).await?;
     tx.commit().await?;
     Ok(token)
@@ -214,7 +214,7 @@ pub async fn issue(
 ///
 /// A database error (the session may still exist).
 pub async fn end(state: &AppState, token_hash: &str) -> anyhow::Result<()> {
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.accounts.begin_accounts().await?;
     tx.delete_session(token_hash).await?;
     let (revoker, hash) = (state.clone(), token_hash.to_owned());
     state

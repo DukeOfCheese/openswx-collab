@@ -21,7 +21,11 @@ async fn recheck(server: &TestServer) -> usize {
     server
         .state
         .hub
-        .recheck_access(&*server.state.store, server.state.clock.now())
+        .recheck_access(
+            &*server.state.accounts,
+            &*server.state.store,
+            server.state.clock.now(),
+        )
         .await
 }
 
@@ -132,7 +136,7 @@ fn spawn_recheck(server: &TestServer) -> tokio::task::JoinHandle<usize> {
     tokio::spawn(async move {
         state
             .hub
-            .recheck_access(&*state.store, state.clock.now())
+            .recheck_access(&*state.accounts, &*state.store, state.clock.now())
             .await
     })
 }

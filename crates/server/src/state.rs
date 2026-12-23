@@ -20,13 +20,16 @@ use crate::oauth::{HttpProviders, NoProviders, OAuthHttp};
 use crate::org_queue::{OrgQueue, OrgTurn};
 use crate::purge::Purger;
 use crate::sessions::Sessions;
-use crate::store::{Store, Tx, new_id};
+use crate::store::{AccountStore, AccountTx, Store, Tx, WholeTx, new_id};
 use crate::uploads::Uploads;
 
 /// The server's shared state. Cloning is cheap: every field is shared.
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<dyn Store>,
+    /// Accounts, sessions and sign-in ([`AccountStore`]): with one database, the same store as
+    /// `store`. A request that changes both takes [`AppState::begin_pair`].
+    pub accounts: Arc<dyn AccountStore>,
     pub blobs: Arc<dyn Blobs>,
     pub hub: Hub,
     /// Who is online in the documents the other nodes hold ([`crate::online`]).
@@ -103,23 +106,133 @@ impl Committed {
     }
 }
 
+/// The transaction of a request that changes both accounts and organisations
+/// ([`AppState::begin_pair`]).
+pub enum PairTx {
+    /// One database: one transaction over both.
+    One(Box<dyn WholeTx>),
+    /// The accounts and the organisations are in two databases.
+    Two {
+        accounts: Box<dyn AccountTx>,
+        region: Box<dyn Tx>,
+    },
+}
+
+/// What [`PairTx::commit`] made permanent, when it did not fail.
+#[derive(Debug)]
+pub enum PairCommitted {
+    Both,
+    /// Two databases: the accounts committed and the region did not (with its error).
+    AccountsOnly(anyhow::Error),
+}
+
+impl PairTx {
+    /// The side that writes the account tables.
+    pub fn accounts(&mut self) -> &mut dyn AccountTx {
+        match self {
+            Self::One(tx) => &mut **tx,
+            Self::Two { accounts, .. } => &mut **accounts,
+        }
+    }
+
+    /// The side that writes the organisations' tables.
+    pub fn region(&mut self) -> &mut dyn Tx {
+        match self {
+            Self::One(tx) => &mut **tx,
+            Self::Two { region, .. } => &mut **region,
+        }
+    }
+
+    /// Commits, the accounts first: an account without its membership can ask for it again, a
+    /// membership without its account cannot.
+    ///
+    /// # Errors
+    ///
+    /// The accounts' commit (or the one transaction's) reported an error; the region's is then
+    /// not committed.
+    pub async fn commit(self) -> anyhow::Result<PairCommitted> {
+        match self {
+            Self::One(tx) => AccountTx::commit(tx).await?,
+            Self::Two { accounts, region } => {
+                accounts.commit().await?;
+                if let Err(e) = region.commit().await {
+                    return Ok(PairCommitted::AccountsOnly(e));
+                }
+            }
+        }
+        Ok(PairCommitted::Both)
+    }
+}
+
 /// What [`AppState::commit_then`] commits: a transaction, and the turn of the organisation it
-/// changes if the request took one. Made from `tx`, `(tx, turn)` or `(tx, Option<turn>)`.
+/// changes if the request took one. Made from `tx`, `(tx, turn)` or `(tx, Option<turn>)`; a
+/// transaction of the accounts from `tx` alone.
 pub struct Commit {
-    tx: Box<dyn Tx>,
+    tx: Pending,
     turn: Option<OrgTurn>,
+}
+
+/// The transaction of a [`Commit`].
+enum Pending {
+    Region(Box<dyn Tx>),
+    Accounts(Box<dyn AccountTx>),
+    Pair(PairTx),
+}
+
+impl Pending {
+    /// Commits. A pair of which only the accounts committed is an error too.
+    async fn commit(self) -> anyhow::Result<()> {
+        match self {
+            Self::Region(tx) => tx.commit().await,
+            Self::Accounts(tx) => tx.commit().await,
+            Self::Pair(pair) => match pair.commit().await? {
+                PairCommitted::Both => Ok(()),
+                PairCommitted::AccountsOnly(e) => Err(e),
+            },
+        }
+    }
 }
 
 impl From<Box<dyn Tx>> for Commit {
     fn from(tx: Box<dyn Tx>) -> Self {
-        Self { tx, turn: None }
+        Self {
+            tx: Pending::Region(tx),
+            turn: None,
+        }
+    }
+}
+
+impl From<Box<dyn AccountTx>> for Commit {
+    fn from(tx: Box<dyn AccountTx>) -> Self {
+        Self {
+            tx: Pending::Accounts(tx),
+            turn: None,
+        }
+    }
+}
+
+impl From<PairTx> for Commit {
+    fn from(tx: PairTx) -> Self {
+        Self {
+            tx: Pending::Pair(tx),
+            turn: None,
+        }
+    }
+}
+
+impl From<(PairTx, Option<OrgTurn>)> for Commit {
+    fn from((tx, turn): (PairTx, Option<OrgTurn>)) -> Self {
+        Self {
+            tx: Pending::Pair(tx),
+            turn,
+        }
     }
 }
 
 impl From<(Box<dyn Tx>, OrgTurn)> for Commit {
     fn from((tx, turn): (Box<dyn Tx>, OrgTurn)) -> Self {
         Self {
-            tx,
+            tx: Pending::Region(tx),
             turn: Some(turn),
         }
     }
@@ -127,7 +240,10 @@ impl From<(Box<dyn Tx>, OrgTurn)> for Commit {
 
 impl From<(Box<dyn Tx>, Option<OrgTurn>)> for Commit {
     fn from((tx, turn): (Box<dyn Tx>, Option<OrgTurn>)) -> Self {
-        Self { tx, turn }
+        Self {
+            tx: Pending::Region(tx),
+            turn,
+        }
     }
 }
 
@@ -200,8 +316,8 @@ impl AppState {
     /// providers ([`NoProviders`]: every call to one fails) and a
     /// [`MemoryMailer`] (which keeps messages rather than sending them; it reports itself as
     /// configured exactly when the settings name a mail server and a sender). Replace any public
-    /// field afterwards to change it (after replacing `store`, start a new `journal` on it). A
-    /// running server is built with [`AppState::from_settings`].
+    /// field afterwards to change it (after replacing `store`, start a new `journal` on it and
+    /// replace `accounts`). A running server is built with [`AppState::from_settings`].
     ///
     /// Starts the journal writer, so it must be called inside a tokio runtime.
     pub fn new(settings: Settings, store: Arc<dyn Store>, blobs: Arc<dyn Blobs>) -> Self {
@@ -229,6 +345,7 @@ impl AppState {
             journal,
             node_id: new_id(),
             node_task: Arc::default(),
+            accounts: store.clone().account_store(),
             store,
             blobs,
             hub: Hub::default(),
@@ -268,6 +385,17 @@ impl AppState {
     /// up by dropping it.
     pub async fn org_turn(&self, org: &str) -> Result<OrgTurn, ApiError> {
         self.org_queue.turn(org).await
+    }
+
+    /// The transaction of a request that changes both accounts and organisations (registering,
+    /// a browser sign-in, deleting an account). One that changes one side opens one of that side
+    /// ([`AccountStore::begin_accounts`] or [`Store::begin`]).
+    ///
+    /// # Errors
+    ///
+    /// The database's.
+    pub async fn begin_pair(&self) -> anyhow::Result<PairTx> {
+        Ok(PairTx::One(self.store.begin_whole().await?))
     }
 
     /// The extension's access to the database for `scope`. (In 4a every scope is the one
@@ -617,4 +745,89 @@ pub fn app(state: AppState) -> axum::Router {
     // had the chance to make itself ready.
     crate::outbox::start(&state);
     crate::routes::router(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::SqliteStore;
+
+    /// Two databases, each with its own account and organisation table rows to tell them apart.
+    async fn two() -> (tempfile::TempDir, SqliteStore, SqliteStore) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let url = |name: &str| {
+            let dir = dir.path().to_string_lossy().replace('\\', "/");
+            format!("sqlite://{dir}/{name}.db")
+        };
+        let accounts = SqliteStore::open(&url("accounts"), true).await.unwrap();
+        let region = SqliteStore::open(&url("region"), true).await.unwrap();
+        (dir, accounts, region)
+    }
+
+    /// A pair over two databases, each side with one write that a commit keeps. `fail` names the
+    /// side whose commit the database refuses (a deferred foreign key with no parent).
+    async fn written(accounts: &SqliteStore, region: &SqliteStore, fail: &str) -> PairTx {
+        let mut pair = PairTx::Two {
+            accounts: accounts.begin_accounts().await.unwrap(),
+            region: region.begin().await.unwrap(),
+        };
+        pair.accounts()
+            .ext()
+            .execute("INSERT INTO server_locks (name) VALUES ('pair')", &[])
+            .await
+            .unwrap();
+        pair.region()
+            .ext()
+            .execute("INSERT INTO server_locks (name) VALUES ('pair')", &[])
+            .await
+            .unwrap();
+        let ext = match fail {
+            "accounts" => pair.accounts().ext(),
+            "region" => pair.region().ext(),
+            _ => return pair,
+        };
+        for statement in [
+            "PRAGMA defer_foreign_keys = ON",
+            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, label) \
+             VALUES ('t', 'nobody', 1.0, 2.0, '')",
+        ] {
+            ext.execute(statement, &[]).await.unwrap();
+        }
+        pair
+    }
+
+    async fn kept(store: &SqliteStore) -> bool {
+        crate::store::Store::ext_db(store)
+            .fetch_optional("SELECT name FROM server_locks WHERE name = 'pair'", &[])
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn a_pair_of_two_databases_commits_both() {
+        let (_dir, accounts, region) = two().await;
+        let pair = written(&accounts, &region, "neither").await;
+        assert!(matches!(pair.commit().await, Ok(PairCommitted::Both)));
+        assert!(kept(&accounts).await && kept(&region).await);
+    }
+
+    #[tokio::test]
+    async fn a_failed_accounts_commit_commits_nothing() {
+        let (_dir, accounts, region) = two().await;
+        let pair = written(&accounts, &region, "accounts").await;
+        assert!(pair.commit().await.is_err());
+        assert!(!kept(&accounts).await && !kept(&region).await);
+    }
+
+    #[tokio::test]
+    async fn a_failed_region_commit_leaves_the_accounts_committed() {
+        let (_dir, accounts, region) = two().await;
+        let pair = written(&accounts, &region, "region").await;
+        assert!(matches!(
+            pair.commit().await,
+            Ok(PairCommitted::AccountsOnly(_))
+        ));
+        assert!(kept(&accounts).await && !kept(&region).await);
+    }
 }

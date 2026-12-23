@@ -1897,7 +1897,10 @@ async fn an_oauth_sign_in_lifts_c1_and_the_email_counts() {
         let status = password_from(&server, "ada@example.com", "not the password", &from).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "try {k}");
     }
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 100);
+    assert_eq!(
+        server.state.accounts.failed_sign_ins(&id).await.unwrap(),
+        100
+    );
     assert_eq!(l2_rows(&server).await, 1);
     // C1 (and L2) are full: the owner cannot get in by password from a network never used.
     assert_eq!(
@@ -1909,7 +1912,7 @@ async fn an_oauth_sign_in_lifts_c1_and_the_email_counts() {
     let (s, body) = exchange_from(&server, &back, "198.51.100.7").await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(body["user"]["id"], id.as_str());
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 0);
+    assert_eq!(server.state.accounts.failed_sign_ins(&id).await.unwrap(), 0);
     assert_eq!(l2_rows(&server).await, 0);
     assert_eq!(
         password_from(&server, "ada@example.com", common::PASSWORD, "198.51.101.7").await,
@@ -1929,7 +1932,7 @@ async fn an_oauth_sign_in_makes_its_network_known() {
             password_from(&server, "ada@example.com", "not the password", "192.0.2.77").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "try {k}");
     }
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 0);
+    assert_eq!(server.state.accounts.failed_sign_ins(&id).await.unwrap(), 0);
     // From a network it has not used they do.
     let status = password_from(
         &server,
@@ -1939,7 +1942,7 @@ async fn an_oauth_sign_in_makes_its_network_known() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 1);
+    assert_eq!(server.state.accounts.failed_sign_ins(&id).await.unwrap(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1949,7 +1952,7 @@ async fn a_failed_or_refused_oauth_sign_in_lifts_nothing() {
         let from = format!("203.0.113.{}", k + 1);
         password_from(&server, "ada@example.com", "not the password", &from).await;
     }
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 3);
+    assert_eq!(server.state.accounts.failed_sign_ins(&id).await.unwrap(), 3);
     assert_eq!(l2_rows(&server).await, 1);
 
     // The provider refuses the code, or the person declines: no code comes back.
@@ -2003,7 +2006,7 @@ async fn a_failed_or_refused_oauth_sign_in_lifts_nothing() {
         exchange_from(&server, &back, "192.0.2.10").await.0,
         StatusCode::FORBIDDEN
     );
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 3);
+    assert_eq!(server.state.accounts.failed_sign_ins(&id).await.unwrap(), 3);
     assert_eq!(l2_rows(&server).await, 1);
     assert_eq!(
         count(&server, "SELECT COUNT(*) FROM sign_in_networks").await,

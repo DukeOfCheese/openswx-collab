@@ -18,7 +18,7 @@ use crate::hub::Hub;
 use crate::online::OnlineBoard;
 use crate::sessions::Sessions;
 use crate::state::AppState;
-use crate::store::{Id, Store};
+use crate::store::{AccountStore, Id, Store};
 
 /// The longest a publish holds up its caller; a bus that takes longer is warned of and given up on
 /// (what this node did stands, and the other nodes' own rechecks backstop the message).
@@ -191,6 +191,7 @@ struct Listener {
 struct Recovery {
     hub: Hub,
     sessions: Sessions,
+    accounts: Arc<dyn AccountStore>,
     store: Arc<dyn Store>,
     clock: Clock,
     ext: Arc<dyn Extensions>,
@@ -201,6 +202,7 @@ impl Recovery {
         Recovery {
             hub: state.hub.clone(),
             sessions: state.sessions.clone(),
+            accounts: state.accounts.clone(),
             store: state.store.clone(),
             clock: state.clock.clone(),
             ext: state.ext.clone(),
@@ -216,7 +218,11 @@ impl Recovery {
         // meanwhile a round of its own.)
         let closed = self
             .hub
-            .recheck_access(self.store.as_ref(), self.clock.now())
+            .recheck_access(
+                self.accounts.as_ref(),
+                self.store.as_ref(),
+                self.clock.now(),
+            )
             .await;
         for (doc, _) in self.hub.open_rooms() {
             match self.store.document_by_id(&doc).await {

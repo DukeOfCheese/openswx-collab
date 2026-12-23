@@ -26,6 +26,7 @@ pub use providers::*;
 #[allow(unused_imports)] // (only the storage tests use the fake S3 themselves)
 pub use s3::*;
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -40,12 +41,12 @@ use oswx_server::mail::MemoryMailer;
 use oswx_server::pgbus::PgBus;
 use oswx_server::sessions::Sessions;
 use oswx_server::store::{
-    AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
-    Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef, NewChange,
-    NewOutboxRow, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, OutboxRow,
-    PartRow, PasswordReset, PgStore, PinnedComponent, Project, ProjectKind, ProjectMember,
-    ProjectWithRole, RoomLease, SchemaStatus, Session, SnapshotRow, SqliteStore, Store, Tx,
-    UndoTarget, User, Version, VersionWithAuthor,
+    AccountStore, AccountTx, AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow,
+    ChangeRow, ChangeSize, Document, Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership,
+    NestedRef, NewChange, NewOutboxRow, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember,
+    OrgSummary, OutboxRow, PartRow, PasswordReset, PgStore, PinnedComponent, Project, ProjectKind,
+    ProjectMember, ProjectWithRole, RoomLease, SchemaStatus, Session, SnapshotRow, SqliteStore,
+    Store, Tx, UndoTarget, User, Version, VersionWithAuthor, WholeTx,
 };
 use oswx_server::{AppState, Settings};
 use reqwest::StatusCode;
@@ -580,6 +581,7 @@ impl TestServer {
             |s| {
                 let flaky = Arc::new(FlakyStore::new(s.store.clone()));
                 handle = Some(flaky.clone());
+                s.accounts = flaky.clone();
                 s.store = flaky;
                 state(s);
                 held = s.room_hooks.outbox_hold.clone().try_write_owned().ok();
@@ -644,7 +646,10 @@ impl TestServer {
         let db = open_store(&state.settings, state.ext.as_ref()).await;
         let reopened: Arc<dyn Store> = db.store();
         match &self.store_kind {
-            StoreKind::Plain => state.store = reopened,
+            StoreKind::Plain => {
+                state.accounts = reopened.clone().account_store();
+                state.store = reopened;
+            }
             StoreKind::Flaky(flaky) => flaky.set_inner(reopened),
             StoreKind::Custom => panic!("restart() cannot reopen a store the test put in itself"),
         }
@@ -718,6 +723,7 @@ impl TestServer {
         let mut state = self.state.clone();
         state.ext = ext;
         state.store = db.store();
+        state.accounts = state.store.clone().account_store();
         state.journal = new_journal(&state.store);
         state.node_id = oswx_server::store::new_id();
         state.cluster = self.state.cluster.renewed();
@@ -1511,7 +1517,7 @@ pub struct FlakyStore {
     pub org_gate: Arc<oswx_server::room::Gate>,
     /// Shut: every `insert_user` parks here (a registration has then counted the accounts).
     pub user_gate: Arc<oswx_server::room::Gate>,
-    /// Shut: every `erase_user` parks here (an account's deletion then holds its locks).
+    /// Shut: every `empty_account` parks here (an account's deletion then holds its locks).
     pub erase_gate: Arc<oswx_server::room::Gate>,
     /// Shut: every `release_room_lease` parks here (before it runs) until opened.
     pub release_gate: Arc<oswx_server::room::Gate>,
@@ -1807,7 +1813,7 @@ impl FlakyStore {
     }
 
     /// A real transaction wrapped so that it fails, waits and counts as this store was told.
-    fn flaky(&self, inner: Box<dyn Tx>) -> Box<dyn Tx> {
+    fn flaky<T: ?Sized>(&self, inner: Box<T>) -> Box<FlakyTx<T>> {
         Box::new(FlakyTx {
             inner,
             savepoint: false,
@@ -1855,6 +1861,11 @@ impl FlakyStore {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The inner store's accounts (counted as a call, like [`FlakyStore::inner`]).
+    fn accounts(&self) -> Arc<dyn AccountStore> {
+        self.inner().account_store()
     }
 
     /// Delegates to `inner` from now on (`TestServer::restart` puts the reopened database here).
@@ -1923,6 +1934,111 @@ impl FlakyStore {
 }
 
 #[async_trait]
+impl AccountStore for FlakyStore {
+    async fn begin_accounts(&self) -> anyhow::Result<Box<dyn AccountTx>> {
+        self.before_begin();
+        Ok(self.flaky(self.accounts().begin_accounts().await?))
+    }
+
+    fn ext_db(&self) -> oswx_server::ext_db::ExtDb {
+        self.accounts().ext_db()
+    }
+
+    async fn user_count(&self) -> anyhow::Result<u64> {
+        self.accounts().user_count().await
+    }
+
+    async fn user_by_id(&self, id: &str) -> anyhow::Result<Option<User>> {
+        self.accounts().user_by_id(id).await
+    }
+
+    async fn user_by_email(&self, email: &str) -> anyhow::Result<Option<User>> {
+        self.accounts().user_by_email(email).await
+    }
+
+    async fn session_by_hash(&self, token_hash: &str) -> anyhow::Result<Option<Session>> {
+        self.accounts().session_by_hash(token_hash).await
+    }
+
+    async fn password_reset_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> anyhow::Result<Option<PasswordReset>> {
+        self.accounts().password_reset_by_hash(token_hash).await
+    }
+
+    async fn oauth_identity(
+        &self,
+        provider: &str,
+        subject: &str,
+    ) -> anyhow::Result<Option<OAuthIdentity>> {
+        self.accounts().oauth_identity(provider, subject).await
+    }
+
+    async fn user_identities(&self, user_id: &str) -> anyhow::Result<Vec<OAuthIdentity>> {
+        self.accounts().user_identities(user_id).await
+    }
+
+    async fn take_back_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {
+        self.accounts()
+            .take_back_rate_count(kind, key, bucket)
+            .await
+    }
+
+    async fn delete_rate_key(&self, kind: &str, key: &str) -> anyhow::Result<u64> {
+        self.accounts().delete_rate_key(kind, key).await
+    }
+
+    async fn forget_rate_counts(
+        &self,
+        clears: &[(&str, &str)],
+        take_backs: &[(&str, &str, i64)],
+    ) -> anyhow::Result<()> {
+        self.accounts().forget_rate_counts(clears, take_backs).await
+    }
+
+    async fn add_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {
+        self.accounts().add_rate_count(kind, key, bucket).await
+    }
+
+    async fn rate_total(&self, kind: &str, from_bucket: i64) -> anyhow::Result<i64> {
+        self.accounts().rate_total(kind, from_bucket).await
+    }
+
+    async fn sweep_rate_counts(&self, kind: &str, before_bucket: i64) -> anyhow::Result<u64> {
+        self.accounts().sweep_rate_counts(kind, before_bucket).await
+    }
+
+    async fn rate_count_rows(&self) -> anyhow::Result<u64> {
+        self.accounts().rate_count_rows().await
+    }
+
+    async fn sign_in_network_known(
+        &self,
+        user_id: &str,
+        network: &str,
+        since: f64,
+    ) -> anyhow::Result<bool> {
+        self.known_reads.fetch_add(1, Ordering::SeqCst);
+        self.accounts()
+            .sign_in_network_known(user_id, network, since)
+            .await
+    }
+
+    async fn forget_sign_in_networks(&self, before: f64) -> anyhow::Result<u64> {
+        self.accounts().forget_sign_in_networks(before).await
+    }
+
+    async fn failed_sign_ins(&self, user_id: &str) -> anyhow::Result<i64> {
+        self.accounts().failed_sign_ins(user_id).await
+    }
+
+    async fn user_sessions(&self, user_id: &str) -> anyhow::Result<Vec<Session>> {
+        self.accounts().user_sessions(user_id).await
+    }
+}
+
+#[async_trait]
 impl Store for FlakyStore {
     async fn health(&self) -> anyhow::Result<()> {
         if self.fail_health.load(Ordering::SeqCst) {
@@ -1960,6 +2076,19 @@ impl Store for FlakyStore {
         Ok(self.flaky(self.inner().begin().await?))
     }
 
+    async fn begin_whole(&self) -> anyhow::Result<Box<dyn WholeTx>> {
+        self.before_begin();
+        Ok(self.flaky(self.inner().begin_whole().await?))
+    }
+
+    fn account_store(self: Arc<Self>) -> Arc<dyn AccountStore> {
+        self
+    }
+
+    async fn person_by_id(&self, id: &str) -> anyhow::Result<Option<User>> {
+        self.inner().person_by_id(id).await
+    }
+
     async fn begin_journal(&self) -> anyhow::Result<Box<dyn Tx>> {
         self.journal_gate.pass().await;
         self.before_begin();
@@ -1988,41 +2117,6 @@ impl Store for FlakyStore {
         self.inner()
             .documents_of_deleted_project(project_id, after, limit)
             .await
-    }
-
-    async fn user_count(&self) -> anyhow::Result<u64> {
-        self.inner().user_count().await
-    }
-
-    async fn user_by_id(&self, id: &str) -> anyhow::Result<Option<User>> {
-        self.inner().user_by_id(id).await
-    }
-
-    async fn user_by_email(&self, email: &str) -> anyhow::Result<Option<User>> {
-        self.inner().user_by_email(email).await
-    }
-
-    async fn session_by_hash(&self, token_hash: &str) -> anyhow::Result<Option<Session>> {
-        self.inner().session_by_hash(token_hash).await
-    }
-
-    async fn password_reset_by_hash(
-        &self,
-        token_hash: &str,
-    ) -> anyhow::Result<Option<PasswordReset>> {
-        self.inner().password_reset_by_hash(token_hash).await
-    }
-
-    async fn oauth_identity(
-        &self,
-        provider: &str,
-        subject: &str,
-    ) -> anyhow::Result<Option<OAuthIdentity>> {
-        self.inner().oauth_identity(provider, subject).await
-    }
-
-    async fn user_identities(&self, user_id: &str) -> anyhow::Result<Vec<OAuthIdentity>> {
-        self.inner().user_identities(user_id).await
     }
 
     async fn org_by_id(&self, id: &str) -> anyhow::Result<Option<Org>> {
@@ -2365,58 +2459,6 @@ impl Store for FlakyStore {
         self.inner().forget_old_nodes(before).await
     }
 
-    async fn take_back_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {
-        self.inner().take_back_rate_count(kind, key, bucket).await
-    }
-
-    async fn delete_rate_key(&self, kind: &str, key: &str) -> anyhow::Result<u64> {
-        self.inner().delete_rate_key(kind, key).await
-    }
-
-    async fn forget_rate_counts(
-        &self,
-        clears: &[(&str, &str)],
-        take_backs: &[(&str, &str, i64)],
-    ) -> anyhow::Result<()> {
-        self.inner().forget_rate_counts(clears, take_backs).await
-    }
-
-    async fn add_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {
-        self.inner().add_rate_count(kind, key, bucket).await
-    }
-
-    async fn rate_total(&self, kind: &str, from_bucket: i64) -> anyhow::Result<i64> {
-        self.inner().rate_total(kind, from_bucket).await
-    }
-
-    async fn sweep_rate_counts(&self, kind: &str, before_bucket: i64) -> anyhow::Result<u64> {
-        self.inner().sweep_rate_counts(kind, before_bucket).await
-    }
-
-    async fn rate_count_rows(&self) -> anyhow::Result<u64> {
-        self.inner().rate_count_rows().await
-    }
-
-    async fn sign_in_network_known(
-        &self,
-        user_id: &str,
-        network: &str,
-        since: f64,
-    ) -> anyhow::Result<bool> {
-        self.known_reads.fetch_add(1, Ordering::SeqCst);
-        self.inner()
-            .sign_in_network_known(user_id, network, since)
-            .await
-    }
-
-    async fn forget_sign_in_networks(&self, before: f64) -> anyhow::Result<u64> {
-        self.inner().forget_sign_in_networks(before).await
-    }
-
-    async fn failed_sign_ins(&self, user_id: &str) -> anyhow::Result<i64> {
-        self.inner().failed_sign_ins(user_id).await
-    }
-
     async fn assembly_refs(&self, assembly_id: &str) -> anyhow::Result<Vec<AssemblyRefRow>> {
         self.inner().assembly_refs(assembly_id).await
     }
@@ -2459,10 +2501,6 @@ impl Store for FlakyStore {
         self.inner().user_project_roles(user_id).await
     }
 
-    async fn user_sessions(&self, user_id: &str) -> anyhow::Result<Vec<Session>> {
-        self.inner().user_sessions(user_id).await
-    }
-
     async fn changes_by_author(
         &self,
         user_id: &str,
@@ -2485,54 +2523,33 @@ impl Store for FlakyStore {
     }
 }
 
-/// [`FlakyStore`]'s transaction (or a savepoint in one). Every [`Tx`] method delegates; add yours
-/// when you add one.
-pub struct FlakyTx<'a> {
-    inner: Box<dyn Tx + 'a>,
-    /// A savepoint: its commit is not made to fail, hang or wait (only the outer one is).
-    savepoint: bool,
-    fail_commit: Arc<AtomicBool>,
-    fail_reverted_by: Arc<AtomicBool>,
-    fail_head_writes: Arc<AtomicBool>,
-    fail_outbox_inserts: Arc<AtomicBool>,
-    commit_then_fail: Arc<AtomicBool>,
-    fail_document_insert: Arc<AtomicUsize>,
-    hang_commit: Arc<AtomicBool>,
-    refuse_change: Arc<Mutex<Option<String>>>,
-    refuse_server_change: Arc<AtomicBool>,
-    duplicate_inserts: Arc<AtomicUsize>,
-    commit_delay: Arc<Mutex<Duration>>,
+/// What makes a top-level commit of a [`FlakyTx`] fail, hang or wait.
+struct CommitKnobs {
     commit_gate: Arc<oswx_server::room::Gate>,
-    head_gate: Arc<oswx_server::room::Gate>,
-    user_gate: Arc<oswx_server::room::Gate>,
-    erase_gate: Arc<oswx_server::room::Gate>,
-    duplicate_identities: Arc<AtomicBool>,
-    mark_gate: Arc<oswx_server::room::Gate>,
-    org_gate: Arc<oswx_server::room::Gate>,
+    hang_commit: Arc<AtomicBool>,
+    fail_commit: Arc<AtomicBool>,
+    commit_then_fail: Arc<AtomicBool>,
+    commit_delay: Arc<Mutex<Duration>>,
     commit_patience: Arc<Mutex<Option<Duration>>>,
-    ref_writes: Arc<AtomicUsize>,
-    fail_rate_counts: Arc<AtomicBool>,
-    /// How many `sign_in_network_known` reads and C1 `count_failed_sign_in` updates ran.
-    known_reads: Arc<AtomicUsize>,
-    c1_counts: Arc<AtomicUsize>,
 }
 
-#[async_trait]
-impl Tx for FlakyTx<'_> {
-    async fn commit(self: Box<Self>) -> anyhow::Result<()> {
-        if self.savepoint {
-            return self.inner.commit().await;
-        }
+impl CommitKnobs {
+    /// Ends a transaction with `end`: `end(true)` commits it, `end(false)` rolls it back.
+    async fn run<F, Fut>(self, end: F) -> anyhow::Result<()>
+    where
+        F: FnOnce(bool) -> Fut + Send,
+        Fut: Future<Output = anyhow::Result<()>> + Send,
+    {
         self.commit_gate.pass().await;
         if self.hang_commit.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
         if self.fail_commit.load(Ordering::SeqCst) {
-            self.inner.rollback().await?;
+            end(false).await?;
             anyhow::bail!("the flaky store was told to fail commits");
         }
         if self.commit_then_fail.load(Ordering::SeqCst) {
-            self.inner.commit().await?;
+            end(true).await?;
             anyhow::bail!("the flaky store committed, then was told to report an error");
         }
         let delay = *self
@@ -2544,56 +2561,62 @@ impl Tx for FlakyTx<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match patience {
-            None => self.inner.commit().await?,
-            Some(patience) => tokio::time::timeout(patience, self.inner.commit())
+            None => end(true).await?,
+            Some(patience) => tokio::time::timeout(patience, end(true))
                 .await
                 .map_err(|_| anyhow::anyhow!("the flaky store stopped waiting for a commit"))??,
         }
         pause(delay).await;
         Ok(())
     }
+}
+
+impl<T: ?Sized> FlakyTx<T> {
+    fn commit_knobs(&self) -> CommitKnobs {
+        CommitKnobs {
+            commit_gate: self.commit_gate.clone(),
+            hang_commit: self.hang_commit.clone(),
+            fail_commit: self.fail_commit.clone(),
+            commit_then_fail: self.commit_then_fail.clone(),
+            commit_delay: self.commit_delay.clone(),
+            commit_patience: self.commit_patience.clone(),
+        }
+    }
+}
+
+#[async_trait]
+impl<T: AccountTx + ?Sized> AccountTx for FlakyTx<T> {
+    async fn commit(self: Box<Self>) -> anyhow::Result<()> {
+        if self.savepoint {
+            return self.inner.commit().await;
+        }
+        let knobs = self.commit_knobs();
+        let inner = self.inner;
+        knobs
+            .run(move |commit| async move {
+                if commit {
+                    inner.commit().await
+                } else {
+                    inner.rollback().await
+                }
+            })
+            .await
+    }
 
     async fn rollback(self: Box<Self>) -> anyhow::Result<()> {
         self.inner.rollback().await
     }
 
-    async fn savepoint(&mut self) -> anyhow::Result<Box<dyn Tx + '_>> {
-        let (fail_commit, fail_reverted_by) =
-            (self.fail_commit.clone(), self.fail_reverted_by.clone());
-        let (commit_then_fail, hang_commit) =
-            (self.commit_then_fail.clone(), self.hang_commit.clone());
-        let (refuse_change, duplicate_inserts, commit_delay) = (
-            self.refuse_change.clone(),
-            self.duplicate_inserts.clone(),
-            self.commit_delay.clone(),
-        );
-        Ok(Box::new(FlakyTx {
-            inner: self.inner.savepoint().await?,
-            savepoint: true,
-            fail_commit,
-            fail_reverted_by,
-            fail_head_writes: self.fail_head_writes.clone(),
-            fail_outbox_inserts: self.fail_outbox_inserts.clone(),
-            commit_then_fail,
-            fail_document_insert: self.fail_document_insert.clone(),
-            hang_commit,
-            refuse_change,
-            refuse_server_change: self.refuse_server_change.clone(),
-            duplicate_inserts,
-            commit_delay,
-            commit_gate: self.commit_gate.clone(),
-            head_gate: self.head_gate.clone(),
-            user_gate: self.user_gate.clone(),
-            erase_gate: self.erase_gate.clone(),
-            duplicate_identities: self.duplicate_identities.clone(),
-            mark_gate: self.mark_gate.clone(),
-            org_gate: self.org_gate.clone(),
-            commit_patience: self.commit_patience.clone(),
-            ref_writes: self.ref_writes.clone(),
-            fail_rate_counts: self.fail_rate_counts.clone(),
-            known_reads: self.known_reads.clone(),
-            c1_counts: self.c1_counts.clone(),
-        }))
+    fn ext(&mut self) -> &mut dyn oswx_server::ext_db::ExtConn {
+        self.inner.ext()
+    }
+
+    async fn insert_outbox(&mut self, row: &NewOutboxRow) -> anyhow::Result<bool> {
+        let written = self.inner.insert_outbox(row).await?;
+        if self.fail_outbox_inserts.load(Ordering::SeqCst) {
+            anyhow::bail!("the flaky store was told to fail outbox inserts");
+        }
+        Ok(written)
     }
 
     async fn user_count(&mut self) -> anyhow::Result<u64> {
@@ -2637,41 +2660,6 @@ impl Tx for FlakyTx<'_> {
         self.inner.set_user_admin(id, admin).await
     }
 
-    fn ext(&mut self) -> &mut dyn oswx_server::ext_db::ExtConn {
-        self.inner.ext()
-    }
-
-    async fn insert_job_lease(&mut self, name: &str) -> anyhow::Result<bool> {
-        self.inner.insert_job_lease(name).await
-    }
-
-    async fn lock_job_lease(
-        &mut self,
-        name: &str,
-    ) -> anyhow::Result<Option<oswx_server::store::JobLeaseRow>> {
-        self.inner.lock_job_lease(name).await
-    }
-
-    async fn set_job_lease(&mut self, row: &oswx_server::store::JobLeaseRow) -> anyhow::Result<()> {
-        self.inner.set_job_lease(row).await
-    }
-
-    async fn release_job_leases(&mut self, node_id: &str) -> anyhow::Result<()> {
-        self.inner.release_job_leases(node_id).await
-    }
-
-    async fn insert_outbox(&mut self, row: &NewOutboxRow) -> anyhow::Result<bool> {
-        let written = self.inner.insert_outbox(row).await?;
-        if self.fail_outbox_inserts.load(Ordering::SeqCst) {
-            anyhow::bail!("the flaky store was told to fail outbox inserts");
-        }
-        Ok(written)
-    }
-
-    async fn delete_outbox(&mut self, ids: &[i64]) -> anyhow::Result<u64> {
-        self.inner.delete_outbox(ids).await
-    }
-
     async fn insert_session(&mut self, session: &Session) -> anyhow::Result<()> {
         self.inner.insert_session(session).await
     }
@@ -2680,7 +2668,7 @@ impl Tx for FlakyTx<'_> {
         self.inner.delete_session(token_hash).await
     }
 
-    async fn delete_user_sessions(&mut self, user_id: &str) -> anyhow::Result<()> {
+    async fn delete_user_sessions(&mut self, user_id: &str) -> anyhow::Result<Vec<String>> {
         self.inner.delete_user_sessions(user_id).await
     }
 
@@ -2688,7 +2676,7 @@ impl Tx for FlakyTx<'_> {
         &mut self,
         user_id: &str,
         keep: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Vec<String>> {
         self.inner.delete_other_user_sessions(user_id, keep).await
     }
 
@@ -2769,6 +2757,209 @@ impl Tx for FlakyTx<'_> {
 
     async fn delete_expired_login_codes(&mut self, now: f64) -> anyhow::Result<()> {
         self.inner.delete_expired_login_codes(now).await
+    }
+
+    async fn lock_accounts(&mut self) -> anyhow::Result<()> {
+        self.inner.lock_accounts().await
+    }
+
+    async fn lock_user(&mut self, id: &str) -> anyhow::Result<bool> {
+        self.inner.lock_user(id).await
+    }
+
+    async fn active_admin_count(&mut self) -> anyhow::Result<u64> {
+        self.inner.active_admin_count().await
+    }
+
+    async fn other_active_user_count(&mut self, user_id: &str) -> anyhow::Result<u64> {
+        self.inner.other_active_user_count(user_id).await
+    }
+
+    async fn add_rate_count(&mut self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {
+        if self.fail_rate_counts.load(Ordering::SeqCst) {
+            anyhow::bail!("injected rate count failure");
+        }
+        self.inner.add_rate_count(kind, key, bucket).await
+    }
+
+    async fn rate_buckets(
+        &mut self,
+        kind: &str,
+        key: &str,
+        from_bucket: i64,
+    ) -> anyhow::Result<Vec<(i64, i64)>> {
+        self.inner.rate_buckets(kind, key, from_bucket).await
+    }
+
+    async fn count_failed_sign_in(&mut self, user_id: &str, max: i64) -> anyhow::Result<bool> {
+        self.c1_counts.fetch_add(1, Ordering::SeqCst);
+        self.inner.count_failed_sign_in(user_id, max).await
+    }
+
+    async fn clear_failed_sign_ins(&mut self, user_id: &str) -> anyhow::Result<()> {
+        self.inner.clear_failed_sign_ins(user_id).await
+    }
+
+    async fn remember_sign_in_network(
+        &mut self,
+        user_id: &str,
+        network: &str,
+        now: f64,
+        keep: i64,
+        forget_before: f64,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .remember_sign_in_network(user_id, network, now, keep, forget_before)
+            .await
+    }
+
+    async fn empty_account(
+        &mut self,
+        id: &str,
+        email: &str,
+        name: &str,
+        now: f64,
+    ) -> anyhow::Result<()> {
+        self.erase_gate.pass().await;
+        self.inner.empty_account(id, email, name, now).await
+    }
+}
+
+/// [`FlakyStore`]'s transaction (or a savepoint in one). Every [`Tx`] and [`AccountTx`] method
+/// delegates; add yours when you add one.
+pub struct FlakyTx<T: ?Sized> {
+    inner: Box<T>,
+    /// A savepoint: its commit is not made to fail, hang or wait (only the outer one is).
+    savepoint: bool,
+    fail_commit: Arc<AtomicBool>,
+    fail_reverted_by: Arc<AtomicBool>,
+    fail_head_writes: Arc<AtomicBool>,
+    fail_outbox_inserts: Arc<AtomicBool>,
+    commit_then_fail: Arc<AtomicBool>,
+    fail_document_insert: Arc<AtomicUsize>,
+    hang_commit: Arc<AtomicBool>,
+    refuse_change: Arc<Mutex<Option<String>>>,
+    refuse_server_change: Arc<AtomicBool>,
+    duplicate_inserts: Arc<AtomicUsize>,
+    commit_delay: Arc<Mutex<Duration>>,
+    commit_gate: Arc<oswx_server::room::Gate>,
+    head_gate: Arc<oswx_server::room::Gate>,
+    user_gate: Arc<oswx_server::room::Gate>,
+    erase_gate: Arc<oswx_server::room::Gate>,
+    duplicate_identities: Arc<AtomicBool>,
+    mark_gate: Arc<oswx_server::room::Gate>,
+    org_gate: Arc<oswx_server::room::Gate>,
+    commit_patience: Arc<Mutex<Option<Duration>>>,
+    ref_writes: Arc<AtomicUsize>,
+    fail_rate_counts: Arc<AtomicBool>,
+    /// How many `sign_in_network_known` reads and C1 `count_failed_sign_in` updates ran.
+    known_reads: Arc<AtomicUsize>,
+    c1_counts: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl<T: Tx + ?Sized> Tx for FlakyTx<T> {
+    async fn commit(self: Box<Self>) -> anyhow::Result<()> {
+        if self.savepoint {
+            return self.inner.commit().await;
+        }
+        let knobs = self.commit_knobs();
+        let inner = self.inner;
+        knobs
+            .run(move |commit| async move {
+                if commit {
+                    inner.commit().await
+                } else {
+                    inner.rollback().await
+                }
+            })
+            .await
+    }
+
+    async fn rollback(self: Box<Self>) -> anyhow::Result<()> {
+        self.inner.rollback().await
+    }
+
+    async fn person_by_id(&mut self, id: &str) -> anyhow::Result<Option<User>> {
+        self.inner.person_by_id(id).await
+    }
+
+    async fn lock_person(&mut self, id: &str) -> anyhow::Result<bool> {
+        self.inner.lock_person(id).await
+    }
+
+    async fn savepoint(&mut self) -> anyhow::Result<Box<dyn Tx + '_>> {
+        let (fail_commit, fail_reverted_by) =
+            (self.fail_commit.clone(), self.fail_reverted_by.clone());
+        let (commit_then_fail, hang_commit) =
+            (self.commit_then_fail.clone(), self.hang_commit.clone());
+        let (refuse_change, duplicate_inserts, commit_delay) = (
+            self.refuse_change.clone(),
+            self.duplicate_inserts.clone(),
+            self.commit_delay.clone(),
+        );
+        Ok(Box::new(FlakyTx {
+            inner: self.inner.savepoint().await?,
+            savepoint: true,
+            fail_commit,
+            fail_reverted_by,
+            fail_head_writes: self.fail_head_writes.clone(),
+            fail_outbox_inserts: self.fail_outbox_inserts.clone(),
+            commit_then_fail,
+            fail_document_insert: self.fail_document_insert.clone(),
+            hang_commit,
+            refuse_change,
+            refuse_server_change: self.refuse_server_change.clone(),
+            duplicate_inserts,
+            commit_delay,
+            commit_gate: self.commit_gate.clone(),
+            head_gate: self.head_gate.clone(),
+            user_gate: self.user_gate.clone(),
+            erase_gate: self.erase_gate.clone(),
+            duplicate_identities: self.duplicate_identities.clone(),
+            mark_gate: self.mark_gate.clone(),
+            org_gate: self.org_gate.clone(),
+            commit_patience: self.commit_patience.clone(),
+            ref_writes: self.ref_writes.clone(),
+            fail_rate_counts: self.fail_rate_counts.clone(),
+            known_reads: self.known_reads.clone(),
+            c1_counts: self.c1_counts.clone(),
+        }))
+    }
+
+    fn ext(&mut self) -> &mut dyn oswx_server::ext_db::ExtConn {
+        self.inner.ext()
+    }
+
+    async fn insert_job_lease(&mut self, name: &str) -> anyhow::Result<bool> {
+        self.inner.insert_job_lease(name).await
+    }
+
+    async fn lock_job_lease(
+        &mut self,
+        name: &str,
+    ) -> anyhow::Result<Option<oswx_server::store::JobLeaseRow>> {
+        self.inner.lock_job_lease(name).await
+    }
+
+    async fn set_job_lease(&mut self, row: &oswx_server::store::JobLeaseRow) -> anyhow::Result<()> {
+        self.inner.set_job_lease(row).await
+    }
+
+    async fn release_job_leases(&mut self, node_id: &str) -> anyhow::Result<()> {
+        self.inner.release_job_leases(node_id).await
+    }
+
+    async fn insert_outbox(&mut self, row: &NewOutboxRow) -> anyhow::Result<bool> {
+        let written = self.inner.insert_outbox(row).await?;
+        if self.fail_outbox_inserts.load(Ordering::SeqCst) {
+            anyhow::bail!("the flaky store was told to fail outbox inserts");
+        }
+        Ok(written)
+    }
+
+    async fn delete_outbox(&mut self, ids: &[i64]) -> anyhow::Result<u64> {
+        self.inner.delete_outbox(ids).await
     }
 
     async fn insert_org(&mut self, org: &Org) -> anyhow::Result<()> {
@@ -3122,14 +3313,6 @@ impl Tx for FlakyTx<'_> {
         self.inner.lock_live_document(id).await
     }
 
-    async fn lock_accounts(&mut self) -> anyhow::Result<()> {
-        self.inner.lock_accounts().await
-    }
-
-    async fn lock_user(&mut self, id: &str) -> anyhow::Result<bool> {
-        self.inner.lock_user(id).await
-    }
-
     async fn lock_org(&mut self, id: &str) -> anyhow::Result<bool> {
         self.inner.lock_org(id).await
     }
@@ -3196,65 +3379,12 @@ impl Tx for FlakyTx<'_> {
         self.inner.orgs_owned_alone(user_id).await
     }
 
-    async fn active_admin_count(&mut self) -> anyhow::Result<u64> {
-        self.inner.active_admin_count().await
-    }
-
-    async fn other_active_user_count(&mut self, user_id: &str) -> anyhow::Result<u64> {
-        self.inner.other_active_user_count(user_id).await
-    }
-
     async fn user_org_ids(&mut self, user_id: &str) -> anyhow::Result<Vec<Id>> {
         self.inner.user_org_ids(user_id).await
     }
 
-    async fn erase_user(
-        &mut self,
-        id: &str,
-        email: &str,
-        name: &str,
-        now: f64,
-    ) -> anyhow::Result<()> {
-        self.erase_gate.pass().await;
-        self.inner.erase_user(id, email, name, now).await
-    }
-
-    async fn add_rate_count(&mut self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {
-        if self.fail_rate_counts.load(Ordering::SeqCst) {
-            anyhow::bail!("injected rate count failure");
-        }
-        self.inner.add_rate_count(kind, key, bucket).await
-    }
-
-    async fn rate_buckets(
-        &mut self,
-        kind: &str,
-        key: &str,
-        from_bucket: i64,
-    ) -> anyhow::Result<Vec<(i64, i64)>> {
-        self.inner.rate_buckets(kind, key, from_bucket).await
-    }
-
-    async fn count_failed_sign_in(&mut self, user_id: &str, max: i64) -> anyhow::Result<bool> {
-        self.c1_counts.fetch_add(1, Ordering::SeqCst);
-        self.inner.count_failed_sign_in(user_id, max).await
-    }
-
-    async fn clear_failed_sign_ins(&mut self, user_id: &str) -> anyhow::Result<()> {
-        self.inner.clear_failed_sign_ins(user_id).await
-    }
-
-    async fn remember_sign_in_network(
-        &mut self,
-        user_id: &str,
-        network: &str,
-        now: f64,
-        keep: i64,
-        forget_before: f64,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .remember_sign_in_network(user_id, network, now, keep, forget_before)
-            .await
+    async fn remove_memberships(&mut self, user_id: &str) -> anyhow::Result<Vec<Id>> {
+        self.inner.remove_memberships(user_id).await
     }
 
     async fn org_document_ids(&mut self, org_id: &str) -> anyhow::Result<Vec<Id>> {

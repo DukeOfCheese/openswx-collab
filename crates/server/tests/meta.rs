@@ -404,7 +404,7 @@ async fn restart_reopens_the_database_file_as_a_new_process_would() {
     let server = server.restart().await;
     // The old connections are closed; the new store reads what was written before.
     assert!(before.health().await.is_err());
-    assert_eq!(server.state.store.user_count().await.unwrap(), 3);
+    assert_eq!(server.state.accounts.user_count().await.unwrap(), 3);
     assert_eq!(
         get(&server, "/api/server").await.1["registration"],
         "invite"
@@ -416,7 +416,7 @@ async fn restart_keeps_a_flaky_store_wrapped_around_the_reopened_one() {
     let (server, flaky) = TestServer::start_flaky(|_| {}).await;
     add_users(&server, 1).await;
     let server = server.restart().await;
-    assert_eq!(server.state.store.user_count().await.unwrap(), 1);
+    assert_eq!(server.state.accounts.user_count().await.unwrap(), 1);
     flaky.fail_health(true);
     // (The first ask of the restarted server: nothing to give again.)
     assert_eq!(

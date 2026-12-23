@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::ext::{self, Context, Delivery, Event, Extensions};
 use crate::jobs::{JobLease, LostJobLease};
 use crate::state::AppState;
-use crate::store::{NewOutboxRow, OutboxRow, Tx};
+use crate::store::{AccountTx, NewOutboxRow, OutboxRow, Tx};
 
 /// The job that delivers.
 pub const JOB: &str = "outbox.events";
@@ -123,6 +123,32 @@ struct Read {
 /// nothing when the extension does not want events.
 pub async fn record(
     tx: &mut dyn Tx,
+    ext: &dyn Extensions,
+    now: f64,
+    ctx: &Context,
+    event: &Event,
+) -> anyhow::Result<()> {
+    if !ext.wants_events() {
+        return Ok(());
+    }
+    tx.insert_outbox(&row(now, ctx, event)?).await?;
+    Ok(())
+}
+
+/// [`record`] for the event of an account (sign-in and out, password, providers, disabling), in
+/// the transaction of the accounts. With one database that is the same `event_outbox`.
+pub async fn record_account(
+    state: &AppState,
+    tx: &mut dyn AccountTx,
+    ctx: &Context,
+    event: &Event,
+) -> anyhow::Result<()> {
+    record_account_at(tx, state.ext.as_ref(), state.clock.now(), ctx, event).await
+}
+
+/// [`record_account`] for the operator's commands, which have no [`AppState`].
+pub(crate) async fn record_account_at(
+    tx: &mut dyn AccountTx,
     ext: &dyn Extensions,
     now: f64,
     ctx: &Context,

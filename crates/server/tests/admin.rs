@@ -508,7 +508,7 @@ async fn a_server_built_from_settings_starts_with_its_extensions_tables() {
         .await
         .unwrap();
     assert_eq!(state.ext.migrations(Dialect::Sqlite).len(), 2);
-    assert_eq!(state.store.user_count().await.unwrap(), 0);
+    assert_eq!(state.accounts.user_count().await.unwrap(), 0);
     state.shutdown().await;
     assert_eq!(place.recorded().await, vec![1, 2]);
     // An existing database and a server that may not upgrade it: it does not start.
@@ -541,7 +541,7 @@ async fn create_admin_makes_the_account_or_takes_an_existing_one_over() {
     assert_eq!(said, "created the server admin ada@example.com");
     assert!(!said.contains(PASSWORD));
     let db = Db::connect(&settings).await.unwrap();
-    let store = db.store();
+    let store = db.accounts();
     let ada = store
         .user_by_email("ada@example.com")
         .await
@@ -555,7 +555,7 @@ async fn create_admin_makes_the_account_or_takes_an_existing_one_over() {
     // An account that exists (an ordinary one, signed in, with a reset link out): the password
     // is replaced, it becomes an admin, and its sessions and reset links end.
     let bob_id = new_id();
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     tx.insert_user(&oswx_server::store::User {
         id: bob_id.clone(),
         email: "bob@example.com".into(),
@@ -632,7 +632,7 @@ async fn create_admin_makes_the_account_or_takes_an_existing_one_over() {
     .unwrap();
     let db = Db::connect(&settings).await.unwrap();
     let cy = db
-        .store()
+        .accounts()
         .user_by_email("cy@example.com")
         .await
         .unwrap()
@@ -669,7 +669,7 @@ async fn reset_password_sets_it_and_ends_the_sessions_of_an_account_that_exists(
     assert!(
         server
             .state
-            .store
+            .accounts
             .user_sessions(&id)
             .await
             .unwrap()
@@ -678,7 +678,7 @@ async fn reset_password_sets_it_and_ends_the_sessions_of_an_account_that_exists(
     assert!(
         server
             .state
-            .store
+            .accounts
             .session_by_hash(&oswx_server::security::token_hash(&token))
             .await
             .unwrap()
@@ -926,7 +926,7 @@ async fn cli_commands_record_events() {
         .unwrap();
     let db = Db::connect(&settings).await.unwrap();
     let ada = db
-        .store()
+        .accounts()
         .user_by_email("ada@example.com")
         .await
         .unwrap()
@@ -937,7 +937,7 @@ async fn cli_commands_record_events() {
         .await
         .unwrap();
     let bob = db
-        .store()
+        .accounts()
         .user_by_email("bob@example.com")
         .await
         .unwrap()
@@ -1036,7 +1036,7 @@ async fn cli_disable_refuses_the_last_admin() {
     );
     let db = Db::connect(&settings).await.unwrap();
     let ada = db
-        .store()
+        .accounts()
         .user_by_email("ada@example.com")
         .await
         .unwrap()

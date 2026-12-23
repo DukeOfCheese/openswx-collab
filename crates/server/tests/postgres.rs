@@ -15,8 +15,8 @@ use oswx_server::AppState;
 use oswx_server::Settings;
 use oswx_server::store::postgres::PgConfig;
 use oswx_server::store::{
-    Document, NewChange, NodeRow, Org, PgStore, Project, RoomLease, SchemaError, SchemaStatus,
-    Store, User, is_conflict, is_unique_violation, new_id,
+    AccountStore, Document, NewChange, NodeRow, Org, PgStore, Project, RoomLease, SchemaError,
+    SchemaStatus, Store, Tx, User, is_conflict, is_unique_violation, new_id,
 };
 use sqlx::migrate::Migrator;
 use tempfile::TempDir;
@@ -91,7 +91,7 @@ struct Rows {
 
 async fn fill(store: &PgStore) -> Rows {
     let (org, project, user, doc) = (new_id(), new_id(), new_id(), new_id());
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_whole().await.unwrap();
     tx.insert_user(&User {
         id: user.clone(),
         email: format!("{user}@example.com"),
@@ -137,7 +137,7 @@ async fn fill(store: &PgStore) -> Rows {
     })
     .await
     .unwrap();
-    tx.commit().await.unwrap();
+    Tx::commit(tx).await.unwrap();
     Rows { org, user, doc }
 }
 
@@ -1079,7 +1079,7 @@ async fn each_lock_holds_others_off_until_its_transaction_ends() {
     tx.commit().await.unwrap();
 
     // The holder takes every kind of lock, in the lock order.
-    let mut holder = store.begin().await.unwrap();
+    let mut holder = store.begin_whole().await.unwrap();
     holder.lock_accounts().await.unwrap();
     assert!(holder.lock_user(&rows.user).await.unwrap());
     assert!(!holder.lock_user(&new_id()).await.unwrap());
@@ -1101,7 +1101,7 @@ async fn each_lock_holds_others_off_until_its_transaction_ends() {
         );
         tokio::spawn(async move {
             let (org, user, doc) = rows;
-            let mut tx = store.begin().await.unwrap();
+            let mut tx = store.begin_whole().await.unwrap();
             match what {
                 "accounts" => tx.lock_accounts().await.unwrap(),
                 "user" => assert!(tx.lock_user(&user).await.unwrap()),
@@ -1110,18 +1110,18 @@ async fn each_lock_holds_others_off_until_its_transaction_ends() {
                 "live document" => assert!(tx.lock_live_document(&doc).await.unwrap()),
                 "deleting the document" => {
                     assert!(tx.mark_document_deleted(&doc, 9.0).await.unwrap());
-                    tx.rollback().await.unwrap();
+                    Tx::rollback(tx).await.unwrap();
                     return;
                 }
                 "lease" => assert_eq!(tx.lock_room_lease(&doc).await.unwrap(), Some(3)),
                 "taking the lease" => {
                     assert_eq!(tx.take_room_lease(&doc, "m", 1.0).await.unwrap(), Some(4));
-                    tx.rollback().await.unwrap();
+                    Tx::rollback(tx).await.unwrap();
                     return;
                 }
                 _ => unreachable!(),
             }
-            tx.commit().await.unwrap();
+            Tx::commit(tx).await.unwrap();
         })
     };
     // (Two at a time: the store was opened with two connections for transactions.)
@@ -1143,7 +1143,7 @@ async fn each_lock_holds_others_off_until_its_transaction_ends() {
         waiting.push(what);
     }
     // Rows that only refer to the locked account and document go in meanwhile.
-    let mut other = store.begin().await.unwrap();
+    let mut other = store.begin_whole().await.unwrap();
     other
         .insert_session(&oswx_server::store::Session {
             token_hash: "h".repeat(64),
@@ -1160,9 +1160,9 @@ async fn each_lock_holds_others_off_until_its_transaction_ends() {
             .await
             .unwrap()
     );
-    other.rollback().await.unwrap();
+    Tx::rollback(other).await.unwrap();
 
-    holder.commit().await.unwrap();
+    Tx::commit(holder).await.unwrap();
     // ... and once it has ended, each goes through.
     for what in waiting {
         tokio::time::timeout(Duration::from_secs(10), spawn(what))

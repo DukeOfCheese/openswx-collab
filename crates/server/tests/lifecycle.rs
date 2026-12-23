@@ -568,7 +568,9 @@ async fn deleting_an_account_keeps_the_work_and_frees_the_address() {
 
     // the row is emptied, not removed
     let store = &server.state.store;
-    let row = store
+    let row = server
+        .state
+        .accounts
         .user_by_id(&bob_id)
         .await
         .unwrap()
@@ -579,7 +581,9 @@ async fn deleting_an_account_keeps_the_work_and_frees_the_address() {
     assert!(row.disabled && row.deleted_at.is_some());
     assert!(!row.is_server_admin && !row.email_verified);
     assert!(
-        store
+        server
+            .state
+            .accounts
             .session_by_hash(&token_hash(&bob))
             .await
             .unwrap()
@@ -652,7 +656,7 @@ async fn an_account_cannot_leave_an_organisation_or_the_server_without_an_owner(
     assert_eq!(server.get("/api/me", Some(&world.admin)).await.0, 200);
     let row = server
         .state
-        .store
+        .accounts
         .user_by_id(&world.admin_id)
         .await
         .unwrap()
@@ -783,7 +787,7 @@ async fn account_deletion_refuses_what_it_should_not_trust() {
     assert!(
         server
             .state
-            .store
+            .accounts
             .user_by_id(&bob_id)
             .await
             .unwrap()
@@ -962,7 +966,7 @@ async fn a_commit_that_may_have_failed_still_closes_the_accounts_connections() {
     // It did not: the account is whole and signs in.
     let row = server
         .state
-        .store
+        .accounts
         .user_by_id(&bob_id)
         .await
         .unwrap()

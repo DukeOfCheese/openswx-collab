@@ -144,19 +144,24 @@ async fn delete_account(
     )
     .await?;
 
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.begin_pair().await?;
     // What is counted below (admins, the owners of its organisations) is locked first, in the
     // lock order of `crate::store`: the accounts, this account, its organisations by id.
-    tx.lock_accounts().await?;
-    tx.lock_user(&current.id).await?;
-    for org in tx.user_org_ids(&current.id).await? {
-        tx.lock_org(&org).await?;
+    tx.accounts().lock_accounts().await?;
+    tx.accounts().lock_user(&current.id).await?;
+    for org in tx.region().user_org_ids(&current.id).await? {
+        tx.region().lock_org(&org).await?;
     }
-    let Some(me) = tx.user_by_id(&current.id).await?.filter(User::active) else {
+    let Some(me) = tx
+        .accounts()
+        .user_by_id(&current.id)
+        .await?
+        .filter(User::active)
+    else {
         return Err(ApiError::Unauthorized);
     };
     // An organisation must not be left without an owner.
-    let alone = tx.orgs_owned_alone(&me.id).await?;
+    let alone = tx.region().orgs_owned_alone(&me.id).await?;
     if !alone.is_empty() {
         let orgs: Vec<serde_json::Value> = alone
             .iter()
@@ -168,28 +173,30 @@ async fn delete_account(
     }
     // Nor a server with people on it without an admin (the last person may leave).
     if me.is_server_admin
-        && tx.active_admin_count().await? <= 1
-        && tx.other_active_user_count(&me.id).await? > 0
+        && tx.accounts().active_admin_count().await? <= 1
+        && tx.accounts().other_active_user_count(&me.id).await? > 0
     {
         return Err(ApiError::Conflict(ONLY_ADMIN.into()));
     }
-    let orgs = tx.user_org_ids(&me.id).await?;
     // (`.invalid` can never be delivered to.)
     let freed = format!("deleted-{}@deleted.invalid", me.id);
     let now = state.clock.now();
-    tx.erase_user(&me.id, &freed, DELETED_NAME, now).await?;
+    tx.accounts()
+        .empty_account(&me.id, &freed, DELETED_NAME, now)
+        .await?;
+    let orgs = tx.region().remove_memberships(&me.id).await?;
     for org in &orgs {
         let left = Event::MemberRemoved {
             org: org.clone(),
             user: me.id.clone(),
             by: me.id.clone(),
         };
-        outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &left).await?;
+        outbox::record(tx.region(), state.ext.as_ref(), now, &ctx, &left).await?;
     }
     let gone = Event::AccountDeleted {
         user: me.id.clone(),
     };
-    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &gone).await?;
+    outbox::record_account(&state, tx.accounts(), &ctx, &gone).await?;
 
     let (revoker, revoked) = (state.clone(), me.id.clone());
     let (ext, user) = (state.ext.clone(), me.id.clone());
@@ -248,7 +255,8 @@ async fn export_account(
 async fn write_account_export(state: AppState, me: User, mut out: Pipe) -> anyhow::Result<()> {
     let store = state.store.as_ref();
     let page_rows = state.exports.page_rows();
-    let providers: Vec<String> = store
+    let providers: Vec<String> = state
+        .accounts
         .user_identities(&me.id)
         .await?
         .into_iter()
@@ -267,7 +275,8 @@ async fn write_account_export(state: AppState, me: User, mut out: Pipe) -> anyho
         .map(|p| json!({"id": p.id, "name": p.name, "org_id": p.org_id, "role": p.role, "kind": p.kind, "org_visible": p.org_visible}))
         .collect();
     // (Never the tokens' hashes.)
-    let sessions: Vec<serde_json::Value> = store
+    let sessions: Vec<serde_json::Value> = state
+        .accounts
         .user_sessions(&me.id)
         .await?
         .into_iter()

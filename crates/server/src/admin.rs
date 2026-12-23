@@ -27,7 +27,8 @@ use crate::outbox;
 use crate::security::{PASSWORD_LEN, clean_email, hash_password};
 use crate::store::postgres::PgConfig;
 use crate::store::{
-    ExtensionSchema, PgStore, SchemaError, SchemaStatus, SqliteStore, Store, User, new_id,
+    AccountStore, ExtensionSchema, PgStore, SchemaError, SchemaStatus, SqliteStore, Store, User,
+    new_id,
 };
 
 /// The database the settings name, of either kind, as the commands and the server's start use it.
@@ -107,6 +108,11 @@ impl Db {
             Self::Sqlite(_) => Dialect::Sqlite,
             Self::Postgres(_) => Dialect::Postgres,
         }
+    }
+
+    /// The database as the store of accounts.
+    pub fn accounts(&self) -> Arc<dyn AccountStore> {
+        self.store().account_store()
     }
 
     /// The database as the server uses it.
@@ -259,8 +265,7 @@ pub async fn create_admin(
     let hash = hash_password(password).await;
     let db = Db::open(settings, ext.as_ref()).await?;
     let done = async {
-        let store = db.store();
-        let mut tx = store.begin().await?;
+        let mut tx = db.accounts().begin_accounts().await?;
         let (line, id, was_admin) = match tx.user_by_email(&email).await? {
             Some(user) => {
                 tx.lock_user(&user.id).await?;
@@ -297,10 +302,10 @@ pub async fn create_admin(
                 user: id.clone(),
                 by: None,
             };
-            outbox::record(&mut *tx, ext.as_ref(), at, &ctx, &granted).await?;
+            outbox::record_account_at(&mut *tx, ext.as_ref(), at, &ctx, &granted).await?;
         }
         let set = Event::PasswordSetByOperator { user: id };
-        outbox::record(&mut *tx, ext.as_ref(), at, &ctx, &set).await?;
+        outbox::record_account_at(&mut *tx, ext.as_ref(), at, &ctx, &set).await?;
         tx.commit()
             .await
             .context("the change could not be stored")?;
@@ -324,8 +329,8 @@ pub async fn reset_password(
     let hash = hash_password(password).await;
     let db = Db::open(settings, ext.as_ref()).await?;
     let done = async {
-        let store = db.store();
-        let mut tx = store.begin().await?;
+        let store = db.accounts();
+        let mut tx = store.begin_accounts().await?;
         let Some(user) = tx.user_by_email(&email).await? else {
             bail!("no account with the address {email}");
         };
@@ -337,7 +342,7 @@ pub async fn reset_password(
         let set = Event::PasswordSetByOperator {
             user: user.id.clone(),
         };
-        outbox::record(&mut *tx, ext.as_ref(), now(), &ExtContext::cli(), &set).await?;
+        outbox::record_account_at(&mut *tx, ext.as_ref(), now(), &ExtContext::cli(), &set).await?;
         tx.commit()
             .await
             .context("the change could not be stored")?;
@@ -395,8 +400,7 @@ async fn set_account_disabled(
     let email = checked_email(email)?;
     let db = Db::open(settings, ext.as_ref()).await?;
     let done = async {
-        let store = db.store();
-        let mut tx = store.begin().await?;
+        let mut tx = db.accounts().begin_accounts().await?;
         let Some(user) = tx.user_by_email(&email).await? else {
             bail!("no account with the address {email}");
         };
@@ -412,7 +416,8 @@ async fn set_account_disabled(
             } else {
                 Event::AccountEnabled { user, by: None }
             };
-            outbox::record(&mut *tx, ext.as_ref(), now(), &ExtContext::cli(), &event).await?;
+            outbox::record_account_at(&mut *tx, ext.as_ref(), now(), &ExtContext::cli(), &event)
+                .await?;
         }
         tx.commit()
             .await

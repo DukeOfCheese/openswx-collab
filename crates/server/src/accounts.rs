@@ -2,7 +2,7 @@
 //! (`PUT /api/admin/users/{id}/disabled`) and the command line (`disable-account`,
 //! `enable-account`).
 
-use crate::store::Tx;
+use crate::store::AccountTx;
 
 /// Why an account could not be disabled or enabled.
 #[derive(Debug, thiserror::Error)]
@@ -29,7 +29,7 @@ pub enum AccountRefusal {
 ///
 /// The outer error is the database's; the inner one is the refusal.
 pub async fn set_disabled(
-    tx: &mut dyn Tx,
+    tx: &mut dyn AccountTx,
     user: &str,
     disabled: bool,
     by: Option<&str>,

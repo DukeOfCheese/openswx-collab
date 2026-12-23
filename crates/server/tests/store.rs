@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use common::{FlakyStore, RefHistory, TestServer, World, history, history_matches, world};
 use oswx_server::store::{
-    AssemblyRefRow, NestedRef, NodeRow, PasswordReset, SchemaError, SchemaStatus, Session,
-    SqliteStore, Store, Tx as _, User, new_id,
+    AccountStore, AssemblyRefRow, NestedRef, NodeRow, PasswordReset, SchemaError, SchemaStatus,
+    Session, SqliteStore, Store, Tx as _, User, new_id,
 };
 use sqlx::migrate::Migrator;
 use tempfile::TempDir;
@@ -590,9 +590,9 @@ fn session(hash: &str, user_id: &str, expires_at: f64) -> Session {
 #[tokio::test]
 async fn accounts_are_written_and_read_back() {
     let dir = TempDir::new().unwrap();
-    let store: Arc<dyn Store> = Arc::new(open(&url_in(&dir, "collab.db")).await);
+    let store: Arc<dyn AccountStore> = Arc::new(open(&url_in(&dir, "collab.db")).await);
     let ada = user(&new_id(), "ada@example.com");
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     tx.insert_user(&ada).await.unwrap();
     assert_eq!(
         tx.user_count().await.unwrap(),
@@ -622,7 +622,7 @@ async fn accounts_are_written_and_read_back() {
     );
 
     // The address is unique.
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     assert!(
         tx.insert_user(&user(&new_id(), "ada@example.com"))
             .await
@@ -630,7 +630,7 @@ async fn accounts_are_written_and_read_back() {
     );
     drop(tx);
 
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     tx.set_user_name(&ada.id, "Ada L").await.unwrap();
     tx.set_user_password(&ada.id, None).await.unwrap();
     tx.set_user_email_verified(&ada.id, true).await.unwrap();
@@ -653,9 +653,9 @@ async fn accounts_are_written_and_read_back() {
 #[tokio::test]
 async fn sessions_and_password_resets_are_written_read_back_and_deleted() {
     let dir = TempDir::new().unwrap();
-    let store: Arc<dyn Store> = Arc::new(open(&url_in(&dir, "collab.db")).await);
+    let store: Arc<dyn AccountStore> = Arc::new(open(&url_in(&dir, "collab.db")).await);
     let (a, b) = (new_id(), new_id());
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     tx.insert_user(&user(&a, "a@example.com")).await.unwrap();
     tx.insert_user(&user(&b, "b@example.com")).await.unwrap();
     for (hash, owner, expires) in [
@@ -674,7 +674,7 @@ async fn sessions_and_password_resets_are_written_read_back_and_deleted() {
         Some(session("s2", &a, 100.0))
     );
 
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     tx.delete_expired_user_sessions(&a, 50.0).await.unwrap(); // s1
     tx.delete_session("s3").await.unwrap();
     tx.commit().await.unwrap();
@@ -685,13 +685,13 @@ async fn sessions_and_password_resets_are_written_read_back_and_deleted() {
             "{hash}"
         );
     }
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     tx.insert_session(&session("s5", &a, 100.0)).await.unwrap();
     tx.delete_other_user_sessions(&a, "s5").await.unwrap();
     tx.commit().await.unwrap();
     assert!(store.session_by_hash("s2").await.unwrap().is_none());
     assert!(store.session_by_hash("s5").await.unwrap().is_some());
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     tx.delete_user_sessions(&a).await.unwrap();
     tx.commit().await.unwrap();
     assert!(store.session_by_hash("s5").await.unwrap().is_none());
@@ -705,7 +705,7 @@ async fn sessions_and_password_resets_are_written_read_back_and_deleted() {
         user_id: owner.into(),
         expires_at,
     };
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     tx.insert_password_reset(&reset("r1", &a, 10.0))
         .await
         .unwrap();
@@ -723,7 +723,7 @@ async fn sessions_and_password_resets_are_written_read_back_and_deleted() {
         store.password_reset_by_hash("r2").await.unwrap(),
         Some(reset("r2", &a, 100.0))
     );
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     assert_eq!(
         tx.take_password_reset("r2").await.unwrap(),
         Some(reset("r2", &a, 100.0))
@@ -742,7 +742,7 @@ async fn sessions_and_password_resets_are_written_read_back_and_deleted() {
             "{hash}"
         );
     }
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     tx.delete_user_password_resets(&b).await.unwrap();
     tx.commit().await.unwrap();
     assert!(store.password_reset_by_hash("r4").await.unwrap().is_none());
@@ -1742,10 +1742,10 @@ async fn beat(store: &impl Store, node: &str, now: f64, within: f64) -> anyhow::
 #[tokio::test]
 async fn rate_counts_add_read_take_back_and_sweep() {
     let server = TestServer::start().await;
-    let store = &server.state.store;
+    let store = &server.state.accounts;
     let (k, k2) = ("a".repeat(64), "b".repeat(64));
 
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     tx.add_rate_count("L1", &k, 16).await.unwrap();
     tx.add_rate_count("L1", &k, 16).await.unwrap();
     tx.add_rate_count("L1", &k, 17).await.unwrap();
@@ -1756,7 +1756,7 @@ async fn rate_counts_add_read_take_back_and_sweep() {
     );
     tx.commit().await.unwrap();
 
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     assert_eq!(
         tx.rate_buckets("L1", &k, 16).await.unwrap(),
         [(16, 2), (17, 1)]
@@ -1768,7 +1768,7 @@ async fn rate_counts_add_read_take_back_and_sweep() {
     for _ in 0..3 {
         store.take_back_rate_count("L1", &k, 16).await.unwrap();
     }
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     assert_eq!(
         tx.rate_buckets("L1", &k, 0).await.unwrap(),
         [(17, 1)],
@@ -1788,7 +1788,7 @@ async fn rate_counts_add_read_take_back_and_sweep() {
     assert_eq!(store.rate_count_rows().await.unwrap(), 1);
 
     // A rolled-back transaction leaves no row.
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     tx.add_rate_count("N1", &k, 5).await.unwrap();
     tx.rollback().await.unwrap();
     assert_eq!(store.rate_count_rows().await.unwrap(), 1);
@@ -1796,9 +1796,9 @@ async fn rate_counts_add_read_take_back_and_sweep() {
 }
 
 /// Makes one account, committed.
-async fn account(store: &Arc<dyn Store>, email: &str) -> String {
+async fn account(store: &Arc<dyn AccountStore>, email: &str) -> String {
     let id = new_id();
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     tx.insert_user(&user(&id, email)).await.unwrap();
     tx.commit().await.unwrap();
     id
@@ -1807,11 +1807,11 @@ async fn account(store: &Arc<dyn Store>, email: &str) -> String {
 #[tokio::test]
 async fn failed_sign_ins_count_to_a_ceiling() {
     let server = TestServer::start().await;
-    let store = &server.state.store;
+    let store = &server.state.accounts;
     let id = account(store, "ada@example.com").await;
     assert_eq!(store.failed_sign_ins(&id).await.unwrap(), 0);
 
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     for _ in 0..3 {
         assert!(tx.count_failed_sign_in(&id, 3).await.unwrap());
     }
@@ -1819,12 +1819,12 @@ async fn failed_sign_ins_count_to_a_ceiling() {
     tx.commit().await.unwrap();
     assert_eq!(store.failed_sign_ins(&id).await.unwrap(), 3);
 
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     tx.clear_failed_sign_ins(&id).await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(store.failed_sign_ins(&id).await.unwrap(), 0);
 
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     assert!(!tx.count_failed_sign_in("nobody", 3).await.unwrap());
     tx.commit().await.unwrap();
     assert_eq!(store.failed_sign_ins("nobody").await.unwrap(), 0);
@@ -1833,11 +1833,11 @@ async fn failed_sign_ins_count_to_a_ceiling() {
 #[tokio::test]
 async fn known_networks_are_kept_twenty_and_ninety_days() {
     let server = TestServer::start().await;
-    let store = &server.state.store;
+    let store = &server.state.accounts;
     let id = account(store, "ada@example.com").await;
     let other = account(store, "bob@example.com").await;
 
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     for t in 1..=22 {
         tx.remember_sign_in_network(&id, &format!("n{t}"), t as f64, 20, 0.0)
             .await
@@ -1861,7 +1861,7 @@ async fn known_networks_are_kept_twenty_and_ninety_days() {
     );
 
     // Remembering again moves a network up; older rows than `forget_before` go.
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     tx.remember_sign_in_network(&id, "n5", 100.0, 20, 50.0)
         .await
         .unwrap();
@@ -1883,9 +1883,9 @@ async fn known_networks_are_kept_twenty_and_ninety_days() {
 #[tokio::test]
 async fn erasing_an_account_forgets_its_networks() {
     let server = TestServer::start().await;
-    let store = &server.state.store;
+    let store = &server.state.accounts;
     let id = account(store, "ada@example.com").await;
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     tx.remember_sign_in_network(&id, "203.0.113.0", 5.0, 20, 0.0)
         .await
         .unwrap();
@@ -1897,8 +1897,8 @@ async fn erasing_an_account_forgets_its_networks() {
             .unwrap()
     );
 
-    let mut tx = store.begin().await.unwrap();
-    tx.erase_user(
+    let mut tx = store.begin_accounts().await.unwrap();
+    tx.empty_account(
         &id,
         &format!("deleted-{id}@deleted.invalid"),
         "Deleted user",
@@ -1914,4 +1914,36 @@ async fn erasing_an_account_forgets_its_networks() {
             .unwrap()
     );
     assert_eq!(store.forget_sign_in_networks(f64::MAX).await.unwrap(), 0);
+}
+
+/// Accounts live in [`oswx_server::store::AccountStore`]: a region's store, which may be another
+/// database than the directory, names nothing over the account tables.
+#[test]
+fn the_region_store_names_no_account_table() {
+    let source = include_str!("../src/store/mod.rs").replace('\r', "");
+    for header in ["pub trait Store:", "pub trait Tx:"] {
+        let start = source.find(header).unwrap_or_else(|| panic!("no {header}"));
+        let body = &source[start..start + source[start..].find("\n}").expect("the trait ends")];
+        let names: Vec<&str> = body
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim_start();
+                let line = line.strip_prefix("async ").unwrap_or(line);
+                line.strip_prefix("fn ")?.split(['(', '<']).next()
+            })
+            .collect();
+        assert!(names.len() > 20, "{header} {names:?}");
+        for name in names {
+            for table in [
+                "session",
+                "login_code",
+                "password_reset",
+                "oauth",
+                "rate_",
+                "sign_in",
+            ] {
+                assert!(!name.contains(table), "{header} {name} is over {table}");
+            }
+        }
+    }
 }

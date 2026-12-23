@@ -3,6 +3,13 @@
 //! Handlers hold an `Arc<dyn Store>` ([`crate::AppState::store`]). Reads go through [`Store`];
 //! writes go through a transaction, [`Tx`], which [`Store::begin`] opens.
 //!
+//! What belongs to an account and not to an organisation (accounts, sessions, codes, resets,
+//! sign-in limits) is apart, on [`AccountStore`] ([`crate::AppState::accounts`]) and [`AccountTx`],
+//! so that it can live in a database of its own. A [`Store`] reads of `users` only what a region
+//! needs ([`Store::person_by_id`], [`Tx::lock_person`], and the joins that show names). A request
+//! that changes both sides takes one transaction for both ([`crate::AppState::begin_pair`]); one
+//! that touches one side opens one.
+//!
 //! # Adding a query
 //!
 //! Every query is added the same way, in five places:
@@ -22,7 +29,8 @@
 //! 3. **Trait method**, one per query:
 //!    - a read used outside a transaction goes on [`Store`] (`&self`);
 //!    - a write, or a read that must see or be atomic with a transaction's writes, goes on [`Tx`]
-//!      (`&mut self`). Put it on both if both are needed.
+//!      (`&mut self`). Put it on both if both are needed;
+//!    - over the account tables, the same on [`AccountStore`] and [`AccountTx`].
 //!
 //!    Arguments are borrowed (`&str`, `&[u8]`); ids are [`Id`]; times come from
 //!    [`crate::Clock::now`], passed in by the caller (the store never reads the system time); new ids
@@ -103,12 +111,12 @@
 //!
 //! | checked, then written | protected by |
 //! |---|---|
-//! | an account that is being deleted gains no membership, and one link resets a password | [`Tx::lock_user`] before a membership is made (`create_org`, `accept_invite`) or a reset link replaced |
-//! | no account yet → the first is the server admin (password and provider registration) | [`Tx::user_count`] takes the accounts lock when it counts none, and counts again |
-//! | the last active admin stays; an organisation keeps an owner (account deletion) | [`Tx::lock_accounts`], [`Tx::lock_user`], then [`Tx::lock_org`] on each of its organisations |
+//! | an account that is being deleted gains no membership, and one link resets a password | [`Tx::lock_person`] before a membership is made (`create_org`, `accept_invite`), [`AccountTx::lock_user`] before a reset link is replaced |
+//! | no account yet → the first is the server admin (password and provider registration) | [`AccountTx::user_count`] takes the accounts lock when it counts none, and counts again |
+//! | the last active admin stays; an organisation keeps an owner (account deletion) | [`AccountTx::lock_accounts`], [`AccountTx::lock_user`], then [`Tx::lock_org`] on each of its organisations |
 //! | an address has one account | the unique index; the route answers its 409 on [`is_unique_violation`] |
 //! | a provider identity signs in to one account | the primary key; a sign-in tries again, a link answers its 409 |
-//! | an account keeps a way in (removing a provider), links an identity once | [`Tx::lock_user`] |
+//! | an account keeps a way in (removing a provider), links an identity once | [`AccountTx::lock_user`] |
 //! | members ≤ what the seat hook approved (accepting an invite, any route) | [`Tx::lock_org`] before the count |
 //! | an organisation keeps an owner (role change, removal) | [`Tx::lock_org`] (in `recheck_org`) |
 //! | a role in a project is given once; the folder tree has no cycle and a bounded depth; every other check a route makes in an organisation, project or document before writing | [`Tx::lock_org`] (in `recheck_org`, `recheck_project`, `recheck_document`): transactions that change one organisation run one at a time |
@@ -138,8 +146,9 @@
 //! A transaction that takes more than one of these takes them in this order, and several of one
 //! kind in ascending id order, so that no two transactions wait for each other:
 //!
-//! 1. the accounts lock ([`Tx::lock_accounts`], or [`Tx::user_count`] counting none);
-//! 2. account rows ([`Tx::lock_user`]);
+//! 1. the accounts lock ([`AccountTx::lock_accounts`], or [`AccountTx::user_count`] counting
+//!    none);
+//! 2. account rows ([`AccountTx::lock_user`], [`Tx::lock_person`]);
 //! 3. organisation rows ([`Tx::lock_org`]);
 //! 4. document rows ([`Tx::lock_documents`], [`Tx::lock_live_document`],
 //!    [`Tx::mark_project_documents_deleted`], [`Tx::move_folder_documents`], or changing one);
@@ -170,6 +179,7 @@ pub mod sqlite;
 
 use async_trait::async_trait;
 use std::fmt;
+use std::sync::Arc;
 
 pub use postgres::{PgStore, PgTx};
 pub use sqlite::{SqliteStore, SqliteTx};
@@ -932,54 +942,18 @@ pub struct AuthoredChange {
 }
 
 /// The database. One method per query; see the module documentation for how to add one.
+/// Accounts, sessions, sign-in codes, password resets and sign-in limits: everything that lives in
+/// the directory ([`crate::AppState::accounts`]). With one database it is the same store as
+/// [`Store`].
 #[async_trait]
-pub trait Store: Send + Sync + 'static {
-    /// Answers when the database does (`GET /api/ready`).
-    async fn health(&self) -> anyhow::Result<()>;
-
-    /// Which migrations the database has had, against the ones this binary carries.
-    async fn schema_status(&self) -> anyhow::Result<SchemaStatus>;
+pub trait AccountStore: Send + Sync + 'static {
+    /// Opens a write transaction over the account tables (on SQLite it waits while another one is
+    /// open); see the module documentation. A request that also changes an organisation takes one
+    /// transaction for both ([`crate::AppState::begin_pair`]).
+    async fn begin_accounts(&self) -> anyhow::Result<Box<dyn AccountTx>>;
 
     /// The extension's access to this database ([`crate::ext_db`]).
     fn ext_db(&self) -> crate::ext_db::ExtDb;
-
-    /// A background job's lease row (`None`: no row).
-    async fn job_lease(&self, name: &str) -> anyhow::Result<Option<JobLeaseRow>>;
-
-    /// At most `limit` outbox rows of the `kinds` with an id over `after`, in id order.
-    async fn outbox_after(
-        &self,
-        kinds: &[&str],
-        after: i64,
-        limit: i64,
-    ) -> anyhow::Result<Vec<OutboxRow>>;
-
-    /// Opens a write transaction (on SQLite it waits while another one is open); see the module
-    /// documentation.
-    async fn begin(&self) -> anyhow::Result<Box<dyn Tx>>;
-
-    /// Opens a write transaction for the server's own writes: the journal writer's batches, lease
-    /// acquisitions and snapshot rows. On PostgreSQL these have connections of their own, which
-    /// requests' transactions ([`Store::begin`]) cannot use up, and wait for a lock as long as it
-    /// takes (a request's transaction gives up after a few seconds). Never for a request.
-    async fn begin_journal(&self) -> anyhow::Result<Box<dyn Tx>>;
-
-    /// The projects marked deleted whose rows are still there, by id, after the id `after` (`""`
-    /// for the first), at most `limit`: what the purger ([`crate::purge`]) has left to remove.
-    async fn deleted_projects(&self, after: &str, limit: i64) -> anyhow::Result<Vec<Id>>;
-
-    /// The organisations marked deleted whose rows are still there, by id, after `after`, at most
-    /// `limit`.
-    async fn deleted_orgs(&self, after: &str, limit: i64) -> anyhow::Result<Vec<Id>>;
-
-    /// The documents a project marked deleted still has, by id, after `after`, at most `limit`
-    /// (none for a project that is not marked).
-    async fn documents_of_deleted_project(
-        &self,
-        project_id: &str,
-        after: &str,
-        limit: i64,
-    ) -> anyhow::Result<Vec<Id>>;
 
     /// How many accounts exist, deleted and disabled ones included (the registration mode).
     async fn user_count(&self) -> anyhow::Result<u64>;
@@ -1008,6 +982,287 @@ pub trait Store: Send + Sync + 'static {
 
     /// The provider identities of an account, by provider and subject.
     async fn user_identities(&self, user_id: &str) -> anyhow::Result<Vec<OAuthIdentity>>;
+
+    /// Takes back one attempt counted in a bucket (`count - 1` where the count is above 0): a
+    /// success that does not count against a limit.
+    async fn take_back_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()>;
+
+    /// Deletes every bucket of one key; answers how many rows went.
+    async fn delete_rate_key(&self, kind: &str, key: &str) -> anyhow::Result<u64>;
+
+    /// In one transaction: deletes every bucket of each `(kind, key)` in `clears`, and takes back one
+    /// attempt in each `(kind, key, bucket)` of `take_backs` (what a successful sign-in forgets).
+    async fn forget_rate_counts(
+        &self,
+        clears: &[(&str, &str)],
+        take_backs: &[(&str, &str, i64)],
+    ) -> anyhow::Result<()>;
+
+    /// Counts one attempt in a bucket, outside any request transaction (the sign-in alarm's).
+    async fn add_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()>;
+
+    /// The sum of the counts of every key of a kind, buckets from `from_bucket` on.
+    async fn rate_total(&self, kind: &str, from_bucket: i64) -> anyhow::Result<i64>;
+
+    /// Deletes the buckets of a kind before `before_bucket`; answers how many rows went.
+    async fn sweep_rate_counts(&self, kind: &str, before_bucket: i64) -> anyhow::Result<u64>;
+
+    /// How many rows `rate_counts` holds.
+    async fn rate_count_rows(&self) -> anyhow::Result<u64>;
+
+    /// Whether the account signed in successfully from `network` at or after `since`.
+    async fn sign_in_network_known(
+        &self,
+        user_id: &str,
+        network: &str,
+        since: f64,
+    ) -> anyhow::Result<bool>;
+
+    /// Deletes the remembered networks last used before `before`; answers how many.
+    async fn forget_sign_in_networks(&self, before: f64) -> anyhow::Result<u64>;
+
+    /// An account's failed sign-ins from unknown networks since its last reset (0 for no such
+    /// account).
+    async fn failed_sign_ins(&self, user_id: &str) -> anyhow::Result<i64>;
+
+    /// An account's sessions, expired ones included, oldest first.
+    async fn user_sessions(&self, user_id: &str) -> anyhow::Result<Vec<Session>>;
+}
+
+/// A write transaction over the account tables. Dropping it without [`AccountTx::commit`] rolls it
+/// back. One method per query, as on [`AccountStore`].
+#[async_trait]
+pub trait AccountTx: Send {
+    /// Makes the writes permanent.
+    async fn commit(self: Box<Self>) -> anyhow::Result<()>;
+
+    /// Undoes the writes. Dropping the transaction does the same; this also reports a failure.
+    async fn rollback(self: Box<Self>) -> anyhow::Result<()>;
+
+    /// This transaction as the extension's connection: its statements run in the transaction, and
+    /// commit or roll back with it.
+    fn ext(&mut self) -> &mut dyn crate::ext_db::ExtConn;
+
+    /// [`Tx::insert_outbox`], for the event of an account ([`crate::outbox::record_account`]): with
+    /// one database it is written in the transaction of its change.
+    async fn insert_outbox(&mut self, row: &NewOutboxRow) -> anyhow::Result<bool>;
+
+    /// [`AccountStore::user_count`], serialised with this transaction's writes (registration decides who
+    /// becomes the server admin from it): when there is no account yet, the accounts lock
+    /// ([`AccountTx::lock_accounts`]) is taken and they are counted again, so of two transactions that
+    /// would each make the first account, the second counts the first's.
+    async fn user_count(&mut self) -> anyhow::Result<u64>;
+
+    /// [`AccountStore::user_by_id`], seeing this transaction's writes.
+    async fn user_by_id(&mut self, id: &str) -> anyhow::Result<Option<User>>;
+
+    /// [`AccountStore::user_by_email`], seeing this transaction's writes.
+    async fn user_by_email(&mut self, email: &str) -> anyhow::Result<Option<User>>;
+
+    /// Adds an account. Fails if the id or the email address is taken.
+    async fn insert_user(&mut self, user: &User) -> anyhow::Result<()>;
+
+    async fn set_user_name(&mut self, id: &str, name: &str) -> anyhow::Result<()>;
+
+    async fn set_user_password(
+        &mut self,
+        id: &str,
+        password_hash: Option<&str>,
+    ) -> anyhow::Result<()>;
+
+    async fn set_user_email_verified(&mut self, id: &str, verified: bool) -> anyhow::Result<()>;
+
+    async fn set_user_disabled(&mut self, id: &str, disabled: bool) -> anyhow::Result<()>;
+
+    /// Makes an account a server admin, or an ordinary one.
+    async fn set_user_admin(&mut self, id: &str, admin: bool) -> anyhow::Result<()>;
+
+    async fn insert_session(&mut self, session: &Session) -> anyhow::Result<()>;
+
+    /// Ends one session.
+    async fn delete_session(&mut self, token_hash: &str) -> anyhow::Result<()>;
+
+    /// Ends every session of an account and answers the token hashes it deleted.
+    async fn delete_user_sessions(&mut self, user_id: &str) -> anyhow::Result<Vec<String>>;
+
+    /// Ends every session of an account but the one whose token has the hash `keep`, and answers
+    /// the token hashes it deleted.
+    async fn delete_other_user_sessions(
+        &mut self,
+        user_id: &str,
+        keep: &str,
+    ) -> anyhow::Result<Vec<String>>;
+
+    /// Removes an account's sessions that expired before `now`.
+    async fn delete_expired_user_sessions(&mut self, user_id: &str, now: f64)
+    -> anyhow::Result<()>;
+
+    async fn insert_password_reset(&mut self, reset: &PasswordReset) -> anyhow::Result<()>;
+
+    /// Removes the password reset whose token has this hash and answers it (`None` if there was
+    /// none): a link works once, even when two requests race.
+    async fn take_password_reset(
+        &mut self,
+        token_hash: &str,
+    ) -> anyhow::Result<Option<PasswordReset>>;
+
+    async fn delete_user_password_resets(&mut self, user_id: &str) -> anyhow::Result<()>;
+
+    /// Removes every account's password resets that expired before `now`.
+    async fn delete_expired_password_resets(&mut self, now: f64) -> anyhow::Result<()>;
+
+    async fn oauth_identity(
+        &mut self,
+        provider: &str,
+        subject: &str,
+    ) -> anyhow::Result<Option<OAuthIdentity>>;
+
+    async fn user_identities(&mut self, user_id: &str) -> anyhow::Result<Vec<OAuthIdentity>>;
+
+    async fn insert_oauth_identity(&mut self, identity: &OAuthIdentity) -> anyhow::Result<()>;
+
+    /// Removes an account's identities with this provider.
+    async fn delete_user_identities(&mut self, user_id: &str, provider: &str)
+    -> anyhow::Result<()>;
+
+    async fn insert_oauth_state(&mut self, state: &OAuthState) -> anyhow::Result<()>;
+
+    /// Removes the sign-in state with this hash and answers it (`None` if there was none): a state
+    /// is used once, even when two callbacks race.
+    async fn take_oauth_state(&mut self, state_hash: &str) -> anyhow::Result<Option<OAuthState>>;
+
+    /// Removes the sign-in states that expired before `now`.
+    async fn delete_expired_oauth_states(&mut self, now: f64) -> anyhow::Result<()>;
+
+    async fn insert_login_code(&mut self, code: &LoginCode) -> anyhow::Result<()>;
+
+    /// Removes the login code with this hash and answers it (`None` if there was none): a code is
+    /// used once, even when two exchanges race.
+    async fn take_login_code(&mut self, code_hash: &str) -> anyhow::Result<Option<LoginCode>>;
+
+    /// Removes the login codes that expired before `now`.
+    async fn delete_expired_login_codes(&mut self, now: f64) -> anyhow::Result<()>;
+
+    /// Until the transaction ends, no other transaction that calls this goes on: for decisions
+    /// that count accounts (who is the first, and so the server admin; whether an admin is the
+    /// last). See "Locks" in the module documentation.
+    async fn lock_accounts(&mut self) -> anyhow::Result<()>;
+
+    /// Locks an account's row until the transaction ends and answers whether it exists: for
+    /// decisions about what one account has (its last way to sign in).
+    async fn lock_user(&mut self, id: &str) -> anyhow::Result<bool>;
+
+    /// How many server admins are not disabled.
+    async fn active_admin_count(&mut self) -> anyhow::Result<u64>;
+
+    /// How many accounts other than `user_id` are not disabled.
+    async fn other_active_user_count(&mut self, user_id: &str) -> anyhow::Result<u64>;
+
+    /// Counts one attempt in a bucket of a key (inserts 1, or adds 1).
+    async fn add_rate_count(&mut self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()>;
+
+    /// `(bucket, count)` of a key from `from_bucket` on, for counts above 0, oldest first.
+    async fn rate_buckets(
+        &mut self,
+        kind: &str,
+        key: &str,
+        from_bucket: i64,
+    ) -> anyhow::Result<Vec<(i64, i64)>>;
+
+    /// Counts a failed sign-in of an account unless it already has `max`; `true` when it was
+    /// counted (so parallel attempts cannot pass `max`).
+    async fn count_failed_sign_in(&mut self, user_id: &str, max: i64) -> anyhow::Result<bool>;
+
+    /// Sets an account's failed sign-ins to 0.
+    async fn clear_failed_sign_ins(&mut self, user_id: &str) -> anyhow::Result<()>;
+
+    /// Remembers a successful sign-in from `network` at `now`; forgets the account's networks last
+    /// used before `forget_before` and all but the `keep` most recent.
+    async fn remember_sign_in_network(
+        &mut self,
+        user_id: &str,
+        network: &str,
+        now: f64,
+        keep: i64,
+        forget_before: f64,
+    ) -> anyhow::Result<()>;
+
+    /// Empties an account (it is not removed: history refers to it): its sessions, sign-in
+    /// providers, login codes, password resets and remembered sign-in networks go; its address
+    /// becomes `email` and its name `name`; it has no password, is no admin, is not verified, is
+    /// disabled, and is deleted at `now`. Its memberships are [`Tx::remove_memberships`].
+    async fn empty_account(
+        &mut self,
+        id: &str,
+        email: &str,
+        name: &str,
+        now: f64,
+    ) -> anyhow::Result<()>;
+}
+
+/// A transaction that is both, on one database.
+pub trait WholeTx: Tx + AccountTx {}
+
+impl<T: Tx + AccountTx + ?Sized> WholeTx for T {}
+
+#[async_trait]
+pub trait Store: Send + Sync + 'static {
+    /// Answers when the database does (`GET /api/ready`).
+    async fn health(&self) -> anyhow::Result<()>;
+
+    /// Which migrations the database has had, against the ones this binary carries.
+    async fn schema_status(&self) -> anyhow::Result<SchemaStatus>;
+
+    /// The extension's access to this database ([`crate::ext_db`]).
+    fn ext_db(&self) -> crate::ext_db::ExtDb;
+
+    /// A background job's lease row (`None`: no row).
+    async fn job_lease(&self, name: &str) -> anyhow::Result<Option<JobLeaseRow>>;
+
+    /// At most `limit` outbox rows of the `kinds` with an id over `after`, in id order.
+    async fn outbox_after(
+        &self,
+        kinds: &[&str],
+        after: i64,
+        limit: i64,
+    ) -> anyhow::Result<Vec<OutboxRow>>;
+
+    /// Opens a write transaction (on SQLite it waits while another one is open); see the module
+    /// documentation.
+    async fn begin(&self) -> anyhow::Result<Box<dyn Tx>>;
+
+    /// [`Store::begin`] as one transaction over the accounts too, for a server with one database
+    /// ([`crate::AppState::begin_pair`]).
+    async fn begin_whole(&self) -> anyhow::Result<Box<dyn WholeTx>>;
+
+    /// The accounts kept in this same database.
+    fn account_store(self: Arc<Self>) -> Arc<dyn AccountStore>;
+
+    /// The account with this id, as a region reads it (names, whether it may still act).
+    async fn person_by_id(&self, id: &str) -> anyhow::Result<Option<User>>;
+
+    /// Opens a write transaction for the server's own writes: the journal writer's batches, lease
+    /// acquisitions and snapshot rows. On PostgreSQL these have connections of their own, which
+    /// requests' transactions ([`Store::begin`]) cannot use up, and wait for a lock as long as it
+    /// takes (a request's transaction gives up after a few seconds). Never for a request.
+    async fn begin_journal(&self) -> anyhow::Result<Box<dyn Tx>>;
+
+    /// The projects marked deleted whose rows are still there, by id, after the id `after` (`""`
+    /// for the first), at most `limit`: what the purger ([`crate::purge`]) has left to remove.
+    async fn deleted_projects(&self, after: &str, limit: i64) -> anyhow::Result<Vec<Id>>;
+
+    /// The organisations marked deleted whose rows are still there, by id, after `after`, at most
+    /// `limit`.
+    async fn deleted_orgs(&self, after: &str, limit: i64) -> anyhow::Result<Vec<Id>>;
+
+    /// The documents a project marked deleted still has, by id, after `after`, at most `limit`
+    /// (none for a project that is not marked).
+    async fn documents_of_deleted_project(
+        &self,
+        project_id: &str,
+        after: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<Id>>;
 
     async fn org_by_id(&self, id: &str) -> anyhow::Result<Option<Org>>;
 
@@ -1231,48 +1486,6 @@ pub trait Store: Send + Sync + 'static {
     /// Deletes the nodes last seen before `before`; answers how many.
     async fn forget_old_nodes(&self, before: f64) -> anyhow::Result<u64>;
 
-    /// Takes back one attempt counted in a bucket (`count - 1` where the count is above 0): a
-    /// success that does not count against a limit.
-    async fn take_back_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()>;
-
-    /// Deletes every bucket of one key; answers how many rows went.
-    async fn delete_rate_key(&self, kind: &str, key: &str) -> anyhow::Result<u64>;
-
-    /// In one transaction: deletes every bucket of each `(kind, key)` in `clears`, and takes back one
-    /// attempt in each `(kind, key, bucket)` of `take_backs` (what a successful sign-in forgets).
-    async fn forget_rate_counts(
-        &self,
-        clears: &[(&str, &str)],
-        take_backs: &[(&str, &str, i64)],
-    ) -> anyhow::Result<()>;
-
-    /// Counts one attempt in a bucket, outside any request transaction (the sign-in alarm's).
-    async fn add_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()>;
-
-    /// The sum of the counts of every key of a kind, buckets from `from_bucket` on.
-    async fn rate_total(&self, kind: &str, from_bucket: i64) -> anyhow::Result<i64>;
-
-    /// Deletes the buckets of a kind before `before_bucket`; answers how many rows went.
-    async fn sweep_rate_counts(&self, kind: &str, before_bucket: i64) -> anyhow::Result<u64>;
-
-    /// How many rows `rate_counts` holds.
-    async fn rate_count_rows(&self) -> anyhow::Result<u64>;
-
-    /// Whether the account signed in successfully from `network` at or after `since`.
-    async fn sign_in_network_known(
-        &self,
-        user_id: &str,
-        network: &str,
-        since: f64,
-    ) -> anyhow::Result<bool>;
-
-    /// Deletes the remembered networks last used before `before`; answers how many.
-    async fn forget_sign_in_networks(&self, before: f64) -> anyhow::Result<u64>;
-
-    /// An account's failed sign-ins from unknown networks since its last reset (0 for no such
-    /// account).
-    async fn failed_sign_ins(&self, user_id: &str) -> anyhow::Result<i64>;
-
     /// An assembly's component references, by component id.
     async fn assembly_refs(&self, assembly_id: &str) -> anyhow::Result<Vec<AssemblyRefRow>>;
 
@@ -1308,9 +1521,6 @@ pub trait Store: Send + Sync + 'static {
     /// then id.
     async fn user_project_roles(&self, user_id: &str) -> anyhow::Result<Vec<ProjectWithRole>>;
 
-    /// An account's sessions, expired ones included, oldest first.
-    async fn user_sessions(&self, user_id: &str) -> anyhow::Result<Vec<Session>>;
-
     /// The changes an account made, by document then seq, after `(after_document, after_seq)`
     /// (`("", 0)` for the first page), at most `limit`.
     async fn changes_by_author(
@@ -1344,97 +1554,12 @@ pub trait Tx: Send {
     /// Opens a savepoint: a transaction within this one, which can be rolled back on its own.
     async fn savepoint(&mut self) -> anyhow::Result<Box<dyn Tx + '_>>;
 
-    /// [`Store::user_count`], serialised with this transaction's writes (registration decides who
-    /// becomes the server admin from it): when there is no account yet, the accounts lock
-    /// ([`Tx::lock_accounts`]) is taken and they are counted again, so of two transactions that
-    /// would each make the first account, the second counts the first's.
-    async fn user_count(&mut self) -> anyhow::Result<u64>;
+    /// [`Store::person_by_id`], seeing this transaction's writes.
+    async fn person_by_id(&mut self, id: &str) -> anyhow::Result<Option<User>>;
 
-    /// [`Store::user_by_id`], seeing this transaction's writes.
-    async fn user_by_id(&mut self, id: &str) -> anyhow::Result<Option<User>>;
-
-    /// [`Store::user_by_email`], seeing this transaction's writes.
-    async fn user_by_email(&mut self, email: &str) -> anyhow::Result<Option<User>>;
-
-    /// Adds an account. Fails if the id or the email address is taken.
-    async fn insert_user(&mut self, user: &User) -> anyhow::Result<()>;
-
-    async fn set_user_name(&mut self, id: &str, name: &str) -> anyhow::Result<()>;
-
-    async fn set_user_password(
-        &mut self,
-        id: &str,
-        password_hash: Option<&str>,
-    ) -> anyhow::Result<()>;
-
-    async fn set_user_email_verified(&mut self, id: &str, verified: bool) -> anyhow::Result<()>;
-
-    async fn set_user_disabled(&mut self, id: &str, disabled: bool) -> anyhow::Result<()>;
-
-    /// Makes an account a server admin, or an ordinary one.
-    async fn set_user_admin(&mut self, id: &str, admin: bool) -> anyhow::Result<()>;
-
-    async fn insert_session(&mut self, session: &Session) -> anyhow::Result<()>;
-
-    /// Ends one session.
-    async fn delete_session(&mut self, token_hash: &str) -> anyhow::Result<()>;
-
-    /// Ends every session of an account.
-    async fn delete_user_sessions(&mut self, user_id: &str) -> anyhow::Result<()>;
-
-    /// Ends every session of an account but the one whose token has the hash `keep`.
-    async fn delete_other_user_sessions(&mut self, user_id: &str, keep: &str)
-    -> anyhow::Result<()>;
-
-    /// Removes an account's sessions that expired before `now`.
-    async fn delete_expired_user_sessions(&mut self, user_id: &str, now: f64)
-    -> anyhow::Result<()>;
-
-    async fn insert_password_reset(&mut self, reset: &PasswordReset) -> anyhow::Result<()>;
-
-    /// Removes the password reset whose token has this hash and answers it (`None` if there was
-    /// none): a link works once, even when two requests race.
-    async fn take_password_reset(
-        &mut self,
-        token_hash: &str,
-    ) -> anyhow::Result<Option<PasswordReset>>;
-
-    async fn delete_user_password_resets(&mut self, user_id: &str) -> anyhow::Result<()>;
-
-    /// Removes every account's password resets that expired before `now`.
-    async fn delete_expired_password_resets(&mut self, now: f64) -> anyhow::Result<()>;
-
-    async fn oauth_identity(
-        &mut self,
-        provider: &str,
-        subject: &str,
-    ) -> anyhow::Result<Option<OAuthIdentity>>;
-
-    async fn user_identities(&mut self, user_id: &str) -> anyhow::Result<Vec<OAuthIdentity>>;
-
-    async fn insert_oauth_identity(&mut self, identity: &OAuthIdentity) -> anyhow::Result<()>;
-
-    /// Removes an account's identities with this provider.
-    async fn delete_user_identities(&mut self, user_id: &str, provider: &str)
-    -> anyhow::Result<()>;
-
-    async fn insert_oauth_state(&mut self, state: &OAuthState) -> anyhow::Result<()>;
-
-    /// Removes the sign-in state with this hash and answers it (`None` if there was none): a state
-    /// is used once, even when two callbacks race.
-    async fn take_oauth_state(&mut self, state_hash: &str) -> anyhow::Result<Option<OAuthState>>;
-
-    /// Removes the sign-in states that expired before `now`.
-    async fn delete_expired_oauth_states(&mut self, now: f64) -> anyhow::Result<()>;
-
-    async fn insert_login_code(&mut self, code: &LoginCode) -> anyhow::Result<()>;
-
-    /// Removes the login code with this hash and answers it (`None` if there was none): a code is
-    /// used once, even when two exchanges race.
-    async fn take_login_code(&mut self, code_hash: &str) -> anyhow::Result<Option<LoginCode>>;
-
-    /// Removes the login codes that expired before `now`.
-    async fn delete_expired_login_codes(&mut self, now: f64) -> anyhow::Result<()>;
+    /// Locks an account's row until the transaction ends and answers whether it exists: before
+    /// the account gains something in an organisation.
+    async fn lock_person(&mut self, id: &str) -> anyhow::Result<bool>;
 
     async fn insert_org(&mut self, org: &Org) -> anyhow::Result<()>;
 
@@ -1492,6 +1617,7 @@ pub trait Tx: Send {
     async fn insert_project(&mut self, project: &Project) -> anyhow::Result<()>;
 
     async fn set_project_name(&mut self, id: &str, name: &str) -> anyhow::Result<()>;
+
     /// Makes a project a plain project or a library.
     async fn set_project_kind(&mut self, id: &str, kind: ProjectKind) -> anyhow::Result<()>;
 
@@ -1695,15 +1821,6 @@ pub trait Tx: Send {
     /// this transaction.
     async fn lock_live_document(&mut self, id: &str) -> anyhow::Result<bool>;
 
-    /// Until the transaction ends, no other transaction that calls this goes on: for decisions
-    /// that count accounts (who is the first, and so the server admin; whether an admin is the
-    /// last). See "Locks" in the module documentation.
-    async fn lock_accounts(&mut self) -> anyhow::Result<()>;
-
-    /// Locks an account's row until the transaction ends and answers whether it exists: for
-    /// decisions about what one account has (its last way to sign in).
-    async fn lock_user(&mut self, id: &str) -> anyhow::Result<bool>;
-
     /// Locks an organisation's row until the transaction ends and answers whether it exists.
     /// Every transaction that changes something in an organisation after checking something in it
     /// (a role, a count of members or owners, the folder tree) takes this first, so such
@@ -1788,55 +1905,13 @@ pub trait Tx: Send {
     /// The organisations an account owns that have no other owner, by name then id.
     async fn orgs_owned_alone(&mut self, user_id: &str) -> anyhow::Result<Vec<Org>>;
 
-    /// How many server admins are not disabled.
-    async fn active_admin_count(&mut self) -> anyhow::Result<u64>;
-
-    /// How many accounts other than `user_id` are not disabled.
-    async fn other_active_user_count(&mut self, user_id: &str) -> anyhow::Result<u64>;
-
     /// The organisations an account is a member of, by id.
     async fn user_org_ids(&mut self, user_id: &str) -> anyhow::Result<Vec<Id>>;
 
-    /// Empties an account (it is not removed: history refers to it): its sessions, sign-in
-    /// providers, login codes, password resets, remembered sign-in networks, memberships and project roles go; its address
-    /// becomes `email` and its name `name`; it has no password, is no admin, is not verified, is
-    /// disabled, and is deleted at `now`.
-    async fn erase_user(
-        &mut self,
-        id: &str,
-        email: &str,
-        name: &str,
-        now: f64,
-    ) -> anyhow::Result<()>;
-
-    /// Counts one attempt in a bucket of a key (inserts 1, or adds 1).
-    async fn add_rate_count(&mut self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()>;
-
-    /// `(bucket, count)` of a key from `from_bucket` on, for counts above 0, oldest first.
-    async fn rate_buckets(
-        &mut self,
-        kind: &str,
-        key: &str,
-        from_bucket: i64,
-    ) -> anyhow::Result<Vec<(i64, i64)>>;
-
-    /// Counts a failed sign-in of an account unless it already has `max`; `true` when it was
-    /// counted (so parallel attempts cannot pass `max`).
-    async fn count_failed_sign_in(&mut self, user_id: &str, max: i64) -> anyhow::Result<bool>;
-
-    /// Sets an account's failed sign-ins to 0.
-    async fn clear_failed_sign_ins(&mut self, user_id: &str) -> anyhow::Result<()>;
-
-    /// Remembers a successful sign-in from `network` at `now`; forgets the account's networks last
-    /// used before `forget_before` and all but the `keep` most recent.
-    async fn remember_sign_in_network(
-        &mut self,
-        user_id: &str,
-        network: &str,
-        now: f64,
-        keep: i64,
-        forget_before: f64,
-    ) -> anyhow::Result<()>;
+    /// Removes an account's memberships and project roles (what a region does of emptying a
+    /// deleted account; the rest is [`AccountTx::empty_account`]) and answers the organisations it
+    /// was a member of, by id.
+    async fn remove_memberships(&mut self, user_id: &str) -> anyhow::Result<Vec<Id>>;
 
     /// The ids of every document of an organisation, deleted ones included, by id.
     async fn org_document_ids(&mut self, org_id: &str) -> anyhow::Result<Vec<Id>>;

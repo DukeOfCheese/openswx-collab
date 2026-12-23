@@ -7,7 +7,7 @@ use common::{LogCapture, TestServer};
 use oswx_server::Clock;
 use oswx_server::limits::{Check, Limits, Rule, Verdict, bucket, first_bucket};
 use oswx_server::metrics::LimitName;
-use oswx_server::store::Store;
+use oswx_server::store::AccountStore;
 use reqwest::StatusCode;
 
 /// The test clock's time.
@@ -28,8 +28,8 @@ async fn server() -> TestServer {
     TestServer::start_custom(|_| {}, |s| s.clock = Clock::manual(T)).await
 }
 
-fn store(server: &TestServer) -> &dyn Store {
-    &*server.state.store
+fn store(server: &TestServer) -> &dyn AccountStore {
+    &*server.state.accounts
 }
 
 async fn sum(server: &TestServer, kind: &str) -> i64 {
@@ -339,10 +339,16 @@ async fn the_alarm_shows_in_metrics() {
     let state = &server.state;
     state
         .limits
-        .count_failure(&*state.store, &state.node_id, T)
+        .count_failure(&*state.accounts, &state.node_id, T)
         .await
         .unwrap();
-    assert!(state.limits.refresh_alarm(&*state.store, T).await.unwrap());
+    assert!(
+        state
+            .limits
+            .refresh_alarm(&*state.accounts, T)
+            .await
+            .unwrap()
+    );
     assert_eq!(alarm(&server).await, "oswx_collab_sign_in_alarm 1");
 }
 
@@ -424,10 +430,10 @@ async fn second_node_shares_the_database() {
     let (_, id) = first.register("shared@example.com").await;
     let second = first.second_node(|_| {}).await;
     assert_ne!(first.state.node_id, second.state.node_id);
-    assert!(second.state.store.failed_sign_ins(&id).await.is_ok());
+    assert!(second.state.accounts.failed_sign_ins(&id).await.is_ok());
     let user = second
         .state
-        .store
+        .accounts
         .user_by_email("shared@example.com")
         .await
         .unwrap();

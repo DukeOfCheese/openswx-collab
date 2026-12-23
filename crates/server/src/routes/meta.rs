@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::config::Settings;
 use crate::error::ApiError;
 use crate::state::AppState;
-use crate::store::Store;
+use crate::store::AccountStore;
 
 /// The wire protocol this server speaks on the document WebSocket.
 pub const PROTOCOL: u32 = 2;
@@ -59,7 +59,7 @@ pub enum Registration {
 /// The registration mode: `first_user` while there are no accounts (deleted and disabled ones count),
 /// then `open` or `invite` by `open_registration`.
 pub async fn registration_mode(
-    store: &dyn Store,
+    store: &dyn AccountStore,
     settings: &Settings,
 ) -> anyhow::Result<Registration> {
     Ok(registration_for(store.user_count().await?, settings))
@@ -155,7 +155,7 @@ async fn check_ready(state: &AppState) -> (bool, Vec<String>) {
 }
 
 async fn server(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let registration = registration_mode(state.store.as_ref(), &state.settings).await?;
+    let registration = registration_mode(state.accounts.as_ref(), &state.settings).await?;
     let mut info = json!({
         "name": "openswx-collab",
         "version": crate::VERSION,

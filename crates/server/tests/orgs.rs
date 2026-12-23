@@ -698,7 +698,7 @@ async fn invites_are_stored_hashed_and_their_tokens_never_logged() {
     accept(&server, &bob, &token).await; // (used: refused, and not logged either)
     let bob_id = server
         .state
-        .store
+        .accounts
         .user_by_email("bob@example.com")
         .await
         .unwrap()
@@ -1004,7 +1004,9 @@ async fn a_refused_seat_at_acceptance_changes_nothing() {
     let (s, _) = register(&server, "cy@example.com", Some(token)).await;
     assert_eq!(s, StatusCode::PAYMENT_REQUIRED);
     assert!(
-        store
+        server
+            .state
+            .accounts
             .user_by_email("cy@example.com")
             .await
             .unwrap()
@@ -2535,7 +2537,7 @@ async fn the_members_quota_is_asked_when_an_invite_is_made_and_when_one_is_used(
     assert!(
         server
             .state
-            .store
+            .accounts
             .user_by_email("bob@example.com")
             .await
             .unwrap()
