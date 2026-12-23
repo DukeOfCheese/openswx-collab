@@ -6,7 +6,8 @@
 //! - `POST /api/invites/accept`
 //!
 //! An organisation you are not a member of answers 404 `no such organisation`, exactly as one that
-//! does not exist ([`require_org`]). Members see the member list; admins manage invites and roles
+//! does not exist ([`require_org`], which on a split server tells a member of another region's
+//! organisation where it is). Members see the member list; admins manage invites and roles
 //! below owner; owners rename the organisation and decide who is an owner. There is always at least
 //! one owner.
 //!
@@ -24,6 +25,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{delete, get, patch, post};
@@ -35,7 +37,7 @@ use crate::access::{CurrentUser, parse_role, recheck_org, require_org};
 use crate::directory::Directory;
 use crate::directory::index::{IndexChange, OrgState, index};
 use crate::directory::projection::project;
-use crate::error::{ApiError, ApiJson, ApiPath};
+use crate::error::{ApiError, ApiJson, ApiPath, BUSY, CREATED_THERE};
 use crate::ext::{
     Context, Event, Extensions, check_seat, notify_member_added, notify_member_removed,
 };
@@ -44,7 +46,7 @@ use crate::outbox;
 use crate::routes::RequestMeta;
 use crate::security::{OrgRole, ProjectRole, RateLimit, clean_email, new_token, token_hash};
 use crate::state::{AppState, Commit, HeldAccount};
-use crate::store::{Id, Invite, Org, OrgMember, ProjectMember, Tx, User, new_id};
+use crate::store::{DirectoryOrg, Id, Invite, Org, OrgMember, ProjectMember, Tx, User, new_id};
 
 /// The longest organisation, project or account name (the columns' size).
 pub(crate) const NAME_MAX: usize = 200;
@@ -192,6 +194,7 @@ pub(crate) async fn listed_orgs(state: &AppState, user: &str) -> Result<Vec<Valu
                "region": region, "api_base": api_base})
     };
     let mine = state.store.orgs_of_user(user).await?;
+    let ids: HashSet<&str> = mine.iter().map(|o| o.id.as_str()).collect();
     // (With what each is sorted by: the name, then the id.)
     let mut orgs: Vec<((String, String), Value)> = mine
         .iter()
@@ -200,23 +203,55 @@ pub(crate) async fn listed_orgs(state: &AppState, user: &str) -> Result<Vec<Valu
             ((o.name.clone(), o.id.clone()), shown)
         })
         .collect();
-    if let Some(here) = here {
-        let mine: HashSet<&str> = mine.iter().map(|o| o.id.as_str()).collect();
-        for o in state.accounts.directory_orgs(user).await? {
-            // (A row can lack its region: then this database says whether it is its own.)
-            let ours = match o.region.as_deref() {
-                Some(region) => region == here,
-                None => state.store.org_by_id(&o.id).await?.is_some(),
-            };
-            if ours || mine.contains(o.id.as_str()) {
-                continue;
-            }
+    if here.is_some() {
+        for o in orgs_elsewhere(state, user, &ids).await? {
             let shown = listed(&o.id, &o.name, &o.role, o.members, o.region.as_deref());
             orgs.push(((o.name, o.id), shown));
         }
         orgs.sort_by(|a, b| a.0.cmp(&b.0));
     }
     Ok(orgs.into_iter().map(|(_, shown)| shown).collect())
+}
+
+/// The account's organisations of other regions, from the directory's index: those that are not
+/// among `mine`, the ids of its memberships in this database. None with one database.
+pub(crate) async fn orgs_elsewhere(
+    state: &AppState,
+    user: &str,
+    mine: &HashSet<&str>,
+) -> anyhow::Result<Vec<DirectoryOrg>> {
+    let Some(directory) = &state.directory else {
+        return Ok(Vec::new());
+    };
+    let mut elsewhere = Vec::new();
+    for o in state.accounts.directory_orgs(user).await? {
+        // (A row can lack its region: then this database says whether it is its own.)
+        let ours = match o.region.as_deref() {
+            Some(region) => region == directory.region(),
+            None => state.store.org_by_id(&o.id).await?.is_some(),
+        };
+        if !ours && !mine.contains(o.id.as_str()) {
+            elsewhere.push(o);
+        }
+    }
+    Ok(elsewhere)
+}
+
+/// What an invite's link starts with: the public URL, or on a split server where this region,
+/// which holds the invite, is reached.
+async fn link_base(state: &AppState) -> Result<String, ApiError> {
+    let Some(directory) = &state.directory else {
+        return Ok(state.settings.public_url.trim_end_matches('/').to_owned());
+    };
+    let region = directory.region();
+    let regions = state.regions().await.map_err(|e| {
+        tracing::warn!("the directory could not be asked for a region: {e:#}");
+        ApiError::Unavailable(BUSY)
+    })?;
+    let listed = regions.into_iter().find(|r| r.id == region);
+    Ok(listed
+        .map(|r| r.api_base)
+        .with_context(|| format!("the directory does not list the region `{region}`"))?)
 }
 
 async fn list_orgs(
@@ -263,6 +298,7 @@ async fn check_new_region(state: &AppState, asked: Option<&str>) -> Result<(), A
     if region.id != directory.region() {
         return Err(ApiError::WrongRegion {
             api_base: region.api_base,
+            message: CREATED_THERE,
         });
     }
     Ok(())
@@ -433,7 +469,7 @@ async fn rename_org(
 ) -> Result<Json<Value>, ApiError> {
     let ctx = meta.context(Some(&user));
     let name = clean_name(&body.name)?;
-    require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Owner).await?;
+    require_org(&state, &user.id, &org_id, OrgRole::Owner).await?;
     let turn = state.org_turn(&org_id).await?;
     let mut tx = state.store.begin().await?;
     recheck_org(&mut *tx, &user.id, &org_id, OrgRole::Owner).await?;
@@ -460,7 +496,7 @@ async fn list_members(
     user: CurrentUser,
     ApiPath(org_id): ApiPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Member).await?;
+    require_org(&state, &user.id, &org_id, OrgRole::Member).await?;
     let members: Vec<Value> = state
         .store
         .org_members(&org_id)
@@ -491,7 +527,7 @@ async fn set_member_role(
         .role
         .parse()
         .map_err(|_| ApiError::Unprocessable("role must be one of owner, admin, member".into()))?;
-    require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Admin).await?;
+    require_org(&state, &user.id, &org_id, OrgRole::Admin).await?;
     let turn = state.org_turn(&org_id).await?;
     // The region's copy of an account can be behind: who may become an owner is asked of the
     // directory, before the region's transaction holds any lock. (With one database a deleted
@@ -557,7 +593,7 @@ async fn remove_member(
     ApiPath((org_id, user_id)): ApiPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let ctx = meta.context(Some(&user));
-    require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Member).await?;
+    require_org(&state, &user.id, &org_id, OrgRole::Member).await?;
     let turn = state.org_turn(&org_id).await?;
     let mut tx = state.store.begin().await?;
     let mine = recheck_org(&mut *tx, &user.id, &org_id, OrgRole::Member).await?;
@@ -719,7 +755,7 @@ async fn create_invite(
             "email must be at most {EMAIL_MAX} characters"
         )));
     }
-    require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Admin).await?;
+    require_org(&state, &user.id, &org_id, OrgRole::Admin).await?;
     let email = match body.email.as_deref() {
         None | Some("") => None,
         Some(email) => Some(
@@ -749,6 +785,8 @@ async fn create_invite(
     .await?;
     // Read now: nothing that can fail runs between the commit and the answer but the email.
     let inviter = load_user(&state, &user).await?;
+    // (Before the transaction: a split server asks the directory.)
+    let base = link_base(&state).await?;
     let org = state
         .store
         .org_by_id(&org_id)
@@ -778,10 +816,7 @@ async fn create_invite(
     }
     tx.insert_invite(&invite).await?;
 
-    let url = format!(
-        "{}/invite/{token}",
-        state.settings.public_url.trim_end_matches('/')
-    );
+    let url = format!("{base}/invite/{token}");
     let emailing = invite.email.is_some() && body.send_email && state.mailer.configured();
     let allowed = emailing && limits.may_email(&org_id, &user.id, now);
     if emailing && !allowed {
@@ -828,7 +863,7 @@ async fn list_invites(
     user: CurrentUser,
     ApiPath(org_id): ApiPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Admin).await?;
+    require_org(&state, &user.id, &org_id, OrgRole::Admin).await?;
     let invites = state
         .store
         .open_invites(&org_id, state.clock.now())
@@ -847,7 +882,7 @@ async fn revoke_invite(
     ApiPath((org_id, invite_id)): ApiPath<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let ctx = meta.context(Some(&user));
-    require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Admin).await?;
+    require_org(&state, &user.id, &org_id, OrgRole::Admin).await?;
     let turn = state.org_turn(&org_id).await?;
     let mut tx = state.store.begin().await?;
     recheck_org(&mut *tx, &user.id, &org_id, OrgRole::Admin).await?;

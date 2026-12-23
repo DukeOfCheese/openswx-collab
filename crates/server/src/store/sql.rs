@@ -180,6 +180,16 @@ pub const DIRECTORY_ORGS: &str = "SELECT o.org_id AS id, o.name, mine.role, o.re
      GROUP BY o.org_id, o.name, mine.role, o.region \
      ORDER BY o.name, o.org_id";
 
+/// [`super::AccountStore::member_org_region`]. The membership is read first (the inner query
+/// runs once, before the outer): without one no organisation's row is looked at.
+pub const MEMBER_ORG_REGION: &str = "SELECT region FROM org_directory \
+     WHERE org_id = (SELECT org_id FROM account_orgs WHERE user_id = $1 AND org_id = $2) \
+     AND state <> 'creating'";
+
+/// [`super::AccountStore::account_regions`].
+pub const ACCOUNT_REGIONS: &str =
+    "SELECT region FROM account_regions WHERE user_id = $1 ORDER BY region";
+
 /// [`super::AccountTx::add_account_region`].
 pub const INSERT_ACCOUNT_REGION: &str =
     "INSERT INTO account_regions (user_id, region) VALUES ($1, $2) ON CONFLICT DO NOTHING";

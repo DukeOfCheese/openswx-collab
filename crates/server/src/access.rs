@@ -12,12 +12,16 @@
 //! has no role anywhere by being one. Something you have no role in does not exist for you:
 //! [`require_org`] and [`require_project`] answer 404 with the same body as for a missing one, and
 //! 403 only when you can see it but your role is too low.
+//!
+//! One exception, on a split server: an organisation that another region holds and the caller is
+//! a member of there is answered 421 `wrong_region`, with where to ask ([`require_org`]). Nobody
+//! else is told of it, and a project, document or invite of another region is simply not found.
 
 use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, BUSY, WRONG_REGION};
 use crate::security::{OrgRole, ProjectRole, token_hash};
 use crate::state::AppState;
 use crate::store::{Document, Id, Project, ProjectKind, ProjectWithRole, Store, Tx};
@@ -130,13 +134,57 @@ pub async fn org_role(
 /// The account's role in an organisation, which must be `need` or higher: 404 `no such
 /// organisation` when it has none (an organisation you are not in does not exist for you), 403
 /// `needs the organisation role <need>` when it is lower.
+///
+/// On a split server, when this region has no membership row the directory is asked: a member of
+/// an organisation of another region is answered 421 `wrong_region`, whatever `need` is (their
+/// role is that region's to judge), and 503 `busy` answers when the directory cannot be asked.
+/// It holds no connection of the region while it asks; do not call it inside a transaction.
 pub async fn require_org(
-    store: &dyn Store,
+    state: &AppState,
     user: &str,
     org: &str,
     need: OrgRole,
 ) -> Result<OrgRole, ApiError> {
-    decide_org(org_role(store, user, org).await?, need)
+    let role = org_role(state.store.as_ref(), user, org).await?;
+    if role.is_none() {
+        match other_region(state, user, org).await {
+            Ok(Some(api_base)) => {
+                return Err(ApiError::WrongRegion {
+                    api_base,
+                    message: WRONG_REGION,
+                });
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("the directory could not be asked for a region: {e:#}");
+                return Err(ApiError::Unavailable(BUSY));
+            }
+        }
+    }
+    decide_org(role, need)
+}
+
+/// Where `org` is served, if the directory has it in another region with `user` a member; `None`
+/// with one database. The index is read by the account's membership of `org` first, so an
+/// organisation the account is not in is read no further than one there is not. It lags its regions by about a second, and an
+/// organisation still being made is not in what is read.
+async fn other_region(state: &AppState, user: &str, org: &str) -> anyhow::Result<Option<String>> {
+    let Some(directory) = &state.directory else {
+        return Ok(None);
+    };
+    let region = state
+        .accounts
+        .member_org_region(user, org)
+        .await?
+        .filter(|region| region != directory.region());
+    let Some(region) = region else {
+        return Ok(None);
+    };
+    let regions = state.regions().await?;
+    Ok(regions
+        .into_iter()
+        .find(|r| r.id == region)
+        .map(|r| r.api_base))
 }
 
 /// 404 for no role, 403 for one below `need`.

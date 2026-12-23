@@ -2414,6 +2414,18 @@ impl AccountStore for FlakyStore {
         self.accounts().directory_events_after(after, limit).await
     }
 
+    async fn member_org_region(
+        &self,
+        user_id: &str,
+        org_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        self.accounts().member_org_region(user_id, org_id).await
+    }
+
+    async fn account_regions(&self, user_id: &str) -> anyhow::Result<Vec<String>> {
+        self.accounts().account_regions(user_id).await
+    }
+
     async fn directory_orgs(&self, user_id: &str) -> anyhow::Result<Vec<DirectoryOrg>> {
         self.accounts().directory_orgs(user_id).await
     }

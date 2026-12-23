@@ -1219,6 +1219,19 @@ pub trait AccountStore: Send + Sync + 'static {
     /// themselves are read, [`Store::orgs_of_user`].)
     async fn directory_orgs(&self, user_id: &str) -> anyhow::Result<Vec<DirectoryOrg>>;
 
+    /// The region the directory's index has for `org_id`, when it has `user_id` as a member of
+    /// it; `None` when it does not, when the organisation is `creating`, or when its row names
+    /// no region.
+    async fn member_org_region(
+        &self,
+        user_id: &str,
+        org_id: &str,
+    ) -> anyhow::Result<Option<String>>;
+
+    /// The regions that keep a copy of the account, by id (a split server's; a copy made within
+    /// the last second or so may not be noted yet).
+    async fn account_regions(&self, user_id: &str) -> anyhow::Result<Vec<String>>;
+
     /// Up to `limit` organisations of `region` that are `creating` and were made before
     /// `before`, by id, after `after`.
     async fn creating_orgs(
