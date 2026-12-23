@@ -9,11 +9,13 @@
 //!
 //! Every number is in this file. Keys are keyed hashes (HMAC-SHA256) before they reach the store
 //! (an email address or an IP address is never stored or logged). The HMAC key never goes in the
-//! database: with `OSWX_COLLAB_CLUSTER_SECRET` set it is derived from the secret (HMAC-SHA256 of
-//! the secret over [`KEY_CONTEXT`]), so every node of a cluster agrees; without one it is 32
-//! random bytes made at start and kept in memory only, so that counts and known networks start
-//! afresh when the server restarts. A copy of the database therefore cannot be used to find out
-//! whose address or network is in it by trying the likely values. The store keeps what it is given.
+//! database: with a secret ([`crate::config::Settings::limits_secret`]:
+//! `OSWX_COLLAB_DIRECTORY_SECRET` on a split server, else `OSWX_COLLAB_CLUSTER_SECRET`) it is
+//! derived from it (HMAC-SHA256 of the secret over [`KEY_CONTEXT`]), so every node that counts in
+//! one database agrees; without one it is 32 random bytes made at start and kept in memory only, so
+//! that counts and known networks start afresh when the server restarts. A copy of the database
+//! therefore cannot be used to find out whose address or network is in it by trying the likely
+//! values. The store keeps what it is given.
 //!
 //! Known residual: on PostgreSQL the row lock of the upsert serialises attempts on one key only
 //! within one bucket. Two attempts either side of a bucket boundary (every 60 s for the 600 s
@@ -291,17 +293,18 @@ impl Limits {
         Limits::keyed(alarm_threshold, HashKey::random())
     }
 
-    /// Like [`Limits::new`], with the hash key derived from the cluster secret (every node with
-    /// the same secret makes the same keys). An empty secret is [`Limits::new`].
-    pub fn with_secret(alarm_threshold: u64, cluster_secret: &str) -> Limits {
-        if cluster_secret.is_empty() {
+    /// Like [`Limits::new`], with the hash key derived from `secret`
+    /// ([`crate::config::Settings::limits_secret`]; every node with the same secret makes the same
+    /// keys). An empty secret is [`Limits::new`].
+    pub fn with_secret(alarm_threshold: u64, secret: &str) -> Limits {
+        if secret.is_empty() {
             Limits::new(alarm_threshold)
         } else {
-            Limits::keyed(alarm_threshold, HashKey::derived(cluster_secret))
+            Limits::keyed(alarm_threshold, HashKey::derived(secret))
         }
     }
 
-    /// Limits with this one's hash key. For the test harness's two-node case without a cluster
+    /// Limits with this one's hash key. For the test harness's two-node case without a
     /// secret only: a real node derives its key from the secret ([`Limits::with_secret`]).
     #[doc(hidden)]
     pub fn sharing_key(&self, alarm_threshold: u64) -> Limits {
@@ -661,6 +664,9 @@ pub fn start(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    use crate::config::Settings;
     use crate::metrics::LIMIT_NAMES;
 
     #[test]
@@ -737,6 +743,28 @@ mod tests {
             Limits::with_secret(5, "").key(&["x"]),
             Limits::with_secret(5, "").key(&["x"])
         );
+    }
+
+    /// A node of a split server keys its counts with the directory's secret: the directory holds
+    /// them, and every region counts in it.
+    #[tokio::test]
+    async fn a_split_server_keys_the_limits_with_the_directory_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = format!("sqlite://{}/collab.db", dir.path().display());
+        let store = crate::store::sqlite::SqliteStore::open(&file, true)
+            .await
+            .unwrap();
+        let blobs = crate::blobs::LocalBlobs::new(dir.path().join("files")).unwrap();
+        // (`new` only reads the settings: the store here stands in for both databases.)
+        let settings = Settings {
+            directory_database_url: "postgres://directory/accounts".into(),
+            directory_secret: "d".repeat(32),
+            cluster_secret: "c".repeat(32),
+            ..Settings::default()
+        };
+        let state = AppState::new(settings, Arc::new(store), Arc::new(blobs));
+        let directory = Limits::with_secret(5, &"d".repeat(32));
+        assert_eq!(state.limits.key(&["x"]), directory.key(&["x"]));
     }
 
     #[test]

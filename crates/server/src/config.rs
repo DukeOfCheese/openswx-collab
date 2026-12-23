@@ -22,6 +22,12 @@ const METRICS_TOKEN_LEN: std::ops::RangeInclusive<usize> = 16..=256;
 /// How long a cluster secret may be, in characters.
 const CLUSTER_SECRET_LEN: std::ops::RangeInclusive<usize> = 32..=256;
 
+/// How long a directory secret may be, in characters.
+const DIRECTORY_SECRET_LEN: std::ops::RangeInclusive<usize> = 32..=256;
+
+/// The values of `OSWX_COLLAB_DIRECTORY_GRACE`, in seconds.
+const DIRECTORY_GRACE_RANGE: std::ops::RangeInclusive<f64> = 0.0..=3600.0;
+
 /// The values of `OSWX_COLLAB_NODE_DEAD_AFTER`, in seconds.
 const NODE_DEAD_AFTER_RANGE: std::ops::RangeInclusive<f64> = 4.0..=60.0;
 
@@ -44,6 +50,15 @@ fn node_address_fits(address: &str) -> bool {
         && !rest.is_empty()
         && !rest.contains(|c: char| matches!(c, '/' | '?' | '#' | '@' | '\\') || c.is_whitespace())
         && url::Url::parse(address).is_ok_and(|url| url.host_str().is_some())
+}
+
+/// A region's name: `^[a-z][a-z0-9-]{0,31}$`.
+fn region_fits(region: &str) -> bool {
+    region.len() <= 32
+        && region.starts_with(|c: char| c.is_ascii_lowercase())
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// The longest interval a setting in seconds may be: a year.
@@ -331,6 +346,19 @@ pub struct Settings {
     /// Failed sign-ins in ten minutes, over all accounts, at which the server tightens the limit
     /// per network (`OSWX_COLLAB_SIGN_IN_ALARM`, 1 to 1000000).
     pub sign_in_alarm: u64,
+    /// The PostgreSQL database that holds the accounts of every region
+    /// (`OSWX_COLLAB_DIRECTORY_DATABASE_URL`); empty: `database_url` holds them too. When set,
+    /// `database_url` holds this region's organisations and documents.
+    pub directory_database_url: String,
+    /// The secret every region shares (32 to 256 characters); set exactly when
+    /// `directory_database_url` is.
+    pub directory_secret: String,
+    /// `OSWX_COLLAB_DIRECTORY_GRACE`, 0 to 3600 seconds: a session seen this recently goes on
+    /// working while the directory cannot be reached.
+    pub directory_grace: f64,
+    /// This server's region (`OSWX_COLLAB_REGION`); set exactly when `directory_database_url`
+    /// is.
+    pub region: String,
 }
 
 impl Default for Settings {
@@ -404,6 +432,10 @@ impl Default for Settings {
             node_address: String::new(),
             node_dead_after: crate::cluster::DEAD_AFTER,
             sign_in_alarm: SIGN_IN_ALARM_DEFAULT,
+            directory_database_url: String::new(),
+            directory_secret: String::new(),
+            directory_grace: 300.0,
+            region: String::new(),
         }
     }
 }
@@ -639,6 +671,39 @@ impl Settings {
                     )
                 })?;
         }
+        if let Some(raw) = e.get("DIRECTORY_DATABASE_URL") {
+            raw.trim().clone_into(&mut s.directory_database_url);
+        }
+        if let Some(raw) = e.get("DIRECTORY_SECRET") {
+            let secret = raw.trim();
+            if !secret.is_empty() && !DIRECTORY_SECRET_LEN.contains(&secret.chars().count()) {
+                return Err(ConfigError::new(
+                    "DIRECTORY_SECRET",
+                    "32 to 256 characters (or empty: one database)",
+                ));
+            }
+            secret.clone_into(&mut s.directory_secret);
+        }
+        if let Some(raw) = e.get("REGION") {
+            let region = raw.trim();
+            if !region.is_empty() && !region_fits(region) {
+                return Err(ConfigError::new(
+                    "REGION",
+                    "a lower-case letter, then at most 31 lower-case letters, digits or `-`",
+                ));
+            }
+            region.clone_into(&mut s.region);
+        }
+        if let Some(raw) = e.get("DIRECTORY_GRACE") {
+            s.directory_grace = raw
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| DIRECTORY_GRACE_RANGE.contains(v))
+                .ok_or_else(|| {
+                    ConfigError::new("DIRECTORY_GRACE", "a number of seconds, 0 to 3600")
+                })?;
+        }
         let database = s.database()?;
         if !s.cluster_secret.is_empty() {
             if matches!(database, Database::Sqlite(_)) {
@@ -654,10 +719,67 @@ impl Settings {
                 ));
             }
         }
+        s.check_directory(&database)?;
         if let Storage::S3 { .. } = s.storage()? {
             s.check_s3()?;
         }
         Ok(s)
+    }
+
+    /// The directory's settings against each other and the region's database. (That the two URLs
+    /// do not reach one database by different spellings can only be told by opening them.)
+    fn check_directory(&self, database: &Database) -> Result<(), ConfigError> {
+        let with_it = [
+            ("DIRECTORY_SECRET", &self.directory_secret),
+            ("REGION", &self.region),
+        ];
+        if !self.is_split() {
+            return match with_it.iter().find(|(_, value)| !value.is_empty()) {
+                Some((name, _)) => Err(ConfigError::new(
+                    name,
+                    "left empty without OSWX_COLLAB_DIRECTORY_DATABASE_URL",
+                )),
+                None => Ok(()),
+            };
+        }
+        let url_must_be = |expected| Err(ConfigError::new("DIRECTORY_DATABASE_URL", expected));
+        let Ok(directory @ Database::Postgres(_)) =
+            parse_database_url(&self.directory_database_url)
+        else {
+            return url_must_be("postgres://<url> (or empty: one database)");
+        };
+        if !matches!(database, Database::Postgres(_)) {
+            return url_must_be(
+                "left empty with a SQLite database (a split server keeps both in PostgreSQL)",
+            );
+        }
+        if directory == *database {
+            return url_must_be(
+                "another database, or another schema, than OSWX_COLLAB_DATABASE_URL's",
+            );
+        }
+        match with_it.iter().find(|(_, value)| value.is_empty()) {
+            Some((name, _)) => Err(ConfigError::new(
+                name,
+                "set when OSWX_COLLAB_DIRECTORY_DATABASE_URL is",
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether accounts are kept in a directory database, apart from the region's.
+    pub fn is_split(&self) -> bool {
+        !self.directory_database_url.is_empty()
+    }
+
+    /// The secret the sign-in limits are keyed with, which every server counting in one database
+    /// must share: the directory's when split, else the cluster's (empty: one server).
+    pub fn limits_secret(&self) -> &str {
+        if self.is_split() {
+            &self.directory_secret
+        } else {
+            &self.cluster_secret
+        }
     }
 
     /// What can be told of the S3 settings without asking the store (the rest is found out when
@@ -873,6 +995,13 @@ impl fmt::Debug for Settings {
             .field("node_address", &self.node_address)
             .field("node_dead_after", &self.node_dead_after)
             .field("sign_in_alarm", &self.sign_in_alarm)
+            .field(
+                "directory_database_url",
+                &redact_url_password(&self.directory_database_url),
+            )
+            .field("directory_secret", &secret(&self.directory_secret))
+            .field("directory_grace", &self.directory_grace)
+            .field("region", &self.region)
             .finish()
     }
 }
@@ -1770,6 +1899,232 @@ mod tests {
             shown.contains("postgres://collab:<redacted>@db/collab"),
             "{shown}"
         );
+    }
+
+    const DIRECTORY_URL: &str = "postgres://dir:dir-password@directory/accounts";
+    const DIRECTORY_SECRET: &str = "directory-secret-0123456789abcdef";
+
+    /// An accepted split configuration, with `change` over it (`None`: the variable is unset).
+    fn split(change: &[(&str, Option<&str>)]) -> Result<Settings, ConfigError> {
+        let mut vars = env(&[
+            ("DATABASE_URL", "postgres://u:pw@db/collab"),
+            ("DIRECTORY_DATABASE_URL", DIRECTORY_URL),
+            ("DIRECTORY_SECRET", DIRECTORY_SECRET),
+            ("REGION", "eu-1"),
+        ]);
+        for (name, value) in change {
+            let name = format!("{PREFIX}{name}");
+            match value {
+                Some(value) => vars.insert(name, (*value).to_owned()),
+                None => vars.remove(&name),
+            };
+        }
+        Settings::from_env(&vars)
+    }
+
+    /// The refusal of `change` names `var`, and repeats no URL, password or secret.
+    fn split_refused(change: &[(&str, Option<&str>)], var: &str) {
+        let Err(e) = split(change) else {
+            panic!("{change:?} was accepted");
+        };
+        assert_eq!(e.var, format!("{PREFIX}{var}"), "{change:?}: {e}");
+        let said = format!("{e} {e:?}");
+        let given = change
+            .iter()
+            .filter_map(|(_, v)| *v)
+            .filter(|v| v.len() > 8);
+        for hidden in [DIRECTORY_URL, "dir-password", DIRECTORY_SECRET]
+            .into_iter()
+            .chain(given)
+        {
+            assert!(!said.contains(hidden), "{hidden} in {said}");
+        }
+    }
+
+    #[test]
+    fn a_split_server_has_a_directory_a_secret_and_a_region() {
+        let s = split(&[]).unwrap();
+        assert!(s.is_split());
+        assert_eq!(s.directory_database_url, DIRECTORY_URL);
+        assert_eq!(s.directory_secret, DIRECTORY_SECRET);
+        assert_eq!(s.region, "eu-1");
+        assert_eq!(s.directory_grace, 300.0);
+        let s = split(&[
+            (
+                "DIRECTORY_DATABASE_URL",
+                Some(" postgresql+asyncpg://directory/accounts "),
+            ),
+            (
+                "DIRECTORY_SECRET",
+                Some(" directory-secret-0123456789abcdef "),
+            ),
+            ("REGION", Some(" us-east-1 ")),
+        ])
+        .unwrap();
+        assert_eq!(
+            s.directory_database_url,
+            "postgresql+asyncpg://directory/accounts"
+        );
+        assert_eq!(s.directory_secret, DIRECTORY_SECRET);
+        assert_eq!(s.region, "us-east-1");
+    }
+
+    #[test]
+    fn one_database_needs_no_directory_settings() {
+        let s = read(&[]);
+        assert!(!s.is_split());
+        assert_eq!(s.directory_database_url, "");
+        assert_eq!(s.directory_secret, "");
+        assert_eq!(s.region, "");
+        assert_eq!(s.directory_grace, 300.0);
+        // Set but empty, as a compose file's `${NAME:-}` leaves them.
+        let s = read(&[
+            ("DIRECTORY_DATABASE_URL", " "),
+            ("DIRECTORY_SECRET", ""),
+            ("REGION", ""),
+        ]);
+        assert!(s == Settings::default());
+    }
+
+    #[test]
+    fn the_directory_and_the_region_are_two_postgresql_databases() {
+        for url in [
+            "sqlite://data/directory.db",
+            "mysql://dir-password@db/accounts",
+            "postgresql://",
+            "dir-password",
+        ] {
+            split_refused(
+                &[("DIRECTORY_DATABASE_URL", Some(url))],
+                "DIRECTORY_DATABASE_URL",
+            );
+        }
+        split_refused(
+            &[("DATABASE_URL", Some("sqlite://data/collab.db"))],
+            "DIRECTORY_DATABASE_URL",
+        );
+        // The region's own database, however its URL is spelled.
+        for url in [
+            DIRECTORY_URL,
+            "postgresql://dir:dir-password@directory/accounts",
+        ] {
+            split_refused(&[("DATABASE_URL", Some(url))], "DIRECTORY_DATABASE_URL");
+        }
+        // Another database, or another schema, of the same server is another.
+        for url in [
+            "postgres://dir:dir-password@directory/region",
+            "postgres://dir:dir-password@directory/accounts?options=-csearch_path%3Dregion",
+        ] {
+            assert!(split(&[("DATABASE_URL", Some(url))]).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_split_server_needs_its_region_and_its_secret() {
+        for value in [None, Some(""), Some(" ")] {
+            split_refused(&[("REGION", value)], "REGION");
+            split_refused(&[("DIRECTORY_SECRET", value)], "DIRECTORY_SECRET");
+        }
+    }
+
+    #[test]
+    fn the_directory_secret_is_32_to_256_characters() {
+        for n in [32, 256] {
+            // (Characters, not bytes.)
+            for c in ["k", "é"] {
+                let secret = c.repeat(n);
+                let s = split(&[("DIRECTORY_SECRET", Some(&secret))]).unwrap();
+                assert_eq!(s.directory_secret, secret);
+            }
+        }
+        for n in [31, 257] {
+            let secret = "k".repeat(n);
+            split_refused(&[("DIRECTORY_SECRET", Some(&secret))], "DIRECTORY_SECRET");
+        }
+    }
+
+    #[test]
+    fn a_region_is_a_lower_case_name_of_at_most_32_characters() {
+        let longest = format!("a{}", "1".repeat(31));
+        for good in ["a", "z9", "eu-1", "a-", &longest] {
+            assert_eq!(split(&[("REGION", Some(good))]).unwrap().region, good);
+        }
+        let long = "a".repeat(33);
+        for bad in [
+            "US-1", "1us", "-us", "uS", "eu_1", "eu.1", "eu 1", "eu/1", "é", "eué", &long,
+        ] {
+            split_refused(&[("REGION", Some(bad))], "REGION");
+        }
+    }
+
+    #[test]
+    fn a_region_or_a_secret_without_a_directory_is_refused() {
+        for url in [None, Some("")] {
+            split_refused(
+                &[("DIRECTORY_DATABASE_URL", url), ("DIRECTORY_SECRET", None)],
+                "REGION",
+            );
+            split_refused(
+                &[("DIRECTORY_DATABASE_URL", url), ("REGION", None)],
+                "DIRECTORY_SECRET",
+            );
+        }
+    }
+
+    #[test]
+    fn the_directory_grace_is_0_to_3600_seconds() {
+        for (good, v) in [("0", 0.0), ("3600", 3600.0), (" 1.5 ", 1.5)] {
+            let s = split(&[("DIRECTORY_GRACE", Some(good))]).unwrap();
+            assert_eq!(s.directory_grace, v);
+        }
+        for bad in ["-1", "-0.5", "3600.5", "3601", "nan", "inf", "x", ""] {
+            split_refused(&[("DIRECTORY_GRACE", Some(bad))], "DIRECTORY_GRACE");
+            // (Checked with one database too.)
+            assert_eq!(
+                refused(&[("DIRECTORY_GRACE", bad)]).var,
+                "OSWX_COLLAB_DIRECTORY_GRACE",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_limits_are_keyed_by_the_directory_secret_when_split() {
+        let cluster = "c".repeat(32);
+        let one = read(&[
+            ("DATABASE_URL", "postgres://db/collab"),
+            ("CLUSTER_SECRET", &cluster),
+            ("NODE_ADDRESS", "http://node:8787"),
+        ]);
+        assert_eq!(one.limits_secret(), cluster);
+        assert_eq!(read(&[]).limits_secret(), "");
+        let s = split(&[]).unwrap();
+        assert_eq!(s.limits_secret(), DIRECTORY_SECRET);
+        let s = split(&[
+            ("CLUSTER_SECRET", Some(&cluster)),
+            ("NODE_ADDRESS", Some("http://node:8787")),
+        ])
+        .unwrap();
+        assert_eq!(s.limits_secret(), DIRECTORY_SECRET);
+        assert_eq!(s.cluster_secret, cluster);
+    }
+
+    #[test]
+    fn the_debug_of_settings_hides_the_directory() {
+        let shown = format!("{:?}", split(&[]).unwrap());
+        for hidden in ["dir-password", DIRECTORY_SECRET] {
+            assert!(!shown.contains(hidden), "{hidden} in {shown}");
+        }
+        for said in [
+            r#"directory_database_url: "postgres://dir:<redacted>@directory/accounts""#,
+            r#"directory_secret: "<redacted>""#,
+            r#"region: "eu-1""#,
+            "directory_grace: 300.0",
+        ] {
+            assert!(shown.contains(said), "{said} not in {shown}");
+        }
+        let shown = format!("{:?}", Settings::default());
+        assert!(shown.contains(r#"directory_secret: """#), "{shown}");
     }
 
     #[test]

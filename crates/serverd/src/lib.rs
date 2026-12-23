@@ -125,6 +125,16 @@ Settings (environment variables; the default is in brackets):
                                    one for dead, 4 to 60; the same on every server [5]
     OSWX_COLLAB_SIGN_IN_ALARM      failed sign-ins in ten minutes, over all accounts, at which the
                                    limit per network tightens, 1 to 1000000 [300]
+    OSWX_COLLAB_DIRECTORY_DATABASE_URL
+                                   the PostgreSQL database holding every region's accounts; the
+                                   database URL's then holds one region's organisations, and
+                                   must be PostgreSQL too; empty: one database []
+    OSWX_COLLAB_REGION             this server's region (a-z, then a-z, 0-9 or -, 32 at most);
+                                   needed with a directory, refused without one []
+    OSWX_COLLAB_DIRECTORY_SECRET   the secret every region shares, 32 to 256 characters; needed
+                                   with a directory, refused without one []
+    OSWX_COLLAB_DIRECTORY_GRACE    seconds a session seen this recently works on while the
+                                   directory is unreachable, 0 to 3600 [300]
     OSWX_COLLAB_LOG                text or json [text]
     OSWX_COLLAB_LOG_LEVEL          error, warn, info, debug or trace, for the server's own
                                    crates (or `oswx=<level>`) [info]; other crates log warnings
