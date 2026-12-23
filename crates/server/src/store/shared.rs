@@ -70,7 +70,7 @@ macro_rules! store_impl {
             ) -> Result<ExtensionSchema> {
                 let applied = q::extension_migrations(&mut *self.reader().await?).await?;
                 let holds = self.holds();
-                let steps = $crate::store::steps(extension, holds);
+                let steps = $crate::store::steps(extension);
                 let schema = ExtensionSchema::compare_held(&applied, &steps, holds)?;
                 if schema.unknown() > 0 && !extension.is_empty() {
                     bail!(SchemaError::ExtensionNewer {
@@ -118,7 +118,16 @@ macro_rules! store_impl {
                         .await
                         .context("migrating the database")?;
                 }
-                self.schema_status().await
+                let after = self.schema_status().await?;
+                // A newer server may have migrated since the look above. On a whole database sqlx
+                // refuses that under its lock; a half's run ignores what it does not carry.
+                if self.holds() != $crate::store::Holds::All && !after.unknown.is_empty() {
+                    bail!(SchemaError::Newer {
+                        unknown: after.unknown,
+                        latest: after.latest,
+                    });
+                }
+                Ok(after)
             }
 
             /// Fails when a migration the database has had differs from the one this binary
@@ -1479,11 +1488,16 @@ macro_rules! store_impl {
                 Ok(())
             }
 
-            /// The extension migrations the database has had: version and checksum, by version.
-            pub async fn extension_migrations(c: &mut $Conn) -> Result<Vec<(i64, String)>> {
-                Ok(sqlx::query_as(sql::EXTENSION_MIGRATIONS)
-                    .fetch_all(c)
-                    .await?)
+            /// The extension migrations the database has had: version, checksum and scope, by
+            /// version.
+            pub async fn extension_migrations(c: &mut $Conn) -> Result<Vec<(i64, String, String)>> {
+                let scoped = applied_checksums(&mut *c).await?.iter().any(|m| m.0 == 5);
+                let query = if scoped {
+                    sql::EXTENSION_MIGRATIONS
+                } else {
+                    sql::EXTENSION_MIGRATIONS_UNSCOPED
+                };
+                Ok(sqlx::query_as(query).fetch_all(c).await?)
             }
 
             /// Inside a transaction that nobody else can be running beside: applies the
@@ -1496,7 +1510,7 @@ macro_rules! store_impl {
                 holds: $crate::store::Holds,
             ) -> Result<()> {
                 let applied = extension_migrations(&mut *c).await?;
-                let steps = $crate::store::steps(extension, holds);
+                let steps = $crate::store::steps(extension);
                 ExtensionSchema::compare_held(&applied, &steps, holds)?;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

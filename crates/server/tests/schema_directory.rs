@@ -79,17 +79,22 @@ impl Place {
 
     /// The database as the last release left it: migrations 0001 to 0008.
     async fn open_at_0008(&self) -> Db {
+        self.open_at(8).await
+    }
+
+    /// The database with the migrations up to `last` and no more.
+    async fn open_at(&self, last: u32) -> Db {
         let dialect = if self.schema.is_some() {
             "postgres"
         } else {
             "sqlite"
         };
-        let to = self.dir.path().join("released");
+        let to = self.dir.path().join(format!("released_{last}"));
         std::fs::create_dir_all(&to).unwrap();
         for entry in std::fs::read_dir(migrations_dir(dialect)).unwrap() {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-            if name[..4].parse::<u32>().unwrap() <= 8 {
+            if name[..4].parse::<u32>().unwrap() <= last {
                 std::fs::copy(&path, to.join(name)).unwrap();
             }
         }
@@ -575,5 +580,119 @@ async fn an_extension_migration_keeps_its_place_when_split() {
             ),
             SchemaError::ExtensionRecord
         );
+    }
+}
+
+/// A newer node may migrate the database after this one has looked at it and before this one's
+/// own run: a half's run ignores what it does not know, so it looks again afterwards. (Here the
+/// newer node's row arrives with the run's last migration, by a trigger.)
+#[tokio::test]
+async fn a_half_refuses_a_schema_that_became_newer_while_it_migrated() {
+    for postgres in dialects() {
+        for (holds, own, latest) in [(Holds::Directory, 9, 9), (Holds::Region, 10, 10)] {
+            let place = Place::new(postgres).await;
+            let old = place.open_at_0008().await;
+            let record = "INSERT INTO _sqlx_migrations (version, description, success, checksum, \
+                          execution_time) SELECT 9999, 'later', success, checksum, 0 \
+                          FROM _sqlx_migrations WHERE version = 1";
+            if postgres {
+                old.sql(&format!(
+                    "CREATE FUNCTION later() RETURNS trigger LANGUAGE plpgsql AS \
+                     $$ BEGIN {record}; RETURN NEW; END $$"
+                ))
+                .await;
+                old.sql(&format!(
+                    "CREATE TRIGGER later AFTER INSERT ON _sqlx_migrations FOR EACH ROW \
+                     WHEN (NEW.version = {own}) EXECUTE FUNCTION later()"
+                ))
+                .await;
+            } else {
+                old.sql(&format!(
+                    "CREATE TRIGGER later AFTER INSERT ON _sqlx_migrations \
+                     WHEN NEW.version = {own} BEGIN {record}; END"
+                ))
+                .await;
+            }
+            old.close().await;
+            assert_eq!(
+                refusal(place.open_with(holds, true, &[]).await),
+                SchemaError::Newer {
+                    unknown: vec![9999],
+                    latest
+                },
+                "postgres: {postgres}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_half_refuses_a_step_whose_scope_changed() {
+    const BOTH_A: Migration = step("a", Scope::Both, A.sql);
+    const REGION_A: Migration = step("a", Scope::Region, A.sql);
+    for postgres in dialects() {
+        for (was, now) in [
+            // Widened.
+            (A, BOTH_A),
+            // Narrowed, to the half's own scope and away from it.
+            (BOTH_A, A),
+            (BOTH_A, REGION_A),
+        ] {
+            let place = Place::new(postgres).await;
+            let db = place.open_with(Holds::Directory, true, &[was]).await;
+            db.unwrap().close().await;
+            assert_eq!(
+                refusal(place.open_with(Holds::Directory, true, &[now]).await),
+                SchemaError::ExtensionChanged { version: 1 },
+                "postgres: {postgres}, {:?} to {:?}",
+                was.scope,
+                now.scope
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_whole_database_with_records_from_before_scopes_still_opens() {
+    for postgres in dialects() {
+        // The record of a database that has no scope column yet can be read.
+        let place = Place::new(postgres).await;
+        let db = place.open_at(4).await;
+        assert_eq!(db.extension(&[A]).await.applied, 0);
+        db.close().await;
+
+        // 0005 gave the rows there were the scope `both`, whatever the step declares now.
+        let extension = [A, B, C];
+        let db = place.open_with(Holds::All, true, &extension).await.unwrap();
+        db.sql("UPDATE extension_migrations SET scope = 'both'")
+            .await;
+        db.close().await;
+        let db = place
+            .open_with(Holds::All, false, &extension)
+            .await
+            .unwrap();
+        assert_eq!(db.extension(&extension).await.applied, 3);
+        db.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_directory_event_id_is_never_given_again() {
+    let insert = "INSERT INTO directory_events (region, kind, payload, created_at) \
+                  VALUES (NULL, 'user_changed', '{}', 1.0)";
+    let newest = "SELECT CAST(MAX(id) AS TEXT) FROM directory_events";
+    for postgres in dialects() {
+        let place = Place::new(postgres).await;
+        let db = place.open(Holds::Directory).await;
+        db.sql(insert).await;
+        let first: i64 = db.strings(newest).await[0].parse().unwrap();
+        db.sql("DELETE FROM directory_events").await;
+        db.sql(insert).await;
+        let second: i64 = db.strings(newest).await[0].parse().unwrap();
+        assert!(
+            second > first,
+            "postgres: {postgres}: {second} after {first}"
+        );
+        db.close().await;
     }
 }

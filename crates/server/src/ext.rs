@@ -739,7 +739,8 @@ pub trait Extensions: Send + Sync + 'static {
     /// the extension's schema, written twice under one id and one scope. The database records
     /// which steps it has had by their place in the list, so a step that one database does not
     /// need is still there for it, as a statement that changes nothing (`SELECT 1`). A released
-    /// migration is never edited or removed; a new one goes at the end. [`check_migrations`]
+    /// migration is never edited or removed, and its scope never changes (it says which half of
+    /// a split server has had it); a new one goes at the end. [`check_migrations`]
     /// checks what can be checked of this without a database (the server does, before it
     /// connects; call it from a test of the extension too).
     fn migrations(&self, _dialect: Dialect) -> Vec<Migration> {

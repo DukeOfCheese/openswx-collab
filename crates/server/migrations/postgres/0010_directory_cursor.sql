@@ -4,7 +4,7 @@
 --
 -- Kept in step with ../sqlite/0010_directory_cursor.sql: the two differ only in COLLATE "C".
 --
--- Never edit this file once released: add 0011_<what>.sql instead.
+-- Never edit this file once released: add a new one instead.
 
 CREATE TABLE directory_cursor (
     region VARCHAR(32) COLLATE "C" NOT NULL PRIMARY KEY,

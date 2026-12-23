@@ -246,11 +246,14 @@ pub fn new_id() -> Id {
 /// numbers that start the file names in `migrations/<dialect>/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaStatus {
-    /// The highest version applied, or `None` for a database that has none (an empty one).
+    /// The highest version applied, or `None` for a database that has none (an empty one). For
+    /// one half of a split server it can exceed `latest`: a database that was whole has had the
+    /// other half's migrations too.
     pub current: Option<i64>,
-    /// The highest version this binary knows.
+    /// The highest version this binary knows; for a half, of its own migrations only.
     pub latest: i64,
-    /// Versions this binary knows that the database has not had, in order.
+    /// Versions this binary knows that the database has not had, in order; for a half, of its
+    /// own migrations only.
     pub pending: Vec<i64>,
     /// Versions the database has had that this binary does not know: it was written by a newer
     /// version of the server.
@@ -376,16 +379,9 @@ pub struct ExtensionSchema {
     pub known: usize,
 }
 
-/// The SQL of each of an extension's migrations, in order, with whether a database which `holds`
-/// this is to have it.
-pub(crate) fn steps(
-    migrations: &[crate::ext::Migration],
-    holds: Holds,
-) -> Vec<(&'static str, bool)> {
-    migrations
-        .iter()
-        .map(|m| (m.sql, holds.includes(m.scope)))
-        .collect()
+/// The SQL and scope of each of an extension's migrations, in order.
+pub(crate) fn steps(migrations: &[crate::ext::Migration]) -> Vec<(&'static str, Scope)> {
+    migrations.iter().map(|m| (m.sql, m.scope)).collect()
 }
 
 impl ExtensionSchema {
@@ -410,22 +406,29 @@ impl ExtensionSchema {
     /// the versions 1, 2, … without a gap, or when a migration the database has had is not the
     /// one the extension carries in that place ([`SchemaError::ExtensionChanged`]).
     pub fn compare(applied: &[(i64, String)], migrations: &[&str]) -> Result<Self, SchemaError> {
-        let all: Vec<_> = migrations.iter().map(|&sql| (sql, true)).collect();
-        Self::compare_held(applied, &all, Holds::All)
+        // (A whole database: neither the scopes nor what is held is looked at.)
+        let applied: Vec<_> = applied
+            .iter()
+            .map(|(version, checksum)| (*version, checksum.clone(), String::new()))
+            .collect();
+        let all: Vec<_> = migrations.iter().map(|&sql| (sql, Scope::Both)).collect();
+        Self::compare_held(&applied, &all, Holds::All)
     }
 
     /// [`ExtensionSchema::compare`] for a database that may be one half of a split server: each
-    /// of `migrations` comes with whether the database is to have it. The record may hold the
-    /// others too (a database that was whole has had them), but none of its own may be missing
-    /// before a later one.
+    /// of `migrations` comes with its scope, and `applied` with the scope recorded. The record
+    /// may hold the other half's too (a database that was whole has had them), but none of its
+    /// own may be missing before a later one. A half also refuses a step recorded under another
+    /// scope than it declares now; a whole database does not look (rows from before there were
+    /// scopes all say `both`).
     pub(crate) fn compare_held(
-        applied: &[(i64, String)],
-        migrations: &[(&str, bool)],
+        applied: &[(i64, String, String)],
+        migrations: &[(&str, Scope)],
         holds: Holds,
     ) -> Result<Self, SchemaError> {
         // The places (counted from 0) seen so far, and the first one not yet looked at.
         let (mut had, mut next) = (0, 0);
-        for (version, checksum) in applied {
+        for (version, checksum, recorded) in applied {
             let place = usize::try_from(*version)
                 .ok()
                 .and_then(|v| v.checked_sub(1))
@@ -433,22 +436,29 @@ impl ExtensionSchema {
                 .ok_or(SchemaError::ExtensionRecord)?;
             let skipped = &migrations[next.min(migrations.len())..place.min(migrations.len())];
             // A whole database has no gaps, not even past what this binary knows.
-            if skipped.iter().any(|&(_, held)| held) || (holds == Holds::All && place != next) {
+            if skipped.iter().any(|&(_, scope)| holds.includes(scope))
+                || (holds == Holds::All && place != next)
+            {
                 return Err(SchemaError::ExtensionRecord);
             }
             match migrations.get(place) {
-                Some(&(sql, held)) => {
-                    if Self::checksum(sql) != *checksum {
+                Some(&(sql, scope)) => {
+                    if Self::checksum(sql) != *checksum
+                        || (holds != Holds::All && scope.as_str() != recorded)
+                    {
                         return Err(SchemaError::ExtensionChanged { version: *version });
                     }
-                    had += usize::from(held);
+                    had += usize::from(holds.includes(scope));
                 }
                 // Of a newer version of the extension.
                 None => had += 1,
             }
             next = place + 1;
         }
-        let known = migrations.iter().filter(|&&(_, held)| held).count();
+        let known = migrations
+            .iter()
+            .filter(|&&(_, scope)| holds.includes(scope))
+            .count();
         Ok(Self {
             applied: had,
             known,
@@ -505,8 +515,13 @@ pub enum SchemaError {
          released migrations must never be edited (add a new one instead)"
     )]
     ExtensionChanged { version: i64 },
-    /// The record of the extension's migrations is not the versions 1, 2, … in order.
-    #[error("the database's record of extension migrations is damaged (not 1, 2, ... in order)")]
+    /// The record of the extension's migrations has a gap the database should not have: it is
+    /// not the versions 1, 2, … (for a half: not all of its own steps) up to the last.
+    #[error(
+        "the database's record of extension migrations is damaged: a step is missing before a \
+         recorded one (or the database is one half of a split server, which this server was not \
+         told)"
+    )]
     ExtensionRecord,
 }
 

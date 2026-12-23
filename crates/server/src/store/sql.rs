@@ -56,7 +56,12 @@ pub const SET_USER_ADMIN: &str = "UPDATE users SET is_server_admin = $2 WHERE id
 
 /// The extension's migrations a database has had, in order.
 pub const EXTENSION_MIGRATIONS: &str =
-    "SELECT version, checksum FROM extension_migrations ORDER BY version";
+    "SELECT version, checksum, scope FROM extension_migrations ORDER BY version";
+
+/// [`EXTENSION_MIGRATIONS`] of a database without migration 0005, which added the scope (and gave
+/// the rows there were this one).
+pub const EXTENSION_MIGRATIONS_UNSCOPED: &str =
+    "SELECT version, checksum, 'both' FROM extension_migrations ORDER BY version";
 
 /// Records one extension migration as applied, with the scope it declared.
 pub const INSERT_EXTENSION_MIGRATION: &str = "INSERT INTO extension_migrations (version, checksum, \

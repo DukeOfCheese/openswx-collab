@@ -15,7 +15,7 @@
 -- Kept in step with ../postgres/0009_directory.sql: the two differ only in the id column and in
 -- COLLATE "C".
 --
--- Never edit this file once released: add 0010_<what>.sql instead.
+-- Never edit this file once released: add a new one instead.
 
 CREATE TABLE regions (
     id VARCHAR(32) NOT NULL PRIMARY KEY,
