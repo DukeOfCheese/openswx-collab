@@ -5,17 +5,20 @@ mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{
-    FlakyStore, PASSWORD, PgSchema, TEST_DIRECTORY_SECRET, TEST_REGION, TestServer, on_postgres,
-    two_regions,
+    FlakyStore, Hello, Live, PASSWORD, PgSchema, TEST_DIRECTORY_SECRET, TEST_REGION, TcpCut,
+    TestServer, World, on_postgres, set_depth, two_regions,
 };
 use oswx_server::admin::{self, open_server};
 use oswx_server::directory::events::{DirectoryEvent, SESSIONS_PER_EVENT, push_event};
 use oswx_server::directory::{index, reconcile};
+use oswx_server::error::BUSY;
 use oswx_server::ext::{Extensions, Scope};
 use oswx_server::jobs::{self, JobLease};
+use oswx_server::security::token_hash;
+use oswx_server::sessions::TRUST_SECS;
 use oswx_server::state::PairTx;
 use oswx_server::store::User;
 use oswx_server::{AppState, Clock, Settings};
@@ -2048,4 +2051,244 @@ fn account(id: &str) -> User {
         created_at: 1.0,
         deleted_at: None,
     }
+}
+
+// ------------------------------------------------------------------ when the directory is down
+
+/// Points `settings`' directory through a [`TcpCut`].
+fn through_a_cut(settings: &mut Settings) -> TcpCut {
+    let mut url = url::Url::parse(&settings.directory_database_url).unwrap();
+    let host = url.host_str().unwrap().to_owned();
+    let port = url.port().unwrap_or(5432);
+    let cut = TcpCut::start(&format!("http://{host}:{port}"));
+    let through = url::Url::parse(&cut.base()).unwrap();
+    url.set_host(through.host_str()).unwrap();
+    url.set_port(through.port()).unwrap();
+    settings.directory_database_url = url.into();
+    cut
+}
+
+/// A split server with a manual clock at [`T0`], a grace of 300 s, no recheck of its own, and the
+/// cut its directory is reached through.
+async fn cuttable() -> (TestServer, TcpCut) {
+    let mut cut = None;
+    let server = TestServer::start_split_custom(
+        |s| {
+            s.directory_grace = 300.0;
+            s.access_recheck = 3600.0;
+            cut = Some(through_a_cut(s));
+        },
+        |s| s.clock = Clock::manual(T0),
+    )
+    .await;
+    (server, cut.unwrap())
+}
+
+fn busy() -> (StatusCode, Value) {
+    (StatusCode::SERVICE_UNAVAILABLE, json!({ "detail": BUSY }))
+}
+
+#[tokio::test]
+async fn open_documents_outlive_the_directory() {
+    if !on_postgres() {
+        return;
+    }
+    let (server, cut) = cuttable().await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    let content = format!("/api/documents/{doc}/content");
+    let mut ada = Live::connect(&server, &doc, &world.admin).await;
+    let token = Some(world.admin.as_str());
+    assert_eq!(server.get(&content, token).await.0, StatusCode::OK);
+
+    cut.cut().await;
+    let edit = ada.change(vec![set_depth(7)], vec![], vec![]).await;
+    assert_eq!(edit.seq(), 1);
+
+    server.state.clock.advance(299.0);
+    assert_eq!(server.get(&content, token).await.0, StatusCode::OK);
+    // Once the directory has not answered, the next request does not wait for it again.
+    let started = Instant::now();
+    assert_eq!(server.get(&content, token).await.0, StatusCode::OK);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    Live::connect(&server, &doc, &world.admin).await;
+
+    server.state.clock.advance(2.0);
+    assert_eq!(server.get(&content, token).await, busy());
+    let edit = ada.change(vec![set_depth(8)], vec![], vec![]).await;
+    assert_eq!(edit.seq(), 2);
+}
+
+#[tokio::test]
+async fn an_unknown_session_waits_rather_than_signs_out() {
+    if !on_postgres() {
+        return;
+    }
+    let (server, cut) = cuttable().await;
+    let world = World::new(&server).await.unwrap();
+    let doc = world.document(&server, None, None, None).await;
+    // (Signed in and never used: this node has not seen it.)
+    let unseen = server.login("ada@example.com", PASSWORD).await;
+    cut.cut().await;
+    assert_eq!(server.get("/api/me", Some(&unseen)).await, busy());
+    let refused = Live::try_connect(&server, &doc, &unseen, Hello::default())
+        .await
+        .err()
+        .expect("refused");
+    // (4408: reconnect. 4401 would sign the client out.)
+    assert_eq!((refused.code(), refused.close), ("busy", Some(4408)));
+}
+
+#[tokio::test]
+async fn signing_in_without_the_directory_is_busy() {
+    if !on_postgres() {
+        return;
+    }
+    let (server, cut) = cuttable().await;
+    server.register("ada@example.com").await;
+    cut.cut().await;
+    let body = json!({"email": "ada@example.com", "password": PASSWORD});
+    let started = Instant::now();
+    assert_eq!(server.post("/api/auth/login", None, body).await, busy());
+    assert!(started.elapsed() < Duration::from_secs(40));
+}
+
+#[tokio::test]
+async fn a_revoked_session_does_not_come_back_with_the_grace() {
+    if !on_postgres() {
+        return;
+    }
+    let (server, cut) = cuttable().await;
+    let mut other_cut = None;
+    let other = server
+        .second_node(|s| other_cut = Some(through_a_cut(s)))
+        .await;
+    server.register("ada@example.com").await;
+    let signed_out = server.login("ada@example.com", PASSWORD).await;
+    let by_the_tail = server.login("ada@example.com", PASSWORD).await;
+    let kept = server.login("ada@example.com", PASSWORD).await;
+    for token in [&signed_out, &by_the_tail, &kept] {
+        for node in [&server, &other] {
+            let answered = node
+                .get("/api/projects/none/documents", Some(token))
+                .await
+                .0;
+            assert_eq!(answered, StatusCode::NOT_FOUND);
+        }
+    }
+    let (status, _) = server
+        .post("/api/auth/logout", Some(&signed_out), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // As another region's sign-out arrives: an event only.
+    let mut tx = server.state.accounts.begin_accounts().await.unwrap();
+    let ended = DirectoryEvent::SessionsEnded {
+        tokens: vec![token_hash(&by_the_tail)],
+        code: 4401,
+        reason: "signed out".to_owned(),
+    };
+    push_event(&server.state, &mut *tx, None, &[ended])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    server.tailed().await;
+    wait_until(|| other.state.sessions.len() == 1).await;
+
+    cut.cut().await;
+    other_cut.unwrap().cut().await;
+    server.state.clock.advance(TRUST_SECS);
+    other.state.clock.advance(TRUST_SECS);
+    for node in [&server, &other] {
+        // (The one nobody ended has its grace.)
+        let answered = node
+            .get("/api/projects/none/documents", Some(&kept))
+            .await
+            .0;
+        assert_eq!(answered, StatusCode::NOT_FOUND);
+        for token in [&signed_out, &by_the_tail] {
+            assert_eq!(
+                node.get("/api/projects/none/documents", Some(token)).await,
+                busy()
+            );
+        }
+    }
+}
+
+/// A sign-out that arrives while the session is being looked up: the grace does not answer with
+/// what was remembered before it.
+#[tokio::test]
+async fn a_session_ended_during_a_lookup_gets_no_grace() {
+    if !on_postgres() {
+        return;
+    }
+    let (server, cut) = cuttable().await;
+    let world = World::new(&server).await.unwrap();
+    let server = Arc::new(server);
+    let path = format!("/api/projects/{}/documents", world.project);
+    assert_eq!(
+        server.get(&path, Some(&world.admin)).await.0,
+        StatusCode::OK
+    );
+    server.state.clock.advance(TRUST_SECS);
+    cut.blackhole();
+    let request = {
+        let (server, token) = (server.clone(), world.admin.clone());
+        tokio::spawn(async move { server.get(&path, Some(&token)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    server
+        .state
+        .sessions
+        .forget_token(&token_hash(&world.admin));
+    assert_eq!(request.await.unwrap(), busy());
+    cut.cut().await;
+}
+
+/// The recheck of open documents counts as the directory confirming a session, and goes on
+/// judging roles while the directory is down.
+#[tokio::test]
+async fn the_recheck_confirms_sessions_and_keeps_judging_roles() {
+    if !on_postgres() {
+        return;
+    }
+    let (server, cut) = cuttable().await;
+    let world = World::new(&server).await.unwrap();
+    let (cid, cid_id) = world.editor(&server, "cid@example.com").await;
+    let doc = world.document(&server, None, None, None).await;
+    let _ada = Live::connect(&server, &doc, &world.admin).await;
+    let mut cid = Live::connect(&server, &doc, &cid).await;
+    let recheck = || async {
+        let state = &server.state;
+        state
+            .hub
+            .recheck_access(&*state.accounts, &*state.store, state.clock.now())
+            .await
+    };
+    // Long after the last request of ada's, the directory confirms her session to the recheck.
+    server.state.clock.advance(1000.0);
+    assert_eq!(recheck().await, 0);
+    cut.cut().await;
+    server.state.clock.advance(100.0);
+    let path = format!("/api/projects/{}/documents", world.project);
+    assert_eq!(
+        server.get(&path, Some(&world.admin)).await.0,
+        StatusCode::OK
+    );
+    server
+        .sql(&format!(
+            "UPDATE project_members SET role = 'viewer' WHERE user_id = '{cid_id}'"
+        ))
+        .await;
+    assert_eq!(recheck().await, 1);
+    assert_eq!(cid.closed().await.0, 4403);
+}
+
+async fn wait_until(done: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("it happens");
 }

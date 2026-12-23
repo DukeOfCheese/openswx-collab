@@ -1000,9 +1000,6 @@ impl TestServer {
         state.ext = ext;
         state.store = db.store();
         state.accounts = state.store.clone().account_store();
-        if let Some(directory) = &directory {
-            state.use_directory(directory.clone());
-        }
         state.journal = new_journal(&state.store);
         state.node_id = oswx_server::store::new_id();
         state.cluster = self.state.cluster.renewed();
@@ -1011,6 +1008,10 @@ impl TestServer {
         // (Its own board, and its own "publisher started" flag: a node starts its own.)
         state.online_board = Arc::default();
         state.sessions = Sessions::default();
+        // (After the node's own hub and sessions: the grace is theirs.)
+        if let Some(directory) = &directory {
+            state.use_directory(directory.clone());
+        }
         state.purger = oswx_server::purge::Purger::new(
             self.state.purger.chunk_rows(),
             oswx_server::purge::RETRY,

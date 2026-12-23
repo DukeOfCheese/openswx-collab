@@ -13,13 +13,27 @@
 //! soon as the message arrives, on the others; a node the message never reaches notices within
 //! [`TRUST_SECS`]. An expired session stops at its expiry whatever the cache holds.
 //!
+//! # When the directory is down
+//!
+//! On a split server the database asked is the directory, which every region shares. A region goes
+//! on working for `directory_grace` seconds while it does not answer (it cannot be reached, or
+//! takes longer than [`GRACED_WAIT`]): a session the directory confirmed that recently (to a
+//! lookup here, or to the recheck of open documents) is still answered. Any other is
+//! [`DirectoryDown`] (503 `busy`; a WebSocket closes 4408), never "sign in again". An answer
+//! that the session is gone, expired or its account disabled is an answer and gets no grace, and
+//! neither does a session forgotten here. After a failure, sessions that have their grace are
+//! answered without asking for [`ASK_AGAIN`], so that each request does not wait in turn.
+//!
+//! With one database there is no grace, no time limit of its own, and the database's error is
+//! answered as it is.
+//!
 //! A lookup that read the database before a `forget` and finishes after it does not put its stale
 //! answer back: every `forget` moves a generation counter, and an answer is remembered only if the
 //! generation did not move while it was being fetched.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::directory::events::{DirectoryEvent, push_event};
 use crate::error::ApiError;
@@ -36,6 +50,27 @@ pub const TRUST_SECS: f64 = 30.0;
 
 /// The most sessions remembered; past it the oldest are forgotten.
 pub const MAX_ENTRIES: usize = 100_000;
+
+/// How long a lookup waits for the directory when the session has its grace to fall back on.
+pub const GRACED_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a lookup waits for the directory when there is nothing to fall back on: less than a
+/// client waits for its welcome.
+pub const ASK_WAIT: Duration = Duration::from_secs(10);
+
+/// How long after the directory did not answer sessions with their grace are answered without
+/// asking it.
+pub const ASK_AGAIN: Duration = Duration::from_secs(5);
+
+/// How often at most the log says that the directory does not answer.
+const SAY_AGAIN: Duration = Duration::from_secs(60);
+
+/// The directory did not answer, and the session was not confirmed recently enough to be answered
+/// without it. What [`Sessions::session`] fails with on a split server
+/// (`error.is::<DirectoryDown>()`); routes answer 503 `busy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the directory did not answer")]
+pub struct DirectoryDown;
 
 /// A live session, as [`Sessions::session`] answers it.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +92,21 @@ struct Inner {
     entries: HashMap<String, Entry>,
     /// Moves on every forget; see the module documentation.
     generation: u64,
+    /// The grace of a split server, in seconds; `None` with one database.
+    grace: Option<f64>,
+    /// Until when the directory is not asked about a session that has its grace.
+    silent_until: Option<Instant>,
+    /// When the log last said that the directory does not answer.
+    said: Option<Instant>,
+}
+
+impl Entry {
+    fn live(&self) -> LiveSession {
+        LiveSession {
+            user_id: self.user_id.clone(),
+            expires_at: self.expires_at,
+        }
+    }
 }
 
 /// The session cache. Cloning is cheap: clones share the entries.
@@ -85,6 +135,11 @@ impl Sessions {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Makes these the sessions of a split server, whose grace is `seconds`.
+    pub(crate) fn split(&self, seconds: f64) {
+        self.lock().grace = Some(seconds);
+    }
+
     /// The account whose live session has this token hash at time `now`, or `None` when there is no
     /// such session, it has expired, or its account is gone, disabled or deleted.
     pub async fn get(
@@ -100,57 +155,122 @@ impl Sessions {
     }
 
     /// [`Sessions::get`], with when the session expires (a document connection is closed then).
+    ///
+    /// # Errors
+    ///
+    /// The database's. On a split server, [`DirectoryDown`] instead when it did not answer and
+    /// the session has no grace left (see the module documentation).
     pub async fn session(
         &self,
         store: &dyn AccountStore,
         token_hash: &str,
         now: f64,
     ) -> anyhow::Result<Option<LiveSession>> {
-        let generation = {
+        let (generation, wait) = {
             let mut inner = self.lock();
+            let grace = inner.grace;
+            let mut graced = false;
             if let Some(e) = inner.entries.get(token_hash) {
                 if e.expires_at < now {
                     inner.entries.remove(token_hash);
                     return Ok(None);
                 }
                 if now - e.checked_at < TRUST_SECS {
-                    return Ok(Some(LiveSession {
-                        user_id: e.user_id.clone(),
-                        expires_at: e.expires_at,
-                    }));
+                    return Ok(Some(e.live()));
+                }
+                graced = grace.is_some_and(|g| now - e.checked_at < g);
+                if graced && let Some(until) = inner.silent_until {
+                    let real = Instant::now();
+                    if real < until {
+                        return Ok(Some(e.live()));
+                    }
+                    // This one asks; the others go on without it meanwhile.
+                    inner.silent_until = Some(real + ASK_AGAIN);
                 }
             }
-            inner.generation
+            let wait = grace.map(|_| if graced { GRACED_WAIT } else { ASK_WAIT });
+            (inner.generation, wait)
         };
-        let found = match store.session_by_hash(token_hash).await? {
-            Some(s) if s.expires_at >= now => match store.user_by_id(&s.user_id).await? {
-                Some(u) if u.active() => Some(Entry {
-                    user_id: u.id,
-                    expires_at: s.expires_at,
-                    checked_at: now,
-                }),
-                _ => None,
+        let asked = ask(store, token_hash, now);
+        let answer = match wait {
+            None => asked.await,
+            Some(wait) => match tokio::time::timeout(wait, asked).await {
+                Ok(Err(e)) if unanswered(&e) => return self.unconfirmed(token_hash, now),
+                Ok(answer) => answer,
+                Err(_) => return self.unconfirmed(token_hash, now),
             },
-            _ => None,
         };
+        let found = answer?;
         let mut inner = self.lock();
+        inner.silent_until = None;
         let Some(entry) = found else {
             inner.entries.remove(token_hash);
             return Ok(None);
         };
-        let live = LiveSession {
-            user_id: entry.user_id.clone(),
-            expires_at: entry.expires_at,
-        };
+        let live = entry.live();
         if inner.generation == generation {
             self.remember(&mut inner, token_hash, entry);
         }
         Ok(Some(live))
     }
 
+    /// What [`Sessions::session`] answers when the directory did not. It reads the cache again:
+    /// a session ended while the directory was being asked is not in it.
+    fn unconfirmed(&self, token_hash: &str, now: f64) -> anyhow::Result<Option<LiveSession>> {
+        let mut inner = self.lock();
+        let real = Instant::now();
+        inner.silent_until = Some(real + ASK_AGAIN);
+        if inner
+            .said
+            .is_none_or(|at| real.duration_since(at) >= SAY_AGAIN)
+        {
+            inner.said = Some(real);
+            tracing::warn!(
+                "the directory does not answer; sessions it confirmed recently go on for their \
+                 grace"
+            );
+        }
+        let grace = inner.grace.unwrap_or(0.0);
+        match inner.entries.get(token_hash) {
+            Some(e) if e.expires_at < now => {
+                inner.entries.remove(token_hash);
+                Ok(None)
+            }
+            Some(e) if now - e.checked_at < grace => Ok(Some(e.live())),
+            _ => Err(DirectoryDown.into()),
+        }
+    }
+
+    /// How long the recheck of open documents waits for one session; `None`: as long as the
+    /// database takes.
+    pub(crate) fn recheck_wait(&self) -> Option<Duration> {
+        self.lock().grace.map(|_| GRACED_WAIT)
+    }
+
+    /// What [`Sessions::confirmed`] is told was read since.
+    pub(crate) fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    /// The database was asked at `now`, after `generation` was taken, and said that this session
+    /// works until `expires_at`: what is remembered of it is renewed (nothing is added). Not if
+    /// anything was forgotten since: the answer may be from before that.
+    pub(crate) fn confirmed(&self, token_hash: &str, expires_at: f64, generation: u64, now: f64) {
+        let mut inner = self.lock();
+        inner.silent_until = None;
+        if inner.generation != generation {
+            return;
+        }
+        if let Some(e) = inner.entries.get_mut(token_hash) {
+            e.expires_at = expires_at;
+            e.checked_at = e.checked_at.max(now);
+        }
+    }
+
     fn remember(&self, inner: &mut Inner, token_hash: &str, entry: Entry) {
         if !inner.entries.contains_key(token_hash) && inner.entries.len() >= self.capacity {
-            make_room(&mut inner.entries, self.capacity, entry.checked_at);
+            let keep = inner.grace.map_or(TRUST_SECS, |g| g.max(TRUST_SECS));
+            make_room(&mut inner.entries, self.capacity, entry.checked_at, keep);
         }
         inner.entries.insert(token_hash.to_owned(), entry);
     }
@@ -186,6 +306,49 @@ impl Sessions {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// Reads the session with this token hash and its account: `None` when it does not work at `now`.
+async fn ask(
+    store: &dyn AccountStore,
+    token_hash: &str,
+    now: f64,
+) -> anyhow::Result<Option<Entry>> {
+    let Some(session) = store.session_by_hash(token_hash).await? else {
+        return Ok(None);
+    };
+    if session.expires_at < now {
+        return Ok(None);
+    }
+    let user = store.user_by_id(&session.user_id).await?;
+    Ok(user.filter(|u| u.active()).map(|u| Entry {
+        user_id: u.id,
+        expires_at: session.expires_at,
+        checked_at: now,
+    }))
+}
+
+/// Whether `err` says that the database could not be reached or did not get to the question in
+/// time, rather than answering it.
+fn unanswered(err: &anyhow::Error) -> bool {
+    crate::store::is_busy(err)
+        || err.chain().any(|cause| {
+            cause
+                .downcast_ref::<sqlx::Error>()
+                .is_some_and(|e| match e {
+                    sqlx::Error::Io(_)
+                    | sqlx::Error::Tls(_)
+                    | sqlx::Error::PoolClosed
+                    | sqlx::Error::WorkerCrashed => true,
+                    // Connection failures, a server stopping or starting, and one out of resources.
+                    sqlx::Error::Database(e) => e.code().is_some_and(|code| {
+                        ["08", "53", "57P"]
+                            .iter()
+                            .any(|class| code.starts_with(class))
+                    }),
+                    _ => false,
+                })
+        })
 }
 
 /// Starts a session for `user` in a transaction of its own and answers its token (only the hash is
@@ -257,10 +420,11 @@ pub(crate) async fn end_everywhere(
     push_event(state, tx, None, &events).await
 }
 
-/// Frees space for one more entry: first every entry too old to be trusted anyway, then, if that was
-/// not enough, the oldest tenth (at least one).
-fn make_room(entries: &mut HashMap<String, Entry>, capacity: usize, now: f64) {
-    entries.retain(|_, e| now - e.checked_at < TRUST_SECS && e.expires_at >= now);
+/// Frees space for one more entry: first every entry expired or not confirmed for `keep` seconds
+/// (it would not be answered from the cache again), then, if that was not enough, the oldest tenth
+/// (at least one).
+fn make_room(entries: &mut HashMap<String, Entry>, capacity: usize, now: f64, keep: f64) {
+    entries.retain(|_, e| now - e.checked_at < keep && e.expires_at >= now);
     if entries.len() < capacity {
         return;
     }
@@ -316,6 +480,47 @@ mod tests {
         let inner = sessions.lock();
         assert_eq!(inner.entries.len(), 4);
         assert!(!inner.entries.contains_key("stale"));
+    }
+
+    #[test]
+    fn a_split_servers_grace_keeps_entries_but_not_past_the_bound() {
+        let sessions = Sessions::with_capacity(3);
+        sessions.split(300.0);
+        {
+            let mut inner = sessions.lock();
+            sessions.remember(&mut inner, "gone", entry("u", 0.0));
+            sessions.remember(&mut inner, "graced", entry("u", 200.0));
+            sessions.remember(&mut inner, "t", entry("u", 400.0));
+            sessions.remember(&mut inner, "new", entry("u", 401.0));
+        }
+        assert_eq!(sessions.len(), 3);
+        assert!(sessions.lock().entries.contains_key("graced"));
+        {
+            let mut inner = sessions.lock();
+            sessions.remember(&mut inner, "full", entry("u", 402.0));
+        }
+        assert_eq!(sessions.len(), 3);
+        assert!(
+            !sessions.lock().entries.contains_key("graced"),
+            "the oldest went"
+        );
+    }
+
+    #[test]
+    fn a_confirmation_read_before_a_forget_renews_nothing() {
+        let sessions = Sessions::default();
+        {
+            let mut inner = sessions.lock();
+            sessions.remember(&mut inner, "a", entry("u1", 1.0));
+        }
+        let before = sessions.generation();
+        sessions.forget_token("other");
+        sessions.confirmed("a", 1e12, before, 50.0);
+        assert_eq!(sessions.lock().entries["a"].checked_at, 1.0);
+        sessions.confirmed("a", 1e12, sessions.generation(), 50.0);
+        assert_eq!(sessions.lock().entries["a"].checked_at, 50.0);
+        sessions.confirmed("never seen", 1e12, sessions.generation(), 50.0);
+        assert_eq!(sessions.len(), 1);
     }
 
     #[test]

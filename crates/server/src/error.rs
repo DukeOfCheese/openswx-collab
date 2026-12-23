@@ -180,6 +180,10 @@ impl<E: Into<anyhow::Error>> From<E> for ApiError {
     ///   path, say), which is the request's fault: 422 [`ZERO_CHARACTER`].
     fn from(err: E) -> Self {
         let err = err.into();
+        // (Not logged here: the sessions say it, once in a while rather than per request.)
+        if err.is::<crate::sessions::DirectoryDown>() {
+            return Self::Unavailable(BUSY);
+        }
         if crate::store::is_zero_character(&err) {
             return Self::Unprocessable(ZERO_CHARACTER.into());
         }
