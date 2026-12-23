@@ -412,6 +412,8 @@ impl AppState {
             crate::bus::LocalBus::new(),
             crate::cluster::ClusterTiming::for_dead_after(settings.node_dead_after),
         );
+        let (hub, sessions) = (Hub::default(), Sessions::default());
+        hub.tell(sessions.clone());
         Self {
             uploads: Arc::new(uploads),
             http: Arc::default(),
@@ -423,12 +425,12 @@ impl AppState {
             directory: None,
             store,
             blobs,
-            hub: Hub::default(),
+            hub,
             online_board: Arc::default(),
             mailer,
             ext: Arc::new(NoExtensions),
             settings: Arc::new(settings),
-            sessions: Sessions::default(),
+            sessions,
             clock: Clock::system(),
             cluster,
             oauth: Arc::new(NoProviders),
@@ -485,8 +487,11 @@ impl AppState {
     /// Makes this the state of a split server whose directory is `db`: the accounts are its, and
     /// `store` is the database of the settings' region.
     pub fn use_directory(&mut self, db: PgStore) {
+        let db = db.into_directory();
         self.accounts = Arc::new(db.clone()).account_store();
         self.directory = Some(Arc::new(Directory::new(self.settings.region.clone(), db)));
+        self.sessions.split(self.settings.directory_grace);
+        self.hub.tell(self.sessions.clone());
     }
 
     /// The regions of the directory (as read within the last minute); none with one database.

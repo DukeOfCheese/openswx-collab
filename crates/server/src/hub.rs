@@ -44,7 +44,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -54,6 +54,7 @@ use crate::lease;
 use crate::metrics::{self, DropCause};
 use crate::room::{self, ConnId, Outbox, RoomHandle, RoomInit, close};
 use crate::security::ProjectRole;
+use crate::sessions::Sessions;
 use crate::snapshot::{LoadError, load_head};
 use crate::state::AppState;
 use crate::store::{AccountStore, Id, Store};
@@ -63,6 +64,10 @@ const STALE_LOADS: usize = 3;
 
 /// How long shutdown waits for the rooms to close.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(60);
+
+/// After this many session reads in a row that went unanswered, a split server's recheck round
+/// asks about no more sessions: its directory is down.
+const RECHECK_GIVE_UP: usize = 3;
 
 /// How many reads an access recheck ([`Hub::recheck_access`]) has in flight at once.
 pub const RECHECK_AT_ONCE: usize = 8;
@@ -220,8 +225,9 @@ impl Entry {
 type Revoked = (RoomHandle, ConnId, Id);
 
 /// Whether a session still works: it exists, has not expired and belongs to an account that may
-/// sign in (read from the database, never from the cache). `None`: it could not be read.
-async fn session_works(store: &dyn AccountStore, token_hash: &str, now: f64) -> Option<bool> {
+/// sign in (read from the database, never from the cache). `Some` of its account and when it
+/// expires if it does, `Some(None)` if it does not, `None` if it could not be read.
+async fn session_works(store: &dyn AccountStore, token_hash: &str, now: f64) -> SessionRead {
     let session = match store.session_by_hash(token_hash).await {
         Ok(s) => s,
         Err(e) => {
@@ -230,16 +236,22 @@ async fn session_works(store: &dyn AccountStore, token_hash: &str, now: f64) -> 
         }
     };
     let Some(session) = session.filter(|s| s.expires_at >= now) else {
-        return Some(false);
+        return Some(None);
     };
     match store.user_by_id(&session.user_id).await {
-        Ok(user) => Some(user.is_some_and(|u| u.active())),
+        Ok(user) => Some(
+            user.filter(|u| u.active())
+                .map(|u| (u.id, session.expires_at)),
+        ),
         Err(e) => {
             tracing::debug!("an account could not be read again: {e:#}");
             None
         }
     }
 }
+
+/// What [`session_works`] read.
+type SessionRead = Option<Option<(Id, f64)>>;
 
 /// The role of `user` in `project` now: `Some(None)` when there is none (or the project is gone);
 /// `None` when it could not be read.
@@ -317,6 +329,8 @@ struct Inner {
     sweeper: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// The drop and close calls made so far (for tests).
     calls: Mutex<Vec<String>>,
+    /// The session cache, told what an access recheck reads ([`Hub::tell`]).
+    sessions: OnceLock<Sessions>,
 }
 
 impl Drop for Inner {
@@ -427,6 +441,11 @@ impl Hub {
     /// A hub with no rooms.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// From now on an access recheck tells `sessions` what it reads of each session.
+    pub(crate) fn tell(&self, sessions: Sessions) {
+        let _ = self.inner.sessions.set(sessions);
     }
 
     fn record(&self, call: String) {
@@ -910,7 +929,9 @@ impl Hub {
     /// Reads again, from the database, the session and the role of every settled connection, and
     /// closes those whose session ended or expired or whose account may not sign in (4401 `sign in
     /// again`), and those whose role went or differs from the one they joined with (4403 `your
-    /// access changed`). It is the backstop for a revocation that never arrived (a lost bus
+    /// access changed`). The session cache is told of each session read (a split server's grace
+    /// counts from it). A session that cannot be read keeps its connections, whose roles are
+    /// judged all the same. It is the backstop for a revocation that never arrived (a lost bus
     /// message, a node that was away). Unsettled connections are skipped: their handshake reads
     /// afresh. A read that fails leaves its connections open (this round; the next one reads
     /// again). At most [`RECHECK_AT_ONCE`] reads run at once, and none holds the registry.
@@ -979,25 +1000,59 @@ impl Hub {
         }
         let mut failed = false;
 
-        // The sessions, one read each. `Some(true)`: it works; `Some(false)`: it does not.
+        // The sessions, one read each (see `session_works`).
+        let cache = self.inner.sessions.get();
+        let generation = cache.map_or(0, Sessions::generation);
+        let wait = cache.and_then(Sessions::recheck_wait);
         let mut tokens: Vec<String> = seen.iter().map(|s| s.token_hash.clone()).collect();
         tokens.sort_unstable();
         tokens.dedup();
-        let sessions: HashMap<String, Option<bool>> = futures_util::stream::iter(tokens)
+        let unanswered = &AtomicUsize::new(0);
+        let sessions: HashMap<String, SessionRead> = futures_util::stream::iter(tokens)
             .map(|token: String| async move {
-                let works = session_works(accounts, &token, now).await;
+                let works = match wait {
+                    None => session_works(accounts, &token, now).await,
+                    // (A split server. Those not asked count as not read.)
+                    Some(_) if unanswered.load(Ordering::Relaxed) >= RECHECK_GIVE_UP => None,
+                    Some(wait) => {
+                        let read = session_works(accounts, &token, now);
+                        let works = tokio::time::timeout(wait, read).await.ok().flatten();
+                        if works.is_some() {
+                            unanswered.store(0, Ordering::Relaxed);
+                        } else {
+                            unanswered.fetch_add(1, Ordering::Relaxed);
+                        }
+                        works
+                    }
+                };
                 (token, works)
             })
             .buffer_unordered(RECHECK_AT_ONCE)
             .collect()
             .await;
+        if let Some(cache) = cache {
+            // (The confirmations first: a forget would make them count for nothing.)
+            for (token, works) in &sessions {
+                if let Some(Some((user, expires_at))) = works {
+                    cache.confirmed(token, user, *expires_at, generation, now);
+                }
+            }
+            for (token, works) in &sessions {
+                if *works == Some(None) {
+                    cache.forget_token(token);
+                }
+            }
+        }
         let mut ended: Vec<ConnId> = Vec::new();
         let mut alive: Vec<&Seen> = Vec::new();
         for s in &seen {
-            match sessions.get(&s.token_hash).copied().flatten() {
-                Some(false) => ended.push(s.conn),
-                Some(true) => alive.push(s),
-                None => failed = true,
+            match sessions.get(&s.token_hash).and_then(Option::as_ref) {
+                Some(None) => ended.push(s.conn),
+                Some(Some(_)) => alive.push(s),
+                None => {
+                    failed = true;
+                    alive.push(s);
+                }
             }
         }
 
