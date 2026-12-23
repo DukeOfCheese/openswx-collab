@@ -334,7 +334,7 @@ impl AppState {
         let exports = Arc::new(Exports::from_settings(&settings));
         let limits = Arc::new(crate::limits::Limits::with_secret(
             settings.sign_in_alarm,
-            &settings.cluster_secret,
+            settings.limits_secret(),
         ));
         let cluster = crate::cluster::Cluster::new(
             crate::bus::LocalBus::new(),

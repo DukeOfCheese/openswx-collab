@@ -68,6 +68,16 @@ Settings (environment variables; the default is in brackets):
                                    seconds a request waits for a row lock, at most 20 [5]
     OSWX_COLLAB_DATABASE_JOURNAL_LOCK_TIMEOUT
                                    seconds the journal waits for a row lock, at most 7.5 [2]
+    OSWX_COLLAB_DIRECTORY_DATABASE_URL
+                                   the PostgreSQL database holding every region's accounts;
+                                   OSWX_COLLAB_DATABASE_URL then holds this region's
+                                   organisations and must be PostgreSQL too; empty: one database []
+    OSWX_COLLAB_REGION             this server's region (a-z, then a-z, 0-9 or -, 32 at most);
+                                   needed with a directory, refused without one []
+    OSWX_COLLAB_DIRECTORY_SECRET   the secret every region shares, 32 to 256 characters; needed
+                                   with a directory, refused without one []
+    OSWX_COLLAB_DIRECTORY_GRACE    seconds a session seen this recently works on while the
+                                   directory is unreachable, 0 to 3600 [300]
 
   Storage for blobs and snapshots
     OSWX_COLLAB_STORAGE_URL        a folder, or s3://<bucket>/<prefix> [./data/storage]
