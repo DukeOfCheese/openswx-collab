@@ -563,6 +563,23 @@ async fn the_trait_transaction_and_savepoint_commit() {
     store.begin().await.unwrap().rollback().await.unwrap();
 }
 
+#[tokio::test]
+async fn a_chained_commit_keeps_only_what_it_committed() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&url_in(&dir, "chain.db")).await;
+    let mut tx = store.begin_accounts().await.unwrap();
+    tx.insert_user(&user("a", "a@example.com")).await.unwrap();
+    tx.commit_and_chain().await.unwrap();
+    tx.insert_user(&user("b", "b@example.com")).await.unwrap();
+    drop(tx);
+    assert_eq!(count(&store, "users").await, 1);
+    let mut tx = store.begin_accounts().await.unwrap();
+    tx.insert_user(&user("c", "c@example.com")).await.unwrap();
+    tx.commit_and_chain().await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(count(&store, "users").await, 2);
+}
+
 fn user(id: &str, email: &str) -> User {
     User {
         id: id.into(),

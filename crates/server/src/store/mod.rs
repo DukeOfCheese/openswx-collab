@@ -164,7 +164,11 @@
 //! order holds across them: a transaction never waits for a lock of the directory while one in a
 //! region holds a lock (it may only try, [`AccountTx::try_lock_user`]). A request that needs both
 //! locks the account in the directory first and keeps that until the region has committed
-//! ([`crate::directory`]).
+//! ([`crate::directory`]). One exception: registering and browser sign-in write rows of their own
+//! and their events in the directory after locking the organisation in the region; they may wait
+//! there for the events' lock, whose holder waits for nothing more. The pools of connections
+//! follow the same order: nothing waits for a connection of the directory's transactions while
+//! holding one of the region's.
 //!
 //! So a deletion that cascades (a project, an organisation) first locks every document row it
 //! will remove, in id order ([`Tx::lock_documents`]), and the journal first locks the rows of
@@ -1211,6 +1215,14 @@ pub trait AccountStore: Send + Sync + 'static {
 pub trait AccountTx: Send {
     /// Makes the writes permanent.
     async fn commit(self: Box<Self>) -> anyhow::Result<()>;
+
+    /// [`AccountTx::commit`], and the next transaction begins on the same connection, which does
+    /// not go back to the pool in between: for a caller that must not wait for a connection here.
+    /// The locks are released; what follows is rolled back by dropping it, as before. After an
+    /// error (the commit may or may not have taken effect, as for [`AccountTx::commit`]) the
+    /// transaction is only to be dropped: a statement in it could commit by itself. Not for a
+    /// savepoint.
+    async fn commit_and_chain(&mut self) -> anyhow::Result<()>;
 
     /// Undoes the writes. Dropping the transaction does the same; this also reports a failure.
     async fn rollback(self: Box<Self>) -> anyhow::Result<()>;

@@ -1059,6 +1059,12 @@ dialects! {
         "SELECT id FROM users WHERE id = $1",
         "SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE";
 
+    /// [`crate::store::AccountTx::commit_and_chain`]. (On PostgreSQL the next transaction has
+    /// the characteristics of the last; the timeouts are the session's.)
+    COMMIT_AND_CHAIN:
+        "COMMIT; BEGIN IMMEDIATE",
+        "COMMIT AND CHAIN";
+
     /// [`crate::store::AccountTx::try_lock_user`].
     TRY_LOCK_USER:
         "SELECT id FROM users WHERE id = $1",

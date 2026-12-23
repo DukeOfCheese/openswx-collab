@@ -17,6 +17,7 @@ use oswx_server::directory::{index, reconcile};
 use oswx_server::ext::{Extensions, Scope};
 use oswx_server::jobs::{self, JobLease};
 use oswx_server::state::PairTx;
+use oswx_server::store::User;
 use oswx_server::{AppState, Clock, Settings};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -1665,10 +1666,153 @@ async fn registering_with_an_invite_adds_no_member_for_an_account_disabled_meanw
         .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["joined"], false, "{body}");
-    let members = server
-        .scalar::<i64>("SELECT COUNT(*) FROM org_members")
+    let members = "SELECT COUNT(*) FROM org_members";
+    assert_eq!(server.scalar::<i64>(members).await, 1);
+    // The invite was not used up.
+    server.account_sql("DROP TRIGGER disable_it ON users").await;
+    let (carol, _) = server.register("carol@example.com").await;
+    let (status, body) = accept(&server, &carol, &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(server.scalar::<i64>(members).await, 2);
+}
+
+/// Waits until a request waits for the organisation's turn.
+async fn queued(server: &TestServer, org: &str) {
+    let waits = async {
+        while server.state.org_queue.waiting(org) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), waits)
+        .await
+        .expect("the request waits for the organisation's turn");
+}
+
+fn register_with_invite(
+    server: &Arc<TestServer>,
+    email: &str,
+    invite: &str,
+) -> tokio::task::JoinHandle<(StatusCode, Value)> {
+    let server = server.clone();
+    let body = json!({"email": email, "password": PASSWORD, "invite": invite});
+    tokio::spawn(async move { server.post("/api/auth/register", None, body).await })
+}
+
+#[tokio::test]
+async fn registering_with_an_invite_adds_no_member_while_another_holds_the_new_account() {
+    if !on_postgres() {
+        return;
+    }
+    let (server, flaky) = TestServer::start_split_flaky(|s| {
+        s.open_registration = true;
+        s.database_pool = 8;
+    })
+    .await;
+    let server = Arc::new(server);
+    let (ada, _) = server.register("ada@example.com").await;
+    let org = create_org(&server, &ada, "Robotics").await;
+    let token = invite(&server, &ada, &org, "member").await;
+    // The accounts have committed, and the new account's lock is about to be tried.
+    flaky.try_lock_gate.shut();
+    let registering = register_with_invite(&server, "bob@example.com", &token);
+    parked(&flaky.try_lock_gate).await;
+    let bob: String = server
+        .account_scalar("SELECT id FROM users WHERE email = 'bob@example.com'")
         .await;
-    assert_eq!(members, 1);
+    let mut other = server.state.accounts.begin_accounts().await.unwrap();
+    other.lock_user(&bob).await.unwrap();
+    flaky.try_lock_gate.open();
+    // (It does not wait for the lock.)
+    let (status, body) = tokio::time::timeout(Duration::from_secs(4), registering)
+        .await
+        .expect("the registration does not wait")
+        .unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["joined"], false, "{body}");
+    assert_eq!(memberships(&server, &bob).await, 0);
+    let copies = format!("SELECT COUNT(*) FROM users WHERE id = '{bob}'");
+    assert_eq!(server.scalar::<i64>(&copies).await, 0);
+    other.rollback().await.unwrap();
+    let session = body["token"].as_str().unwrap();
+    let (status, body) = accept(&server, session, &token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(memberships(&server, &bob).await, 1);
+}
+
+/// What a browser is redirected to by `path`, without following it.
+async fn redirect(server: &TestServer, path: &str, params: &[(&str, &str)]) -> url::Url {
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let response = browser.get(server.url(path)).query(params).send().await;
+    let response = response.unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let to = response.headers()["location"].to_str().unwrap();
+    url::Url::parse(to).unwrap()
+}
+
+fn param(url: &url::Url, name: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+}
+
+/// One connection for the requests' transactions in the directory, and one in the region.
+#[tokio::test]
+async fn a_new_account_does_not_wait_for_the_directory_while_holding_the_region() {
+    if !on_postgres() {
+        return;
+    }
+    let (server, flaky) = TestServer::start_split_flaky(|s| {
+        s.open_registration = true;
+        s.database_pool = 2;
+        s.google_client_id = "gid".into();
+        s.google_client_secret = "gs".into();
+    })
+    .await;
+    let server = Arc::new(server);
+    server.providers.person("carol", "carol@example.com");
+    let (ada, _) = server.register("ada@example.com").await;
+    let first = create_org(&server, &ada, "First").await;
+    let second = create_org(&server, &ada, "Second").await;
+    let to_first = invite(&server, &ada, &first, "member").await;
+    let to_second = invite(&server, &ada, &second, "member").await;
+    // A browser sign-in that will need both databases, waiting before it takes either ...
+    let turn = server.state.org_turn(&second).await.unwrap();
+    let challenge = "0".repeat(64);
+    let start = [
+        ("redirect_uri", "http://127.0.0.1:53111/done"),
+        ("code_challenge", challenge.as_str()),
+        ("invite", to_second.as_str()),
+    ];
+    let provider = redirect(&server, "/api/auth/oauth/google/start", &start).await;
+    let state = param(&provider, "state").expect("a state");
+    let signing_in = {
+        let server = server.clone();
+        tokio::spawn(async move {
+            let back = [("code", "carol"), ("state", state.as_str())];
+            redirect(&server, "/api/auth/oauth/google/callback", &back).await
+        })
+    };
+    queued(&server, &second).await;
+    // ... a registration that holds both ...
+    flaky.user_gate.shut();
+    let registering = register_with_invite(&server, "bob@example.com", &to_first);
+    parked(&flaky.user_gate).await;
+    // ... and the sign-in next in line for the directory's connection.
+    drop(turn);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    flaky.user_gate.open();
+    let both = async { (registering.await.unwrap(), signing_in.await.unwrap()) };
+    let ((status, body), back) = tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("neither waits for the other");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body.get("joined"), None, "{body}");
+    assert!(param(&back, "code").is_some(), "{back}");
+    let members = "SELECT COUNT(*) FROM org_members";
+    assert_eq!(server.scalar::<i64>(members).await, 4);
 }
 
 #[tokio::test]
@@ -1686,8 +1830,7 @@ async fn an_accept_that_outlives_its_account_leaves_the_address_to_its_new_owner
     // Bob's accept has read his account and waits for the organisation's turn ...
     let turn = server.state.org_turn(&first).await.unwrap();
     let joining = join(&server, &bob, &to_first);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(!joining.is_finished(), "the accept did not wait");
+    queued(&server, &first).await;
     // ... while he deletes it, and somebody registers his address and joins.
     assert_eq!(
         delete_me(&server, &bob).await.unwrap(),
@@ -1861,4 +2004,55 @@ async fn a_directory_event_names_no_more_sessions_than_its_limit() {
         .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(count(&server, "directory_events", "TRUE").await, 1);
+}
+
+#[tokio::test]
+async fn a_chained_commit_keeps_only_what_it_committed_and_reports_its_failure() {
+    if !on_postgres() {
+        return;
+    }
+    let server = TestServer::start_split(|s| s.database_pool = 2).await;
+    let accounts = &server.state.accounts;
+    let mut tx = accounts.begin_accounts().await.unwrap();
+    tx.insert_user(&account("kept")).await.unwrap();
+    tx.commit_and_chain().await.unwrap();
+    tx.insert_user(&account("dropped")).await.unwrap();
+    drop(tx);
+    let users = "SELECT COUNT(*) FROM users";
+    assert_eq!(server.account_scalar::<i64>(users).await, 1);
+    server
+        .account_sql(
+            "CREATE FUNCTION refuse_it() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$",
+        )
+        .await;
+    server
+        .account_sql(
+            "CREATE CONSTRAINT TRIGGER refuse_it AFTER INSERT ON users DEFERRABLE \
+             INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_it()",
+        )
+        .await;
+    let mut tx = accounts.begin_accounts().await.unwrap();
+    tx.insert_user(&account("refused")).await.unwrap();
+    assert!(tx.commit_and_chain().await.is_err());
+    drop(tx);
+    assert_eq!(server.account_scalar::<i64>(users).await, 1);
+    // The pool's one connection is usable again, and in no transaction of the old one's.
+    let mut tx = accounts.begin_accounts().await.unwrap();
+    assert!(tx.lock_user("kept").await.unwrap());
+    tx.commit().await.unwrap();
+}
+
+fn account(id: &str) -> User {
+    User {
+        id: id.to_owned(),
+        email: format!("{id}@example.com"),
+        name: id.to_owned(),
+        password_hash: None,
+        is_server_admin: false,
+        disabled: false,
+        email_verified: false,
+        created_at: 1.0,
+        deleted_at: None,
+    }
 }

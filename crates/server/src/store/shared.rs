@@ -307,6 +307,13 @@ macro_rules! store_impl {
                 self.commit_tx().await
             }
 
+            async fn commit_and_chain(&mut self) -> Result<()> {
+                sqlx::raw_sql(sql::$dialect::COMMIT_AND_CHAIN)
+                    .execute(self.conn())
+                    .await?;
+                Ok(())
+            }
+
             async fn rollback(self: Box<Self>) -> Result<()> {
                 self.rollback_tx().await
             }

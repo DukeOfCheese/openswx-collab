@@ -229,32 +229,31 @@ impl HeldAccount {
 
 /// Commits the pair of a new account that gains something in the region: the accounts first
 /// (until then nobody else sees the account), then the region's under the account's lock, if it
-/// may still sign in. The region's transaction holds organisations' locks here, so that lock is
-/// only tried: whoever has it may be waiting for one of them.
+/// may still sign in. The region's transaction holds organisations' locks here, so nothing of the
+/// directory is waited for: the lock is only tried (who has it may be waiting for one of them),
+/// and the transaction that tries it is on the connection the accounts committed on (who holds
+/// the pool's others may be waiting for a connection of the region's).
 async fn commit_new_account(
-    accounts: Box<dyn AccountTx>,
+    mut accounts: Box<dyn AccountTx>,
     region: Box<dyn Tx>,
-    directory: &dyn AccountStore,
     user: &str,
 ) -> anyhow::Result<PairCommitted> {
-    accounts.commit().await?;
+    accounts.commit_and_chain().await?;
     let held = async {
-        let mut tx = directory.begin_accounts().await?;
-        let locked = tx.try_lock_user(user).await?;
-        let account = tx.user_by_id(user).await?;
+        let locked = accounts.try_lock_user(user).await?;
+        let account = accounts.user_by_id(user).await?;
         anyhow::ensure!(
             locked && account.is_some_and(|account| account.active()),
             "the new account is in use or may no longer sign in"
         );
-        Ok(tx)
+        Ok(())
     };
-    let held = match held.await {
-        Ok(held) => held,
-        // (Dropping the region's transaction undoes it.)
-        Err(e) => return Ok(PairCommitted::AccountsOnly(e)),
-    };
+    // (Dropping the region's transaction undoes it.)
+    if let Err(e) = held.await {
+        return Ok(PairCommitted::AccountsOnly(e));
+    }
     let done = region.commit().await;
-    if let Err(e) = held.commit().await {
+    if let Err(e) = accounts.commit().await {
         tracing::debug!("the lock on an account ended with an error: {e:#}");
     }
     Ok(match done {
@@ -627,13 +626,13 @@ impl AppState {
         let Commit {
             tx, turn, recheck, ..
         } = tx.into();
-        let directory = self.directory.as_ref().map(|_| self.accounts.clone());
         self.detached(async move {
-            let committed = match (tx, recheck, directory) {
-                (Pending::Pair(PairTx::Two { accounts, region }), Some(user), Some(store)) => {
-                    commit_new_account(accounts, region, store.as_ref(), &user).await
+            let committed = match (tx, recheck) {
+                // (Two databases: a split server's.)
+                (Pending::Pair(PairTx::Two { accounts, region }), Some(user)) => {
+                    commit_new_account(accounts, region, &user).await
                 }
-                (tx, ..) => tx.commit().await,
+                (tx, _) => tx.commit().await,
             };
             drop(turn);
             gate.pass().await;

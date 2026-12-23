@@ -1818,6 +1818,8 @@ pub struct FlakyStore {
     pub org_gate: Arc<oswx_server::room::Gate>,
     /// Shut: every `insert_user` parks here (a registration has then counted the accounts).
     pub user_gate: Arc<oswx_server::room::Gate>,
+    /// Holds [`AccountTx::try_lock_user`] while shut.
+    pub try_lock_gate: Arc<oswx_server::room::Gate>,
     /// Shut: every `empty_account` parks here (an account's deletion then holds its locks).
     pub erase_gate: Arc<oswx_server::room::Gate>,
     /// Shut: every `release_room_lease` parks here (before it runs) until opened.
@@ -1906,6 +1908,7 @@ impl FlakyStore {
             head_gate: Arc::default(),
             snapshot_gate: Arc::default(),
             user_gate: Arc::default(),
+            try_lock_gate: Arc::default(),
             erase_gate: Arc::default(),
             release_gate: Arc::default(),
             releases_done: AtomicUsize::new(0),
@@ -2133,6 +2136,7 @@ impl FlakyStore {
             commit_gate: self.commit_gate.clone(),
             head_gate: self.head_gate.clone(),
             user_gate: self.user_gate.clone(),
+            try_lock_gate: self.try_lock_gate.clone(),
             erase_gate: self.erase_gate.clone(),
             duplicate_identities: self.duplicate_identities.clone(),
             mark_gate: self.mark_gate.clone(),
@@ -2919,6 +2923,21 @@ impl<T: ?Sized> FlakyTx<T> {
 
 #[async_trait]
 impl<T: AccountTx + ?Sized> AccountTx for FlakyTx<T> {
+    /// A commit like any other: held, failed or delayed as the knobs say.
+    async fn commit_and_chain(&mut self) -> anyhow::Result<()> {
+        let knobs = self.commit_knobs();
+        let inner = &mut self.inner;
+        knobs
+            .run(move |commit| async move {
+                if commit {
+                    inner.commit_and_chain().await
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+    }
+
     async fn commit(self: Box<Self>) -> anyhow::Result<()> {
         if self.savepoint {
             return self.inner.commit().await;
@@ -3142,6 +3161,7 @@ impl<T: AccountTx + ?Sized> AccountTx for FlakyTx<T> {
     }
 
     async fn try_lock_user(&mut self, id: &str) -> anyhow::Result<bool> {
+        self.try_lock_gate.pass().await;
         self.inner.try_lock_user(id).await
     }
 
@@ -3223,6 +3243,7 @@ pub struct FlakyTx<T: ?Sized> {
     commit_gate: Arc<oswx_server::room::Gate>,
     head_gate: Arc<oswx_server::room::Gate>,
     user_gate: Arc<oswx_server::room::Gate>,
+    try_lock_gate: Arc<oswx_server::room::Gate>,
     erase_gate: Arc<oswx_server::room::Gate>,
     duplicate_identities: Arc<AtomicBool>,
     mark_gate: Arc<oswx_server::room::Gate>,
@@ -3293,6 +3314,7 @@ impl<T: Tx + ?Sized> Tx for FlakyTx<T> {
             commit_gate: self.commit_gate.clone(),
             head_gate: self.head_gate.clone(),
             user_gate: self.user_gate.clone(),
+            try_lock_gate: self.try_lock_gate.clone(),
             erase_gate: self.erase_gate.clone(),
             duplicate_identities: self.duplicate_identities.clone(),
             mark_gate: self.mark_gate.clone(),

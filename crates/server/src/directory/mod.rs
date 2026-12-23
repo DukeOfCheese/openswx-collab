@@ -10,7 +10,10 @@
 //! (accepting an invite, founding an organisation), held until the region has committed; then the
 //! region's transaction. Nobody who holds a lock in a region waits for one in the directory: a
 //! deletion locks its account there first, and [`index::drain_index`] reads its rows without
-//! locking them. An account made by the request itself (registering with an invite) has no row to
+//! locking them. One exception: registering and browser sign-in write to the directory (rows of
+//! their own, and their events under the events' lock) after the region has locked the
+//! organisation. No circle can close through that: nobody else locks those rows, and whoever
+//! holds the events' lock waits for nothing more. An account made by the request itself (registering with an invite) has no row to
 //! lock until the accounts commit, which comes after the region's locks: it is then only tried.
 
 pub mod events;
