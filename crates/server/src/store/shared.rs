@@ -299,6 +299,14 @@ macro_rules! store_impl {
             ) -> Result<Vec<Id>> {
                 q::creating_orgs(&mut *self.reader().await?, region, before, after, limit).await
             }
+
+            async fn directory_events_after(
+                &self,
+                after: i64,
+                limit: i64,
+            ) -> Result<Vec<DirectoryEventRow>> {
+                q::directory_events_after(&mut *self.reader().await?, after, limit).await
+            }
         }
 
         #[async_trait]
@@ -341,6 +349,23 @@ macro_rules! store_impl {
 
             async fn lock_region_cursor(&mut self, region: &str) -> Result<bool> {
                 q::lock_region_cursor(self.conn(), region).await
+            }
+
+            async fn set_region_cursor(
+                &mut self,
+                region: &str,
+                last_id: i64,
+                now: f64,
+            ) -> Result<()> {
+                q::set_region_cursor(self.conn(), region, last_id, now).await
+            }
+
+            async fn prune_directory_events(&mut self, before: f64, limit: i64) -> Result<u64> {
+                q::prune_directory_events(self.conn(), before, limit).await
+            }
+
+            async fn orgs_owned_alone_indexed(&mut self, user_id: &str) -> Result<Vec<OwnedOrg>> {
+                q::orgs_owned_alone_indexed(self.conn(), user_id).await
             }
 
             async fn lock_directory_events(&mut self) -> Result<()> {
@@ -651,6 +676,10 @@ macro_rules! store_impl {
 
             async fn org_by_id(&self, id: &str) -> Result<Option<Org>> {
                 q::org_by_id(&mut *self.reader().await?, id).await
+            }
+
+            async fn directory_cursor(&self, region: &str) -> Result<Option<i64>> {
+                q::directory_cursor(&mut *self.reader().await?, region).await
             }
 
             async fn org_member(&self, org_id: &str, user_id: &str) -> Result<Option<OrgMember>> {
@@ -1411,6 +1440,33 @@ macro_rules! store_impl {
 
             async fn put_user_copy(&mut self, account: &User) -> Result<()> {
                 q::put_user_copy(self.conn(), account).await
+            }
+
+            async fn update_user_copy(&mut self, account: &User) -> Result<()> {
+                q::update_user_copy(self.conn(), account).await
+            }
+
+            async fn empty_user_copy(
+                &mut self,
+                id: &str,
+                email: &str,
+                name: &str,
+                now: f64,
+            ) -> Result<()> {
+                q::empty_user_copy(self.conn(), id, email, name, now).await
+            }
+
+            async fn move_directory_cursor(
+                &mut self,
+                region: &str,
+                from: i64,
+                to: i64,
+            ) -> Result<bool> {
+                q::move_directory_cursor(self.conn(), region, from, to).await
+            }
+
+            async fn next_owner(&mut self, org_id: &str) -> Result<Option<Id>> {
+                q::next_owner(self.conn(), org_id).await
             }
 
             async fn delete_outbox(&mut self, ids: &[i64]) -> Result<u64> {
@@ -3355,6 +3411,118 @@ macro_rules! store_impl {
                     .execute(c)
                     .await?;
                 Ok(())
+            }
+
+            pub async fn update_user_copy(c: &mut $Conn, u: &User) -> Result<()> {
+                sqlx::query(sql::UPDATE_USER_COPY)
+                    .bind(&u.id)
+                    .bind(&u.email)
+                    .bind(&u.name)
+                    .bind(u.disabled)
+                    .bind(u.deleted_at)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn empty_user_copy(
+                c: &mut $Conn,
+                id: &str,
+                email: &str,
+                name: &str,
+                now: f64,
+            ) -> Result<()> {
+                sqlx::query(sql::ERASE_USER)
+                    .bind(id)
+                    .bind(email)
+                    .bind(name)
+                    .bind(false)
+                    .bind(true)
+                    .bind(now)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn directory_events_after(
+                c: &mut $Conn,
+                after: i64,
+                limit: i64,
+            ) -> Result<Vec<DirectoryEventRow>> {
+                Ok(sqlx::query_as(sql::DIRECTORY_EVENTS_AFTER)
+                    .bind(after)
+                    .bind(limit)
+                    .fetch_all(c)
+                    .await?)
+            }
+
+            pub async fn set_region_cursor(
+                c: &mut $Conn,
+                region: &str,
+                last_id: i64,
+                now: f64,
+            ) -> Result<()> {
+                sqlx::query(sql::SET_REGION_CURSOR)
+                    .bind(region)
+                    .bind(last_id)
+                    .bind(now)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn prune_directory_events(
+                c: &mut $Conn,
+                before: f64,
+                limit: i64,
+            ) -> Result<u64> {
+                Ok(sqlx::query(sql::PRUNE_DIRECTORY_EVENTS)
+                    .bind(before)
+                    .bind(limit)
+                    .execute(c)
+                    .await?
+                    .rows_affected())
+            }
+
+            pub async fn orgs_owned_alone_indexed(
+                c: &mut $Conn,
+                user_id: &str,
+            ) -> Result<Vec<OwnedOrg>> {
+                Ok(sqlx::query_as(sql::ORGS_OWNED_ALONE_INDEXED)
+                    .bind(user_id)
+                    .bind("owner")
+                    .fetch_all(c)
+                    .await?)
+            }
+
+            pub async fn directory_cursor(c: &mut $Conn, region: &str) -> Result<Option<i64>> {
+                Ok(sqlx::query_scalar(sql::DIRECTORY_CURSOR)
+                    .bind(region)
+                    .fetch_optional(c)
+                    .await?)
+            }
+
+            pub async fn move_directory_cursor(
+                c: &mut $Conn,
+                region: &str,
+                from: i64,
+                to: i64,
+            ) -> Result<bool> {
+                let done = sqlx::query(sql::MOVE_DIRECTORY_CURSOR)
+                    .bind(region)
+                    .bind(from)
+                    .bind(to)
+                    .execute(c)
+                    .await?;
+                Ok(done.rows_affected() == 1)
+            }
+
+            pub async fn next_owner(c: &mut $Conn, org_id: &str) -> Result<Option<Id>> {
+                Ok(sqlx::query_scalar(sql::NEXT_OWNER)
+                    .bind(org_id)
+                    .bind("admin")
+                    .fetch_optional(c)
+                    .await?)
             }
 
             pub async fn put_user_copy(c: &mut $Conn, u: &User) -> Result<()> {

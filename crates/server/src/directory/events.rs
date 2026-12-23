@@ -37,6 +37,19 @@ pub enum DirectoryEvent {
 }
 
 impl DirectoryEvent {
+    /// The events that say the sessions `tokens` (their hashes) ended: as many as it takes, none
+    /// for none.
+    pub(crate) fn sessions_ended(tokens: &[String], code: u16, reason: &str) -> Vec<Self> {
+        tokens
+            .chunks(SESSIONS_PER_EVENT)
+            .map(|tokens| Self::SessionsEnded {
+                tokens: tokens.to_vec(),
+                code,
+                reason: reason.to_owned(),
+            })
+            .collect()
+    }
+
     /// The row's `kind`, as its payload names it.
     fn kind(&self) -> &'static str {
         match self {
@@ -62,7 +75,21 @@ pub async fn push_event(
     region: Option<&str>,
     events: &[DirectoryEvent],
 ) -> anyhow::Result<()> {
-    if state.directory.is_none() || events.is_empty() {
+    if state.directory.is_none() {
+        return Ok(());
+    }
+    push_event_at(tx, state.clock.now(), region, events).await
+}
+
+/// [`push_event`] on a split server's directory, for the operator's commands too, which have no
+/// [`AppState`].
+pub(crate) async fn push_event_at(
+    tx: &mut dyn AccountTx,
+    now: f64,
+    region: Option<&str>,
+    events: &[DirectoryEvent],
+) -> anyhow::Result<()> {
+    if events.is_empty() {
         return Ok(());
     }
     let too_many = |event: &DirectoryEvent| {
@@ -74,7 +101,6 @@ pub async fn push_event(
         "a directory event names at most {SESSIONS_PER_EVENT} sessions"
     );
     tx.lock_directory_events().await?;
-    let now = state.clock.now();
     for event in events {
         let payload = serde_json::to_string(event)?;
         tx.insert_directory_event(region, event.kind(), &payload, now)

@@ -188,6 +188,43 @@ pub const INSERT_ACCOUNT_REGION: &str =
 pub const INSERT_DIRECTORY_EVENT: &str = "INSERT INTO directory_events \
      (region, kind, payload, created_at) VALUES ($1, $2, $3, $4)";
 
+/// [`super::AccountStore::directory_events_after`].
+pub const DIRECTORY_EVENTS_AFTER: &str = "SELECT id, region, kind, payload, created_at \
+     FROM directory_events WHERE id > $1 ORDER BY id LIMIT $2";
+
+/// [`super::AccountTx::set_region_cursor`].
+pub const SET_REGION_CURSOR: &str = "UPDATE region_cursors SET last_id = $2, moved_at = $3 \
+     WHERE region = $1 AND last_id < $2";
+
+/// [`super::AccountTx::prune_directory_events`].
+pub const PRUNE_DIRECTORY_EVENTS: &str = "DELETE FROM directory_events WHERE id IN \
+     (SELECT id FROM directory_events WHERE created_at < $1 \
+     AND id <= (SELECT COALESCE(MIN(last_id), 0) FROM region_cursors) ORDER BY id LIMIT $2)";
+
+/// [`super::AccountTx::orgs_owned_alone_indexed`]. (`users` is the accounts' own table here: a
+/// deleted owner still in the index is not counted.)
+pub const ORGS_OWNED_ALONE_INDEXED: &str = "SELECT o.org_id AS id, o.name, o.state, o.region \
+     FROM org_directory o \
+     JOIN account_orgs mine ON mine.org_id = o.org_id \
+     WHERE mine.user_id = $1 AND mine.role = $2 \
+     AND NOT EXISTS (SELECT 1 FROM account_orgs other JOIN users u ON u.id = other.user_id \
+     WHERE other.org_id = o.org_id AND other.role = $2 AND other.user_id <> $1 \
+     AND u.deleted_at IS NULL) \
+     ORDER BY o.name, o.org_id";
+
+/// [`super::Store::directory_cursor`].
+pub const DIRECTORY_CURSOR: &str = "SELECT last_id FROM directory_cursor WHERE region = $1";
+
+/// [`super::Tx::move_directory_cursor`].
+pub const MOVE_DIRECTORY_CURSOR: &str =
+    "UPDATE directory_cursor SET last_id = $3 WHERE region = $1 AND last_id = $2";
+
+/// [`super::Tx::next_owner`].
+pub const NEXT_OWNER: &str = "SELECT m.user_id FROM org_members m \
+     JOIN users u ON u.id = m.user_id \
+     WHERE m.org_id = $1 AND m.role = $2 AND u.deleted_at IS NULL \
+     ORDER BY u.disabled, m.created_at, m.user_id LIMIT 1";
+
 /// [`super::Tx::free_address_of_other_copies`].
 pub const FREE_COPY_ADDRESS: &str = "UPDATE users \
      SET email = 'stale-' || id || '@deleted.invalid' WHERE email = $2 AND id <> $1";

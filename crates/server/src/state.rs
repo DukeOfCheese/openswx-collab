@@ -87,6 +87,9 @@ pub struct AppState {
     /// The same of the job that applies the outbox's rows to the directory's index
     /// ([`crate::directory::index`]).
     pub directory_index: Arc<crate::outbox::Status>,
+    /// What this node remembers of its region's reading of the directory's events
+    /// ([`crate::directory::tail`]).
+    pub directory_tail: Arc<crate::directory::tail::Status>,
     /// How many project copies run at once ([`crate::project_copy::COPIES_AT_ONCE`] permits).
     pub copies: Arc<tokio::sync::Semaphore>,
     /// The organisations with a copy running: each has at most one ([`crate::project_copy::OrgCopy`]).
@@ -439,6 +442,7 @@ impl AppState {
             job_set: Arc::default(),
             outbox: Arc::default(),
             directory_index: Arc::default(),
+            directory_tail: Arc::default(),
             copies: Arc::new(tokio::sync::Semaphore::new(
                 crate::project_copy::COPIES_AT_ONCE,
             )),

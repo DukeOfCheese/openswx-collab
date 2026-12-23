@@ -19,7 +19,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::access::CurrentUser;
-use crate::accounts::{AccountRefusal, set_disabled};
+use crate::accounts::{AccountRefusal, disabling_events, set_disabled_ending};
+use crate::directory::events::push_event;
+use crate::directory::tail::DISABLED_REASON;
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
 use crate::ext::Event;
 use crate::outbox;
@@ -32,8 +34,6 @@ const NO_SUCH_ACCOUNT: &str = "no such account";
 const NEEDS_ADMIN: &str = "needs a server admin";
 /// The longest email address (RFC 5321), in characters.
 const EMAIL_MAX: usize = 320;
-/// Why connections of a disabled account are closed.
-const DISABLED_REASON: &str = "this account is disabled";
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -100,13 +100,14 @@ async fn set_account_disabled(
     require_admin(&state, &current).await?;
     let ctx = meta.context(Some(&current));
     let mut tx = state.accounts.begin_accounts().await?;
-    let changed = match set_disabled(&mut *tx, &user_id, body.disabled, Some(&current.id)).await? {
-        Ok(changed) => changed,
+    let done = set_disabled_ending(&mut *tx, &user_id, body.disabled, Some(&current.id)).await?;
+    let done = match done {
+        Ok(done) => done,
         Err(AccountRefusal::NoSuchAccount) => return Err(ApiError::NotFound(NO_SUCH_ACCOUNT)),
         Err(refusal) => return Err(ApiError::Conflict(refusal.to_string())),
     };
     let (user, disabled) = (user_id.clone(), body.disabled);
-    if changed {
+    if done.changed {
         let (user, by) = (user.clone(), Some(current.id.clone()));
         let event = if disabled {
             Event::AccountDisabled { user, by }
@@ -116,6 +117,9 @@ async fn set_account_disabled(
         let now = state.clock.now();
         outbox::record_account(&state, &mut *tx, now, &ctx, &event).await?;
     }
+    // (The other regions: the last write.)
+    let events = disabling_events(&user, disabled, &done);
+    push_event(&state, &mut *tx, None, &events).await?;
     let revoker = state.clone();
     state
         .commit_then(

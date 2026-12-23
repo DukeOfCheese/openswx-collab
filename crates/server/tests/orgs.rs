@@ -1292,7 +1292,14 @@ async fn the_hooks_and_events_are_called_where_things_happen() {
 
     let (bob, bob_id) = w.editor(&server, "bob@example.com").await;
     server.drained().await;
-    let (hooks, events) = recorder.take();
+    let (hooks, mut events) = recorder.take();
+    // (Split: an account's own event comes by the directory, after what the region wrote of the
+    // same request.)
+    if server.state.directory.is_some() {
+        let registered = events.pop().unwrap();
+        assert_eq!(registered, "registered");
+        events.insert(1, registered);
+    }
     assert_eq!(
         hooks,
         [
@@ -2222,8 +2229,8 @@ async fn an_account_being_deleted_joins_and_founds_nothing() {
     let invite_token = inv["token"].as_str().unwrap().to_owned();
     let (bob, bob_id) = server.register("bob@example.com").await;
     let server = Arc::new(server);
-    // The deletion has emptied the account and is held before its commit ...
-    flaky.commit_gate.shut();
+    // The deletion has emptied the account and is held before it commits ...
+    flaky.erase_gate.shut();
     let deleting = {
         let (server, bob) = (server.clone(), bob.clone());
         tokio::spawn(async move {
@@ -2237,7 +2244,7 @@ async fn an_account_being_deleted_joins_and_founds_nothing() {
                 .await
         })
     };
-    flaky.commit_gate.until_waiting(1).await;
+    flaky.erase_gate.until_waiting(1).await;
     // ... while the same account accepts an invite and founds an organisation.
     let joining = {
         let (server, bob) = (server.clone(), bob.clone());
@@ -2252,7 +2259,7 @@ async fn an_account_being_deleted_joins_and_founds_nothing() {
         })
     };
     tokio::time::sleep(Duration::from_millis(600)).await;
-    flaky.commit_gate.open();
+    flaky.erase_gate.open();
     assert_eq!(deleting.await.unwrap().0, StatusCode::NO_CONTENT);
     let (joined, founded) = (joining.await.unwrap(), founding.await.unwrap());
     assert_eq!(joined.0, StatusCode::UNAUTHORIZED, "{joined:?}");

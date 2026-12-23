@@ -31,7 +31,9 @@ use serde_json::{Value, json};
 use crate::access::CurrentUser;
 use crate::client_addr::{ClientAddr, network_of};
 use crate::config::Settings;
+use crate::directory::events::{DirectoryEvent, push_event};
 use crate::directory::projection::project;
+use crate::directory::tail::SIGN_IN_AGAIN;
 use crate::error::{ApiError, ApiJson};
 use crate::ext::{Event, MeView};
 use crate::limits::{self, Check, Verdict};
@@ -45,7 +47,7 @@ use crate::security::{
     check_password_len, clean_email, hash_password, new_token, token_hash, verify_dummy,
     verify_password,
 };
-use crate::sessions::LABEL_MAX;
+use crate::sessions::{LABEL_MAX, end_everywhere};
 use crate::state::{AppState, Commit, Committed};
 use crate::store::{AccountTx, PasswordReset, Session, User, new_id};
 
@@ -498,6 +500,7 @@ async fn logout(
     let signed_out = Event::SignedOut { user: user.id };
     let now = state.clock.now();
     outbox::record_account(&state, &mut *tx, now, &ctx, &signed_out).await?;
+    end_everywhere(&state, &mut *tx, std::slice::from_ref(&hash), SIGN_IN_AGAIN).await?;
     state
         .commit_then(
             tx,
@@ -627,12 +630,14 @@ async fn update_me(
         return Ok(Json(me_out(&user)));
     }
     let mut tx = state.accounts.begin_accounts().await?;
+    let mut ended = Vec::new();
     if let Some(name) = name {
         tx.set_user_name(&user.id, name).await?;
     }
     if let Some(hash) = &password_hash {
         tx.set_user_password(&user.id, Some(hash)).await?;
-        tx.delete_other_user_sessions(&user.id, &current.token_hash)
+        ended = tx
+            .delete_other_user_sessions(&user.id, &current.token_hash)
             .await?;
         // A reset link sent before the change would undo it.
         tx.delete_user_password_resets(&user.id).await?;
@@ -644,6 +649,14 @@ async fn update_me(
         };
         let (ctx, now) = (meta.context(Some(&current)), state.clock.now());
         outbox::record_account(&state, &mut *tx, now, &ctx, &event).await?;
+    }
+    // What a split server's other regions are told: the last writes.
+    end_everywhere(&state, &mut *tx, &ended, SIGN_IN_AGAIN).await?;
+    if name.is_some() {
+        let renamed = DirectoryEvent::UserChanged {
+            user: user.id.clone(),
+        };
+        push_event(&state, &mut *tx, None, &[renamed]).await?;
     }
     let (revoker, revoked) = (state.clone(), user.id.clone());
     state
@@ -839,7 +852,7 @@ async fn confirm_reset(
     };
     tx.set_user_password(&user.id, Some(&password_hash)).await?;
     tx.set_user_email_verified(&user.id, true).await?;
-    tx.delete_user_sessions(&user.id).await?;
+    let ended = tx.delete_user_sessions(&user.id).await?;
     tx.delete_user_password_resets(&user.id).await?;
     tx.clear_failed_sign_ins(&user.id).await?;
     let (revoker, revoked) = (state.clone(), user.id.clone());
@@ -850,6 +863,7 @@ async fn confirm_reset(
     };
     let ctx = meta.context(None).with_actor(&user.id);
     outbox::record_account(&state, &mut *tx, now, &ctx, &completed).await?;
+    end_everywhere(&state, &mut *tx, &ended, SIGN_IN_AGAIN).await?;
     state
         .commit_then(
             tx,

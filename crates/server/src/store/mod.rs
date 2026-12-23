@@ -671,6 +671,27 @@ pub struct DirectoryOrg {
     pub members: i64,
 }
 
+/// A row of `directory_events` ([`crate::directory::events`]).
+#[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
+pub struct DirectoryEventRow {
+    pub id: i64,
+    /// The region it is for; `None`: every region.
+    pub region: Option<String>,
+    pub kind: String,
+    pub payload: String,
+    pub created_at: f64,
+}
+
+/// An organisation the directory's index says an account owns with no other owner.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct OwnedOrg {
+    pub id: Id,
+    pub name: String,
+    /// [`crate::directory::index::OrgState`], as text.
+    pub state: String,
+    pub region: Option<String>,
+}
+
 /// A member of an organisation or a project, with their role there.
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]
 pub struct Member {
@@ -1207,6 +1228,13 @@ pub trait AccountStore: Send + Sync + 'static {
         after: &str,
         limit: i64,
     ) -> anyhow::Result<Vec<Id>>;
+
+    /// Up to `limit` directory events after `after`, of every region, in id order.
+    async fn directory_events_after(
+        &self,
+        after: i64,
+        limit: i64,
+    ) -> anyhow::Result<Vec<DirectoryEventRow>>;
 }
 
 /// A write transaction over the account tables. Dropping it without [`AccountTx::commit`] rolls it
@@ -1249,6 +1277,23 @@ pub trait AccountTx: Send {
     /// Locks a region's `region_cursors` row until the transaction ends; `false` when there is
     /// none (the region is not listed).
     async fn lock_region_cursor(&mut self, region: &str) -> anyhow::Result<bool>;
+
+    /// Says that `region` has read the directory's events up to `last_id`, at `now`; never
+    /// backwards.
+    async fn set_region_cursor(
+        &mut self,
+        region: &str,
+        last_id: i64,
+        now: f64,
+    ) -> anyhow::Result<()>;
+
+    /// Removes up to `limit` of the directory events made before `before` that every region has
+    /// read; answers how many.
+    async fn prune_directory_events(&mut self, before: f64, limit: i64) -> anyhow::Result<u64>;
+
+    /// The organisations the index says the account owns with no other owner whose account is
+    /// still there, by name then id.
+    async fn orgs_owned_alone_indexed(&mut self, user_id: &str) -> anyhow::Result<Vec<OwnedOrg>>;
 
     /// Takes the lock under which directory events are inserted, one transaction at a time.
     async fn lock_directory_events(&mut self) -> anyhow::Result<()>;
@@ -1493,6 +1538,10 @@ pub trait Store: Send + Sync + 'static {
     ) -> anyhow::Result<Vec<Id>>;
 
     async fn org_by_id(&self, id: &str) -> anyhow::Result<Option<Org>>;
+
+    /// How far this region has applied the directory's events; `None` when the database is not
+    /// the region `region`'s.
+    async fn directory_cursor(&self, region: &str) -> anyhow::Result<Option<i64>>;
 
     /// An account's membership of an organisation.
     async fn org_member(&self, org_id: &str, user_id: &str) -> anyhow::Result<Option<OrgMember>>;
@@ -2122,6 +2171,32 @@ pub trait Tx: Send {
     /// Adds or updates a region's copy of an account ([`crate::directory::projection`]); a copy
     /// that has been emptied is left as it is.
     async fn put_user_copy(&mut self, account: &User) -> anyhow::Result<()>;
+
+    /// Updates a region's copy of an account, if it has one that has not been emptied.
+    async fn update_user_copy(&mut self, account: &User) -> anyhow::Result<()>;
+
+    /// Empties a region's copy of an account, if it has one: as [`AccountTx::empty_account`]
+    /// does the account.
+    async fn empty_user_copy(
+        &mut self,
+        id: &str,
+        email: &str,
+        name: &str,
+        now: f64,
+    ) -> anyhow::Result<()>;
+
+    /// Moves this region's `directory_cursor` from `from` to `to`, and locks it until the
+    /// transaction ends; `false` when it is not at `from` (another run has moved it).
+    async fn move_directory_cursor(
+        &mut self,
+        region: &str,
+        from: i64,
+        to: i64,
+    ) -> anyhow::Result<bool>;
+
+    /// Who is to own an organisation that has no owner: its longest-standing admin, one who may
+    /// sign in before one who is disabled.
+    async fn next_owner(&mut self, org_id: &str) -> anyhow::Result<Option<Id>>;
 
     /// Removes the outbox rows `ids`; answers how many there were.
     async fn delete_outbox(&mut self, ids: &[i64]) -> anyhow::Result<u64>;

@@ -262,6 +262,12 @@ pub enum Event {
     /// An owner began downloading an organisation's export (which may not have been read to its
     /// end).
     OrgExported { org: Id, by: Id },
+    /// On a split server: the last owner's account was deleted, and the longest-standing admin,
+    /// `user`, was made owner.
+    OwnerPromoted { org: Id, user: Id },
+    /// On a split server: the last owner's account was deleted and there was no admin to take
+    /// over.
+    OrgOwnerless { org: Id },
 }
 
 impl Event {
@@ -295,7 +301,9 @@ impl Event {
             | Self::FolderMoved { org, .. }
             | Self::FolderDeleted { org, .. }
             | Self::OrgDeleted { org, .. }
-            | Self::OrgExported { org, .. } => Some(org),
+            | Self::OrgExported { org, .. }
+            | Self::OwnerPromoted { org, .. }
+            | Self::OrgOwnerless { org } => Some(org),
             Self::Registered { .. }
             | Self::SignedIn { .. }
             | Self::RegisteredWithProvider { .. }
@@ -1234,7 +1242,12 @@ mod tests {
                     org: id(),
                     by: id(),
                 },
-                E::OrgExported { .. } => return None,
+                E::OrgExported { .. } => E::OwnerPromoted {
+                    org: id(),
+                    user: id(),
+                },
+                E::OwnerPromoted { .. } => E::OrgOwnerless { org: id() },
+                E::OrgOwnerless { .. } => return None,
             })
         };
         std::iter::successors(Some(Event::Registered { user: id() }), next).collect()
@@ -1290,7 +1303,7 @@ mod tests {
     #[test]
     fn every_event_survives_the_round_trip() {
         let events = every_event();
-        assert_eq!(events.len(), 44);
+        assert_eq!(events.len(), 46);
         for event in events {
             let text = serde_json::to_string(&event).unwrap();
             assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);

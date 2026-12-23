@@ -50,12 +50,12 @@ use sqlx::{Acquire, Sqlite, Transaction};
 
 use super::{
     AccountStore, AccountTx, AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow,
-    ChangeRow, ChangeSize, DirectoryOrg, Document, ExtensionSchema, Folder, HistoryRow, Holds, Id,
-    Invite, JobLeaseRow, LoginCode, Member, Membership, NestedRef, NewChange, NewOutboxRow,
-    NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, OutboxRow, PartRow,
-    PasswordReset, PinnedComponent, Project, ProjectKind, ProjectMember, ProjectWithRole,
-    RoomLease, SchemaError, SchemaStatus, Session, SnapshotRow, Store, Tx, UndoTarget, User,
-    Version, VersionWithAuthor, WholeTx, sql,
+    ChangeRow, ChangeSize, DirectoryEventRow, DirectoryOrg, Document, ExtensionSchema, Folder,
+    HistoryRow, Holds, Id, Invite, JobLeaseRow, LoginCode, Member, Membership, NestedRef,
+    NewChange, NewOutboxRow, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary,
+    OutboxRow, OwnedOrg, PartRow, PasswordReset, PinnedComponent, Project, ProjectKind,
+    ProjectMember, ProjectWithRole, RoomLease, SchemaError, SchemaStatus, Session, SnapshotRow,
+    Store, Tx, UndoTarget, User, Version, VersionWithAuthor, WholeTx, sql,
 };
 use crate::config::{Database, parse_database_url};
 use crate::directory::index::IndexChange;

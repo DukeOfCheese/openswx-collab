@@ -329,43 +329,34 @@ async fn ready_without_the_directory_is_ready() {
     );
 }
 
-/// An extension that wants events: a split server cannot record an account's yet.
+/// An extension that wants events.
 struct Audited;
 
 impl Extensions for Audited {}
 
 #[tokio::test]
-async fn an_account_event_is_refused_rather_than_lost() {
+async fn an_account_event_is_written_in_the_directory_for_this_region() {
     if !on_postgres() {
         return;
     }
     let server = TestServer::start_split_ext(Arc::new(Audited), |_| {}).await;
-    let (status, _) = server
-        .post(
-            "/api/auth/register",
-            None,
-            json!({"email": "ada@example.com", "password": PASSWORD, "name": "Ada"}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(
-        server
-            .account_scalar::<i64>("SELECT COUNT(*) FROM users")
-            .await,
-        0
+    server.register("ada@example.com").await;
+    let registered = format!(
+        "kind = 'audit' AND region = '{TEST_REGION}' \
+         AND payload LIKE '%\"type\":\"registered\"%'"
     );
+    assert_eq!(count(&server, "directory_events", &registered).await, 1);
     let settings = (*server.state.settings).clone();
     let ext: Arc<dyn Extensions> = Arc::new(Audited);
-    let said = admin::create_admin(&settings, &ext, "ada@example.com", None, PASSWORD)
+    admin::create_admin(&settings, &ext, "bob@example.com", None, PASSWORD)
         .await
-        .unwrap_err();
-    assert!(format!("{said:#}").contains("split server"), "{said:#}");
-    assert_eq!(
-        server
-            .account_scalar::<i64>("SELECT COUNT(*) FROM users")
-            .await,
-        0
+        .unwrap();
+    let granted = format!(
+        "kind = 'audit' AND region = '{TEST_REGION}' \
+         AND payload LIKE '%server_admin_granted%'"
     );
+    assert_eq!(count(&server, "directory_events", &granted).await, 1);
+    server.drained().await;
 }
 
 /// A region's database written by a newer server is refused before the directory is upgraded.
@@ -1607,6 +1598,7 @@ async fn an_accept_during_a_deletion_is_refused() {
     assert_eq!(deletion.await.unwrap(), StatusCode::NO_CONTENT);
     let (status, body) = joining.await.unwrap();
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    server.tailed().await;
     assert_eq!(memberships(&server, &bob_id).await, 0);
     let copy = format!("SELECT COUNT(*) FROM users WHERE id = '{bob_id}'");
     assert_eq!(server.scalar::<i64>(&copy).await, 0);
@@ -1632,6 +1624,7 @@ async fn a_deletion_during_an_accept_waits_and_removes_the_membership() {
     let (status, body) = joining.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(deletion.await.unwrap(), StatusCode::NO_CONTENT);
+    server.tailed().await;
     assert_eq!(memberships(&server, &bob_id).await, 0);
 }
 

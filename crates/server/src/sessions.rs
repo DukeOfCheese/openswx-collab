@@ -21,10 +21,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::directory::events::{DirectoryEvent, push_event};
 use crate::error::ApiError;
+use crate::room::close::SIGN_IN;
 use crate::routes::auth::start_session;
 use crate::state::{AppState, Committed};
-use crate::store::{AccountStore, Id};
+use crate::store::{AccountStore, AccountTx, Id};
 
 /// The longest session label kept; longer ones are cut, as the Python server does.
 pub const LABEL_MAX: usize = 200;
@@ -216,6 +218,7 @@ pub async fn issue(
 pub async fn end(state: &AppState, token_hash: &str) -> anyhow::Result<()> {
     let mut tx = state.accounts.begin_accounts().await?;
     tx.delete_session(token_hash).await?;
+    end_everywhere(state, &mut *tx, &[token_hash.to_owned()], "signed out").await?;
     let (revoker, hash) = (state.clone(), token_hash.to_owned());
     state
         .commit_then(
@@ -239,6 +242,19 @@ pub async fn end(state: &AppState, token_hash: &str) -> anyhow::Result<()> {
             ApiError::Internal(e) => e,
             other => anyhow::anyhow!("the session could not be ended: {}", other.kind()),
         })
+}
+
+/// On a split server, tells every region in `tx` (the transaction that deleted them) that the
+/// sessions `tokens` ended, so that their connections there close (4401 `reason`). Nothing with one
+/// database. It takes the directory events' lock: among the transaction's last writes.
+pub(crate) async fn end_everywhere(
+    state: &AppState,
+    tx: &mut dyn AccountTx,
+    tokens: &[String],
+    reason: &str,
+) -> anyhow::Result<()> {
+    let events = DirectoryEvent::sessions_ended(tokens, SIGN_IN, reason);
+    push_event(state, tx, None, &events).await
 }
 
 /// Frees space for one more entry: first every entry too old to be trusted anyway, then, if that was

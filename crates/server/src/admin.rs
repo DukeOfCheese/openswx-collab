@@ -33,16 +33,19 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 
-use crate::accounts::{AccountRefusal, set_disabled};
+use crate::accounts::{AccountRefusal, disabling_events, set_disabled_ending};
 use crate::config::{Database, Settings, region_fits};
 use crate::directory;
+use crate::directory::events::{DirectoryEvent, push_event_at};
+use crate::directory::tail::SIGN_IN_AGAIN;
 use crate::ext::{Context as ExtContext, Dialect, Event, Extensions, Migration, check_migrations};
 use crate::outbox;
+use crate::room::close::SIGN_IN;
 use crate::security::{PASSWORD_LEN, clean_email, hash_password};
 use crate::store::postgres::PgConfig;
 use crate::store::{
-    AccountStore, ExtensionSchema, Holds, PgStore, SchemaError, SchemaStatus, SqliteStore, Store,
-    User, new_id,
+    AccountStore, AccountTx, ExtensionSchema, Holds, PgStore, SchemaError, SchemaStatus,
+    SqliteStore, Store, User, new_id,
 };
 
 /// The longest address of a region, in bytes.
@@ -668,12 +671,13 @@ pub async fn create_admin(
     let db = Db::open_accounts(settings, ext.as_ref()).await?;
     let done = async {
         let mut tx = db.accounts()?.begin_accounts().await?;
+        let mut ended = Vec::new();
         let (line, id, was_admin) = match tx.user_by_email(&email).await? {
             Some(user) => {
                 tx.lock_user(&user.id).await?;
                 tx.set_user_password(&user.id, Some(&hash)).await?;
                 tx.set_user_admin(&user.id, true).await?;
-                tx.delete_user_sessions(&user.id).await?;
+                ended = tx.delete_user_sessions(&user.id).await?;
                 tx.delete_user_password_resets(&user.id).await?;
                 let line = format!(
                     "{email} is now a server admin; its password is set and its sessions are ended"
@@ -704,12 +708,13 @@ pub async fn create_admin(
                 user: id.clone(),
                 by: None,
             };
-            let split = settings.is_split();
-            outbox::record_account_at(&mut *tx, ext.as_ref(), split, at, &ctx, &granted).await?;
+            let region = node_region(settings);
+            outbox::record_account_at(&mut *tx, ext.as_ref(), region, at, &ctx, &granted).await?;
         }
         let set = Event::PasswordSetByOperator { user: id };
-        outbox::record_account_at(&mut *tx, ext.as_ref(), settings.is_split(), at, &ctx, &set)
-            .await?;
+        let region = node_region(settings);
+        outbox::record_account_at(&mut *tx, ext.as_ref(), region, at, &ctx, &set).await?;
+        end_in_regions(&mut *tx, settings, &ended).await?;
         tx.commit()
             .await
             .context("the change could not be stored")?;
@@ -740,14 +745,15 @@ pub async fn reset_password(
         };
         tx.lock_user(&user.id).await?;
         tx.set_user_password(&user.id, Some(&hash)).await?;
-        tx.delete_user_sessions(&user.id).await?;
+        let ended = tx.delete_user_sessions(&user.id).await?;
         tx.delete_user_password_resets(&user.id).await?;
         tx.clear_failed_sign_ins(&user.id).await?;
         let set = Event::PasswordSetByOperator {
             user: user.id.clone(),
         };
-        let (ctx, split) = (ExtContext::cli(), settings.is_split());
-        outbox::record_account_at(&mut *tx, ext.as_ref(), split, now(), &ctx, &set).await?;
+        let (ctx, region) = (ExtContext::cli(), node_region(settings));
+        outbox::record_account_at(&mut *tx, ext.as_ref(), region, now(), &ctx, &set).await?;
+        end_in_regions(&mut *tx, settings, &ended).await?;
         tx.commit()
             .await
             .context("the change could not be stored")?;
@@ -809,11 +815,13 @@ async fn set_account_disabled(
         let Some(user) = tx.user_by_email(&email).await? else {
             bail!("no account with the address {email}");
         };
-        let changed = match set_disabled(&mut *tx, &user.id, disabled, None).await? {
-            Ok(changed) => changed,
+        let done = match set_disabled_ending(&mut *tx, &user.id, disabled, None).await? {
+            Ok(done) => done,
             Err(AccountRefusal::NoSuchAccount) => bail!("no account with the address {email}"),
             Err(refusal) => bail!("{refusal}"),
         };
+        let changed = done.changed;
+        let events = disabling_events(&user.id, disabled, &done);
         if changed {
             let user = user.id;
             let event = if disabled {
@@ -821,8 +829,11 @@ async fn set_account_disabled(
             } else {
                 Event::AccountEnabled { user, by: None }
             };
-            let (ctx, split) = (ExtContext::cli(), settings.is_split());
-            outbox::record_account_at(&mut *tx, ext.as_ref(), split, now(), &ctx, &event).await?;
+            let (ctx, region) = (ExtContext::cli(), node_region(settings));
+            outbox::record_account_at(&mut *tx, ext.as_ref(), region, now(), &ctx, &event).await?;
+        }
+        if settings.is_split() {
+            push_event_at(&mut *tx, now(), None, &events).await?;
         }
         tx.commit()
             .await
@@ -841,6 +852,24 @@ async fn set_account_disabled(
     .await;
     db.close().await;
     done
+}
+
+/// The region an account event of a command is for: this node's on a split server.
+fn node_region(settings: &Settings) -> Option<&str> {
+    settings.is_split().then_some(settings.region.as_str())
+}
+
+/// Tells every region of a split server that the sessions `tokens` ended.
+async fn end_in_regions(
+    tx: &mut dyn AccountTx,
+    settings: &Settings,
+    tokens: &[String],
+) -> anyhow::Result<()> {
+    if !settings.is_split() {
+        return Ok(());
+    }
+    let events = DirectoryEvent::sessions_ended(tokens, SIGN_IN, SIGN_IN_AGAIN);
+    push_event_at(tx, now(), None, &events).await
 }
 
 fn now() -> f64 {

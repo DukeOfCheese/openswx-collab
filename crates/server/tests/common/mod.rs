@@ -48,11 +48,12 @@ use oswx_server::pgbus::PgBus;
 use oswx_server::sessions::Sessions;
 use oswx_server::store::{
     AccountStore, AccountTx, AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow,
-    ChangeRow, ChangeSize, DirectoryOrg, Document, Folder, HistoryRow, Id, Invite, LoginCode,
-    Member, Membership, NestedRef, NewChange, NewOutboxRow, NodeRow, OAuthIdentity, OAuthState,
-    Org, OrgMember, OrgSummary, OutboxRow, PartRow, PasswordReset, PgStore, PinnedComponent,
-    Project, ProjectKind, ProjectMember, ProjectWithRole, RoomLease, SchemaStatus, Session,
-    SnapshotRow, SqliteStore, Store, Tx, UndoTarget, User, Version, VersionWithAuthor, WholeTx,
+    ChangeRow, ChangeSize, DirectoryEventRow, DirectoryOrg, Document, Folder, HistoryRow, Id,
+    Invite, LoginCode, Member, Membership, NestedRef, NewChange, NewOutboxRow, NodeRow,
+    OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, OutboxRow, OwnedOrg, PartRow,
+    PasswordReset, PgStore, PinnedComponent, Project, ProjectKind, ProjectMember, ProjectWithRole,
+    RoomLease, SchemaStatus, Session, SnapshotRow, SqliteStore, Store, Tx, UndoTarget, User,
+    Version, VersionWithAuthor, WholeTx,
 };
 use oswx_server::{AppState, Settings};
 use reqwest::StatusCode;
@@ -106,12 +107,20 @@ struct Databases {
 /// Two split servers on one directory, the regions `us-1` and `eu-1`, each with a database,
 /// storage and cluster of its own. PostgreSQL only.
 pub async fn two_regions() -> (TestServer, TestServer) {
-    let us = TestServer::start_split(|_| {}).await;
+    two_regions_with(Arc::new(NoExtensions), |_| {}).await
+}
+
+/// [`two_regions`] with the extension `ext` in both, and each's settings changed by `settings`.
+pub async fn two_regions_with(
+    ext: Arc<dyn Extensions>,
+    settings: fn(&mut Settings),
+) -> (TestServer, TestServer) {
+    let us = TestServer::start_split_ext(ext.clone(), settings).await;
     let directory = us.directory_schema.clone().expect("a split server");
     let eu = TestServer::start_inner(
-        Arc::new(NoExtensions),
+        ext,
         Split::Shared(directory, "eu-1"),
-        |_| {},
+        settings,
         |_| {},
         new_journal,
     )
@@ -1283,27 +1292,66 @@ impl TestServer {
     }
 
     /// Waits (10 s at most) until every readable `event` row of the outbox has been delivered,
-    /// and, on a split server, every row for the directory's index applied.
+    /// and, on a split server, every row for the directory's index applied and every event of
+    /// the directory read by this region.
     pub async fn drained(&self) {
-        let store = self.db.store();
         let delivered = async {
-            loop {
-                let rows = store
-                    .outbox_after(&["event", "member", "org", "account_region"], 0, 10_000)
-                    .await
-                    .expect("the outbox is read");
-                if !rows
-                    .iter()
-                    .any(|row| row.kind != "event" || oswx_server::outbox::readable(row))
-                {
-                    break;
-                }
+            // (Each job makes work for the other: looked at until both are done at once.)
+            while !(self.outbox_empty().await
+                && self.caught_up().await
+                && self.outbox_empty().await)
+            {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(10), delivered)
+        if tokio::time::timeout(Duration::from_secs(10), delivered)
             .await
-            .expect("the outbox is drained");
+            .is_err()
+        {
+            panic!(
+                "the outbox is not drained: outbox empty {}, events read {}",
+                self.outbox_empty().await,
+                self.caught_up().await
+            );
+        }
+    }
+
+    /// Waits (10 s at most) until this region has applied every event of the directory. At once
+    /// with one database.
+    pub async fn tailed(&self) {
+        let read = async {
+            while !self.caught_up().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("the region reads the directory's events");
+    }
+
+    async fn outbox_empty(&self) -> bool {
+        let rows = self
+            .db
+            .store()
+            .outbox_after(&["event", "member", "org", "account_region"], 0, 10_000)
+            .await
+            .expect("the outbox is read");
+        !rows
+            .iter()
+            .any(|row| row.kind != "event" || oswx_server::outbox::readable(row))
+    }
+
+    async fn caught_up(&self) -> bool {
+        if self.directory.is_none() {
+            return true;
+        }
+        let newest: i64 = self
+            .account_scalar("SELECT COALESCE(MAX(id), 0) FROM directory_events")
+            .await;
+        let read: i64 = self
+            .scalar("SELECT COALESCE(MAX(last_id), 0) FROM directory_cursor")
+            .await;
+        read >= newest
     }
 
     /// The test database as this server opened it.
@@ -2358,6 +2406,14 @@ impl AccountStore for FlakyStore {
         self.accounts().user_sessions(user_id).await
     }
 
+    async fn directory_events_after(
+        &self,
+        after: i64,
+        limit: i64,
+    ) -> anyhow::Result<Vec<DirectoryEventRow>> {
+        self.accounts().directory_events_after(after, limit).await
+    }
+
     async fn directory_orgs(&self, user_id: &str) -> anyhow::Result<Vec<DirectoryOrg>> {
         self.accounts().directory_orgs(user_id).await
     }
@@ -2454,6 +2510,10 @@ impl Store for FlakyStore {
         self.inner()
             .documents_of_deleted_project(project_id, after, limit)
             .await
+    }
+
+    async fn directory_cursor(&self, region: &str) -> anyhow::Result<Option<i64>> {
+        self.inner().directory_cursor(region).await
     }
 
     async fn org_by_id(&self, id: &str) -> anyhow::Result<Option<Org>> {
@@ -2980,6 +3040,23 @@ impl<T: AccountTx + ?Sized> AccountTx for FlakyTx<T> {
         self.inner.lock_region_cursor(region).await
     }
 
+    async fn set_region_cursor(
+        &mut self,
+        region: &str,
+        last_id: i64,
+        now: f64,
+    ) -> anyhow::Result<()> {
+        self.inner.set_region_cursor(region, last_id, now).await
+    }
+
+    async fn prune_directory_events(&mut self, before: f64, limit: i64) -> anyhow::Result<u64> {
+        self.inner.prune_directory_events(before, limit).await
+    }
+
+    async fn orgs_owned_alone_indexed(&mut self, user_id: &str) -> anyhow::Result<Vec<OwnedOrg>> {
+        self.inner.orgs_owned_alone_indexed(user_id).await
+    }
+
     async fn lock_directory_events(&mut self) -> anyhow::Result<()> {
         self.inner.lock_directory_events().await
     }
@@ -3367,6 +3444,33 @@ impl<T: Tx + ?Sized> Tx for FlakyTx<T> {
         self.inner
             .free_address_of_other_copies(user_id, email)
             .await
+    }
+
+    async fn update_user_copy(&mut self, account: &User) -> anyhow::Result<()> {
+        self.inner.update_user_copy(account).await
+    }
+
+    async fn empty_user_copy(
+        &mut self,
+        id: &str,
+        email: &str,
+        name: &str,
+        now: f64,
+    ) -> anyhow::Result<()> {
+        self.inner.empty_user_copy(id, email, name, now).await
+    }
+
+    async fn move_directory_cursor(
+        &mut self,
+        region: &str,
+        from: i64,
+        to: i64,
+    ) -> anyhow::Result<bool> {
+        self.inner.move_directory_cursor(region, from, to).await
+    }
+
+    async fn next_owner(&mut self, org_id: &str) -> anyhow::Result<Option<Id>> {
+        self.inner.next_owner(org_id).await
     }
 
     async fn put_user_copy(&mut self, account: &User) -> anyhow::Result<()> {

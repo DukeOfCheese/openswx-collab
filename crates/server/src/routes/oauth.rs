@@ -612,13 +612,17 @@ fn verified_email(identity: &Identity) -> Option<String> {
     (email.chars().count() <= EMAIL_MAX).then_some(email)
 }
 
-/// Inserts a one-time code (and clears expired ones); answers the code.
-async fn issue_code(
-    tx: &mut dyn AccountTx,
-    mut code: LoginCode,
-    now: f64,
-) -> anyhow::Result<String> {
+/// Removes the codes that have expired, everyone's, in a transaction of its own: never in one
+/// that has locked an organisation of a region, since these are other people's rows
+/// ([`crate::directory`]).
+async fn forget_expired_codes(state: &AppState, now: f64) -> anyhow::Result<()> {
+    let mut tx = state.accounts.begin_accounts().await?;
     tx.delete_expired_login_codes(now).await?;
+    tx.commit().await
+}
+
+/// Inserts a one-time code; answers it.
+async fn issue_code(tx: &mut dyn AccountTx, mut code: LoginCode) -> anyhow::Result<String> {
     let value = new_token();
     code.code_hash = token_hash(&value);
     tx.insert_login_code(&code).await?;
@@ -635,6 +639,7 @@ async fn link_code(
     challenge: &str,
 ) -> Result<Back, ApiError> {
     let now = state.clock.now();
+    forget_expired_codes(state, now).await?;
     let mut tx = state.accounts.begin_accounts().await?;
     let owner = tx
         .oauth_identity(provider.name(), &identity.subject)
@@ -659,7 +664,7 @@ async fn link_code(
         link_email: verified_email(identity),
         expires_at: now + CODE_SECS,
     };
-    let value = issue_code(&mut *tx, code, now).await?;
+    let value = issue_code(&mut *tx, code).await?;
     state.commit(tx).await?;
     Ok(Back::Code(value))
 }
@@ -753,6 +758,7 @@ async fn sign_in_once(
         Some(approval) => Some(state.org_turn(approval.org()).await?),
         None => None,
     };
+    forget_expired_codes(state, now).await?;
     let mut tx = state.begin_pair().await?;
     let mut created: Option<(bool, Option<Accepted>)> = None;
     let mut attached = false;
@@ -809,7 +815,7 @@ async fn sign_in_once(
         link_email: None,
         expires_at: now + CODE_SECS,
     };
-    let value = issue_code(tx.accounts(), code, now).await?;
+    let value = issue_code(tx.accounts(), code).await?;
     let first = created.as_ref().is_some_and(|(first, _)| *first);
     let made = created.is_some();
     let accepted = created.and_then(|(_, accepted)| accepted);

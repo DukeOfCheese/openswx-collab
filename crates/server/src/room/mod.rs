@@ -224,6 +224,13 @@ pub struct Hooks {
     pub outbox_hold: Arc<tokio::sync::RwLock<()>>,
     /// Shut: [`crate::outbox::drain`] waits here once it has delivered, before it deletes.
     pub outbox_before_delete: Arc<Gate>,
+    /// Held for writing: the job that reads the directory's events waits before its run.
+    pub tail_hold: Arc<tokio::sync::RwLock<()>>,
+    /// Shut: [`crate::directory::tail::tail`] waits here once it has closed connections, before
+    /// the region's commit.
+    pub tail_before_commit: Arc<Gate>,
+    /// Shut: and here after that commit, before it says in the directory how far it has read.
+    pub tail_before_cursor: Arc<Gate>,
 }
 
 /// A gate tests shut to hold work at a point and open to let it go on.
@@ -383,6 +390,9 @@ impl Default for Hooks {
             panic_in_relay: Arc::default(),
             outbox_hold: Arc::default(),
             outbox_before_delete: Arc::default(),
+            tail_hold: Arc::default(),
+            tail_before_commit: Arc::default(),
+            tail_before_cursor: Arc::default(),
         }
     }
 }

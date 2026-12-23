@@ -9,17 +9,20 @@
 //! account's row in the directory, when the region is about to give the account something
 //! (accepting an invite, founding an organisation), held until the region has committed; then the
 //! region's transaction. Nobody who holds a lock in a region waits for one in the directory: a
-//! deletion locks its account there first, and [`index::drain_index`] reads its rows without
-//! locking them. One exception: registering and browser sign-in write to the directory (rows of
+//! deletion locks its account there first, [`index::drain_index`] reads its rows without
+//! locking them, and [`tail::tail`] is in no transaction of the directory while it is in the
+//! region's. One exception: registering and browser sign-in write to the directory (rows of
 //! their own, and their events under the events' lock) after the region has locked the
 //! organisation. No circle can close through that: nobody else locks those rows, and whoever
-//! holds the events' lock waits for nothing more. An account made by the request itself (registering with an invite) has no row to
-//! lock until the accounts commit, which comes after the region's locks: it is then only tried.
+//! holds the events' lock waits for nothing more.
+//! An account made by the request itself (registering with an invite) has no row to lock until
+//! the accounts commit, which comes after the region's locks: it is then only tried.
 
 pub mod events;
 pub mod index;
 pub mod projection;
 pub mod reconcile;
+pub mod tail;
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -112,6 +115,21 @@ pub(crate) fn start(state: &AppState) {
             Ok(())
         },
         |state| state.directory_index.not_holding(),
+    );
+    state
+        .jobs()
+        .run_once(tail::JOB, tail::EVERY, |state, lease| async move {
+            let _running = state.room_hooks.tail_hold.read().await;
+            tail::tail(&state, &lease).await?;
+            Ok(())
+        });
+    state.jobs().run_once(
+        tail::PRUNE_JOB,
+        tail::PRUNE_EVERY,
+        |state, lease| async move {
+            tail::prune(&state, &lease).await?;
+            Ok(())
+        },
     );
     state.jobs().run_once(
         reconcile::JOB,

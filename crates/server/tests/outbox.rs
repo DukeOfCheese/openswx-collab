@@ -760,6 +760,8 @@ async fn the_events_of_a_registration_with_an_invite_carry_one_time() {
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{invite}");
+    // (Split: the first account's event comes by the directory.)
+    server.tailed().await;
     server.sql("DELETE FROM event_outbox").await;
 
     flaky.user_gate.shut();
@@ -776,9 +778,12 @@ async fn the_events_of_a_registration_with_an_invite_carry_one_time() {
     let ((status, body), ()) = tokio::join!(registration, later);
     assert_eq!(status, StatusCode::CREATED, "{body}");
 
-    assert_eq!(rows(&server).await, 3);
+    server.tailed().await;
+    // (A split server also has rows for the directory's index there.)
+    let events = "SELECT COUNT(*) FROM event_outbox WHERE kind = 'event'";
+    assert_eq!(server.scalar::<i64>(events).await, 3);
     let times: i64 = server
-        .scalar("SELECT COUNT(DISTINCT created_at) FROM event_outbox")
+        .scalar("SELECT COUNT(DISTINCT created_at) FROM event_outbox WHERE kind = 'event'")
         .await;
     assert_eq!(times, 1);
 }

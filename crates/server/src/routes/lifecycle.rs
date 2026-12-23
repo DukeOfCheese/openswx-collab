@@ -69,11 +69,14 @@ use tokio::io::AsyncWriteExt;
 use crate::access::{CurrentUser, NO_SUCH_ORG, recheck_org, require_org};
 use crate::blobs::{blob_key, is_sha256};
 use crate::content::{blob_refs, json_from_plain, ops_blob_refs};
-use crate::directory::index::{IndexChange, index};
+use crate::directory::events::{DirectoryEvent, push_event};
+use crate::directory::index::{IndexChange, OrgState, index};
+use crate::directory::tail::SIGN_IN_AGAIN;
 use crate::error::{ApiError, ApiJson, ApiPath, detail_response};
 use crate::export::{Archive, ExportKind, Pipe, close_entry, download};
-use crate::ext::{Event, check_org_delete, notify_member_removed};
+use crate::ext::{Context, Event, check_org_delete, notify_member_removed};
 use crate::outbox;
+use crate::room::close;
 use crate::routes::RequestMeta;
 use crate::routes::auth::{CHECKED_PASSWORD_MAX, confirm, max_len};
 use crate::routes::history::{history_entry_of, rows_within, stored_ops};
@@ -81,7 +84,7 @@ use crate::routes::orgs::{NAME_MAX, load_user};
 use crate::security::OrgRole;
 use crate::snapshot::{LoadError, state_at};
 use crate::state::{AppState, Committed};
-use crate::store::{Org, User};
+use crate::store::{AccountTx, Org, User};
 
 /// What a deleted account is called from then on.
 pub const DELETED_NAME: &str = "Deleted user";
@@ -95,6 +98,11 @@ const ONLY_ADMIN: &str = "you are this server's only admin; make someone else ad
      (openswx-collab-server create-admin)";
 const TYPE_THE_NAME: &str = "type the organisation's name exactly to confirm";
 const ORG_DELETED: &str = "the organisation was deleted";
+
+/// The address of the deleted account `user`. (`.invalid` can never be delivered to.)
+pub(crate) fn freed_address(user: &str) -> String {
+    format!("deleted-{user}@deleted.invalid")
+}
 
 pub(crate) fn router() -> Router<AppState> {
     Router::new()
@@ -144,6 +152,9 @@ async fn delete_account(
         body.current_password.as_deref(),
     )
     .await?;
+    if let Some(directory) = &state.directory {
+        return delete_split_account(&state, directory.region(), &current, &ctx).await;
+    }
 
     let mut tx = state.begin_pair().await?;
     // What is counted below (admins, the owners of its organisations) is locked first, in the
@@ -172,18 +183,10 @@ async fn delete_account(
             json!({"message": ONLY_OWNER, "orgs": orgs}),
         ));
     }
-    // Nor a server with people on it without an admin (the last person may leave).
-    if me.is_server_admin
-        && tx.accounts().active_admin_count().await? <= 1
-        && tx.accounts().other_active_user_count(&me.id).await? > 0
-    {
-        return Err(ApiError::Conflict(ONLY_ADMIN.into()));
-    }
-    // (`.invalid` can never be delivered to.)
-    let freed = format!("deleted-{}@deleted.invalid", me.id);
+    keeps_an_admin(tx.accounts(), &me).await?;
     let now = state.clock.now();
     tx.accounts()
-        .empty_account(&me.id, &freed, DELETED_NAME, now)
+        .empty_account(&me.id, &freed_address(&me.id), DELETED_NAME, now)
         .await?;
     let orgs = tx.region().remove_memberships(&me.id).await?;
     for org in &orgs {
@@ -223,6 +226,87 @@ async fn delete_account(
                     notify_member_removed(&ext, &ctx, &org, &user).await;
                 }
                 tracing::info!(user = %user, "account deleted");
+            },
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Refuses to leave a server with people on it without an admin (the last person may leave).
+async fn keeps_an_admin(tx: &mut dyn AccountTx, me: &User) -> Result<(), ApiError> {
+    if me.is_server_admin
+        && tx.active_admin_count().await? <= 1
+        && tx.other_active_user_count(&me.id).await? > 0
+    {
+        return Err(ApiError::Conflict(ONLY_ADMIN.into()));
+    }
+    Ok(())
+}
+
+/// [`delete_account`] on a split server, all in the directory: the organisations it alone owns
+/// are read from the index, the account is emptied, and each region is told
+/// ([`crate::directory::tail`]), which removes its memberships and empties its copy.
+///
+/// An organisation still `creating` counts, but for one of this `region` that the region does not
+/// have: its making stopped half way, or is still to lock this account, and will then find it
+/// deleted. (Whether another region has its own cannot be asked: `directory.reconcile` removes
+/// what stopped within minutes.)
+async fn delete_split_account(
+    state: &AppState,
+    region: &str,
+    current: &CurrentUser,
+    ctx: &Context,
+) -> Result<StatusCode, ApiError> {
+    let mut tx = state.accounts.begin_accounts().await?;
+    tx.lock_accounts().await?;
+    tx.lock_user(&current.id).await?;
+    let Some(me) = tx.user_by_id(&current.id).await?.filter(User::active) else {
+        return Err(ApiError::Unauthorized);
+    };
+    let mut alone = Vec::new();
+    for org in tx.orgs_owned_alone_indexed(&me.id).await? {
+        let half_made = org.state == OrgState::Creating.as_str()
+            && org.region.as_deref() == Some(region)
+            && state.store.org_by_id(&org.id).await?.is_none();
+        if !half_made {
+            alone.push(json!({"id": org.id, "name": org.name}));
+        }
+    }
+    if !alone.is_empty() {
+        return Err(ApiError::ConflictWith(
+            json!({"message": ONLY_OWNER, "orgs": alone}),
+        ));
+    }
+    keeps_an_admin(&mut *tx, &me).await?;
+    let now = state.clock.now();
+    let ended = tx.delete_user_sessions(&me.id).await?;
+    tx.empty_account(&me.id, &freed_address(&me.id), DELETED_NAME, now)
+        .await?;
+    let mut events = DirectoryEvent::sessions_ended(&ended, close::SIGN_IN, SIGN_IN_AGAIN);
+    events.push(DirectoryEvent::UserDeleted {
+        user: me.id.clone(),
+    });
+    push_event(state, &mut *tx, None, &events).await?;
+    // After them, so that in this region the departures are recorded before the deletion.
+    let gone = Event::AccountDeleted {
+        user: me.id.clone(),
+    };
+    outbox::record_account(state, &mut *tx, now, ctx, &gone).await?;
+
+    let (revoker, revoked) = (state.clone(), me.id.clone());
+    state
+        .commit_then(
+            tx,
+            move |committed: Committed| async move {
+                let (code, reason) = committed.session_close();
+                revoker.everywhere().forget_user(&revoked).await;
+                revoker
+                    .everywhere()
+                    .drop_account_with(&revoked, code, reason)
+                    .await;
+            },
+            async move {
+                tracing::info!(user = %me.id, "account deleted");
             },
         )
         .await?;
