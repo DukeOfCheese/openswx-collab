@@ -115,6 +115,49 @@ jobs:
         # two servers), well inside the service's default max_connections of 100.
         run: cargo test -p oswx-server --locked --no-fail-fast -- --test-threads=4
 
+  postgres-split:
+    # the server's suite on split servers: every test server's accounts in a directory schema, its
+    # organisations in a region's (what `tools/test_postgres_rust.py --split` runs)
+    runs-on: ubuntu-latest
+    # (A split server opens and drops two schemas and more connections: the suite takes over twice
+    # as long as in `postgres`.)
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: collab
+          POSTGRES_PASSWORD: collab
+          POSTGRES_DB: collab
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U collab" --health-interval 5s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Allow the connections of split servers
+        # As tools/test_postgres_rust.py does: a split server holds the directory's connections
+        # besides its region's, and some tests start several servers. (Read at PostgreSQL's start.)
+        run: |
+          docker exec "${{ job.services.postgres.id }}" \
+            psql -U collab -c "ALTER SYSTEM SET max_connections = 400"
+          docker restart "${{ job.services.postgres.id }}"
+          for _ in $(seq 1 60); do
+            if pg_isready -h 127.0.0.1 -U collab; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "PostgreSQL did not come back within a minute"
+          docker logs "${{ job.services.postgres.id }}"
+          exit 1
+      - name: Test (PostgreSQL 16, split)
+        env:
+          OSWX_TEST_DATABASE_URL: postgres://collab:collab@127.0.0.1:5432/collab
+          OSWX_TEST_SPLIT: "1"
+        run: cargo test -p oswx-server --locked --no-fail-fast -- --test-threads=3
+
   s3:
     # The storage tests again, with every test server keeping its files in a real S3-compatible
     # store: Garage, the store of deploy/docker-compose.s3.yml, started as that file starts it.
