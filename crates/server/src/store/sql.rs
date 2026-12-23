@@ -180,6 +180,10 @@ pub const DIRECTORY_ORGS: &str = "SELECT o.org_id AS id, o.name, mine.role, o.re
      GROUP BY o.org_id, o.name, mine.role, o.region \
      ORDER BY o.name, o.org_id";
 
+/// [`super::AccountStore::account_regions`].
+pub const ACCOUNT_REGIONS: &str =
+    "SELECT region FROM account_regions WHERE user_id = $1 ORDER BY region";
+
 /// [`super::AccountTx::add_account_region`].
 pub const INSERT_ACCOUNT_REGION: &str =
     "INSERT INTO account_regions (user_id, region) VALUES ($1, $2) ON CONFLICT DO NOTHING";

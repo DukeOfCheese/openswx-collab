@@ -290,6 +290,10 @@ macro_rules! store_impl {
                 q::directory_orgs(&mut *self.reader().await?, user_id).await
             }
 
+            async fn account_regions(&self, user_id: &str) -> Result<Vec<String>> {
+                q::account_regions(&mut *self.reader().await?, user_id).await
+            }
+
             async fn creating_orgs(
                 &self,
                 region: &str,
@@ -3251,6 +3255,13 @@ macro_rules! store_impl {
                     IndexChange::AccountRegion { .. } => {}
                 }
                 Ok(())
+            }
+
+            pub async fn account_regions(c: &mut $Conn, user_id: &str) -> Result<Vec<String>> {
+                Ok(sqlx::query_scalar(sql::ACCOUNT_REGIONS)
+                    .bind(user_id)
+                    .fetch_all(c)
+                    .await?)
             }
 
             pub async fn directory_orgs(c: &mut $Conn, user_id: &str) -> Result<Vec<DirectoryOrg>> {

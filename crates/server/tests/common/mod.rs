@@ -2358,6 +2358,10 @@ impl AccountStore for FlakyStore {
         self.accounts().user_sessions(user_id).await
     }
 
+    async fn account_regions(&self, user_id: &str) -> anyhow::Result<Vec<String>> {
+        self.accounts().account_regions(user_id).await
+    }
+
     async fn directory_orgs(&self, user_id: &str) -> anyhow::Result<Vec<DirectoryOrg>> {
         self.accounts().directory_orgs(user_id).await
     }

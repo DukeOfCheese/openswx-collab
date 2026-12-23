@@ -937,6 +937,7 @@ async fn an_export_whose_event_cannot_be_written_is_not_made() {
     server.sql("DELETE FROM event_outbox").await;
     let paths = [
         "/api/me/export".to_owned(),
+        "/api/me/export/region".to_owned(),
         format!("/api/orgs/{}/export", world.org),
     ];
     flaky.fail_commit(true);
@@ -978,6 +979,22 @@ async fn a_commit_that_may_have_failed_still_closes_the_accounts_connections() {
 
 // ------------------------------------------------------------------ your own data
 
+/// Everything an account's export holds, gathered as a client of a split server gathers it: its
+/// region's part is asked for on its own.
+async fn my_export(server: &TestServer, token: &str) -> (StatusCode, Value) {
+    let (status, mut data) = server.get("/api/me/export", Some(token)).await;
+    if server.state.directory.is_some() && status == 200 {
+        let (status, part) = server.get("/api/me/export/region", Some(token)).await;
+        if status != 200 {
+            return (status, part);
+        }
+        for key in ["projects", "versions_you_named", "changes_you_made"] {
+            data[key] = part[key].clone();
+        }
+    }
+    (status, data)
+}
+
 #[tokio::test]
 async fn your_own_data_export() {
     let (server, world) = world().await;
@@ -1004,8 +1021,11 @@ async fn your_own_data_export() {
         .await;
     assert_eq!(status, 201);
 
-    let (status, data) = server.get("/api/me/export", Some(&bob)).await;
+    let (status, data) = my_export(&server, &bob).await;
     assert_eq!(status, 200, "{data}");
+    if server.state.directory.is_none() {
+        assert_eq!(data["regions"], json!([]));
+    }
     assert_eq!(data["account"]["id"], bob_id.as_str());
     assert_eq!(data["account"]["email"], "bob@example.com");
     assert_eq!(data["account"]["name"], "Bob");
@@ -1077,7 +1097,7 @@ async fn your_own_data_export_is_read_a_page_at_a_time_and_misses_nothing() {
         }
     }
     expected.sort();
-    let (status, data) = server.get("/api/me/export", Some(&world.admin)).await;
+    let (status, data) = my_export(&server, &world.admin).await;
     assert_eq!(status, 200);
     // by document, then seq
     let got: Vec<(String, i64)> = data["changes_you_made"]
@@ -2372,6 +2392,7 @@ async fn exports_are_not_to_be_cached_and_head_starts_none() {
     let http = reqwest::Client::new();
     let paths = [
         "/api/me/export".to_owned(),
+        "/api/me/export/region".to_owned(),
         format!("/api/orgs/{}/export", world.org),
     ];
     server.drained().await;
@@ -2411,7 +2432,10 @@ async fn exports_are_not_to_be_cached_and_head_starts_none() {
         r.bytes().await.unwrap();
     }
     server.drained().await;
-    assert_eq!(recorder.event_types(), ["account_exported", "org_exported"]);
+    assert_eq!(
+        recorder.event_types(),
+        ["account_exported", "account_exported", "org_exported"]
+    );
 }
 
 #[tokio::test]

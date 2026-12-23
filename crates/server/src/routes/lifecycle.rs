@@ -10,8 +10,14 @@
 //!   the server's only admin while other accounts exist.
 //! - `GET /api/me/export` — everything the server holds about the caller as a person, as JSON
 //!   (their work belongs to their organisations, whose owners export it): `{account,
-//!   organisations, projects, sessions, exported_at, versions_you_named, changes_you_made}`.
-//!   Tokens are never in it, hashed or not.
+//!   organisations, regions, projects, sessions, exported_at, versions_you_named,
+//!   changes_you_made}`, `regions` being `[]`. Tokens are never in it, hashed or not.
+//!   On a split server it holds what the directory holds: `{account, organisations, regions,
+//!   sessions, exported_at}`, the organisations of every region (`since` only for this
+//!   server's), and in `regions` (`[{id, api_base}]`) where to ask for the rest.
+//! - `GET /api/me/export/region` — this region's part of the caller's export: `{projects,
+//!   exported_at, versions_you_named, changes_you_made}`. With one database it answers the same
+//!   part of the whole.
 //! - `DELETE /api/orgs/{org}` (owner) — body `{current_password?, confirm_name}`. 204. Everything
 //!   in the organisation goes: projects, documents, history, versions, invites, and the stored
 //!   blobs and snapshots; its open documents close (4404 `the organisation was deleted`). There is
@@ -30,7 +36,7 @@
 //!
 //! # Exports are streamed
 //!
-//! Both exports are written by a task of their own into a small pipe that the response body reads,
+//! The exports are written by a task of their own into a small pipe that the response body reads,
 //! so what an export holds at any moment is bounded whatever the organisation holds: one
 //! document (its state, then its JSON), one page of history ([`HISTORY_PAGE_BYTES`] of stored
 //! operations, [`Exports::new`](crate::export::Exports::new)'s `page_rows` rows), one chunk of
@@ -54,7 +60,7 @@
 //! document is exported as of the last change the journal made permanent, with that many history
 //! lines.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use axum::Router;
 use axum::extract::State;
@@ -77,7 +83,7 @@ use crate::outbox;
 use crate::routes::RequestMeta;
 use crate::routes::auth::{CHECKED_PASSWORD_MAX, confirm, max_len};
 use crate::routes::history::{history_entry_of, rows_within, stored_ops};
-use crate::routes::orgs::{NAME_MAX, load_user};
+use crate::routes::orgs::{NAME_MAX, load_user, orgs_elsewhere};
 use crate::security::OrgRole;
 use crate::snapshot::{LoadError, state_at};
 use crate::state::{AppState, Committed};
@@ -100,6 +106,7 @@ pub(crate) fn router() -> Router<AppState> {
     Router::new()
         .route("/api/me", delete(delete_account))
         .route("/api/me/export", get(export_account).head(no_head))
+        .route("/api/me/export/region", get(export_region).head(no_head))
         .route("/api/orgs/{org_id}", delete(delete_org))
         .route("/api/orgs/{org_id}/export", get(export_org).head(no_head))
 }
@@ -229,13 +236,45 @@ async fn delete_account(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// What of an account's export an answer holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// Everything: a server with one database.
+    Whole,
+    /// What a split server's directory holds, and which regions hold the rest.
+    Directory,
+    /// What this region's database holds.
+    Region,
+}
+
 /// Everything the server holds about the caller as a person, streamed (see the module
-/// documentation): the two lists that grow with use, `versions_you_named` (by id) and
-/// `changes_you_made` (by document, then seq), are read a page at a time.
+/// documentation); on a split server, what the directory holds.
 async fn export_account(
     State(state): State<AppState>,
     current: CurrentUser,
     meta: RequestMeta,
+) -> Result<Response, ApiError> {
+    let part = match state.directory {
+        Some(_) => Part::Directory,
+        None => Part::Whole,
+    };
+    export_part(state, current, meta, part).await
+}
+
+/// This region's part of the caller's export, under the same limits and with the same event.
+async fn export_region(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    meta: RequestMeta,
+) -> Result<Response, ApiError> {
+    export_part(state, current, meta, Part::Region).await
+}
+
+async fn export_part(
+    state: AppState,
+    current: CurrentUser,
+    meta: RequestMeta,
+    part: Part,
 ) -> Result<Response, ApiError> {
     let ctx = meta.context(Some(&current));
     let me = load_user(&state, &current).await?;
@@ -247,7 +286,7 @@ async fn export_account(
     outbox::record_alone(&state, &ctx, &exported).await?;
     let (writer, id) = (state.clone(), me.id.clone());
     let body = download(&state.exports, place, "account", id, move |pipe| {
-        write_account_export(writer, me, pipe)
+        write_account_export(writer, me, part, pipe)
     });
     Ok((
         [
@@ -259,48 +298,39 @@ async fn export_account(
         .into_response())
 }
 
-async fn write_account_export(state: AppState, me: User, mut out: Pipe) -> anyhow::Result<()> {
+/// Writes `part` of the account's export. The two lists that grow with use,
+/// `versions_you_named` (by id) and `changes_you_made` (by document, then seq), are read a page
+/// at a time.
+async fn write_account_export(
+    state: AppState,
+    me: User,
+    part: Part,
+    mut out: Pipe,
+) -> anyhow::Result<()> {
     let store = state.store.as_ref();
     let page_rows = state.exports.page_rows();
-    let providers: Vec<String> = state
-        .accounts
-        .user_identities(&me.id)
-        .await?
-        .into_iter()
-        .map(|i| i.provider)
-        .collect();
-    let organisations: Vec<serde_json::Value> = store
-        .user_memberships(&me.id)
-        .await?
-        .into_iter()
-        .map(|o| json!({"id": o.id, "name": o.name, "role": o.role, "since": o.since}))
-        .collect();
-    let projects: Vec<serde_json::Value> = store
-        .user_project_roles(&me.id)
-        .await?
-        .into_iter()
-        .map(|p| json!({"id": p.id, "name": p.name, "org_id": p.org_id, "role": p.role, "kind": p.kind, "org_visible": p.org_visible}))
-        .collect();
-    // (Never the tokens' hashes.)
-    let sessions: Vec<serde_json::Value> = state
-        .accounts
-        .user_sessions(&me.id)
-        .await?
-        .into_iter()
-        .map(|s| json!({"created_at": s.created_at, "expires_at": s.expires_at, "label": s.label}))
-        .collect();
+    let mut head = match part {
+        Part::Region => json!({}),
+        Part::Whole | Part::Directory => about_the_account(&state, &me).await?,
+    };
+    if part != Part::Directory {
+        let projects: Vec<serde_json::Value> = store
+            .user_project_roles(&me.id)
+            .await?
+            .into_iter()
+            .map(|p| json!({"id": p.id, "name": p.name, "org_id": p.org_id, "role": p.role, "kind": p.kind, "org_visible": p.org_visible}))
+            .collect();
+        head["projects"] = projects.into();
+    }
+    head["exported_at"] = state.clock.now().into();
+    let mut head = serde_json::to_vec(&head)?;
+    if part == Part::Directory {
+        out.write_all(&head).await?;
+        out.flush().await?;
+        out.shutdown().await?;
+        return Ok(());
+    }
     // One JSON object: this part without its closing brace, then the two long lists.
-    let mut head = serde_json::to_vec(&json!({
-        "account": {
-            "id": me.id, "email": me.email, "name": me.name, "created_at": me.created_at,
-            "email_verified": me.email_verified, "server_admin": me.is_server_admin,
-            "has_password": me.password_hash.is_some(), "sign_in_providers": providers,
-        },
-        "organisations": organisations,
-        "projects": projects,
-        "sessions": sessions,
-        "exported_at": state.clock.now(),
-    }))?;
     head.pop();
     out.write_all(&head).await?;
 
@@ -339,6 +369,76 @@ async fn write_account_export(state: AppState, me: User, mut out: Pipe) -> anyho
     out.flush().await?;
     out.shutdown().await?;
     Ok(())
+}
+
+/// The account, its sign-in providers, sessions and organisations, and the regions that hold
+/// more about it (none with one database).
+async fn about_the_account(state: &AppState, me: &User) -> anyhow::Result<serde_json::Value> {
+    let providers: Vec<String> = state
+        .accounts
+        .user_identities(&me.id)
+        .await?
+        .into_iter()
+        .map(|i| i.provider)
+        .collect();
+    // This database's memberships, then, on a split server, the other regions' as the
+    // directory's index has them (it does not say since when); by name, then id.
+    let mine = state.store.user_memberships(&me.id).await?;
+    let ids: HashSet<&str> = mine.iter().map(|o| o.id.as_str()).collect();
+    let elsewhere = orgs_elsewhere(state, &me.id, &ids).await?;
+    let mut organisations: Vec<((&str, &str), serde_json::Value)> = mine
+        .iter()
+        .map(|o| {
+            let shown = json!({"id": o.id, "name": o.name, "role": o.role, "since": o.since});
+            ((o.name.as_str(), o.id.as_str()), shown)
+        })
+        .chain(elsewhere.iter().map(|o| {
+            let shown = json!({"id": o.id, "name": o.name, "role": o.role});
+            ((o.name.as_str(), o.id.as_str()), shown)
+        }))
+        .collect();
+    organisations.sort_by(|a, b| a.0.cmp(&b.0));
+    let organisations: Vec<serde_json::Value> =
+        organisations.into_iter().map(|(_, shown)| shown).collect();
+    // (Never the tokens' hashes.)
+    let sessions: Vec<serde_json::Value> = state
+        .accounts
+        .user_sessions(&me.id)
+        .await?
+        .into_iter()
+        .map(|s| json!({"created_at": s.created_at, "expires_at": s.expires_at, "label": s.label}))
+        .collect();
+    let mut regions = Vec::new();
+    if let Some(directory) = &state.directory {
+        // The copies the directory has noted, and the regions of the organisations listed (a
+        // copy is noted a moment after it is made).
+        let mut holding: BTreeSet<String> = state
+            .accounts
+            .account_regions(&me.id)
+            .await?
+            .into_iter()
+            .collect();
+        holding.extend(elsewhere.iter().filter_map(|o| o.region.clone()));
+        if !mine.is_empty() {
+            holding.insert(directory.region().to_owned());
+        }
+        let listed = state.regions().await?;
+        regions = holding
+            .iter()
+            .filter_map(|id| listed.iter().find(|r| &r.id == id))
+            .map(|r| json!({"id": r.id, "api_base": r.api_base}))
+            .collect();
+    }
+    Ok(json!({
+        "account": {
+            "id": me.id, "email": me.email, "name": me.name, "created_at": me.created_at,
+            "email_verified": me.email_verified, "server_admin": me.is_server_admin,
+            "has_password": me.password_hash.is_some(), "sign_in_providers": providers,
+        },
+        "organisations": organisations,
+        "regions": regions,
+        "sessions": sessions,
+    }))
 }
 
 /// Appends `item` to the JSON list being written in `out`, after a comma unless it is the first.
@@ -381,7 +481,7 @@ async fn delete_org(
         max_len("current_password", password, CHECKED_PASSWORD_MAX)?;
     }
     max_len("confirm_name", &body.confirm_name, NAME_MAX)?;
-    require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Owner).await?;
+    require_org(&state, &user.id, &org_id, OrgRole::Owner).await?;
     let me = load_user(&state, &user).await?;
     confirm(
         &state,
@@ -463,7 +563,7 @@ async fn export_org(
     ApiPath(org_id): ApiPath<String>,
 ) -> Result<Response, ApiError> {
     let ctx = meta.context(Some(&user));
-    require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Owner).await?;
+    require_org(&state, &user.id, &org_id, OrgRole::Owner).await?;
     let org = state
         .store
         .org_by_id(&org_id)

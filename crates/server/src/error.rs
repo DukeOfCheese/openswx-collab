@@ -150,7 +150,7 @@ impl ApiError {
 pub const ZERO_CHARACTER: &str = "text must not contain the zero character";
 
 /// The message of 421 `wrong_region`.
-pub const WRONG_REGION: &str = "this is in another region; send the request there";
+pub const WRONG_REGION: &str = "this organisation is in another region";
 
 /// What a request is told when the database ended its transaction in favour of another one.
 pub const TRY_AGAIN: &str = "another request changed the same thing at the same moment; try again";

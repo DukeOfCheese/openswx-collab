@@ -270,12 +270,13 @@ async fn test_without_smtp_invites_are_not_emailed() {
     let (s, body) = invite(&server, &w, json!({"email": "bob@example.com"})).await;
     assert_eq!(s, StatusCode::CREATED);
     assert_eq!(body["emailed"], false);
-    assert!(
-        body["url"]
-            .as_str()
-            .unwrap()
-            .starts_with("http://testserver/invite/")
-    );
+    // (A split server's invites open at its region's own address.)
+    let base = match server.state.directory {
+        Some(_) => server.base.as_str(),
+        None => "http://testserver",
+    };
+    let url = body["url"].as_str().unwrap();
+    assert!(url.starts_with(&format!("{base}/invite/")), "{url}");
 }
 
 #[tokio::test]
