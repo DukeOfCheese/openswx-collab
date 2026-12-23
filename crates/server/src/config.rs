@@ -1006,83 +1006,92 @@ impl fmt::Debug for Settings {
     }
 }
 
-/// A database URL as `Debug` shows it: the password of `scheme://user:password@host/…` and the
-/// value of every `password` query parameter become `<redacted>`. A URL in which it cannot be
-/// told where a password ends (an `/`, `?`, `#` or `@` in it that should have been
-/// percent-encoded) is hidden whole. A SQLite URL has no password and is printed as it is.
+/// The query parameters of a PostgreSQL URL that hold no secret: those sqlx 0.9.1 reads
+/// (`PgConnectOptions::parse_from_url`) but `password`. `sslcert` and `sslkey` are paths there.
+const URL_PARAMETERS: [&str; 17] = [
+    "sslmode",
+    "ssl-mode",
+    "sslrootcert",
+    "ssl-root-cert",
+    "ssl-ca",
+    "sslcert",
+    "ssl-cert",
+    "sslkey",
+    "ssl-key",
+    "statement-cache-capacity",
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "user",
+    "application_name",
+    "options",
+];
+
+/// A database URL as `Debug` shows it: only what is known to hold no password is printed. A SQLite
+/// URL has none and is printed as it is.
 fn redact_url_password(url: &str) -> String {
     let start = url.trim_start();
-    if start.starts_with("sqlite:") || start.starts_with("sqlite+aiosqlite:") {
+    if url.is_empty() || start.starts_with("sqlite:") || start.starts_with("sqlite+aiosqlite:") {
         return url.to_owned();
     }
     let Some((scheme, rest)) = url.split_once("://") else {
-        return if url.contains('@') || url.to_ascii_lowercase().contains("password") {
-            "<redacted>".to_owned()
-        } else {
-            url.to_owned()
-        };
+        return "<redacted>".to_owned();
     };
-    let hidden = || format!("{scheme}://<redacted>");
-    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
-    let authority = match authority.rfind('@') {
-        Some(at) => match authority[..at].split_once(':') {
-            Some((user, _)) => Cow::Owned(format!("{user}:<redacted>{}", &authority[at..])),
-            None => Cow::Borrowed(authority),
-        },
-        // With no `@`, what follows a `:` is a port, or else the start of a password that has
-        // ended the authority early.
-        None => match authority.rsplit_once(':') {
-            Some((_, port))
-                if !port.ends_with(']') && !port.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                return hidden();
-            }
-            _ => Cow::Borrowed(authority),
-        },
-    };
-    let tail = redact_query_passwords(tail);
-    // An `@` here belongs to a user and password that did not end where the authority did.
-    if tail.contains('@') {
-        return hidden();
-    }
-    format!("{scheme}://{authority}{tail}")
+    let shown = shown_after_scheme(rest).unwrap_or_else(|| "<redacted>".to_owned());
+    format!("{scheme}://{shown}")
 }
 
-/// What follows a URL's authority, with the value of every `password` query parameter replaced.
-/// The key is decoded as sqlx decodes it, and compared without case, spaces or control
-/// characters. After one, whatever is not plainly another parameter (`&key=value`) may be the rest
-/// of a password with an unencoded `&` or `#` in it, and is replaced too.
-fn redact_query_passwords(tail: &str) -> String {
-    let Some(query) = tail.find('?') else {
-        return tail.to_owned();
+/// What is printed after `scheme://`, or `None` when it cannot be told where a password ends (a
+/// character in it that should have been percent-encoded): then nothing is.
+fn shown_after_scheme(rest: &str) -> Option<String> {
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let (user, host) = authority.split_at(authority.rfind('@').map_or(0, |at| at + 1));
+    let user = match user.split_once(':') {
+        Some((name, _)) => format!("{name}:<redacted>@"),
+        None => user.to_owned(),
     };
-    let (mut out, query) = (tail[..=query].to_owned(), &tail[query + 1..]);
-    let mut seen = false;
-    let mut separator = '?';
-    for part in query.split_inclusive(['&', '#']) {
-        let segment = part.strip_suffix(['&', '#']).unwrap_or(part);
-        let key = url::form_urlencoded::parse(segment.as_bytes())
-            .next()
-            .map(|(key, _)| {
-                key.chars()
-                    .filter(|c| !c.is_whitespace() && !c.is_control())
-                    .collect::<String>()
-            });
-        match segment.split_once('=') {
-            Some((name, _)) if key.is_some_and(|k| k.eq_ignore_ascii_case("password")) => {
-                seen = true;
-                out.push_str(name);
-                out.push_str("=<redacted>");
+    // With no `@`, what follows a `:` is a port, or else the start of a password that has ended
+    // the authority early; it is one too if it is digits and the `@` comes later.
+    if user.is_empty()
+        && let Some((_, port)) = host.rsplit_once(':')
+        && !port.ends_with(']')
+        && (!port.bytes().all(|b| b.is_ascii_digit()) || tail.contains('@'))
+    {
+        return None;
+    }
+    let (path, query) = match tail.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (tail, None),
+    };
+    // Parameters that are not behind a `?`, or an `@` that ends a user and password.
+    if user.contains(['&', '=', ';'])
+        || host.contains(['&', '=', ';'])
+        || path.contains(['&', '=', ';', '@', '#'])
+    {
+        return None;
+    }
+    let mut shown = format!("{user}{host}{path}");
+    if let Some(query) = query {
+        shown.push('?');
+        for (i, part) in query.split('&').enumerate() {
+            if i > 0 {
+                shown.push('&');
             }
-            pair if !seen || (separator == '&' && pair.is_some()) => out.push_str(segment),
-            _ => out.push_str("<redacted>"),
-        }
-        if let Some(c) = part[segment.len()..].chars().next() {
-            out.push(c);
-            separator = c;
+            match part.split_once('=') {
+                Some(("password", _)) => shown.push_str("password=<redacted>"),
+                _ if part.contains('@') => return None,
+                Some((key, value))
+                    if URL_PARAMETERS.contains(&key) && !value.contains(['?', ';', '=', '#']) =>
+                {
+                    shown.push_str(part);
+                }
+                _ if part.is_empty() => {}
+                _ => shown.push_str("<redacted>"),
+            }
         }
     }
-    out
+    Some(shown)
 }
 
 /// Reads `OSWX_COLLAB_<NAME>` variables into settings fields.
@@ -2230,22 +2239,22 @@ mod tests {
                 "postgres://db/a?password=hunter2&password=hunter3",
                 "postgres://db/a?password=<redacted>&password=<redacted>",
             ),
-            // The key as sqlx decodes it, and in any case (a misspelt key holds a password too).
+            // Only the key exactly as written is known.
             (
                 "postgres://db/a?pass%77ord=hunter2",
-                "postgres://db/a?pass%77ord=<redacted>",
+                "postgres://db/a?<redacted>",
             ),
             (
                 "postgres://db/a?%50%41SSWORD=hunter2",
-                "postgres://db/a?%50%41SSWORD=<redacted>",
+                "postgres://db/a?<redacted>",
             ),
             (
                 "postgres://db/a?Password=hunter2",
-                "postgres://db/a?Password=<redacted>",
+                "postgres://db/a?<redacted>",
             ),
             (
                 "postgres://db/a?pass\tword=hunter2",
-                "postgres://db/a?pass\tword=<redacted>",
+                "postgres://db/a?<redacted>",
             ),
             (
                 "postgres://db/a?password=hun/ter2",
@@ -2257,7 +2266,7 @@ mod tests {
             ),
             (
                 "postgres://db:5432/a?password=hun@ter2",
-                "postgres://db:5432/a?password=<redacted>",
+                "postgres://<redacted>",
             ),
             (
                 "postgres://db/a?password=hun?ter2",
@@ -2270,7 +2279,7 @@ mod tests {
             ),
             (
                 "postgres://db/a?password=hun#ter=2",
-                "postgres://db/a?password=<redacted>#<redacted>",
+                "postgres://db/a?password=<redacted>",
             ),
             (
                 "postgres://dir:hunter2@db/a?password=hunter3",
@@ -2278,6 +2287,34 @@ mod tests {
             ),
         ] {
             assert_url_shown(url, shown);
+        }
+    }
+
+    #[test]
+    fn only_a_known_url_parameter_is_printed() {
+        // Misspelt keys, other secrets, and separators that are not `&`.
+        for (query, shown) in [
+            ("passwd=hunter2", "<redacted>"),
+            ("pasword=hunter2", "<redacted>"),
+            ("pwd=hunter2", "<redacted>"),
+            ("sslpassword=hunter2", "<redacted>"),
+            ("hunter2", "<redacted>"),
+            ("options[search_path]=hunter2", "<redacted>"),
+            ("sslmode=require?password=hunter2", "<redacted>"),
+            ("?password=hunter2", "<redacted>"),
+            ("sslmode=require;password=hunter2", "<redacted>"),
+            ("user=dir#password=hunter2", "<redacted>"),
+            (
+                "sslmode=require&amp;password=hunter2",
+                "sslmode=require&<redacted>",
+            ),
+            ("password=Xy7&k9Q==", "password=<redacted>&<redacted>"),
+            ("password=Xy7&user=k9Q==", "password=<redacted>&<redacted>"),
+        ] {
+            assert_url_shown(
+                &format!("postgres://db/a?{query}"),
+                &format!("postgres://db/a?{shown}"),
+            );
         }
     }
 
@@ -2294,10 +2331,21 @@ mod tests {
             "postgres://dir:12?34@db/accounts",
             "postgres://dir:hun?password=ter2@db/accounts",
             "postgres://dir:hunter2",
+            // Parameters with no `?`, and an `@` that may end a user and password.
+            "postgres://db/a&password=hunter2",
+            "postgres://db/a;password=hunter2",
+            "postgres://db/a#password=hunter2",
+            "postgres://db&password=hunter2",
+            "postgres://dir;password=hunter2@db/a",
+            "postgres://dir:12?password=hunter2@db/a",
+            "postgres://dir:12/34?password=hunter2@db/a",
+            "postgres://dir@db/a?user=hun@ter2",
         ] {
             assert_url_shown(url, "postgres://<redacted>");
         }
-        assert_url_shown("postgres:dir:hunter2@db/accounts", "<redacted>");
+        for url in ["postgres:dir:hunter2@db/accounts", "host=db passwd=hunter2"] {
+            assert_url_shown(url, "<redacted>");
+        }
     }
 
     #[test]
@@ -2310,6 +2358,13 @@ mod tests {
             "postgres://[::1]/collab",
             "postgres://[fe80::1]:5432/collab",
             "postgres:///collab?host=/var/run/postgresql",
+            "postgres://dir@[::1]:5432/collab?sslmode=require",
+            "postgres://db/collab?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem",
+            "postgres://db/collab?sslcert=/etc/ssl/me.pem&sslkey=C:\\keys\\me.key",
+            "postgres://db/collab?ssl-mode=require&ssl-ca=ca.pem&ssl-root-cert=ca.pem",
+            "postgres://db/collab?ssl-cert=me.pem&ssl-key=me.key&statement-cache-capacity=0",
+            "postgres://?hostaddr=10.0.0.1&port=5433&dbname=collab&user=dir&application_name=a",
+            "postgres://db/collab?",
             "sqlite://data/collab.db",
             "sqlite+aiosqlite:///./data/collab.db",
             "sqlite:///srv/a@b/password?/collab.db",
