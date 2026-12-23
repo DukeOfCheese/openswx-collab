@@ -446,7 +446,13 @@ async fn second_node_shares_the_database() {
 #[tokio::test]
 async fn a_server_with_the_cluster_secret_keys_as_the_secret_says() {
     let server = TestServer::start_custom(
-        |s| s.cluster_secret = SECRET.into(),
+        |s| {
+            s.cluster_secret = SECRET.into();
+            // (A split server counts in the directory, so its secret is the directory's.)
+            if s.is_split() {
+                s.directory_secret = SECRET.into();
+            }
+        },
         |s| s.clock = Clock::manual(T),
     )
     .await;
