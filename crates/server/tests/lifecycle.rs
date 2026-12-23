@@ -1735,6 +1735,8 @@ async fn deleting_an_organisation_removes_everything_in_it() {
         server.get(&format!("/api/documents/{doc}"), admin).await.0,
         404
     );
+    // (A split server's list is the directory's index.)
+    server.drained().await;
     let (_, orgs) = server.get("/api/orgs", admin).await;
     assert_eq!(orgs.as_array().unwrap().len(), 1);
     assert_eq!(orgs[0]["id"], other.as_str());

@@ -136,6 +136,13 @@ async fn server_info_has_the_python_shape_with_protocol_2() {
     let server = TestServer::start().await;
     let (status, body) = get(&server, "/api/server").await;
     assert_eq!(status, StatusCode::OK);
+    // None with one database; a split server lists every region.
+    let listed = server.state.regions().await.unwrap();
+    assert_eq!(listed.is_empty(), !server.state.settings.is_split());
+    let regions: Vec<_> = listed
+        .into_iter()
+        .map(|r| json!({"id": r.id, "name": r.name, "api_base": r.api_base}))
+        .collect();
     assert_eq!(
         body,
         json!({
@@ -146,7 +153,7 @@ async fn server_info_has_the_python_shape_with_protocol_2() {
             "oauth": [],
             "email": false,
             "edition": "core",
-            "regions": [],
+            "regions": regions,
         })
     );
 }
