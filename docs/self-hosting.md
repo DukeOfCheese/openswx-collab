@@ -794,9 +794,15 @@ before. A region that had read them would pass the new events by: sign-outs, dis
 So a server whose region has read past the last id the directory has given **does not start**, and one that is
 running stops applying the directory's events, says so in the log once a minute and lets
 `oswx_collab_directory_tail_oldest_seconds` grow. Do the steps below after **any** restore or failover that lost
-writes, on either side, whether or not anything was refused.
+writes, on either side, whether or not anything was refused. A server that starts again, or a gauge that is back
+at 0, does not mean that it is repaired: once the directory has given enough new ids, nothing looks wrong any
+more, and the events in between are lost.
+
+The server's database role reads `directory_events_id_seq`. If another role ran the migrations, give it that
+right in the directory: `GRANT SELECT ON SEQUENCE directory_events_id_seq TO <the server's role>;`.
 
 1. Stop the servers of **every** region. (This closes every open document and forgets every cached session.)
+   Then **back up every region's database as it is now**: step 4 empties copies of accounts for good.
 2. Restore the database. A region added to the directory after its backup has to be added again
    (`region add`).
 3. **After restoring the directory** (skip this step for a region's database), have it give ids past what any
@@ -836,10 +842,26 @@ writes, on either side, whether or not anything was refused.
 
 **What a restored directory has lost, nothing brings back.** An account made after the backup is gone, and step 4
 **empties its copies for good**: its memberships go, and an organisation it alone owned gets another owner or
-none. Back up the regions first if you may want to undo that. Sessions begun after the backup are gone (sign
+none. Only the backups of step 1 can undo that. Sessions begun after the backup are gone (sign
 in again) and sessions that ended since work again. Accounts deleted or disabled and passwords changed since are
-as they were before: do those again (the memberships a deletion removed in a region stay removed). Audit
-events that had not yet reached a region do not arrive.
+as they were before: do those again. Audit events that had not yet reached a region do not arrive.
+
+**Accounts deleted since the backup** are back in the directory, with their address and password, but a region that
+had already emptied its copy never fills it again: such an account can sign in, and cannot create or join an
+organisation there. To find them, run this in each region's database:
+
+```sql
+SELECT id FROM users WHERE deleted_at IS NOT NULL;
+```
+
+and look for those ids in the directory:
+
+```sql
+SELECT id, email FROM users WHERE deleted_at IS NULL AND id IN ('<id>', '<id>');
+```
+
+Each one found had been deleted. There is no command that deletes an account: stop each with
+`openswx-collab-server disable-account <email>`.
 
 **What stays behind in the directory's list of organisations.** It is only written when something changes.
 By itself the server repairs just this: an organisation the directory holds as still being made is listed, if
@@ -858,6 +880,8 @@ thing changes again, and in the other regions only: the region that has an organ
   lists.
 - Events the directory had already removed (7 days old and read by every region) are not sent again to a
   restored region; step 4 makes up for those about accounts.
+- A restored region gives the ids of its own events (`event_outbox`) again. An extension that remembers ids to
+  recognise a repeated event has to forget those after the backup, or it takes new events for old ones.
 
 ### Retiring a region
 

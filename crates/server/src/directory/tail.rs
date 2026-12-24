@@ -240,8 +240,8 @@ fn stop_behind(state: &AppState, cursor: i64, now: f64) {
         tracing::error!(
             cursor,
             "the directory is behind this region (restored from a backup, or failed over to a \
-             replica that lagged): no directory event is applied here until this server is \
-             restarted; see \"Restoring\" in docs/self-hosting.md"
+             replica that lagged): no directory event is applied here until the steps under \
+             \"Restoring\" in docs/self-hosting.md are done; a restart alone repairs nothing"
         );
     }
 }
