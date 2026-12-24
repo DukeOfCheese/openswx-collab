@@ -705,7 +705,8 @@ server of every region. Back up the directory and every region's database.
 2. Set the settings above on each region's servers.
 3. **Make the server admin first:** `openswx-collab-server create-admin you@example.org`. No server can start
    until its region is added, so nobody can register before you. (On a server with no accounts, the first to
-   register becomes the admin.)
+   register becomes the admin.) No `migrate` is needed before it: the command sets up the directory's tables
+   itself (with `OSWX_COLLAB_AUTO_MIGRATE=0`, run `migrate --scope all` first).
 4. Add every region to the directory, from any server with the settings:
 
    ```
@@ -717,7 +718,10 @@ server of every region. Back up the directory and every region's database.
    `--api-base` is `https://host[:port]` (`http://` only for a loopback host), with nothing after it. Running
    `region add` again for a region changes what you name. A server whose region is not listed does not start,
    and one that waits to be restarted starts as soon as it is.
-5. Start the servers.
+5. **Check `OSWX_COLLAB_REGION` on each server, then start it.** A server's first start claims its new, empty
+   database for whichever region of the directory the setting names: given another region's id by mistake, it
+   serves as that region, and nothing can notice. To undo that, stop the server before anybody uses it, give it
+   a new empty database and the right id, and start it again.
 
 **With Docker Compose** the Compose files do not pass these four settings on: add them in an override file (see
 [Docker Compose](#docker-compose)). Put only in `deploy/.env`, they never reach the server, which then starts
@@ -746,7 +750,8 @@ minute to reach running servers.
 ### When the directory cannot be reached
 
 `GET /api/ready` stays 200 with `"directory": false`, so that a load balancer does not take servers out and
-close the documents open on them. The log says the directory does not answer, at most once a minute.
+close the documents open on them. A request that needs the directory is answered 503 `busy` after up to about
+10 seconds. The log says the directory does not answer, at most once a minute.
 
 **Goes on:** open documents, with changes saved in the region's database and roles still checked; requests and
 new connections with a session this server saw the directory confirm within `OSWX_COLLAB_DIRECTORY_GRACE`

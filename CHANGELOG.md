@@ -13,11 +13,11 @@ protocol or the database; the change is listed here).
   turning an existing one-database server into a split one is not supported yet.
   - Settings `OSWX_COLLAB_DIRECTORY_DATABASE_URL`, `OSWX_COLLAB_REGION`, `OSWX_COLLAB_DIRECTORY_SECRET` and
     `OSWX_COLLAB_DIRECTORY_GRACE`; commands `region add` and `region list`, and `migrate --scope`.
-  - Protocol: `regions` in `GET /api/server`; `region` and `api_base` on organisations; `region` when
+  - Protocol: `regions` (with `accepting`) in `GET /api/server`; `region` and `api_base` on organisations; `region` when
     creating one; 421 `wrong_region`; `"joined": false` from registering with an invite;
     `GET /api/me/export/region`; `directory` in `GET /api/ready`.
   - While the directory cannot be reached, open documents go on and recently confirmed sessions work for the
-    grace (5 minutes by default); the rest is 503 `busy` (WebSocket 4408), never a sign-out.
+    grace (5 minutes by default); the rest is 503 `busy` (WebSocket 4408), never a sign-out, within about 10 s.
   - Metrics `oswx_collab_directory_index_oldest_seconds` and `oswx_collab_directory_tail_oldest_seconds`.
   - Events `owner_promoted` and `org_ownerless`, for an organisation whose last owner's account was deleted
     all the same.

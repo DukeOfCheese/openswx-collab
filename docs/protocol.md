@@ -20,7 +20,7 @@ in `detail`; they say so below). Times are float seconds since the epoch; ids ar
 |---|---|
 | `GET /api/health` | `{"ok": true}` while the process serves; a few connections are kept for it alone when the server is full |
 | `GET /api/ready` | 200 `{"ok": true}` when the database and the storage answer and the journal writer runs, else 503 `{"ok": false}`. A [split server](#a-split-server-regions) adds `directory` (`true` or `false`: whether its directory answers), which does not decide the status |
-| `GET /api/server` | `{name, version, protocol, registration, oauth, email, edition, regions}`: registration mode (`first_user`, `invite`, `open`), sign-in providers, whether it can send email, protocol version (2); an extension may add fields, and its keys win over these (`edition` is `core` without one). `regions` is `[{id, name, api_base}]` on a [split server](#a-split-server-regions) and `[]` with one database |
+| `GET /api/server` | `{name, version, protocol, registration, oauth, email, edition, regions}`: registration mode (`first_user`, `invite`, `open`), sign-in providers, whether it can send email, protocol version (2); an extension may add fields, and its keys win over these (`edition` is `core` without one). `regions` is `[{id, name, api_base, accepting}]` on a [split server](#a-split-server-regions) and `[]` with one database; `accepting` is `false` for a region that takes no new organisations |
 | `GET /metrics` | Prometheus text, only with `Authorization: Bearer <OSWX_COLLAB_METRICS_TOKEN>` (401 without it); 404 when no token is set |
 | `POST /api/auth/register` `{email, password, name, invite?}` | → `{token, user}`; a [split server](#a-split-server-regions) may add `"joined": false` |
 | `POST /api/auth/login` `{email, password}` · `POST /api/auth/logout` · `GET/PATCH /api/me` | `GET /api/me` may carry keys an extension adds (a client ignores keys it does not know); the server's own keys are never replaced by them. `GET /api/me` (not `PATCH`) has `orgs`, the list `GET /api/orgs` answers |
@@ -94,7 +94,8 @@ database there are no regions: `regions` is `[]`, `region` and `api_base` are `n
   second after they were removed, or it was deleted, another region may still answer a former member 421.)
   Project, folder, document and invite ids of another region are 404.
 - **Creating an organisation.** `region` is an `id` from `regions`; without it, the region of the server you
-  asked. A region that takes no new organisations is 409, also when you named none. For another region than
+  asked. A region that takes no new organisations (`accepting` `false`: do not offer it) is 409, also when you
+  named none. For another region than
   the server's, `POST /api/orgs` answers 421 with the message `organisations of that region are created
   there`: send the same request to its `api_base`.
 - **Invites.** An invite's link is on the `api_base` of its organisation's region, and only that region knows
@@ -107,7 +108,7 @@ database there are no regions: `regions` is `[]`, `region` and `api_base` are `n
 - Making a member an owner whose account has been deleted is 409 `that account has been deleted`.
 
 **When the directory is down.** A request the server cannot answer without it is 503 `the server is busy; try
-again`, and a WebSocket gets `error` `busy` and close 4408. **Neither is a sign-out:** keep the token and
+again`, after up to about 10 seconds, and a WebSocket gets `error` `busy` and close 4408. **Neither is a sign-out:** keep the token and
 retry, with back-off. Open documents go on, and roles are still checked. A session the server saw confirmed
 recently (within its grace, 5 minutes unless set otherwise) still works for requests about this region's
 projects and documents. Signing in, registering, the lists of organisations (`/api/me`, `/api/orgs`),
