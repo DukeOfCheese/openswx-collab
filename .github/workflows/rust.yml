@@ -99,7 +99,8 @@ jobs:
         image: postgres:16
         env:
           POSTGRES_USER: collab
-          POSTGRES_PASSWORD: collab
+          # (Not a word the server's messages hold: tests assert that no error names the password.)
+          POSTGRES_PASSWORD: pgtest7f3a
           POSTGRES_DB: collab
         ports: ["5432:5432"]
         options: >-
@@ -127,7 +128,7 @@ jobs:
           exit 1
       - name: Test (PostgreSQL 16)
         env:
-          OSWX_TEST_DATABASE_URL: postgres://collab:collab@127.0.0.1:5432/collab
+          OSWX_TEST_DATABASE_URL: postgres://collab:pgtest7f3a@127.0.0.1:5432/collab
         # Four tests at a time: a test server holds up to six connections (a split one those to its
         # directory besides, and a test may start several), well inside the 400 allowed above.
         run: cargo test -p oswx-server --locked --no-fail-fast -- --test-threads=4
@@ -136,15 +137,16 @@ jobs:
     # the server's suite on split servers: every test server's accounts in a directory schema, its
     # organisations in a region's (what `tools/test_postgres_rust.py --split` runs)
     runs-on: ubuntu-latest
-    # (A split server opens and drops two schemas and more connections: the suite takes over twice
-    # as long as in `postgres`.)
+    # (A split server opens and drops two schemas and more connections, so the suite is slower here
+    # than in `postgres`: 39.5 minutes on a first run.)
     timeout-minutes: 90
     services:
       postgres:
         image: postgres:16
         env:
           POSTGRES_USER: collab
-          POSTGRES_PASSWORD: collab
+          # (Not a word the server's messages hold: tests assert that no error names the password.)
+          POSTGRES_PASSWORD: pgtest7f3a
           POSTGRES_DB: collab
         ports: ["5432:5432"]
         options: >-
@@ -173,7 +175,7 @@ jobs:
           exit 1
       - name: Test (PostgreSQL 16, split)
         env:
-          OSWX_TEST_DATABASE_URL: postgres://collab:collab@127.0.0.1:5432/collab
+          OSWX_TEST_DATABASE_URL: postgres://collab:pgtest7f3a@127.0.0.1:5432/collab
           OSWX_TEST_SPLIT: "1"
         run: cargo test -p oswx-server --locked --no-fail-fast -- --test-threads=3
 
