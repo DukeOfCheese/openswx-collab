@@ -108,7 +108,7 @@ database there are no regions: `regions` is `[]`, `region` and `api_base` are `n
 - Making a member an owner whose account has been deleted is 409 `that account has been deleted`.
 
 **When the directory is down.** A request the server cannot answer without it is 503 `the server is busy; try
-again`, after up to about 10 seconds, and a WebSocket gets `error` `busy` and close 4408. **Neither is a sign-out:** keep the token and
+again`, usually within about 10 seconds, and a WebSocket gets `error` `busy` and close 4408. **Neither is a sign-out:** keep the token and
 retry, with back-off. Open documents go on, and roles are still checked. A session the server saw confirmed
 recently (within its grace, 5 minutes unless set otherwise) still works for requests about this region's
 projects and documents. Signing in, registering, the lists of organisations (`/api/me`, `/api/orgs`),

@@ -750,7 +750,7 @@ minute to reach running servers.
 ### When the directory cannot be reached
 
 `GET /api/ready` stays 200 with `"directory": false`, so that a load balancer does not take servers out and
-close the documents open on them. A request that needs the directory is answered 503 `busy` after up to about
+close the documents open on them. A request that needs the directory is answered 503 `busy`, usually within
 10 seconds. The log says the directory does not answer, at most once a minute.
 
 **Goes on:** open documents, with changes saved in the region's database and roles still checked; requests and
@@ -866,7 +866,8 @@ SELECT id, email FROM users WHERE deleted_at IS NULL AND id IN ('<id>', '<id>');
 ```
 
 Each one found had been deleted. There is no command that deletes an account: stop each with
-`openswx-collab-server disable-account <email>`.
+`openswx-collab-server disable-account <email>`. This cannot find an account that no region had a copy of, or whose
+deletion had reached no region before the restore: those are fully back, and their owners have to delete them again.
 
 **What stays behind in the directory's list of organisations.** It is only written when something changes.
 By itself the server repairs just this: an organisation the directory holds as still being made is listed, if

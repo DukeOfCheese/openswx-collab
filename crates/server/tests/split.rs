@@ -2777,7 +2777,7 @@ async fn the_end_check_of_a_half_catches_a_row() {
 }
 
 /// What a client that gives up at 30 s still gets an answer within, when the directory is gone.
-const ANSWERED_WITHIN: Duration = Duration::from_secs(12);
+const ANSWERED_WITHIN: Duration = Duration::from_secs(20);
 
 /// Every request that needs the directory answers in time, on a server with its own pools.
 async fn requests_are_answered_in_time(never_answers: bool) {

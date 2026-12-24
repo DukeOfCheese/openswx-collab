@@ -17,7 +17,7 @@ protocol or the database; the change is listed here).
     creating one; 421 `wrong_region`; `"joined": false` from registering with an invite;
     `GET /api/me/export/region`; `directory` in `GET /api/ready`.
   - While the directory cannot be reached, open documents go on and recently confirmed sessions work for the
-    grace (5 minutes by default); the rest is 503 `busy` (WebSocket 4408), never a sign-out, within about 10 s.
+    grace (5 minutes by default); the rest is 503 `busy` (WebSocket 4408), never a sign-out, usually within 10 s.
   - Metrics `oswx_collab_directory_index_oldest_seconds` and `oswx_collab_directory_tail_oldest_seconds`.
   - Events `owner_promoted` and `org_ownerless`, for an organisation whose last owner's account was deleted
     all the same.
