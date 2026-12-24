@@ -28,6 +28,13 @@ pub enum ApiError {
     Forbidden(&'static str),
     /// 409 with the message.
     Conflict(String),
+    /// 421 `wrong_region`: what was asked for is another region's, whose servers are at
+    /// `api_base`. Only for what the caller may know of. `message` is [`WRONG_REGION`] or
+    /// [`CREATED_THERE`].
+    WrongRegion {
+        api_base: String,
+        message: &'static str,
+    },
     /// 409 whose `detail` is this JSON object rather than a string (as some Python 409s are, e.g.
     /// `{"message": "upload these blobs first", "blobs": [...]}`). Its [`ApiError::detail`] is the
     /// object's `message`.
@@ -71,6 +78,7 @@ impl ApiError {
             Self::Unauthorized | Self::WrongCredentials => StatusCode::UNAUTHORIZED,
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::Conflict(_) | Self::ConflictWith(_) => StatusCode::CONFLICT,
+            Self::WrongRegion { .. } => StatusCode::MISDIRECTED_REQUEST,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::PaymentRequired(_) => StatusCode::PAYMENT_REQUIRED,
@@ -96,6 +104,7 @@ impl ApiError {
             Self::WrongCredentials => "wrong_credentials",
             Self::Forbidden(_) => "forbidden",
             Self::Conflict(_) | Self::ConflictWith(_) => "conflict",
+            Self::WrongRegion { .. } => "wrong_region",
             Self::BadRequest(_) => "bad_request",
             Self::Unprocessable(_) => "unprocessable",
             Self::PaymentRequired(_) | Self::Refused(_) => "refused_by_extension",
@@ -113,6 +122,7 @@ impl ApiError {
     pub fn detail(&self) -> &str {
         match self {
             Self::Unauthorized => "sign in first",
+            Self::WrongRegion { message, .. } => message,
             Self::WrongCredentials => "wrong email address or password",
             Self::NotFound(m) | Self::Forbidden(m) | Self::Busy(m) | Self::Unavailable(m) => m,
             Self::Conflict(m)
@@ -143,6 +153,12 @@ impl ApiError {
 /// store: refused on both databases, so that they hold the same.
 pub const ZERO_CHARACTER: &str = "text must not contain the zero character";
 
+/// The message of 421 `wrong_region` about an organisation there is.
+pub const WRONG_REGION: &str = "this organisation is in another region";
+
+/// The message of 421 `wrong_region` for making an organisation in another region.
+pub const CREATED_THERE: &str = "organisations of that region are created there";
+
 /// What a request is told when the database ended its transaction in favour of another one.
 pub const TRY_AGAIN: &str = "another request changed the same thing at the same moment; try again";
 
@@ -155,6 +171,7 @@ pub const BUSY: &str = "the server is busy; try again";
 impl<E: Into<anyhow::Error>> From<E> for ApiError {
     /// 500, except for what the database says about itself rather than about a fault:
     ///
+    /// - the directory's events stayed locked: 503 [`BUSY`];
     /// - two transactions got in each other's way, or one waited too long for the other's lock
     ///   ([`crate::store::is_conflict`]): nothing was written and the request can be sent again,
     ///   409 [`TRY_AGAIN`];
@@ -164,6 +181,16 @@ impl<E: Into<anyhow::Error>> From<E> for ApiError {
     ///   path, say), which is the request's fault: 422 [`ZERO_CHARACTER`].
     fn from(err: E) -> Self {
         let err = err.into();
+        // (Not logged here: the sessions say it, once in a while rather than per request.)
+        if err.is::<crate::sessions::DirectoryDown>() {
+            return Self::Unavailable(BUSY);
+        }
+        // (Every change to an account takes this lock: waiting for it is the server being busy,
+        // not two requests changing one thing.)
+        if err.is::<crate::directory::events::EventsLocked>() {
+            tracing::warn!("a request waited too long: {err:#}");
+            return Self::Unavailable(BUSY);
+        }
         if crate::store::is_zero_character(&err) {
             return Self::Unprocessable(ZERO_CHARACTER.into());
         }
@@ -202,6 +229,16 @@ impl IntoResponse for ApiError {
                 return (
                     refusal.status,
                     Json(serde_json::json!({ "detail": detail })),
+                )
+                    .into_response();
+            }
+            Self::WrongRegion { api_base, message } => {
+                return (
+                    self.status(),
+                    Json(serde_json::json!({
+                        "detail": {"code": "wrong_region", "message": message,
+                                   "api_base": api_base}
+                    })),
                 )
                     .into_response();
             }

@@ -99,7 +99,8 @@ jobs:
         image: postgres:16
         env:
           POSTGRES_USER: collab
-          POSTGRES_PASSWORD: collab
+          # (Not a word the server's messages hold: tests assert that no error names the password.)
+          POSTGRES_PASSWORD: pgtest7f3a
           POSTGRES_DB: collab
         ports: ["5432:5432"]
         options: >-
@@ -108,12 +109,75 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Allow the connections of split servers
+        # As tools/test_postgres_rust.py does: tests of split servers run in this job too (two servers
+        # hold 33 connections at their peak, while the second starts), too many for the default 100
+        # with four tests at a time. (Read at PostgreSQL's start.)
+        run: |
+          docker exec "${{ job.services.postgres.id }}" \
+            psql -U collab -c "ALTER SYSTEM SET max_connections = 400"
+          docker restart "${{ job.services.postgres.id }}"
+          for _ in $(seq 1 60); do
+            if pg_isready -h 127.0.0.1 -U collab; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "PostgreSQL did not come back within a minute"
+          docker logs "${{ job.services.postgres.id }}"
+          exit 1
       - name: Test (PostgreSQL 16)
         env:
-          OSWX_TEST_DATABASE_URL: postgres://collab:collab@127.0.0.1:5432/collab
-        # Four tests at a time: each test server holds up to six connections (and a test may start
-        # two servers), well inside the service's default max_connections of 100.
+          OSWX_TEST_DATABASE_URL: postgres://collab:pgtest7f3a@127.0.0.1:5432/collab
+        # Four tests at a time: a test server holds up to six connections (a split one those to its
+        # directory besides, and a test may start several), well inside the 400 allowed above.
         run: cargo test -p oswx-server --locked --no-fail-fast -- --test-threads=4
+
+  postgres-split:
+    # the server's suite on split servers: every test server's accounts in a directory schema, its
+    # organisations in a region's (what `tools/test_postgres_rust.py --split` runs)
+    runs-on: ubuntu-latest
+    # (A split server opens and drops two schemas and more connections, so the suite is slower here
+    # than in `postgres`: 39.5 minutes on a first run.)
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: collab
+          # (Not a word the server's messages hold: tests assert that no error names the password.)
+          POSTGRES_PASSWORD: pgtest7f3a
+          POSTGRES_DB: collab
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U collab" --health-interval 5s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Allow the connections of split servers
+        # As tools/test_postgres_rust.py does: a split server holds the directory's connections
+        # besides its region's, and some tests start several servers (two hold 33 connections at
+        # their peak, while the second starts, so 400 is ample for three tests at a time). (Read at
+        # PostgreSQL's start.)
+        run: |
+          docker exec "${{ job.services.postgres.id }}" \
+            psql -U collab -c "ALTER SYSTEM SET max_connections = 400"
+          docker restart "${{ job.services.postgres.id }}"
+          for _ in $(seq 1 60); do
+            if pg_isready -h 127.0.0.1 -U collab; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "PostgreSQL did not come back within a minute"
+          docker logs "${{ job.services.postgres.id }}"
+          exit 1
+      - name: Test (PostgreSQL 16, split)
+        env:
+          OSWX_TEST_DATABASE_URL: postgres://collab:pgtest7f3a@127.0.0.1:5432/collab
+          OSWX_TEST_SPLIT: "1"
+        run: cargo test -p oswx-server --locked --no-fail-fast -- --test-threads=3
 
   s3:
     # The storage tests again, with every test server keeping its files in a real S3-compatible

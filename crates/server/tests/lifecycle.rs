@@ -524,6 +524,7 @@ async fn deleting_an_account_keeps_the_work_and_frees_the_address() {
         delete_me(&server, &bob, confirmed()).await,
         (StatusCode::NO_CONTENT, Value::Null)
     );
+    server.drained().await;
     // signed out everywhere, open documents included
     assert_eq!(server.get("/api/me", Some(&bob)).await.0, 401);
     assert_eq!(b.closed().await, (4401, "sign in again".to_owned()));
@@ -568,7 +569,9 @@ async fn deleting_an_account_keeps_the_work_and_frees_the_address() {
 
     // the row is emptied, not removed
     let store = &server.state.store;
-    let row = store
+    let row = server
+        .state
+        .accounts
         .user_by_id(&bob_id)
         .await
         .unwrap()
@@ -579,7 +582,9 @@ async fn deleting_an_account_keeps_the_work_and_frees_the_address() {
     assert!(row.disabled && row.deleted_at.is_some());
     assert!(!row.is_server_admin && !row.email_verified);
     assert!(
-        store
+        server
+            .state
+            .accounts
             .session_by_hash(&token_hash(&bob))
             .await
             .unwrap()
@@ -639,6 +644,7 @@ async fn an_account_cannot_leave_an_organisation_or_the_server_without_an_owner(
         )
         .await;
     assert_eq!(status, 200);
+    server.drained().await;
     // the server's only admin, while others exist
     assert_eq!(
         delete_me(&server, &world.admin, confirmed()).await,
@@ -652,7 +658,7 @@ async fn an_account_cannot_leave_an_organisation_or_the_server_without_an_owner(
     assert_eq!(server.get("/api/me", Some(&world.admin)).await.0, 200);
     let row = server
         .state
-        .store
+        .accounts
         .user_by_id(&world.admin_id)
         .await
         .unwrap()
@@ -687,7 +693,10 @@ async fn a_deleted_account_cannot_be_deleted_again_or_used() {
         assert_eq!(server.get("/api/me/export", Some(token)).await.0, 401);
         assert_eq!(server.get("/api/orgs", Some(token)).await.0, 401);
     }
-    assert_eq!(server.state.hub.recorded().len(), 1, "one drop_account");
+    // (Split: the region's tail closes the same connections again.)
+    if server.state.directory.is_none() {
+        assert_eq!(server.state.hub.recorded().len(), 1, "one drop_account");
+    }
 }
 
 #[tokio::test]
@@ -783,7 +792,7 @@ async fn account_deletion_refuses_what_it_should_not_trust() {
     assert!(
         server
             .state
-            .store
+            .accounts
             .user_by_id(&bob_id)
             .await
             .unwrap()
@@ -801,7 +810,7 @@ async fn an_account_without_a_password_needs_a_recent_sign_in_to_be_deleted() {
     let world = World::new(&server).await.unwrap();
     let (bob, bob_id) = world.editor(&server, "bob@example.com").await;
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE users SET password_hash = NULL WHERE id = '{bob_id}'"
         ))
         .await;
@@ -816,7 +825,7 @@ async fn an_account_without_a_password_needs_a_recent_sign_in_to_be_deleted() {
     // A session of the last ten minutes will do (made by hand: the account has no password).
     let fresh = "a-fresh-session-token";
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, label) \
              VALUES ('{}', '{bob_id}', {}, {}, '')",
             token_hash(fresh),
@@ -893,6 +902,7 @@ async fn deleting_an_account_records_every_departure_first() {
     lock(&recorder.events).clear();
 
     assert_eq!(delete_me(&server, &bob, confirmed()).await.0, 204);
+    server.tailed().await;
     let rows = server
         .db()
         .store()
@@ -933,6 +943,7 @@ async fn an_export_whose_event_cannot_be_written_is_not_made() {
     server.sql("DELETE FROM event_outbox").await;
     let paths = [
         "/api/me/export".to_owned(),
+        "/api/me/export/region".to_owned(),
         format!("/api/orgs/{}/export", world.org),
     ];
     flaky.fail_commit(true);
@@ -962,7 +973,7 @@ async fn a_commit_that_may_have_failed_still_closes_the_accounts_connections() {
     // It did not: the account is whole and signs in.
     let row = server
         .state
-        .store
+        .accounts
         .user_by_id(&bob_id)
         .await
         .unwrap()
@@ -973,6 +984,30 @@ async fn a_commit_that_may_have_failed_still_closes_the_accounts_connections() {
 }
 
 // ------------------------------------------------------------------ your own data
+
+/// Everything an account's export holds, gathered as a client of a split server gathers it: its
+/// region's part is asked for on its own.
+async fn my_export(server: &TestServer, token: &str) -> (StatusCode, Value) {
+    let (status, mut data) = server.get("/api/me/export", Some(token)).await;
+    if server.state.directory.is_some() && status == 200 {
+        let (status, part) = server.get("/api/me/export/region", Some(token)).await;
+        if status != 200 {
+            return (status, part);
+        }
+        for key in ["projects", "versions_you_named", "changes_you_made"] {
+            data[key] = part[key].clone();
+        }
+        // Organisations are merged by id, the region's entry winning (it says since when).
+        let mine = data["organisations"].as_array_mut().expect("a list");
+        for org in part["organisations"].as_array().expect("a list") {
+            match mine.iter_mut().find(|held| held["id"] == org["id"]) {
+                Some(held) => *held = org.clone(),
+                None => mine.push(org.clone()),
+            }
+        }
+    }
+    (status, data)
+}
 
 #[tokio::test]
 async fn your_own_data_export() {
@@ -1000,8 +1035,11 @@ async fn your_own_data_export() {
         .await;
     assert_eq!(status, 201);
 
-    let (status, data) = server.get("/api/me/export", Some(&bob)).await;
+    let (status, data) = my_export(&server, &bob).await;
     assert_eq!(status, 200, "{data}");
+    if server.state.directory.is_none() {
+        assert_eq!(data["regions"], json!([]));
+    }
     assert_eq!(data["account"]["id"], bob_id.as_str());
     assert_eq!(data["account"]["email"], "bob@example.com");
     assert_eq!(data["account"]["name"], "Bob");
@@ -1073,7 +1111,7 @@ async fn your_own_data_export_is_read_a_page_at_a_time_and_misses_nothing() {
         }
     }
     expected.sort();
-    let (status, data) = server.get("/api/me/export", Some(&world.admin)).await;
+    let (status, data) = my_export(&server, &world.admin).await;
     assert_eq!(status, 200);
     // by document, then seq
     let got: Vec<(String, i64)> = data["changes_you_made"]
@@ -2368,6 +2406,7 @@ async fn exports_are_not_to_be_cached_and_head_starts_none() {
     let http = reqwest::Client::new();
     let paths = [
         "/api/me/export".to_owned(),
+        "/api/me/export/region".to_owned(),
         format!("/api/orgs/{}/export", world.org),
     ];
     server.drained().await;
@@ -2407,7 +2446,10 @@ async fn exports_are_not_to_be_cached_and_head_starts_none() {
         r.bytes().await.unwrap();
     }
     server.drained().await;
-    assert_eq!(recorder.event_types(), ["account_exported", "org_exported"]);
+    assert_eq!(
+        recorder.event_types(),
+        ["account_exported", "account_exported", "org_exported"]
+    );
 }
 
 #[tokio::test]

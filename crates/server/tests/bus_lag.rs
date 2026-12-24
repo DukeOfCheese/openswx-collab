@@ -33,7 +33,7 @@ async fn closed_within(live: &mut Live, secs: f64) -> (u16, String) {
 
 async fn delete_session(server: &TestServer, token: &str) {
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "DELETE FROM sessions WHERE token_hash = '{}'",
             token_hash(token)
         ))

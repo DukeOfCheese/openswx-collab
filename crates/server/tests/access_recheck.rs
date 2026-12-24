@@ -21,7 +21,11 @@ async fn recheck(server: &TestServer) -> usize {
     server
         .state
         .hub
-        .recheck_access(&*server.state.store, server.state.clock.now())
+        .recheck_access(
+            &*server.state.accounts,
+            &*server.state.store,
+            server.state.clock.now(),
+        )
         .await
 }
 
@@ -34,7 +38,7 @@ async fn a_session_ended_in_the_database_is_closed_by_a_recheck() {
     let (server, _flaky, world, doc) = setup().await;
     let mut ada = Live::connect(&server, &doc, &world.admin).await;
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "DELETE FROM sessions WHERE token_hash = '{}'",
             token_hash(&world.admin)
         ))
@@ -88,7 +92,7 @@ async fn a_recheck_that_cannot_read_closes_nobody() {
     assert_eq!(ada.change(edit(), vec![], vec![]).await.seq(), 1);
     flaky.fail_project_reads(false);
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "DELETE FROM sessions WHERE token_hash = '{}'",
             token_hash(&world.admin)
         ))
@@ -105,7 +109,7 @@ async fn an_expired_session_is_closed() {
     let (server, _flaky, world, doc) = setup().await;
     let mut ada = Live::connect(&server, &doc, &world.admin).await;
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE sessions SET expires_at = 1 WHERE token_hash = '{}'",
             token_hash(&world.admin)
         ))
@@ -114,13 +118,28 @@ async fn an_expired_session_is_closed() {
     assert_eq!(ada.closed().await, (4401, "sign in again".to_owned()));
 }
 
+/// What the recheck reads is remembered: a session it finds gone (its message never came) is not
+/// trusted on, and so never gets a split server's grace either.
+#[tokio::test]
+async fn a_session_a_recheck_finds_gone_is_forgotten() {
+    let (server, _flaky, world, doc) = setup().await;
+    let mut ada = Live::connect(&server, &doc, &world.admin).await;
+    let path = format!("/api/projects/{}/documents", world.project);
+    let get = || server.get(&path, Some(&world.admin));
+    assert_eq!(get().await.0, reqwest::StatusCode::OK);
+    server.account_sql(&end_session(&world)).await;
+    assert_eq!(recheck(&server).await, 1);
+    assert_eq!(ada.closed().await.0, 4401);
+    assert_eq!(get().await.0, reqwest::StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn a_disabled_account_is_closed() {
     let (server, _flaky, world, doc) = setup().await;
     let (bob, _) = world.editor(&server, "bob@example.com").await;
     let mut bob = Live::connect(&server, &doc, &bob).await;
     server
-        .sql("UPDATE users SET disabled = TRUE WHERE email = 'bob@example.com'")
+        .account_sql("UPDATE users SET disabled = TRUE WHERE email = 'bob@example.com'")
         .await;
     assert_eq!(recheck(&server).await, 1);
     assert_eq!(bob.closed().await.0, 4401);
@@ -132,7 +151,7 @@ fn spawn_recheck(server: &TestServer) -> tokio::task::JoinHandle<usize> {
     tokio::spawn(async move {
         state
             .hub
-            .recheck_access(&*state.store, state.clock.now())
+            .recheck_access(&*state.accounts, &*state.store, state.clock.now())
             .await
     })
 }
@@ -157,7 +176,7 @@ async fn a_call_made_while_a_round_runs_gets_a_round_that_sees_what_changed_sinc
     // Round 1 has read (her session works) and is held before it closes.
     let first = spawn_recheck(&server);
     gate.until_waiting(1).await;
-    server.sql(&end_session(&world)).await;
+    server.account_sql(&end_session(&world)).await;
     let second = spawn_recheck(&server);
     settle().await;
     assert_eq!(
@@ -175,7 +194,7 @@ async fn a_call_made_while_a_round_runs_gets_a_round_that_sees_what_changed_sinc
 async fn calls_that_arrive_together_are_covered_by_one_round() {
     let (server, _flaky, world, doc) = setup().await;
     let mut ada = Live::connect(&server, &doc, &world.admin).await;
-    server.sql(&end_session(&world)).await;
+    server.account_sql(&end_session(&world)).await;
     let (a, b, c) = tokio::join!(recheck(&server), recheck(&server), recheck(&server));
     assert_eq!(a + b + c, 1);
     assert_eq!(ada.closed().await.0, 4401);
@@ -193,7 +212,7 @@ async fn a_round_that_was_cancelled_covers_nobody() {
     let b = spawn_recheck(&server);
     let c = spawn_recheck(&server);
     settle().await;
-    server.sql(&end_session(&world)).await;
+    server.account_sql(&end_session(&world)).await;
     a.abort();
     settle().await;
     // b's round is held at the gate, and cancelled there.
@@ -247,7 +266,7 @@ async fn access_is_rechecked_every_access_recheck_seconds() {
     let doc = world.document(&server, None, None, None).await;
     let mut ada = Live::connect(&server, &doc, &world.admin).await;
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "DELETE FROM sessions WHERE token_hash = '{}'",
             token_hash(&world.admin)
         ))

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::{LogCapture, TestServer};
+use common::{LogCapture, PASSWORD, TestServer, World, new_journal};
 use oswx_server::clock::Clock;
 use oswx_server::ext::{Context, Delivery, Event, Extensions};
 use oswx_server::jobs::{self, JobLease, LostJobLease};
@@ -17,6 +17,8 @@ use oswx_server::outbox::{self, OUTBOX_BATCH, OUTBOX_PAYLOAD_MAX, WARNED_MAX};
 use oswx_server::room::Gate;
 use oswx_server::state::AppState;
 use oswx_server::store::{NewOutboxRow, OutboxRow};
+use reqwest::StatusCode;
+use serde_json::json;
 
 fn row(kind: &'static str, source_id: Option<i64>) -> NewOutboxRow {
     NewOutboxRow {
@@ -732,4 +734,61 @@ async fn a_row_from_before_a_restart_waits_for_the_extension_to_start() {
     server.drained().await;
     assert_eq!(ext.taken.load(Ordering::SeqCst), 1);
     assert_eq!(ext.early.load(Ordering::SeqCst), 0);
+}
+
+/// An event's time is its request's, read before the request waited for anything: the events of
+/// one registration with an invite carry the same `created_at`.
+#[tokio::test]
+async fn the_events_of_a_registration_with_an_invite_carry_one_time() {
+    let clock = Clock::manual(1_000_000.0);
+    let kept = clock.clone();
+    let (server, flaky) = TestServer::start_flaky_full(
+        |_| {},
+        new_journal,
+        |s| {
+            s.ext = Arc::new(Recorder::default());
+            s.clock = kept;
+        },
+    )
+    .await;
+    let world = World::new(&server).await.unwrap();
+    let (status, invite) = server
+        .post(
+            &format!("/api/orgs/{}/invites", world.org),
+            Some(&world.admin),
+            json!({"email": "bob@example.com"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{invite}");
+    // (Split: the first account's event comes by the directory.)
+    server.tailed().await;
+    server.sql("DELETE FROM event_outbox").await;
+
+    flaky.user_gate.shut();
+    let registration = server.post(
+        "/api/auth/register",
+        None,
+        json!({"email": "bob@example.com", "password": PASSWORD, "invite": invite["token"]}),
+    );
+    let later = async {
+        flaky.user_gate.until_waiting(1).await;
+        clock.advance(10.0);
+        flaky.user_gate.open();
+    };
+    let ((status, body), ()) = tokio::join!(registration, later);
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    server.tailed().await;
+    // (A split server also has rows for the directory's index there; one database must not.)
+    let counted = if server.state.directory.is_some() {
+        "FROM event_outbox WHERE kind = 'event'"
+    } else {
+        "FROM event_outbox"
+    };
+    let events = format!("SELECT COUNT(*) {counted}");
+    assert_eq!(server.scalar::<i64>(&events).await, 3);
+    let times: i64 = server
+        .scalar(&format!("SELECT COUNT(DISTINCT created_at) {counted}"))
+        .await;
+    assert_eq!(times, 1);
 }

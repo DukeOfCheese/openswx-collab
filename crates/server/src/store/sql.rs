@@ -15,7 +15,7 @@ pub const HEALTH: &str = "SELECT 1";
 pub const APPLIED_MIGRATIONS: &str =
     "SELECT version, checksum FROM _sqlx_migrations WHERE success = $1 ORDER BY version";
 
-/// [`super::Store::user_count`]: every account, deleted and disabled ones included.
+/// [`super::AccountStore::user_count`]: every account, deleted and disabled ones included.
 pub const USER_COUNT: &str = "SELECT COUNT(*) FROM users";
 
 /// The columns of a [`super::User`], in order.
@@ -25,41 +25,86 @@ macro_rules! user_columns {
     };
 }
 
-/// [`super::Tx::insert_user`].
+/// [`super::AccountTx::insert_user`].
 pub const INSERT_USER: &str = concat!(
     "INSERT INTO users (",
     user_columns!(),
     ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"
 );
 
-/// [`super::Store::user_by_id`], [`super::Tx::user_by_id`].
+/// [`super::AccountStore::user_by_id`], [`super::AccountTx::user_by_id`],
+/// [`super::Store::person_by_id`], [`super::Tx::person_by_id`].
 pub const USER_BY_ID: &str = concat!("SELECT ", user_columns!(), " FROM users WHERE id = $1");
 
-/// [`super::Store::user_by_email`], [`super::Tx::user_by_email`].
+/// [`super::AccountStore::user_by_email`], [`super::AccountTx::user_by_email`].
 pub const USER_BY_EMAIL: &str = concat!("SELECT ", user_columns!(), " FROM users WHERE email = $1");
 
-/// [`super::Tx::set_user_name`].
+/// [`super::AccountTx::set_user_name`].
 pub const SET_USER_NAME: &str = "UPDATE users SET name = $2 WHERE id = $1";
 
-/// [`super::Tx::set_user_password`].
+/// [`super::AccountTx::set_user_password`].
 pub const SET_USER_PASSWORD: &str = "UPDATE users SET password_hash = $2 WHERE id = $1";
 
-/// [`super::Tx::set_user_email_verified`].
+/// [`super::AccountTx::set_user_email_verified`].
 pub const SET_USER_EMAIL_VERIFIED: &str = "UPDATE users SET email_verified = $2 WHERE id = $1";
 
-/// [`super::Tx::set_user_disabled`].
+/// [`super::AccountTx::set_user_disabled`].
 pub const SET_USER_DISABLED: &str = "UPDATE users SET disabled = $2 WHERE id = $1";
 
-/// [`super::Tx::set_user_admin`].
+/// [`super::AccountTx::set_user_admin`].
 pub const SET_USER_ADMIN: &str = "UPDATE users SET is_server_admin = $2 WHERE id = $1";
 
 /// The extension's migrations a database has had, in order.
 pub const EXTENSION_MIGRATIONS: &str =
-    "SELECT version, checksum FROM extension_migrations ORDER BY version";
+    "SELECT version, checksum, scope FROM extension_migrations ORDER BY version";
+
+/// [`EXTENSION_MIGRATIONS`] of a database without migration 0005, which added the scope (and gave
+/// the rows there were this one).
+pub const EXTENSION_MIGRATIONS_UNSCOPED: &str =
+    "SELECT version, checksum, 'both' FROM extension_migrations ORDER BY version";
 
 /// Records one extension migration as applied, with the scope it declared.
 pub const INSERT_EXTENSION_MIGRATION: &str = "INSERT INTO extension_migrations (version, checksum, \
      applied_at, scope) VALUES ($1, $2, $3, $4)";
+
+/// [`crate::directory`]: every region, by id.
+pub const REGIONS: &str = "SELECT id, name, api_base, accepting FROM regions ORDER BY id";
+
+/// A new region; no row when there is one with this id.
+pub const INSERT_REGION: &str = "INSERT INTO regions (id, name, api_base, accepting) VALUES \
+     ($1, $2, $3, $4) ON CONFLICT (id) DO NOTHING";
+
+/// Changes a region: what is NULL stays.
+pub const UPDATE_REGION: &str = "UPDATE regions SET name = COALESCE($2, name), api_base = $3, \
+     accepting = COALESCE($4, accepting) WHERE id = $1";
+
+/// How far a region has read the directory's events, from the start when it is new.
+pub const INSERT_REGION_CURSOR: &str = "INSERT INTO region_cursors (region, last_id, moved_at) \
+     VALUES ($1, 0, $2) ON CONFLICT (region) DO NOTHING";
+
+/// The regions a database holds the cursor of (a region's own database: its one region).
+pub const DIRECTORY_CURSOR_REGIONS: &str = "SELECT region FROM directory_cursor ORDER BY region";
+
+/// Whether a database holds accounts of its own: what only a server with one database, or a
+/// directory, writes. (A region's copies of members have no password, session or identity.)
+pub const HAS_OWN_ACCOUNTS: &str = "SELECT EXISTS (SELECT 1 FROM users WHERE password_hash IS NOT NULL) \
+     OR EXISTS (SELECT 1 FROM sessions) OR EXISTS (SELECT 1 FROM oauth_identities)";
+
+/// Whether a database holds organisations of its own, which a directory never does.
+pub const HAS_OWN_ORGS: &str = "SELECT EXISTS (SELECT 1 FROM orgs)";
+
+/// (PostgreSQL only, as a split server is.) Held while a database is claimed for a region.
+pub const LOCK_DIRECTORY_CURSOR: &str = "LOCK TABLE directory_cursor IN EXCLUSIVE MODE";
+
+/// A region's cursor, from the start.
+pub const INSERT_DIRECTORY_CURSOR: &str = "INSERT INTO directory_cursor (region, last_id) VALUES \
+     ($1, 0) ON CONFLICT (region) DO NOTHING";
+
+/// (PostgreSQL only.) The two halves of the question whether two connections are to one database.
+pub const HOLD_DATABASE_LOCK: &str = "SELECT pg_advisory_xact_lock($1)";
+pub const TRY_DATABASE_LOCK: &str = "SELECT pg_try_advisory_xact_lock($1)";
+/// (PostgreSQL only.) The schema a connection's unqualified tables are made in.
+pub const CURRENT_SCHEMA: &str = "SELECT CAST(current_schema() AS text)";
 
 /// [`super::Store::job_lease`].
 pub const JOB_LEASE: &str =
@@ -97,88 +142,197 @@ pub const INSERT_OUTBOX: &str = "INSERT INTO event_outbox \
 /// [`super::Tx::delete_outbox`], completed by [`in_list`] with one placeholder per id.
 pub const DELETE_OUTBOX: &str = "DELETE FROM event_outbox WHERE id IN ";
 
-/// [`super::Tx::insert_session`].
+// ------------------------------------------------------------------ the directory's index
+
+/// [`super::Tx::apply_index`]: a member.
+pub const PUT_ACCOUNT_ORG: &str = "INSERT INTO account_orgs (user_id, org_id, role) \
+     VALUES ($1, $2, $3) ON CONFLICT (user_id, org_id) DO UPDATE SET role = excluded.role";
+
+/// ... one removed ...
+pub const DELETE_ACCOUNT_ORG: &str = "DELETE FROM account_orgs WHERE user_id = $1 AND org_id = $2";
+
+/// ... an organisation with its name and state ...
+pub const PUT_ORG_DIRECTORY: &str = "INSERT INTO org_directory (org_id, region, name, state, \
+     created_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (org_id) \
+     DO UPDATE SET name = excluded.name, state = excluded.state";
+
+/// ... its name alone ...
+pub const SET_ORG_DIRECTORY_NAME: &str = "UPDATE org_directory SET name = $2 WHERE org_id = $1";
+
+/// ... its state alone ...
+pub const SET_ORG_DIRECTORY_STATE: &str = "UPDATE org_directory SET state = $2 WHERE org_id = $1";
+
+/// ... and one deleted: its members' rows and its own.
+pub const DELETE_ACCOUNT_ORGS_OF_ORG: &str = "DELETE FROM account_orgs WHERE org_id = $1";
+pub const DELETE_ORG_DIRECTORY: &str = "DELETE FROM org_directory WHERE org_id = $1";
+
+/// [`super::AccountTx::activate_org`].
+pub const ACTIVATE_ORG: &str =
+    "UPDATE org_directory SET state = 'active' WHERE org_id = $1 AND state = 'creating'";
+
+/// [`super::AccountTx::forget_creating_org`].
+pub const DELETE_CREATING_ORG: &str =
+    "DELETE FROM org_directory WHERE org_id = $1 AND state = 'creating'";
+
+/// [`super::AccountStore::creating_orgs`].
+pub const CREATING_ORGS: &str = "SELECT org_id FROM org_directory WHERE state = 'creating' \
+     AND region = $1 AND created_at < $2 AND org_id > $3 ORDER BY org_id LIMIT $4";
+
+/// [`super::AccountStore::directory_orgs`].
+pub const DIRECTORY_ORGS: &str = "SELECT o.org_id AS id, o.name, mine.role, o.region, \
+     COUNT(everyone.user_id) AS members \
+     FROM org_directory o \
+     JOIN account_orgs mine ON mine.org_id = o.org_id \
+     JOIN account_orgs everyone ON everyone.org_id = o.org_id \
+     WHERE mine.user_id = $1 AND o.state <> 'creating' \
+     GROUP BY o.org_id, o.name, mine.role, o.region \
+     ORDER BY o.name, o.org_id";
+
+/// [`super::AccountStore::member_org_region`]. The membership is read first (the inner query
+/// runs once, before the outer): without one no organisation's row is looked at.
+pub const MEMBER_ORG_REGION: &str = "SELECT region FROM org_directory \
+     WHERE org_id = (SELECT org_id FROM account_orgs WHERE user_id = $1 AND org_id = $2) \
+     AND state <> 'creating'";
+
+/// [`super::AccountStore::account_regions`].
+pub const ACCOUNT_REGIONS: &str =
+    "SELECT region FROM account_regions WHERE user_id = $1 ORDER BY region";
+
+/// [`super::AccountTx::add_account_region`].
+pub const INSERT_ACCOUNT_REGION: &str =
+    "INSERT INTO account_regions (user_id, region) VALUES ($1, $2) ON CONFLICT DO NOTHING";
+
+/// [`super::AccountTx::set_region_cursor`].
+pub const SET_REGION_CURSOR: &str = "UPDATE region_cursors SET last_id = $2, moved_at = $3 \
+     WHERE region = $1 AND last_id < $2";
+
+/// [`super::AccountTx::prune_directory_events`].
+pub const PRUNE_DIRECTORY_EVENTS: &str = "DELETE FROM directory_events WHERE id IN \
+     (SELECT id FROM directory_events WHERE created_at < $1 \
+     AND id <= (SELECT COALESCE(MIN(last_id), 0) FROM region_cursors) ORDER BY id LIMIT $2)";
+
+/// [`super::AccountTx::orgs_owned_alone_indexed`]. (`users` is the accounts' own table here: a
+/// deleted owner still in the index is not counted.)
+pub const ORGS_OWNED_ALONE_INDEXED: &str = "SELECT o.org_id AS id, o.name, o.state, o.region \
+     FROM org_directory o \
+     JOIN account_orgs mine ON mine.org_id = o.org_id \
+     WHERE mine.user_id = $1 AND mine.role = $2 \
+     AND NOT EXISTS (SELECT 1 FROM account_orgs other JOIN users u ON u.id = other.user_id \
+     WHERE other.org_id = o.org_id AND other.role = $2 AND other.user_id <> $1 \
+     AND u.deleted_at IS NULL) \
+     ORDER BY o.name, o.org_id";
+
+/// [`super::Store::directory_cursor`].
+pub const DIRECTORY_CURSOR: &str = "SELECT last_id FROM directory_cursor WHERE region = $1";
+
+/// [`super::Tx::move_directory_cursor`].
+pub const MOVE_DIRECTORY_CURSOR: &str =
+    "UPDATE directory_cursor SET last_id = $3 WHERE region = $1 AND last_id = $2";
+
+/// [`super::Tx::next_owner`].
+pub const NEXT_OWNER: &str = "SELECT m.user_id FROM org_members m \
+     JOIN users u ON u.id = m.user_id \
+     WHERE m.org_id = $1 AND m.role = $2 AND u.deleted_at IS NULL \
+     ORDER BY u.disabled, m.created_at, m.user_id LIMIT 1";
+
+/// [`super::Tx::free_address_of_other_copies`].
+pub const FREE_COPY_ADDRESS: &str = "UPDATE users \
+     SET email = 'stale-' || id || '@deleted.invalid' WHERE email = $2 AND id <> $1";
+
+/// [`super::Tx::put_user_copy`]: the row, if there is none (two that copy one account at once
+/// make one) ...
+pub const INSERT_USER_COPY: &str = "INSERT INTO users (id, email, name, password_hash, \
+     is_server_admin, disabled, email_verified, created_at, deleted_at) \
+     VALUES ($1, $2, $3, NULL, $4, $5, $4, $6, $7) ON CONFLICT DO NOTHING";
+
+/// ... and what it says now.
+pub const UPDATE_USER_COPY: &str = "UPDATE users \
+     SET email = $2, name = $3, disabled = $4, deleted_at = $5 \
+     WHERE id = $1 AND deleted_at IS NULL";
+
+/// [`super::AccountTx::insert_session`].
 pub const INSERT_SESSION: &str = "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, label) \
      VALUES ($1, $2, $3, $4, $5)";
 
-/// [`super::Store::session_by_hash`].
+/// [`super::AccountStore::session_by_hash`].
 pub const SESSION_BY_HASH: &str = "SELECT token_hash, user_id, created_at, expires_at, label FROM sessions \
      WHERE token_hash = $1";
 
-/// [`super::Tx::delete_session`].
+/// [`super::AccountTx::delete_session`].
 pub const DELETE_SESSION: &str = "DELETE FROM sessions WHERE token_hash = $1";
 
-/// [`super::Tx::delete_user_sessions`].
-pub const DELETE_USER_SESSIONS: &str = "DELETE FROM sessions WHERE user_id = $1";
+/// [`super::AccountTx::delete_user_sessions`].
+pub const DELETE_USER_SESSIONS: &str =
+    "DELETE FROM sessions WHERE user_id = $1 RETURNING token_hash";
 
-/// [`super::Tx::delete_other_user_sessions`].
+/// [`super::AccountTx::delete_other_user_sessions`].
 pub const DELETE_OTHER_USER_SESSIONS: &str =
-    "DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2";
+    "DELETE FROM sessions WHERE user_id = $1 AND token_hash <> $2 RETURNING token_hash";
 
-/// [`super::Tx::delete_expired_user_sessions`].
+/// [`super::AccountTx::delete_expired_user_sessions`].
 pub const DELETE_EXPIRED_USER_SESSIONS: &str =
     "DELETE FROM sessions WHERE user_id = $1 AND expires_at < $2";
 
-/// [`super::Tx::insert_password_reset`].
+/// [`super::AccountTx::insert_password_reset`].
 pub const INSERT_PASSWORD_RESET: &str =
     "INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES ($1, $2, $3)";
 
-/// [`super::Store::password_reset_by_hash`].
+/// [`super::AccountStore::password_reset_by_hash`].
 pub const PASSWORD_RESET_BY_HASH: &str =
     "SELECT token_hash, user_id, expires_at FROM password_resets WHERE token_hash = $1";
 
-/// [`super::Tx::take_password_reset`]: deletes the row and answers it (`RETURNING` is in both
+/// [`super::AccountTx::take_password_reset`]: deletes the row and answers it (`RETURNING` is in both
 /// SQLite 3.35+ and PostgreSQL).
 pub const TAKE_PASSWORD_RESET: &str = "DELETE FROM password_resets WHERE token_hash = $1 \
      RETURNING token_hash, user_id, expires_at";
 
-/// [`super::Tx::delete_user_password_resets`].
+/// [`super::AccountTx::delete_user_password_resets`].
 pub const DELETE_USER_PASSWORD_RESETS: &str = "DELETE FROM password_resets WHERE user_id = $1";
 
-/// [`super::Tx::delete_expired_password_resets`].
+/// [`super::AccountTx::delete_expired_password_resets`].
 pub const DELETE_EXPIRED_PASSWORD_RESETS: &str =
     "DELETE FROM password_resets WHERE expires_at < $1";
 
 // ------------------------------------------------------------------ sign-in through a provider
 
-/// [`super::Store::oauth_identity`], [`super::Tx::oauth_identity`].
+/// [`super::AccountStore::oauth_identity`], [`super::AccountTx::oauth_identity`].
 pub const OAUTH_IDENTITY: &str = "SELECT provider, subject, user_id FROM oauth_identities \
      WHERE provider = $1 AND subject = $2";
 
-/// [`super::Store::user_identities`], [`super::Tx::user_identities`].
+/// [`super::AccountStore::user_identities`], [`super::AccountTx::user_identities`].
 pub const USER_IDENTITIES: &str = "SELECT provider, subject, user_id FROM oauth_identities \
      WHERE user_id = $1 ORDER BY provider, subject";
 
-/// [`super::Tx::insert_oauth_identity`].
+/// [`super::AccountTx::insert_oauth_identity`].
 pub const INSERT_OAUTH_IDENTITY: &str =
     "INSERT INTO oauth_identities (provider, subject, user_id) VALUES ($1, $2, $3)";
 
-/// [`super::Tx::delete_user_identities`].
+/// [`super::AccountTx::delete_user_identities`].
 pub const DELETE_USER_IDENTITIES: &str =
     "DELETE FROM oauth_identities WHERE user_id = $1 AND provider = $2";
 
-/// [`super::Tx::insert_oauth_state`].
+/// [`super::AccountTx::insert_oauth_state`].
 pub const INSERT_OAUTH_STATE: &str = "INSERT INTO oauth_states \
      (state_hash, provider, redirect_uri, invite, challenge, link_user_id, expires_at) \
      VALUES ($1, $2, $3, $4, $5, $6, $7)";
 
-/// [`super::Tx::take_oauth_state`].
+/// [`super::AccountTx::take_oauth_state`].
 pub const TAKE_OAUTH_STATE: &str = "DELETE FROM oauth_states WHERE state_hash = $1 \
      RETURNING state_hash, provider, redirect_uri, invite, challenge, link_user_id, expires_at";
 
-/// [`super::Tx::delete_expired_oauth_states`].
+/// [`super::AccountTx::delete_expired_oauth_states`].
 pub const DELETE_EXPIRED_OAUTH_STATES: &str = "DELETE FROM oauth_states WHERE expires_at < $1";
 
-/// [`super::Tx::insert_login_code`].
+/// [`super::AccountTx::insert_login_code`].
 pub const INSERT_LOGIN_CODE: &str = "INSERT INTO login_codes \
      (code_hash, user_id, challenge, link_provider, link_subject, link_email, expires_at) \
      VALUES ($1, $2, $3, $4, $5, $6, $7)";
 
-/// [`super::Tx::take_login_code`].
+/// [`super::AccountTx::take_login_code`].
 pub const TAKE_LOGIN_CODE: &str = "DELETE FROM login_codes WHERE code_hash = $1 \
      RETURNING code_hash, user_id, challenge, link_provider, link_subject, link_email, expires_at";
 
-/// [`super::Tx::delete_expired_login_codes`].
+/// [`super::AccountTx::delete_expired_login_codes`].
 pub const DELETE_EXPIRED_LOGIN_CODES: &str = "DELETE FROM login_codes WHERE expires_at < $1";
 
 // ------------------------------------------------------------------ organisations
@@ -768,44 +922,44 @@ pub const LIVE_NODES: &str = "SELECT node_id, address, state, started_at, seen_a
 /// [`super::Store::forget_old_nodes`].
 pub const FORGET_OLD_NODES: &str = "DELETE FROM nodes WHERE seen_at < $1";
 
-/// [`super::Tx::add_rate_count`]: one more attempt in a bucket (bind kind, key, bucket).
+/// [`super::AccountTx::add_rate_count`]: one more attempt in a bucket (bind kind, key, bucket).
 pub const ADD_RATE_COUNT: &str = "INSERT INTO rate_counts (kind, key, bucket, count) \
      VALUES ($1, $2, $3, 1) \
      ON CONFLICT (kind, key, bucket) DO UPDATE SET count = rate_counts.count + 1";
 
-/// [`super::Tx::rate_buckets`]: the buckets of a key from one on, oldest first.
+/// [`super::AccountTx::rate_buckets`]: the buckets of a key from one on, oldest first.
 pub const RATE_BUCKETS: &str = "SELECT bucket, count FROM rate_counts \
      WHERE kind = $1 AND key = $2 AND bucket >= $3 AND count > 0 ORDER BY bucket";
 
-/// [`super::Store::take_back_rate_count`].
+/// [`super::AccountStore::take_back_rate_count`].
 pub const TAKE_BACK_RATE_COUNT: &str = "UPDATE rate_counts SET count = count - 1 \
      WHERE kind = $1 AND key = $2 AND bucket = $3 AND count > 0";
 
-/// [`super::Store::delete_rate_key`].
+/// [`super::AccountStore::delete_rate_key`].
 pub const DELETE_RATE_KEY: &str = "DELETE FROM rate_counts WHERE kind = $1 AND key = $2";
 
-/// [`super::Store::rate_total`].
+/// [`super::AccountStore::rate_total`].
 pub const RATE_TOTAL: &str = "SELECT CAST(COALESCE(SUM(count), 0) AS BIGINT) FROM rate_counts \
      WHERE kind = $1 AND bucket >= $2";
 
-/// [`super::Store::sweep_rate_counts`].
+/// [`super::AccountStore::sweep_rate_counts`].
 pub const SWEEP_RATE_COUNTS: &str = "DELETE FROM rate_counts WHERE kind = $1 AND bucket < $2";
 
-/// [`super::Store::rate_count_rows`].
+/// [`super::AccountStore::rate_count_rows`].
 pub const RATE_COUNT_ROWS: &str = "SELECT COUNT(*) FROM rate_counts";
 
-/// [`super::Tx::count_failed_sign_in`]: one more failure unless the account is at its ceiling
+/// [`super::AccountTx::count_failed_sign_in`]: one more failure unless the account is at its ceiling
 /// (bind the id, the ceiling).
 pub const COUNT_FAILED_SIGN_IN: &str = "UPDATE users SET failed_sign_ins = failed_sign_ins + 1 \
      WHERE id = $1 AND failed_sign_ins < $2";
 
-/// [`super::Tx::clear_failed_sign_ins`].
+/// [`super::AccountTx::clear_failed_sign_ins`].
 pub const CLEAR_FAILED_SIGN_INS: &str = "UPDATE users SET failed_sign_ins = 0 WHERE id = $1";
 
-/// [`super::Store::failed_sign_ins`].
+/// [`super::AccountStore::failed_sign_ins`].
 pub const FAILED_SIGN_INS: &str = "SELECT failed_sign_ins FROM users WHERE id = $1";
 
-/// [`super::Tx::remember_sign_in_network`]: the upsert (bind user, network, time) ...
+/// [`super::AccountTx::remember_sign_in_network`]: the upsert (bind user, network, time) ...
 pub const REMEMBER_SIGN_IN_NETWORK: &str = "INSERT INTO sign_in_networks \
      (user_id, network, last_success_at) VALUES ($1, $2, $3) \
      ON CONFLICT (user_id, network) DO UPDATE SET last_success_at = $3";
@@ -819,11 +973,11 @@ pub const KEEP_RECENT_NETWORKS: &str = "DELETE FROM sign_in_networks WHERE user_
      AND network NOT IN (SELECT network FROM sign_in_networks WHERE user_id = $1 \
      ORDER BY last_success_at DESC, network LIMIT $2)";
 
-/// [`super::Store::sign_in_network_known`] (bind user, network, since).
+/// [`super::AccountStore::sign_in_network_known`] (bind user, network, since).
 pub const SIGN_IN_NETWORK_KNOWN: &str = "SELECT COUNT(*) FROM sign_in_networks \
      WHERE user_id = $1 AND network = $2 AND last_success_at >= $3";
 
-/// [`super::Store::forget_sign_in_networks`].
+/// [`super::AccountStore::forget_sign_in_networks`].
 pub const FORGET_SIGN_IN_NETWORKS: &str = "DELETE FROM sign_in_networks WHERE last_success_at < $1";
 
 /// [`super::Tx::node`].
@@ -839,18 +993,18 @@ pub const ORGS_OWNED_ALONE: &str = "SELECT o.id, o.name, o.created_at FROM orgs 
      AND (SELECT COUNT(*) FROM org_members w WHERE w.org_id = o.id AND w.role = $2) <= 1 \
      ORDER BY o.name, o.id";
 
-/// [`super::Tx::active_admin_count`] (bind `true`, `false`).
+/// [`super::AccountTx::active_admin_count`] (bind `true`, `false`).
 pub const ACTIVE_ADMIN_COUNT: &str =
     "SELECT COUNT(*) FROM users WHERE is_server_admin = $1 AND disabled = $2";
 
-/// [`super::Tx::other_active_user_count`] (bind the account, then `false`).
+/// [`super::AccountTx::other_active_user_count`] (bind the account, then `false`).
 pub const OTHER_ACTIVE_USER_COUNT: &str =
     "SELECT COUNT(*) FROM users WHERE disabled = $2 AND id <> $1";
 
 /// [`super::Tx::user_org_ids`].
 pub const USER_ORG_IDS: &str = "SELECT org_id FROM org_members WHERE user_id = $1 ORDER BY org_id";
 
-/// [`super::Tx::erase_user`]: the account's sign-in providers ...
+/// [`super::AccountTx::empty_account`]: the account's sign-in providers ...
 pub const DELETE_ALL_USER_IDENTITIES: &str = "DELETE FROM oauth_identities WHERE user_id = $1";
 
 /// ... its unused login codes ...
@@ -860,7 +1014,8 @@ pub const DELETE_USER_LOGIN_CODES: &str = "DELETE FROM login_codes WHERE user_id
 pub const DELETE_USER_SIGN_IN_NETWORKS: &str = "DELETE FROM sign_in_networks WHERE user_id = $1";
 
 /// ... its memberships ...
-pub const DELETE_USER_ORG_MEMBERS: &str = "DELETE FROM org_members WHERE user_id = $1";
+pub const DELETE_USER_ORG_MEMBERS: &str =
+    "DELETE FROM org_members WHERE user_id = $1 RETURNING org_id";
 
 /// ... its project roles ...
 pub const DELETE_USER_PROJECT_MEMBERS: &str = "DELETE FROM project_members WHERE user_id = $1";
@@ -868,7 +1023,8 @@ pub const DELETE_USER_PROJECT_MEMBERS: &str = "DELETE FROM project_members WHERE
 /// ... and the row itself, emptied (bind the id, the new address, the new name, `false`, `true`,
 /// the time).
 pub const ERASE_USER: &str = "UPDATE users SET email = $2, name = $3, password_hash = NULL, \
-     email_verified = $4, is_server_admin = $4, disabled = $5, deleted_at = $6 WHERE id = $1";
+     email_verified = $4, is_server_admin = $4, disabled = $5, \
+     deleted_at = COALESCE(deleted_at, $6) WHERE id = $1";
 
 /// [`super::Tx::org_document_ids`]: deleted documents included.
 pub const ORG_DOCUMENT_IDS: &str = "SELECT d.id FROM documents d \
@@ -892,7 +1048,7 @@ pub const USER_PROJECT_ROLES: &str = "SELECT p.id, p.name, p.org_id, pm.role, p.
      JOIN project_members pm ON pm.project_id = p.id \
      WHERE pm.user_id = $1 AND p.deleted_at IS NULL ORDER BY p.name, p.id";
 
-/// [`super::Store::user_sessions`].
+/// [`super::AccountStore::user_sessions`].
 pub const USER_SESSIONS: &str = "SELECT token_hash, user_id, created_at, expires_at, label \
      FROM sessions WHERE user_id = $1 ORDER BY created_at, token_hash";
 
@@ -939,17 +1095,62 @@ dialects! {
          WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' \
          AND table_name <> '_sqlx_migrations'";
 
-    /// [`crate::store::Tx::lock_accounts`]: on PostgreSQL an advisory lock held until the transaction
-    /// ends (the key is the bytes of `oswxacct`).
+    /// [`crate::store::AccountTx::lock_accounts`]: on PostgreSQL an advisory lock held until the
+    /// transaction ends (the key is the bytes of `oswxacct`).
     LOCK_ACCOUNTS:
         "SELECT 1",
         "SELECT pg_advisory_xact_lock(8030893919445410676)";
 
-    /// [`crate::store::Tx::lock_user`]. `NO KEY`: a row that only refers to the account (a session, a
-    /// membership) can still be inserted meanwhile.
+    /// [`crate::store::AccountTx::lock_user`], [`crate::store::Tx::lock_person`]. `NO KEY`: a row
+    /// that only refers to the account (a session, a membership) can still be inserted meanwhile.
     LOCK_USER:
         "SELECT id FROM users WHERE id = $1",
         "SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE";
+
+    /// [`crate::store::AccountTx::commit_and_chain`]. (On PostgreSQL the next transaction has
+    /// the characteristics of the last; the timeouts are the session's.)
+    COMMIT_AND_CHAIN:
+        "COMMIT; BEGIN IMMEDIATE",
+        "COMMIT AND CHAIN";
+
+    /// [`crate::store::AccountTx::try_lock_user`].
+    TRY_LOCK_USER:
+        "SELECT id FROM users WHERE id = $1",
+        "SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE SKIP LOCKED";
+
+    /// [`crate::store::AccountTx::lock_region_cursor`].
+    LOCK_REGION_CURSOR:
+        "SELECT region FROM region_cursors WHERE region = $1",
+        "SELECT region FROM region_cursors WHERE region = $1 FOR NO KEY UPDATE";
+
+    /// [`crate::store::AccountTx::insert_directory_events`]: one statement, so that the lock is held
+    /// for no round trip before the commit's. On PostgreSQL the row of `server_locks` is locked
+    /// first: no row of the insert exists, and no id is taken for one, until the materialized
+    /// query has answered. `$3` is a JSON array of `[kind, payload]` pairs.
+    INSERT_DIRECTORY_EVENTS:
+        "INSERT INTO directory_events (region, kind, payload, created_at) \
+         SELECT $1, json_extract(value, '$[0]'), json_extract(value, '$[1]'), $2 \
+         FROM json_each($3) ORDER BY key",
+        "WITH held AS MATERIALIZED \
+         (SELECT name FROM server_locks WHERE name = 'directory_events' FOR UPDATE) \
+         INSERT INTO directory_events (region, kind, payload, created_at) \
+         SELECT $1, e.pair ->> 0, e.pair ->> 1, $2 \
+         FROM held, json_array_elements($3::json) WITH ORDINALITY AS e (pair, n) ORDER BY e.n";
+
+    /// [`crate::store::AccountStore::directory_events_after`]: one row for each event, or one of
+    /// nulls when there is none, each with the last id the sequence has given out. (The sequence
+    /// itself: `pg_sequence_last_value` says nothing after `RESTART WITH`.)
+    DIRECTORY_EVENTS_AFTER:
+        "SELECT s.given, e.id, e.region, e.kind, e.payload, e.created_at FROM \
+         (SELECT COALESCE(MAX(seq), 0) AS given FROM sqlite_sequence \
+         WHERE name = 'directory_events') s \
+         LEFT JOIN (SELECT id, region, kind, payload, created_at FROM directory_events \
+         WHERE id > $1 ORDER BY id LIMIT $2) e ON TRUE ORDER BY e.id",
+        "SELECT s.given, e.id, e.region, e.kind, e.payload, e.created_at FROM \
+         (SELECT CASE WHEN is_called THEN last_value ELSE last_value - 1 END AS given \
+         FROM directory_events_id_seq) s \
+         LEFT JOIN (SELECT id, region, kind, payload, created_at FROM directory_events \
+         WHERE id > $1 ORDER BY id LIMIT $2) e ON TRUE ORDER BY e.id";
 
     /// [`crate::store::Tx::lock_org`].
     LOCK_ORG:

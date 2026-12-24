@@ -207,7 +207,13 @@ async fn disable_and_enable_account_commands() {
         let settings = settings(dir.path());
         async move {
             let db = Db::connect(&settings).await.unwrap();
-            let user = db.store().user_by_email(email).await.unwrap().unwrap();
+            let user = db
+                .accounts()
+                .unwrap()
+                .user_by_email(email)
+                .await
+                .unwrap()
+                .unwrap();
             db.close().await;
             user.disabled
         }
@@ -348,14 +354,14 @@ fn migrate_and_db_status_say_where_the_schema_is() {
     assert!(!dir.path().join("not").exists());
     // (With upgrading at start turned off: `migrate` is the way to do it then.)
     let manual = [("OSWX_COLLAB_AUTO_MIGRATE", "0")];
-    assert_eq!(ok(dir.path(), &["migrate"], &manual), "schema none -> 8");
+    assert_eq!(ok(dir.path(), &["migrate"], &manual), "schema none -> 10");
     assert_eq!(
         ok(dir.path(), &["migrate"], &manual),
-        "schema 8: up to date"
+        "schema 10: up to date"
     );
     assert_eq!(
         ok(dir.path(), &["db-status"], &manual),
-        "database at 8; this server needs 8"
+        "database at 10; this server needs 10"
     );
     // A database of some other program: refused, with why, and nothing is changed.
     let other = TempDir::new().unwrap();
@@ -383,7 +389,8 @@ async fn create_admin_and_reset_password_set_what_they_say() {
     );
     let db = Db::connect(&settings(dir.path())).await.unwrap();
     let ada = db
-        .store()
+        .accounts()
+        .unwrap()
         .user_by_email("ada@example.com")
         .await
         .unwrap()
@@ -411,7 +418,7 @@ async fn create_admin_and_reset_password_set_what_they_say() {
          (set OSWX_COLLAB_CLUSTER_SECRET, the same as the server's, to lift it from here)"
     );
     let db = Db::connect(&settings(dir.path())).await.unwrap();
-    let store = db.store();
+    let store = db.accounts().unwrap();
     assert_eq!(store.user_count().await.unwrap(), 1);
     let ada = store
         .user_by_email("ada@example.com")
@@ -1243,4 +1250,70 @@ async fn a_second_signal_stops_the_server_at_once() {
         server.logged()
     );
     drop(stuck);
+}
+
+/// A misspelt parameter of a database URL is warned about by name; its value (a password, as
+/// often as not) is nowhere, though the driver logs it itself. (Port 1: nothing listens.)
+#[test]
+fn a_misspelt_parameter_of_a_database_url_is_named_without_its_value() {
+    let dir = TempDir::new().unwrap();
+    let url = "postgres://ada@127.0.0.1:1/db?Password=Hunter2Hunter2";
+    for level in ["info", "trace,sqlx_postgres::options::parse=trace"] {
+        let ran = run(
+            dir.path(),
+            &["db-status"],
+            &[
+                ("OSWX_COLLAB_DATABASE_URL", url),
+                ("OSWX_COLLAB_LOG_LEVEL", level),
+            ],
+        );
+        assert_eq!(ran.code, Some(1), "{}", ran.err);
+        assert!(!ran.err.contains("Hunter2"), "{}", ran.err);
+        assert!(!ran.out.contains("Hunter2"), "{}", ran.out);
+        let warned: Vec<_> = ran
+            .err
+            .lines()
+            .filter(|l| l.contains("does not know"))
+            .collect();
+        assert_eq!(warned.len(), 1, "{}", ran.err);
+        assert!(
+            warned[0].contains("OSWX_COLLAB_DATABASE_URL") && warned[0].ends_with("Password"),
+            "{}",
+            warned[0]
+        );
+    }
+}
+
+/// `region` and `migrate --scope` as they are typed. With one database there are no regions and
+/// no halves: each is refused (1), not misread (2), and nothing is made.
+#[test]
+fn region_and_scope_need_a_split_server() {
+    let dir = TempDir::new().unwrap();
+    for args in [
+        &[
+            "region",
+            "add",
+            "us-1",
+            "--api-base",
+            "https://us.example.com",
+            "--name",
+            "United States",
+            "--accepting",
+            "false",
+        ][..],
+        &["region", "list"],
+        &["migrate", "--scope", "directory"],
+        &["migrate", "--scope", "region"],
+    ] {
+        let ran = run(dir.path(), args, &[]);
+        assert_eq!(ran.code, Some(1), "{args:?}: {}", ran.err);
+        assert!(
+            ran.err.contains("OSWX_COLLAB_DIRECTORY_DATABASE_URL"),
+            "{args:?}: {}",
+            ran.err
+        );
+    }
+    assert!(!dir.path().join("collab.db").exists());
+    let ran = run(dir.path(), &["migrate", "--scope", "all"], &[]);
+    assert_eq!((ran.code, ran.out.trim()), (Some(0), "schema none -> 10"));
 }

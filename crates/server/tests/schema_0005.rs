@@ -1,4 +1,4 @@
-//! Migration 0005: the scope every later migration declares, the seats lock row and the job lease
+//! Migration 0005: the scope every later migration declares, the server's lock rows and the job lease
 //! rows.
 
 mod common;
@@ -46,20 +46,19 @@ fn every_migration_from_0005_declares_its_scope() {
     }
 }
 
+/// (In a whole database and in a split server's directory; a region's has no directory events.)
 #[tokio::test]
-async fn server_locks_holds_the_seats_row() {
+async fn server_locks_holds_the_seats_and_directory_events_rows() {
     let server = TestServer::start().await;
+    for name in ["seats", "directory_events"] {
+        let query = format!("SELECT COUNT(*) FROM server_locks WHERE name = '{name}'");
+        assert_eq!(server.account_scalar::<i64>(&query).await, 1, "{name}");
+    }
     assert_eq!(
         server
-            .scalar::<i64>("SELECT COUNT(*) FROM server_locks WHERE name = 'seats'")
+            .account_scalar::<i64>("SELECT COUNT(*) FROM server_locks")
             .await,
-        1
-    );
-    assert_eq!(
-        server
-            .scalar::<i64>("SELECT COUNT(*) FROM server_locks")
-            .await,
-        1
+        2
     );
 }
 

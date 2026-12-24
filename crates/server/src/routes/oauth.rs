@@ -88,6 +88,7 @@ use url::Url;
 
 use crate::access::CurrentUser;
 use crate::client_addr::{ClientAddr, network_of};
+use crate::directory::projection::project;
 use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery};
 use crate::ext::Event;
 use crate::limits::{self, Check};
@@ -103,8 +104,8 @@ use crate::routes::orgs::{
     Accepted, Approval, accept_invite, approve_invite_by_hash, find_invite_by_hash,
 };
 use crate::security::{clean_email, new_token, token_hash};
-use crate::state::AppState;
-use crate::store::{LoginCode, OAuthIdentity, OAuthState, Tx, User, new_id};
+use crate::state::{AppState, Commit, PairTx};
+use crate::store::{AccountTx, LoginCode, OAuthIdentity, OAuthState, User, new_id};
 
 /// How long a started sign-in waits for the browser to come back from the provider.
 pub const STATE_SECS: f64 = 600.0;
@@ -266,7 +267,7 @@ async fn limited(state: &AppState, ip: &str) -> Result<(), ApiError> {
     let checks = [Check::new(limits::O1, state.limits.key(&[ip]))];
     let (verdict, _) = state
         .limits
-        .check(state.store.as_ref(), state.clock.now(), &checks, None)
+        .check(state.accounts.as_ref(), state.clock.now(), &checks, None)
         .await?;
     limits::refused(&verdict)
 }
@@ -281,7 +282,11 @@ fn callback_url(state: &AppState, provider: Provider) -> String {
 }
 
 /// Commits `tx` (a code taken in it stays used up) and answers `error`.
-async fn used_up<T>(state: &AppState, tx: Box<dyn Tx>, error: ApiError) -> Result<T, ApiError> {
+async fn used_up<T>(
+    state: &AppState,
+    tx: Box<dyn AccountTx>,
+    error: ApiError,
+) -> Result<T, ApiError> {
     state.commit(tx).await?;
     Err(error)
 }
@@ -289,7 +294,7 @@ async fn used_up<T>(state: &AppState, tx: Box<dyn Tx>, error: ApiError) -> Resul
 /// The signed-in account's row (401 if it vanished since the session was checked).
 async fn load(state: &AppState, user: &CurrentUser) -> Result<User, ApiError> {
     state
-        .store
+        .accounts
         .user_by_id(&user.id)
         .await?
         .ok_or(ApiError::Unauthorized)
@@ -328,7 +333,7 @@ async fn begin(
         .append_pair("scope", endpoints.scope)
         .append_pair("state", &value);
     let now = state.clock.now();
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.accounts.begin_accounts().await?;
     tx.delete_expired_oauth_states(now).await?;
     tx.insert_oauth_state(&OAuthState {
         state_hash: token_hash(&value),
@@ -502,7 +507,7 @@ async fn callback(
         return Err(expired());
     };
     let now = state.clock.now();
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.accounts.begin_accounts().await?;
     // Taken (once) and committed before anything else: a replayed callback finds nothing.
     let sign_in = match tx.take_oauth_state(&token_hash(value)).await? {
         None => return Err(expired()),
@@ -607,9 +612,17 @@ fn verified_email(identity: &Identity) -> Option<String> {
     (email.chars().count() <= EMAIL_MAX).then_some(email)
 }
 
-/// Inserts a one-time code (and clears expired ones); answers the code.
-async fn issue_code(tx: &mut dyn Tx, mut code: LoginCode, now: f64) -> anyhow::Result<String> {
+/// Removes the codes that have expired, everyone's, in a transaction of its own: never in one
+/// that has locked an organisation of a region, since these are other people's rows
+/// ([`crate::directory`]).
+async fn forget_expired_codes(state: &AppState, now: f64) -> anyhow::Result<()> {
+    let mut tx = state.accounts.begin_accounts().await?;
     tx.delete_expired_login_codes(now).await?;
+    tx.commit().await
+}
+
+/// Inserts a one-time code; answers it.
+async fn issue_code(tx: &mut dyn AccountTx, mut code: LoginCode) -> anyhow::Result<String> {
     let value = new_token();
     code.code_hash = token_hash(&value);
     tx.insert_login_code(&code).await?;
@@ -626,7 +639,8 @@ async fn link_code(
     challenge: &str,
 ) -> Result<Back, ApiError> {
     let now = state.clock.now();
-    let mut tx = state.store.begin().await?;
+    forget_expired_codes(state, now).await?;
+    let mut tx = state.accounts.begin_accounts().await?;
     let owner = tx
         .oauth_identity(provider.name(), &identity.subject)
         .await?;
@@ -650,7 +664,7 @@ async fn link_code(
         link_email: verified_email(identity),
         expires_at: now + CODE_SECS,
     };
-    let value = issue_code(&mut *tx, code, now).await?;
+    let value = issue_code(&mut *tx, code).await?;
     state.commit(tx).await?;
     Ok(Back::Code(value))
 }
@@ -721,11 +735,11 @@ async fn sign_in_once(
     let approval = match &email {
         Some(email)
             if state
-                .store
+                .accounts
                 .oauth_identity(provider.name(), &identity.subject)
                 .await?
                 .is_none()
-                && state.store.user_by_email(email).await?.is_none() =>
+                && state.accounts.user_by_email(email).await?.is_none() =>
         {
             match approve_invite_by_hash(state, &ctx, invite_hash, email, None, now).await {
                 Ok(approval) => approval,
@@ -744,19 +758,21 @@ async fn sign_in_once(
         Some(approval) => Some(state.org_turn(approval.org()).await?),
         None => None,
     };
-    let mut tx = state.store.begin().await?;
+    forget_expired_codes(state, now).await?;
+    let mut tx = state.begin_pair().await?;
     let mut created: Option<(bool, Option<Accepted>)> = None;
     let mut attached = false;
     let user = match tx
+        .accounts()
         .oauth_identity(provider.name(), &identity.subject)
         .await?
     {
-        Some(known) => tx.user_by_id(&known.user_id).await?,
+        Some(known) => tx.accounts().user_by_id(&known.user_id).await?,
         None => {
             let Some(email) = email else {
                 return done("no_verified_email");
             };
-            match tx.user_by_email(&email).await? {
+            match tx.accounts().user_by_email(&email).await? {
                 None => {
                     let new = NewAccount {
                         email,
@@ -765,7 +781,7 @@ async fn sign_in_once(
                         attempt,
                         now,
                     };
-                    match create_account(&mut *tx, state, provider, identity, new).await? {
+                    match create_account(&mut tx, state, provider, identity, new).await? {
                         Ok((user, first, accepted)) => {
                             created = Some((first, accepted));
                             Some(user)
@@ -778,10 +794,10 @@ async fn sign_in_once(
                 // it now could hand this person's sign-in to a stranger.
                 Some(user) if !user.email_verified => return done("account_exists_use_password"),
                 Some(user) => {
-                    attach(&mut *tx, provider, identity, &user.id).await?;
+                    attach(tx.accounts(), provider, identity, &user.id).await?;
                     attached = true;
                     // (As it is under the lock `attach` took: it may have been deleted since.)
-                    tx.user_by_id(&user.id).await?
+                    tx.accounts().user_by_id(&user.id).await?
                 }
             }
         }
@@ -799,7 +815,7 @@ async fn sign_in_once(
         link_email: None,
         expires_at: now + CODE_SECS,
     };
-    let value = issue_code(&mut *tx, code, now).await?;
+    let value = issue_code(tx.accounts(), code).await?;
     let first = created.as_ref().is_some_and(|(first, _)| *first);
     let made = created.is_some();
     let accepted = created.and_then(|(_, accepted)| accepted);
@@ -809,11 +825,16 @@ async fn sign_in_once(
             user: user.id.clone(),
             provider: provider.name().to_owned(),
         };
-        outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &registered).await?;
+        // (The order as in registering with a password.)
+        let split = state.directory.is_some();
+        if !split {
+            outbox::record_account(state, tx.accounts(), now, &ctx, &registered).await?;
+        }
         if let Some(accepted) = &accepted {
-            accepted
-                .record(&mut *tx, state.ext.as_ref(), now, &ctx)
-                .await?;
+            accepted.record(tx.region(), state, now, &ctx).await?;
+        }
+        if split {
+            outbox::record_account(state, tx.accounts(), now, &ctx, &registered).await?;
         }
     }
     if attached {
@@ -821,12 +842,17 @@ async fn sign_in_once(
             user: user.id.clone(),
             provider: provider.name().to_owned(),
         };
-        outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &linked).await?;
+        outbox::record_account(state, tx.accounts(), now, &ctx, &linked).await?;
     }
     let ext = state.ext.clone();
+    // (If only the region's commit fails, the sign-in stands and the invite is unused.)
+    let mut commit = Commit::from((tx, turn));
+    if accepted.is_some() {
+        commit = commit.rechecking(&user.id);
+    }
     state
-        .commit_then((tx, turn), |_| async {}, async move {
-            if let Some(accepted) = accepted {
+        .commit_joining(commit, move |joined| async move {
+            if let Some(accepted) = accepted.filter(|_| joined) {
                 accepted.notify(ext, ctx).await;
             }
         })
@@ -863,7 +889,7 @@ struct NewAccount<'a> {
 /// changed since the seat check): the caller then drops `tx`, which undoes everything written in
 /// it.
 async fn create_account(
-    tx: &mut dyn Tx,
+    tx: &mut PairTx,
     state: &AppState,
     provider: Provider,
     identity: &Identity,
@@ -878,8 +904,8 @@ async fn create_account(
         now,
     } = new;
     // Counted in the transaction: two first sign-ins at once cannot both be admin.
-    let mode = registration_for(tx.user_count().await?, &state.settings);
-    let invite = find_invite_by_hash(&mut *tx, invite_hash, &email, now).await?;
+    let mode = registration_for(tx.accounts().user_count().await?, &state.settings);
+    let invite = find_invite_by_hash(tx.region(), invite_hash, &email, now).await?;
     if mode == Registration::Invite && invite.is_none() {
         return stop("invite_required");
     }
@@ -904,10 +930,13 @@ async fn create_account(
         created_at: now,
         deleted_at: None,
     };
-    tx.insert_user(&user).await?;
+    tx.accounts().insert_user(&user).await?;
+    if invite.is_some() {
+        project(state, tx.region(), &user).await?;
+    }
     let accepted = match &invite {
         None => None,
-        Some(invite) => match accept_invite(&mut *tx, invite, approval, &user.id, now).await {
+        Some(invite) => match accept_invite(tx.region(), invite, approval, &user.id, now).await {
             Ok(accepted) => Some(accepted),
             // The members changed since the seat check: ask again.
             Err(ApiError::Conflict(_)) if attempt < SEAT_ATTEMPTS => {
@@ -924,14 +953,14 @@ async fn create_account(
             Err(e) => return Err(e),
         },
     };
-    attach(&mut *tx, provider, identity, &user.id).await?;
+    attach(tx.accounts(), provider, identity, &user.id).await?;
     Ok(Ok((user, first, accepted)))
 }
 
 /// Attaches the identity to the account, whose row it locks first (an account gains a way in
 /// under the same lock its deletion and the removal of its ways in take). Does not commit.
 async fn attach(
-    tx: &mut dyn Tx,
+    tx: &mut dyn AccountTx,
     provider: Provider,
     identity: &Identity,
     user_id: &str,
@@ -967,7 +996,7 @@ async fn exchange(
     let now = state.clock.now();
     max_len("code", &body.code, TOKEN_MAX)?;
     check_verifier(&body.code_verifier)?;
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.accounts.begin_accounts().await?;
     // Taken in the transaction: of two exchanges of one code, one wins.
     let Some(code) = tx.take_login_code(&token_hash(&body.code)).await? else {
         return Err(ApiError::BadRequest(CODE_INVALID.into()));
@@ -994,7 +1023,7 @@ async fn exchange(
 async fn exchange_for_session(
     state: AppState,
     meta: &RequestMeta,
-    mut tx: Box<dyn Tx>,
+    mut tx: Box<dyn AccountTx>,
     code: LoginCode,
     label: &str,
     ip: &str,
@@ -1030,13 +1059,13 @@ async fn exchange_for_session(
         user: user.id.clone(),
     };
     let ctx = meta.context(None).with_actor(&user.id);
-    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &signed_in).await?;
+    outbox::record_account(&state, &mut *tx, now, &ctx, &signed_in).await?;
     state.commit(tx).await?;
     // The session exists: what follows is housekeeping and never changes the answer.
     let cleared = state
         .limits
         .forget_after_sign_in(
-            &*state.store,
+            &*state.accounts,
             &state.limits.key(&[&user.email, ip]),
             &state.limits.key(&[&user.email]),
             &limits::Counted::default(),
@@ -1070,7 +1099,7 @@ async fn link_finish(
     max_len("code", &body.code, TOKEN_MAX)?;
     check_verifier(&body.code_verifier)?;
     let code_hash = token_hash(&body.code);
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.accounts.begin_accounts().await?;
     // One at a time per account: a second link of the same identity finds the first.
     tx.lock_user(&current.id).await?;
     let Some(code) = tx.take_login_code(&code_hash).await? else {
@@ -1105,7 +1134,7 @@ async fn link_finish(
             // undone).
             Err(e) if crate::store::is_unique_violation(&e) => {
                 drop(tx);
-                let mut tx = state.store.begin().await?;
+                let mut tx = state.accounts.begin_accounts().await?;
                 tx.take_login_code(&code_hash).await?;
                 return used_up(&state, tx, ApiError::Conflict(IDENTITY_TAKEN.into())).await;
             }
@@ -1123,7 +1152,7 @@ async fn link_finish(
             provider: provider.clone(),
         };
         let ctx = meta.context(Some(&current));
-        outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &linked).await?;
+        outbox::record_account(&state, &mut *tx, now, &ctx, &linked).await?;
     }
     state.commit(tx).await?;
     Ok(Json(json!({"linked": provider, "user": me_out(&account)})))
@@ -1138,7 +1167,7 @@ async fn providers(
 ) -> Result<Json<Value>, ApiError> {
     let user = load(&state, &current).await?;
     let mut names: Vec<String> = state
-        .store
+        .accounts
         .user_identities(&user.id)
         .await?
         .into_iter()
@@ -1177,7 +1206,7 @@ async fn unlink(
         body.current_password.as_deref(),
     )
     .await?;
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.accounts.begin_accounts().await?;
     // Read in the transaction, with the account's row locked: two removals at once cannot take
     // away the last way in.
     tx.lock_user(&current.id).await?;
@@ -1198,7 +1227,7 @@ async fn unlink(
         provider: name,
     };
     let (ctx, now) = (meta.context(Some(&current)), state.clock.now());
-    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &unlinked).await?;
+    outbox::record_account(&state, &mut *tx, now, &ctx, &unlinked).await?;
     state.commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

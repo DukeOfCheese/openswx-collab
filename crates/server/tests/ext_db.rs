@@ -88,8 +88,11 @@ fn s(text: &str) -> Value {
     Value::Text(text.to_owned())
 }
 
+/// The rows of `ext_items`, which is the directory's (with one database, the one).
 async fn count(server: &TestServer) -> i64 {
-    server.scalar("SELECT COUNT(*) FROM ext_items").await
+    server
+        .account_scalar("SELECT COUNT(*) FROM ext_items")
+        .await
 }
 
 #[tokio::test]
@@ -243,6 +246,8 @@ async fn values_round_trip_on_both_databases() {
 async fn a_write_in_the_servers_transaction_is_all_or_nothing() {
     let (server, _) = server().await;
     let store = &server.state.store;
+    let accounts = &server.state.accounts;
+    let split = server.state.settings.is_split();
     let args = [
         s("t"),
         Value::Int(1),
@@ -252,25 +257,60 @@ async fn a_write_in_the_servers_transaction_is_all_or_nothing() {
         Value::Null,
     ];
 
-    let mut tx = store.begin().await.unwrap();
-    assert_eq!(
-        tx.ext().dialect(),
-        server.state.ext_db(Scope::Both).dialect()
-    );
-    tx.ext().execute(INSERT, &args).await.unwrap();
-    let seen = tx
-        .ext()
-        .fetch_all("SELECT id FROM ext_items", &[])
-        .await
-        .unwrap();
-    assert_eq!(seen.len(), 1, "the transaction sees its own write");
-    tx.rollback().await.unwrap();
-    assert_eq!(count(&server).await, 0);
+    // The server's transaction on the database that has the table: split, that is the
+    // accounts' (the directory's); else the one there is.
+    if split {
+        let mut tx = accounts.begin_accounts().await.unwrap();
+        assert_eq!(
+            tx.ext().dialect(),
+            server.state.ext_db(Scope::Directory).dialect()
+        );
+        tx.ext().execute(INSERT, &args).await.unwrap();
+        let seen = tx
+            .ext()
+            .fetch_all("SELECT id FROM ext_items", &[])
+            .await
+            .unwrap();
+        assert_eq!(seen.len(), 1, "the transaction sees its own write");
+        tx.rollback().await.unwrap();
+        assert_eq!(count(&server).await, 0);
 
-    let mut tx = store.begin().await.unwrap();
-    tx.ext().execute(INSERT, &args).await.unwrap();
-    tx.commit().await.unwrap();
+        let mut tx = accounts.begin_accounts().await.unwrap();
+        tx.ext().execute(INSERT, &args).await.unwrap();
+        tx.commit().await.unwrap();
+    } else {
+        let mut tx = store.begin().await.unwrap();
+        assert_eq!(
+            tx.ext().dialect(),
+            server.state.ext_db(Scope::Both).dialect()
+        );
+        tx.ext().execute(INSERT, &args).await.unwrap();
+        let seen = tx
+            .ext()
+            .fetch_all("SELECT id FROM ext_items", &[])
+            .await
+            .unwrap();
+        assert_eq!(seen.len(), 1, "the transaction sees its own write");
+        tx.rollback().await.unwrap();
+        assert_eq!(count(&server).await, 0);
+
+        let mut tx = store.begin().await.unwrap();
+        tx.ext().execute(INSERT, &args).await.unwrap();
+        tx.commit().await.unwrap();
+    }
     assert_eq!(count(&server).await, 1);
+
+    // And the region's transaction, on the region's own table.
+    const REGIONAL: &str = "INSERT INTO ext_regional (id) VALUES ($1)";
+    const KEPT: &str = "SELECT COUNT(*) FROM ext_regional";
+    let mut tx = store.begin().await.unwrap();
+    tx.ext().execute(REGIONAL, &[s("r")]).await.unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(server.scalar::<i64>(KEPT).await, 0);
+    let mut tx = store.begin().await.unwrap();
+    tx.ext().execute(REGIONAL, &[s("r")]).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(server.scalar::<i64>(KEPT).await, 1);
 }
 
 #[tokio::test]
@@ -355,32 +395,35 @@ async fn a_nested_begin_is_refused_on_sqlite() {
 #[tokio::test]
 async fn the_scope_of_each_extension_migration_is_recorded() {
     let (server, _) = server().await;
-    let rows = server
-        .state
-        .ext_db(Scope::Both)
-        .fetch_all(
-            "SELECT version, scope FROM extension_migrations ORDER BY version",
-            &[],
-        )
-        .await
-        .unwrap();
-    let got: Vec<_> = rows
-        .iter()
-        .map(|r| {
-            (
-                r.int("version").unwrap(),
-                r.text("scope").unwrap().to_owned(),
+    let recorded = async |scope| {
+        let rows = server
+            .state
+            .ext_db(scope)
+            .fetch_all(
+                "SELECT version, scope FROM extension_migrations ORDER BY version",
+                &[],
             )
-        })
-        .collect();
-    assert_eq!(
-        got,
-        [
-            (1, "directory".to_owned()),
-            (2, "region".to_owned()),
-            (3, "both".to_owned())
-        ]
-    );
+            .await
+            .unwrap();
+        rows.iter()
+            .map(|r| {
+                (
+                    r.int("version").unwrap(),
+                    r.text("scope").unwrap().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let directory = (1, "directory".to_owned());
+    let region = (2, "region".to_owned());
+    let both = (3, "both".to_owned());
+    // A split server's databases each record what was applied to them.
+    if server.state.settings.is_split() {
+        assert_eq!(recorded(Scope::Directory).await, [directory, both.clone()]);
+        assert_eq!(recorded(Scope::Region).await, [region, both]);
+    } else {
+        assert_eq!(recorded(Scope::Both).await, [directory, region, both]);
+    }
 }
 
 #[tokio::test]

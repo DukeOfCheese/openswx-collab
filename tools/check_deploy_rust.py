@@ -8,7 +8,8 @@ The successor of tools/check_deploy.py for the Rust server (that one checks the 
 Compose file, which stay until the Python server is retired).
 
 Without Docker it reads the files: every OSWX_COLLAB_* variable they set is a setting the Rust server reads
-(crates/server/src/config.rs, crates/serverd/src/lib.rs) and none is a retired one; deploy/.env.example
+(crates/server/src/config.rs, crates/serverd/src/lib.rs) and none is a retired one; none passes
+OSWX_COLLAB_DIRECTORY_GRACE empty, which the server refuses; deploy/.env.example
 offers every variable the Compose files read; the build context and every COPY source exist; the image's
 command is the server's binary; the image runs as an unprivileged user and checks /api/health; the server
 is published on 127.0.0.1 only; the Compose network has a fixed private subnet that the server trusts as
@@ -91,6 +92,22 @@ def load(path: str) -> dict:
     return yaml.safe_load((ROOT / path).read_text(encoding="utf-8"))
 
 
+def may_be_empty(value: object) -> bool:
+    """Whether a Compose environment value can reach the server empty: written empty, or a variable
+    with no default (`$X`, `${X}`) or an empty one (`${X-}`, `${X:-}`)."""
+    text = "" if value is None else str(value).strip()
+    return not text or re.fullmatch(r"\$(\{[A-Z0-9_]+(:?-)?\}|[A-Z0-9_]+)", text) is not None
+
+
+def grace_checks(path: str, services: dict) -> None:
+    """The server refuses to start with an empty OSWX_COLLAB_DIRECTORY_GRACE (it is a number; the other
+    settings of a split server may be empty, which is one database)."""
+    name = PREFIX + "DIRECTORY_GRACE"
+    empty = sorted(s for s, v in services.items()
+                   if name in v.get("environment", {}) and may_be_empty(v["environment"][name]))
+    check(not empty, f"{path} passes {name} to no server empty (empty in: {empty or 'none'})")
+
+
 def static_checks() -> None:
     known, retired = rust_settings()
     docker = (DEPLOY / "Dockerfile.rust").read_text(encoding="utf-8")
@@ -103,6 +120,8 @@ def static_checks() -> None:
           f"every OSWX_COLLAB_ variable in Dockerfile.rust and the Rust Compose files is a setting of the "
           f"Rust server ({len(used)} used; unknown: {sorted(used - known) or 'none'}; retired: "
           f"{sorted(used & retired) or 'none'})")
+    for path, stack in ((BASE, base), (POSTGRES, postgres), (S3, s3)):
+        grace_checks(path, stack["services"])
     aws = {k for k in env if k.startswith("AWS_")}
     check(aws <= {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_DEFAULT_REGION",
                   "AWS_REGION"}, f"the AWS_ variables are ones the server reads ({sorted(aws)})")
@@ -194,6 +213,7 @@ def cluster_static_checks() -> None:
     check(used <= known and not used & retired,
           f"every OSWX_COLLAB_ variable of the cluster file is a setting of the Rust server ({len(used)} used; "
           f"unknown: {sorted(used - known) or 'none'}; retired: {sorted(used & retired) or 'none'})")
+    grace_checks(CLUSTER, services)
     differ = {k for k in set(e1) | set(e2) if e1.get(k) != e2.get(k)}
     check(differ == {PREFIX + "NODE_ADDRESS"} and e1[PREFIX + "NODE_ADDRESS"] == "http://node1:8787"
           and e2[PREFIX + "NODE_ADDRESS"] == "http://node2:8787",

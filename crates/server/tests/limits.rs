@@ -7,7 +7,7 @@ use common::{LogCapture, TestServer};
 use oswx_server::Clock;
 use oswx_server::limits::{Check, Limits, Rule, Verdict, bucket, first_bucket};
 use oswx_server::metrics::LimitName;
-use oswx_server::store::Store;
+use oswx_server::store::AccountStore;
 use reqwest::StatusCode;
 
 /// The test clock's time.
@@ -28,13 +28,13 @@ async fn server() -> TestServer {
     TestServer::start_custom(|_| {}, |s| s.clock = Clock::manual(T)).await
 }
 
-fn store(server: &TestServer) -> &dyn Store {
-    &*server.state.store
+fn store(server: &TestServer) -> &dyn AccountStore {
+    &*server.state.accounts
 }
 
 async fn sum(server: &TestServer, kind: &str) -> i64 {
     server
-        .scalar::<i64>(&format!(
+        .account_scalar::<i64>(&format!(
             "SELECT CAST(COALESCE(SUM(count), 0) AS BIGINT) FROM rate_counts WHERE kind = '{kind}'"
         ))
         .await
@@ -42,7 +42,7 @@ async fn sum(server: &TestServer, kind: &str) -> i64 {
 
 async fn rows(server: &TestServer) -> i64 {
     server
-        .scalar::<i64>("SELECT COUNT(*) FROM rate_counts")
+        .account_scalar::<i64>("SELECT COUNT(*) FROM rate_counts")
         .await
 }
 
@@ -121,7 +121,7 @@ async fn c1_refuses_at_its_ceiling_and_says_no_wait() {
     let limits = Limits::new(300);
     let (_, id) = server.register("c1@example.com").await;
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE users SET failed_sign_ins = 99 WHERE id = '{id}'"
         ))
         .await;
@@ -287,7 +287,7 @@ async fn the_alarm_turns_on_at_the_threshold_and_off_below() {
     // The node's id is hashed in the table.
     assert_eq!(
         server
-            .scalar::<i64>("SELECT COUNT(*) FROM rate_counts WHERE key LIKE '%node-a%'")
+            .account_scalar::<i64>("SELECT COUNT(*) FROM rate_counts WHERE key LIKE '%node-a%'")
             .await,
         0
     );
@@ -339,10 +339,16 @@ async fn the_alarm_shows_in_metrics() {
     let state = &server.state;
     state
         .limits
-        .count_failure(&*state.store, &state.node_id, T)
+        .count_failure(&*state.accounts, &state.node_id, T)
         .await
         .unwrap();
-    assert!(state.limits.refresh_alarm(&*state.store, T).await.unwrap());
+    assert!(
+        state
+            .limits
+            .refresh_alarm(&*state.accounts, T)
+            .await
+            .unwrap()
+    );
     assert_eq!(alarm(&server).await, "oswx_collab_sign_in_alarm 1");
 }
 
@@ -424,10 +430,10 @@ async fn second_node_shares_the_database() {
     let (_, id) = first.register("shared@example.com").await;
     let second = first.second_node(|_| {}).await;
     assert_ne!(first.state.node_id, second.state.node_id);
-    assert!(second.state.store.failed_sign_ins(&id).await.is_ok());
+    assert!(second.state.accounts.failed_sign_ins(&id).await.is_ok());
     let user = second
         .state
-        .store
+        .accounts
         .user_by_email("shared@example.com")
         .await
         .unwrap();
@@ -440,7 +446,13 @@ async fn second_node_shares_the_database() {
 #[tokio::test]
 async fn a_server_with_the_cluster_secret_keys_as_the_secret_says() {
     let server = TestServer::start_custom(
-        |s| s.cluster_secret = SECRET.into(),
+        |s| {
+            s.cluster_secret = SECRET.into();
+            // (A split server counts in the directory, so its secret is the directory's.)
+            if s.is_split() {
+                s.directory_secret = SECRET.into();
+            }
+        },
         |s| s.clock = Clock::manual(T),
     )
     .await;

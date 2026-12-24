@@ -24,6 +24,16 @@ async fn flaky_with_ready_cache(cache: Duration) -> (TestServer, Arc<common::Fla
     TestServer::start_flaky_full(|_| {}, common::new_journal, |s| s.ready_cache = cache).await
 }
 
+/// What `/api/ready` says of a server that is or is not ready: a split one also says that its
+/// directory answers.
+fn answer(server: &TestServer, ok: bool) -> Value {
+    if server.state.settings.is_split() {
+        json!({"ok": ok, "directory": true})
+    } else {
+        json!({"ok": ok})
+    }
+}
+
 async fn get(server: &TestServer, path: &str) -> (StatusCode, Value) {
     let r = reqwest::get(server.url(path)).await.unwrap();
     let status = r.status();
@@ -35,7 +45,7 @@ async fn add_users(server: &TestServer, n: usize) {
     for _ in 0..n {
         let id = oswx_server::store::new_id();
         server
-            .sql(&format!(
+            .account_sql(&format!(
                 "INSERT INTO users (id, email, name, created_at) VALUES ('{id}', '{id}@example.com', 'U', 0)"
             ))
             .await;
@@ -56,13 +66,13 @@ async fn ready_is_ok_while_the_store_answers_and_503_when_it_does_not() {
     let (server, store) = flaky_with_ready_cache(Duration::ZERO).await;
     assert_eq!(
         get(&server, "/api/ready").await,
-        (StatusCode::OK, json!({"ok": true}))
+        (StatusCode::OK, answer(&server, true))
     );
 
     store.fail_health(true);
     let (status, body) = ready(&server).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body, json!({"ok": false}));
+    assert_eq!(body, answer(&server, false));
 
     store.fail_health(false);
     assert_eq!(ready(&server).await.0, StatusCode::OK);
@@ -136,6 +146,13 @@ async fn server_info_has_the_python_shape_with_protocol_2() {
     let server = TestServer::start().await;
     let (status, body) = get(&server, "/api/server").await;
     assert_eq!(status, StatusCode::OK);
+    // None with one database; a split server lists every region.
+    let listed = server.state.regions().await.unwrap();
+    assert_eq!(listed.is_empty(), !server.state.settings.is_split());
+    let regions: Vec<_> = listed
+        .into_iter()
+        .map(|r| json!({"id": r.id, "name": r.name, "api_base": r.api_base, "accepting": r.accepting}))
+        .collect();
     assert_eq!(
         body,
         json!({
@@ -146,6 +163,7 @@ async fn server_info_has_the_python_shape_with_protocol_2() {
             "oauth": [],
             "email": false,
             "edition": "core",
+            "regions": regions,
         })
     );
 }
@@ -404,7 +422,7 @@ async fn restart_reopens_the_database_file_as_a_new_process_would() {
     let server = server.restart().await;
     // The old connections are closed; the new store reads what was written before.
     assert!(before.health().await.is_err());
-    assert_eq!(server.state.store.user_count().await.unwrap(), 3);
+    assert_eq!(server.state.accounts.user_count().await.unwrap(), 3);
     assert_eq!(
         get(&server, "/api/server").await.1["registration"],
         "invite"
@@ -416,7 +434,7 @@ async fn restart_keeps_a_flaky_store_wrapped_around_the_reopened_one() {
     let (server, flaky) = TestServer::start_flaky(|_| {}).await;
     add_users(&server, 1).await;
     let server = server.restart().await;
-    assert_eq!(server.state.store.user_count().await.unwrap(), 1);
+    assert_eq!(server.state.accounts.user_count().await.unwrap(), 1);
     flaky.fail_health(true);
     // (The first ask of the restarted server: nothing to give again.)
     assert_eq!(

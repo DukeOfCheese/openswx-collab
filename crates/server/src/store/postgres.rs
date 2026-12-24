@@ -52,11 +52,13 @@
 //!
 //! The URL is never logged or put in an error, and neither is what the database says about a
 //! failed connection (it names the user): connection errors are a fixed phrase and the host,
-//! port and database.
+//! port and database. Where a URL has a character that should have been percent-encoded, what
+//! reads as its host, port or database may be pieces of the password, and none of them is
+//! printed.
 
 use std::str::FromStr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -66,15 +68,18 @@ use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
 use sqlx::{Acquire, ConnectOptions, Connection, Postgres, Transaction};
 
 use super::{
-    AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
-    ExtensionSchema, Folder, HistoryRow, Id, Invite, JobLeaseRow, LoginCode, Member, Membership,
-    NestedRef, NewChange, NewOutboxRow, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember,
-    OrgSummary, OutboxRow, PartRow, PasswordReset, PinnedComponent, Project, ProjectKind,
-    ProjectMember, ProjectWithRole, RoomLease, SchemaError, SchemaStatus, Session, SnapshotRow,
-    Store, Tx, UndoTarget, User, Version, VersionWithAuthor, sql,
+    AccountStore, AccountTx, AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow,
+    ChangeRow, ChangeSize, DirectoryEventRow, DirectoryEvents, DirectoryOrg, Document,
+    ExtensionSchema, Folder, HistoryRow, Holds, Id, Invite, JobLeaseRow, LoginCode, Member,
+    Membership, NestedRef, NewChange, NewOutboxRow, NodeRow, OAuthIdentity, OAuthState, Org,
+    OrgMember, OrgSummary, OutboxRow, OwnedOrg, PartRow, PasswordReset, PinnedComponent, Project,
+    ProjectKind, ProjectMember, ProjectWithRole, RoomLease, SchemaError, SchemaStatus, Scope,
+    Session, SnapshotRow, Store, Tx, UndoTarget, User, Version, VersionWithAuthor, WholeTx, sql,
 };
-use crate::config::{Database, parse_database_url};
+use crate::config::{Database, parse_database_url, url_is_unambiguous};
+use crate::directory::index::IndexChange;
 use crate::metrics::{self, DbPool};
+use crate::sessions::DirectoryDown;
 
 /// The migrations in `migrations/postgres/`, embedded in the binary.
 pub static MIGRATOR: Migrator = sqlx::migrate!("migrations/postgres");
@@ -101,6 +106,11 @@ pub const MAX_LOCK_TIMEOUT: f64 = 20.0;
 pub const MAX_JOURNAL_LOCK_TIMEOUT: f64 = 7.5;
 /// How long a caller waits for a connection.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a request waits for a connection to a split server's directory: below the 30 s a
+/// client waits, so that it is told 503 `busy` rather than giving up with no answer, and above
+/// the 5 s a statement waits for a lock by default, so that a directory that is only busy is
+/// waited for. A server's start, and the commands, wait [`ACQUIRE_TIMEOUT`].
+const DIRECTORY_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(8);
 /// The longest one statement may run (waiting for a lock included), in milliseconds.
 const STATEMENT_TIMEOUT_MS: u32 = 30_000;
 /// How long a transaction may sit without a statement before the database ends it, in
@@ -142,6 +152,8 @@ pub struct PgConfig {
     pub lock_timeout: Duration,
     /// How long the journal's transaction waits for a row lock before it fails (`55P03`).
     pub journal_lock_timeout: Duration,
+    /// What the database is for, which decides the migrations it gets.
+    pub holds: Holds,
 }
 
 impl Default for PgConfig {
@@ -151,6 +163,7 @@ impl Default for PgConfig {
             journal_pool: DEFAULT_JOURNAL_POOL,
             lock_timeout: Duration::from_secs_f64(DEFAULT_LOCK_TIMEOUT),
             journal_lock_timeout: Duration::from_secs_f64(DEFAULT_JOURNAL_LOCK_TIMEOUT),
+            holds: Holds::All,
         }
     }
 }
@@ -163,6 +176,7 @@ impl PgConfig {
             journal_pool: settings.database_journal_pool,
             lock_timeout: Duration::from_secs_f64(settings.database_lock_timeout),
             journal_lock_timeout: Duration::from_secs_f64(settings.database_journal_lock_timeout),
+            holds: Holds::All,
         }
     }
 }
@@ -182,14 +196,23 @@ pub struct PgStore {
     /// How every connection is opened (for the migrations' own connection).
     options: Arc<PgConnectOptions>,
     migrator: &'static Migrator,
+    /// What the database is for ([`PgConfig::holds`]).
+    holds: Holds,
+    /// Where it is, as errors and `Debug` say it ([`place`]).
+    place: Arc<str>,
+    /// Set for a split server's directory ([`PgStore::into_directory`]): when the log last said
+    /// that no connection to it could be had.
+    directory: Option<Arc<Mutex<Option<Instant>>>>,
 }
+
+/// How often at most the log says that no connection to the directory can be had.
+const UNREACHED_AGAIN: Duration = Duration::from_secs(60);
 
 /// (Never the URL: it holds the password.)
 impl std::fmt::Debug for PgStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PgStore")
-            .field("host", &self.options.get_host())
-            .field("database", &self.options.get_database())
+            .field("database", &self.place)
             .field(
                 "connections",
                 &(self.transactions.size()
@@ -247,9 +270,17 @@ impl PgStore {
             Database::Postgres(url) => url,
             Database::Sqlite(_) => bail!("not a PostgreSQL database URL"),
         };
-        // (sqlx's error says what is wrong with the URL without repeating it.)
+        // (sqlx's error says what is wrong with the URL without repeating it: except for a value
+        // it could not take, which in a badly encoded URL may be a piece of the password.)
+        let plain = url_is_unambiguous(&url);
         let options = PgConnectOptions::from_str(&url)
-            .map_err(|e| anyhow!("the PostgreSQL database URL cannot be read: {e}"))?
+            .map_err(|e| {
+                if plain {
+                    anyhow!("the PostgreSQL database URL cannot be read: {e}")
+                } else {
+                    anyhow!("the PostgreSQL database URL cannot be read ({UNENCODED})")
+                }
+            })?
             .statement_cache_capacity(STATEMENT_CACHE)
             .options([("default_transaction_isolation", "read committed")])
             .options([
@@ -279,6 +310,11 @@ impl PgStore {
             "the journal's lock timeout is at most {MAX_JOURNAL_LOCK_TIMEOUT} s (a quarter of \
              the time a journal batch may take)"
         );
+        let place: Arc<str> = if plain {
+            place(&options).into()
+        } else {
+            UNENCODED.into()
+        };
         let lock_timeout_ms = config.lock_timeout.as_millis().max(1);
         let journal_lock_timeout_ms = config.journal_lock_timeout.as_millis().max(1);
         // One connection made here and now shows whether the database answers, and says why not
@@ -287,7 +323,7 @@ impl PgStore {
         let mut probe = options
             .connect()
             .await
-            .map_err(|e| cannot_connect(&options, &e))?;
+            .map_err(|e| cannot_connect(&place, &e))?;
         // The lock timeouts are tried on it: a database that will not take them says so now.
         for ms in [lock_timeout_ms, journal_lock_timeout_ms] {
             sqlx::query(sqlx::AssertSqlSafe(format!("SET lock_timeout = {ms}")))
@@ -315,6 +351,9 @@ impl PgStore {
             nodes,
             options: Arc::new(options),
             migrator: &MIGRATOR,
+            holds: config.holds,
+            directory: None,
+            place,
         };
         store.warm().await;
         Ok(store)
@@ -349,13 +388,60 @@ impl PgStore {
         unhurried
             .connect()
             .await
-            .map_err(|e| cannot_connect(&self.options, &e))
+            .map_err(|e| cannot_connect(&self.place, &e))
+    }
+
+    /// What the database is for.
+    pub(crate) fn holds(&self) -> Holds {
+        self.holds
+    }
+
+    /// The same database, taken to hold `holds` (to look at a database that turned out to be
+    /// half of a split server).
+    pub(crate) fn holding(&self, holds: Holds) -> Self {
+        Self {
+            holds,
+            ..self.clone()
+        }
+    }
+
+    /// The half of a split server that the record of migrations shows this database to be: one
+    /// applied above one that is missing, whose scope says which half never gets it. A whole
+    /// database, also one stopped between two migrations, has none missing below its newest.
+    pub(crate) async fn half_by_record(&self) -> Result<Option<Holds>> {
+        let applied: Vec<i64> = q::applied_checksums(&mut *self.reader().await?)
+            .await?
+            .into_iter()
+            .map(|(version, _)| version)
+            .collect();
+        let newest = applied.iter().copied().max().unwrap_or(0);
+        let mut half = None;
+        for migration in super::held(self.migrator, Holds::All)? {
+            if migration.version >= newest || applied.contains(&migration.version) {
+                continue;
+            }
+            match super::scope_of(migration.sql.as_str(), migration.version)? {
+                Scope::Region => half = Some(Holds::Directory),
+                Scope::Directory => half = Some(Holds::Region),
+                // Neither half lacks a step of both: this record is not a half's (another
+                // application's, say, or a damaged one).
+                Scope::Both => return Ok(None),
+            }
+        }
+        Ok(half)
+    }
+
+    /// Whether the migration `version` has been applied to this database (to the schema in use).
+    pub(crate) async fn has_applied(&self, version: i64) -> Result<bool> {
+        let applied = q::applied_checksums(&mut *self.reader().await?).await?;
+        Ok(applied.iter().any(|m| m.0 == version))
     }
 
     /// Applies the pending migrations on a connection of their own.
     async fn run_migrations(&self) -> Result<()> {
+        let half = super::half_migrator(self.migrator, self.holds)?;
         let mut conn = self.unhurried().await?;
-        let ran = self.migrator.run(&mut conn).await;
+        let ran = half.as_ref().unwrap_or(self.migrator).run(&mut conn).await;
         let _ = conn.close().await;
         Ok(ran?)
     }
@@ -370,7 +456,7 @@ impl PgStore {
             sqlx::query("LOCK TABLE extension_migrations IN ACCESS EXCLUSIVE MODE")
                 .execute(&mut *tx)
                 .await?;
-            q::apply_extension_migrations(&mut tx, extension).await?;
+            q::apply_extension_migrations(&mut tx, extension, self.holds).await?;
             Ok(tx.commit().await?)
         }
         .await;
@@ -388,8 +474,9 @@ impl PgStore {
     /// A transaction with direct access to its connection (for tests and tools; handlers use
     /// [`Store::begin`]).
     pub async fn begin_tx(&self) -> Result<PgTx<'static>> {
+        let begun = metrics::acquiring(DbPool::Transactions, self.transactions.begin()).await;
         Ok(PgTx {
-            tx: metrics::acquiring(DbPool::Transactions, self.transactions.begin()).await?,
+            tx: self.connected(begun)?,
         })
     }
 
@@ -408,9 +495,89 @@ impl PgStore {
         })
     }
 
+    /// This database again, with pools of its own that wait `acquire` for a connection and, if
+    /// `host` is given, connect there instead, with `password` if given (for tests of a database
+    /// that cannot be reached).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reopened(
+        &self,
+        host: Option<&str>,
+        port: Option<u16>,
+        password: Option<&str>,
+        acquire: Duration,
+    ) -> Self {
+        let again = |of: &PgPool| {
+            let mut options = (*of.connect_options()).clone();
+            if let Some(host) = host {
+                options = options.host(host);
+            }
+            if let Some(port) = port {
+                options = options.port(port);
+            }
+            if let Some(password) = password {
+                options = options.password(password);
+            }
+            of.options()
+                .clone()
+                .acquire_timeout(acquire)
+                .connect_lazy_with(options)
+        };
+        Self {
+            transactions: again(&self.transactions),
+            reads: again(&self.reads),
+            journal: again(&self.journal),
+            nodes: again(&self.nodes),
+            ..self.clone()
+        }
+    }
+
+    /// How long each pool waits for a connection (for tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn acquire_timeouts(&self) -> [Duration; 4] {
+        [&self.transactions, &self.reads, &self.journal, &self.nodes]
+            .map(|pool| pool.options().get_acquire_timeout())
+    }
+
     /// A connection for reads (each statement sees what was committed when it started).
     pub async fn reader(&self) -> Result<PoolConnection<Postgres>> {
-        Ok(metrics::acquiring(DbPool::Reads, self.reads.acquire()).await?)
+        self.connected(metrics::acquiring(DbPool::Reads, self.reads.acquire()).await)
+    }
+
+    /// This database as a split server's directory: from here on its pools wait
+    /// [`DIRECTORY_ACQUIRE_TIMEOUT`] for a connection (one that is already this is left as it
+    /// is), and a failure to get a connection to it (by
+    /// [`PgStore::reader`] or [`PgStore::begin_tx`]), whatever the reason, is
+    /// [`DirectoryDown`], which routes answer 503 `busy`. Nothing was sent, so nothing was
+    /// done. A failure later, a commit's above all, is left as it is: its outcome may be
+    /// unknown.
+    #[must_use]
+    pub(crate) fn into_directory(self) -> Self {
+        if self.directory.is_some() {
+            return self;
+        }
+        let mut served = self.reopened(None, None, None, DIRECTORY_ACQUIRE_TIMEOUT);
+        served.directory = Some(Arc::default());
+        served
+    }
+
+    /// `got`, a connection or why there is none, as this database's errors are said.
+    fn connected<T>(&self, got: sqlx::Result<T>) -> Result<T> {
+        got.map_err(|e| {
+            let Some(said) = &self.directory else {
+                return e.into();
+            };
+            let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
+            if said.is_none_or(|at| at.elapsed() >= UNREACHED_AGAIN) {
+                *said = Some(Instant::now());
+                // (A fixed phrase and where it is: never the URL, the user or the password.)
+                tracing::warn!("the directory: {}", cannot_connect(&self.place, &e));
+            }
+            // (The driver's error goes no further: whoever logs this one would log what the
+            // database said, which names the user.)
+            anyhow::Error::new(DirectoryDown)
+        })
     }
 
     /// This database as the extension's ([`crate::ext_db::ExtDb`]).
@@ -427,6 +594,10 @@ impl PgStore {
     }
 }
 
+/// What is said in place of where a database is when its URL does not say that reliably.
+const UNENCODED: &str = "whose URL has a character that should be percent-encoded, so that where \
+     it is is not said";
+
 /// Where a database is, for an error message: never the user or the password.
 fn place(options: &PgConnectOptions) -> String {
     format!(
@@ -440,7 +611,7 @@ fn place(options: &PgConnectOptions) -> String {
 /// The error for a connection that could not be made: a fixed phrase for the kind of failure and
 /// where the database is. What the database or the driver said is left out: it names the user
 /// (`password authentication failed for user "…"`).
-fn cannot_connect(options: &PgConnectOptions, err: &sqlx::Error) -> anyhow::Error {
+fn cannot_connect(place: &str, err: &sqlx::Error) -> anyhow::Error {
     let code = err
         .as_database_error()
         .and_then(|e| e.code().map(|c| c.into_owned()));
@@ -453,7 +624,7 @@ fn cannot_connect(options: &PgConnectOptions, err: &sqlx::Error) -> anyhow::Erro
         (sqlx::Error::PoolTimedOut, _) => "the database server did not answer in time",
         _ => "the connection failed",
     };
-    anyhow!("cannot open the database {}: {why}", place(options))
+    anyhow!("cannot open the database {place}: {why}")
 }
 
 /// A transaction, or a savepoint within one.
@@ -491,6 +662,33 @@ super::shared::store_impl!(PgStore, PgTx, PgConnection, postgres);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A password with a character that should have been percent-encoded ends the URL's host
+    /// part early, and the rest of it reads as a port, a database or a parameter: neither the
+    /// error nor `Debug` says any of it. (Port 1: nothing listens.)
+    #[tokio::test]
+    async fn a_badly_encoded_password_is_in_no_error() {
+        for url in [
+            "postgres://ada:1/Hunter2@127.0.0.1:1/db",
+            "postgres://ada:1?Hunter2@127.0.0.1:1/db",
+            "postgres://ada:1#Hunter2@127.0.0.1:1/db",
+            "postgres://ada:Hunter2/x@127.0.0.1:1/db",
+            "postgres://ada:x@127.0.0.1:1/Hunter2@db",
+            "postgres://ada:p@127.0.0.1:1/Hunter2@127.0.0.1:1/db",
+            "postgres://ada:1/Hunter2@127.0.0.1:1/db?sslmode=Hunter2",
+        ] {
+            let said = match PgStore::connect(url, PgConfig::default()).await {
+                Ok(store) => format!("{store:?}"),
+                Err(e) => format!("{e:#} {e:?}"),
+            };
+            assert!(!said.contains("Hunter2"), "{url}: {said}");
+        }
+        // A URL that is as it should be still says where the database is.
+        let e = PgStore::connect("postgres://ada:p%2F1@127.0.0.1:1/db", PgConfig::default())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("db on 127.0.0.1:1"), "{e}");
+    }
 
     /// A database that takes the connection and never answers does not hold up the start: the
     /// first connections are given up after the wait.

@@ -54,7 +54,7 @@ const EXPORT_RUNNING: &str = "you have an export running already; try again when
 pub enum ExportKind {
     /// An organisation (`GET /api/orgs/{org}/export`).
     Org,
-    /// An account (`GET /api/me/export`).
+    /// An account (`GET /api/me/export` and `GET /api/me/export/region`).
     Account,
 }
 

@@ -100,7 +100,7 @@ async fn check_password_refuses_a_disabled_account_like_a_wrong_password() {
     let server = TestServer::start_with(|s| s.open_registration = true).await;
     server.register("ada@example.com").await;
     let (_, bob) = server.register("bob@example.com").await;
-    let mut tx = server.state.store.begin().await.unwrap();
+    let mut tx = server.state.accounts.begin_accounts().await.unwrap();
     tx.set_user_disabled(&bob, true).await.unwrap();
     tx.commit().await.unwrap();
 
@@ -147,7 +147,7 @@ async fn an_issued_session_works_and_ends() {
     assert_eq!(body["id"], world.admin_id.as_str());
     let hash = token_hash(&token);
     let label: String = server
-        .scalar(&format!(
+        .account_scalar(&format!(
             "SELECT label FROM sessions WHERE token_hash = '{hash}'"
         ))
         .await;
@@ -179,7 +179,7 @@ async fn issue_never_outlives_session_days() {
     .unwrap();
     let row = server
         .state
-        .store
+        .accounts
         .session_by_hash(&token_hash(&token))
         .await
         .unwrap()
@@ -192,7 +192,7 @@ async fn issue_never_outlives_session_days() {
         .unwrap();
     let row = server
         .state
-        .store
+        .accounts
         .session_by_hash(&token_hash(&short))
         .await
         .unwrap()
@@ -213,7 +213,7 @@ async fn successful_check_passwords_leave_no_counts_behind() {
         assert_eq!(user.id, ada);
     }
     let failed: i64 = server
-        .scalar(&format!(
+        .account_scalar(&format!(
             "SELECT failed_sign_ins FROM users WHERE id = '{ada}'"
         ))
         .await;

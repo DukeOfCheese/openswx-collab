@@ -9,6 +9,11 @@
 //! `OSWX_TEST_STORAGE` is `s3`, in S3: an S3-compatible server of the test's own inside the test
 //! process ([`FakeS3`]), or the real endpoint `OSWX_TEST_S3_URL` names (each test server under a
 //! prefix of its own). Tests look at what is stored through [`TestServer::stored_under`].
+//!
+//! With `OSWX_TEST_SPLIT=1` (on PostgreSQL) every test server is split: its accounts are in a
+//! directory, a second schema, and its own schema is the region `us-1`'s. Each half is checked to
+//! hold nothing of the other's when its schema is dropped. [`TestServer::start_split`] and
+//! [`two_regions`] are split whatever the variable says.
 #![allow(dead_code)] // each test file uses part of the harness
 
 mod contract;
@@ -26,6 +31,7 @@ pub use providers::*;
 #[allow(unused_imports)] // (only the storage tests use the fake S3 themselves)
 pub use s3::*;
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -33,6 +39,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use oswx_server::blobs::{Blobs, LocalBlobs, S3Blobs};
+use oswx_server::directory::index::IndexChange;
 use oswx_server::ext::{Extensions, NoExtensions};
 use oswx_server::hub::Hub;
 use oswx_server::journal::{self, JournalWriter};
@@ -40,12 +47,13 @@ use oswx_server::mail::MemoryMailer;
 use oswx_server::pgbus::PgBus;
 use oswx_server::sessions::Sessions;
 use oswx_server::store::{
-    AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
-    Folder, HistoryRow, Id, Invite, LoginCode, Member, Membership, NestedRef, NewChange,
-    NewOutboxRow, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember, OrgSummary, OutboxRow,
-    PartRow, PasswordReset, PgStore, PinnedComponent, Project, ProjectKind, ProjectMember,
-    ProjectWithRole, RoomLease, SchemaStatus, Session, SnapshotRow, SqliteStore, Store, Tx,
-    UndoTarget, User, Version, VersionWithAuthor,
+    AccountStore, AccountTx, AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow,
+    ChangeRow, ChangeSize, DirectoryEvents, DirectoryOrg, Document, Folder, HistoryRow, Id, Invite,
+    LoginCode, Member, Membership, NestedRef, NewChange, NewOutboxRow, NodeRow, OAuthIdentity,
+    OAuthState, Org, OrgMember, OrgSummary, OutboxRow, OwnedOrg, PartRow, PasswordReset, PgStore,
+    PinnedComponent, Project, ProjectKind, ProjectMember, ProjectWithRole, RoomLease, SchemaStatus,
+    Session, SnapshotRow, SqliteStore, Store, Tx, UndoTarget, User, Version, VersionWithAuthor,
+    WholeTx,
 };
 use oswx_server::{AppState, Settings};
 use reqwest::StatusCode;
@@ -88,6 +96,88 @@ fn pg_bus_for(state: &mut AppState) -> Option<Arc<PgBus>> {
     Some(bus)
 }
 
+/// The databases of a test server, and the schemas they are in.
+struct Databases {
+    db: TestDb,
+    directory: Option<PgStore>,
+    schema: Option<Arc<PgSchema>>,
+    directory_schema: Option<Arc<PgSchema>>,
+}
+
+/// Two split servers on one directory, the regions `us-1` and `eu-1`, each with a database,
+/// storage and cluster of its own. PostgreSQL only.
+pub async fn two_regions() -> (TestServer, TestServer) {
+    two_regions_with(Arc::new(NoExtensions), |_| {}).await
+}
+
+/// [`two_regions`] with the extension `ext` in both, and each's settings changed by `settings`.
+pub async fn two_regions_with(
+    ext: Arc<dyn Extensions>,
+    settings: fn(&mut Settings),
+) -> (TestServer, TestServer) {
+    let us = TestServer::start_split_ext(ext.clone(), settings).await;
+    let directory = us.directory_schema.clone().expect("a split server");
+    let eu = TestServer::start_inner(
+        ext,
+        Split::Shared(directory, "eu-1"),
+        settings,
+        |_| {},
+        new_journal,
+    )
+    .await;
+    (us, eu)
+}
+
+/// [`two_regions`] where `eu-1` is a cluster of two nodes, each with a [`PgBus`] of its own:
+/// the region `us-1`'s server, then `eu-1`'s two.
+pub async fn two_regions_with_a_cluster(
+    settings: fn(&mut Settings),
+) -> (TestServer, TestServer, TestServer) {
+    let us = TestServer::start_split(settings).await;
+    let directory = us.directory_schema.clone().expect("a split server");
+    let mut buses = Vec::new();
+    let first = TestServer::start_inner(
+        Arc::new(NoExtensions),
+        Split::Shared(directory, "eu-1"),
+        |s| {
+            clustered(s);
+            settings(s);
+        },
+        |state| buses.extend(pg_bus_for(state)),
+        new_journal,
+    )
+    .await;
+    let second = first
+        .second_node_custom(clustered, |state| buses.extend(pg_bus_for(state)))
+        .await;
+    for bus in &buses {
+        bus.listening(oswx_server::pgbus::LISTEN_WAIT)
+            .await
+            .expect("the node's bus listens");
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let live = first
+            .state
+            .store
+            .live_nodes(0.0)
+            .await
+            .expect("the nodes are listed");
+        let both = [&first, &second]
+            .iter()
+            .all(|n| live.iter().any(|row| row.node_id == n.state.node_id));
+        if both {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both nodes' rows are live"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    (us, first, second)
+}
+
 /// A session token as the server hands it out.
 pub type Token = String;
 
@@ -107,9 +197,13 @@ pub struct TestServer {
     storage: TestStorage,
     /// The database and storage live here; kept across `restart`.
     dir: Arc<TempDir>,
+    /// The directory of a split server, as `state` uses it.
+    directory: Option<PgStore>,
     /// On PostgreSQL: the test's schema, kept across `restart` and dropped with the last server on
     /// it (declared after `db`, whose connections `Drop` closes first).
     schema: Option<Arc<PgSchema>>,
+    /// The directory's schema of a split server, shared by every server of that directory.
+    directory_schema: Option<Arc<PgSchema>>,
     /// Whether `node_address` was [`OWN_PORT`] (replaced by `base` once the port is known), so that
     /// `restart` and `second_node` put it back for the port they get.
     own_port: bool,
@@ -117,6 +211,8 @@ pub struct TestServer {
     task: Option<JoinHandle<()>>,
     /// Held: the outbox's job waits ([`TestServer::hold_outbox`]).
     outbox_held: Mutex<Option<tokio::sync::OwnedRwLockWriteGuard<()>>>,
+    /// The same for the reading of the directory's events (a split flaky server).
+    tail_held: Mutex<Option<tokio::sync::OwnedRwLockWriteGuard<()>>>,
 }
 
 #[derive(Clone)]
@@ -152,6 +248,41 @@ const PG_ENV: &str = "OSWX_TEST_DATABASE_URL";
 /// many at once, share one database server's `max_connections`.
 const PG_POOL: u32 = 4;
 
+/// The environment variable that makes every test server a split one.
+const SPLIT_ENV: &str = "OSWX_TEST_SPLIT";
+/// The directory secret of the tests' split servers (32 characters or more).
+pub const TEST_DIRECTORY_SECRET: &str = "directory-0123456789abcdef0123456789";
+/// The region of a split test server unless it is another.
+pub const TEST_REGION: &str = "us-1";
+/// What a region's database never holds: the accounts' tables but `users`, which from the first
+/// membership on holds copies of members.
+const NOT_IN_A_REGION: &[&str] = &[
+    "sessions",
+    "login_codes",
+    "oauth_states",
+    "oauth_identities",
+    "password_resets",
+    "rate_counts",
+    "sign_in_networks",
+];
+/// What a directory never holds.
+const NOT_IN_A_DIRECTORY: &[&str] = &["orgs", "org_members", "projects", "documents", "changes"];
+
+/// Whether `OSWX_TEST_SPLIT` asks for split servers (only PostgreSQL can be).
+fn split_asked() -> bool {
+    on_postgres() && std::env::var(SPLIT_ENV).is_ok_and(|v| v == "1")
+}
+
+/// Which directory a new test server has.
+enum Split {
+    /// None, or one of its own when `OSWX_TEST_SPLIT` asks.
+    AsAsked,
+    /// One of its own.
+    Own,
+    /// Another server's, for the region named.
+    Shared(Arc<PgSchema>, &'static str),
+}
+
 /// Whether the tests run against PostgreSQL (`OSWX_TEST_DATABASE_URL` is set) rather than SQLite.
 pub fn on_postgres() -> bool {
     std::env::var_os(PG_ENV).is_some_and(|url| !url.is_empty())
@@ -175,6 +306,8 @@ pub struct PgSchema {
     name: String,
     /// The database URL whose connections work in this schema.
     pub url: String,
+    /// Tables of a half of a split server that must be empty when the schema is dropped.
+    pub empty_at_the_end: &'static [&'static str],
 }
 
 impl PgSchema {
@@ -201,38 +334,88 @@ impl PgSchema {
             admin,
             name,
             url: url.into(),
+            empty_at_the_end: &[],
         }
+    }
+}
+
+impl PgSchema {
+    /// Which of the tables that must be empty hold rows. An error when that could not be found
+    /// out: each of them must be there to be asked.
+    async fn held(&self) -> Result<Vec<String>, sqlx::Error> {
+        use sqlx::Connection as _;
+        let mut conn = sqlx::PgConnection::connect(&self.admin).await?;
+        let mut held = Vec::new();
+        for table in self.empty_at_the_end {
+            let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {}.{table}",
+                self.name
+            )))
+            .fetch_one(&mut conn)
+            .await?;
+            if rows > 0 {
+                held.push(format!("{table} ({rows})"));
+            }
+        }
+        conn.close().await?;
+        Ok(held)
+    }
+
+    async fn drop_schema(&self) -> Result<(), sqlx::Error> {
+        use sqlx::Connection as _;
+        let mut conn = sqlx::PgConnection::connect(&self.admin).await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS {} CASCADE",
+            self.name
+        )))
+        .execute(&mut conn)
+        .await?;
+        conn.close().await
     }
 }
 
 impl Drop for PgSchema {
     fn drop(&mut self) {
+        const LIMIT: Duration = Duration::from_secs(20);
         // (`Drop` cannot await, and the test's runtime is busy running this.)
+        let mut wrong = None;
         std::thread::scope(|s| {
             s.spawn(|| {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .expect("a runtime to drop the schema");
-                let dropping = async {
-                    use sqlx::Connection as _;
-                    let mut conn = sqlx::PgConnection::connect(&self.admin).await?;
-                    sqlx::query(sqlx::AssertSqlSafe(format!(
-                        "DROP SCHEMA IF EXISTS {} CASCADE",
-                        self.name
-                    )))
-                    .execute(&mut conn)
-                    .await?;
-                    conn.close().await
-                };
-                let dropped = rt.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(20), dropping).await
-                });
+                if !self.empty_at_the_end.is_empty() {
+                    let checked =
+                        rt.block_on(async { tokio::time::timeout(LIMIT, self.held()).await });
+                    wrong = match checked {
+                        Ok(Ok(held)) if held.is_empty() => None,
+                        Ok(Ok(held)) => Some(format!(
+                            "a half of a split server holds what is the other's: {}",
+                            held.join(", ")
+                        )),
+                        Ok(Err(e)) => Some(format!(
+                            "the end check of a split server's half ({:?}) could not be made: {e}",
+                            self.empty_at_the_end
+                        )),
+                        Err(_) => Some(format!(
+                            "the end check of a split server's half did not finish in {LIMIT:?}"
+                        )),
+                    };
+                }
+                let dropped =
+                    rt.block_on(async { tokio::time::timeout(LIMIT, self.drop_schema()).await });
                 if !matches!(dropped, Ok(Ok(()))) {
                     eprintln!("the test schema {} was not dropped", self.name);
                 }
             });
         });
+        // (A test that is failing already says why itself.)
+        if let Some(wrong) = wrong
+            && !std::thread::panicking()
+        {
+            panic!("{wrong}");
+        }
     }
 }
 
@@ -371,16 +554,28 @@ pub async fn history_matches(server: &TestServer, asm: &str) {
     );
 }
 
-/// Opens the database the settings name. This is the one place that decides what a test runs
-/// against: SQLite at `settings.database_url`, or the PostgreSQL schema it names.
-async fn open_store(settings: &Settings, ext: &dyn Extensions) -> TestDb {
-    match oswx_server::admin::Db::open(settings, ext)
+/// Opens the databases the settings name, as a server starts. This is the one place that decides
+/// what a test runs against: SQLite at `settings.database_url`, or the PostgreSQL schema it names
+/// (and, split, the directory's beside it, with the region added to it first).
+async fn open_store(settings: &Settings, ext: &dyn Extensions) -> (TestDb, Option<PgStore>) {
+    if settings.is_split() {
+        add_region(settings, ext, "http://127.0.0.1:1").await;
+    }
+    let opened = oswx_server::admin::open_server(settings, ext)
         .await
-        .expect("the test database opens")
-    {
+        .expect("the test database opens");
+    let db = match opened.region {
         oswx_server::admin::Db::Sqlite(db) => TestDb::Sqlite(db),
         oswx_server::admin::Db::Postgres(db) => TestDb::Postgres(db),
-    }
+    };
+    (db, opened.directory)
+}
+
+/// Adds or changes the settings' region in the directory.
+async fn add_region(settings: &Settings, ext: &dyn Extensions, api_base: &str) {
+    oswx_server::admin::region_add(settings, ext, &settings.region, None, api_base, None)
+        .await
+        .expect("the region is added");
 }
 
 /// The environment variable that says where the tests keep blobs and snapshots: `s3` for S3
@@ -500,41 +695,100 @@ impl TestServer {
         settings: impl FnOnce(&mut Settings),
         state: impl FnOnce(&mut AppState),
     ) -> Self {
-        Self::start_inner(Arc::new(NoExtensions), settings, state, new_journal).await
+        Self::start_inner(
+            Arc::new(NoExtensions),
+            Split::AsAsked,
+            settings,
+            state,
+            new_journal,
+        )
+        .await
+    }
+
+    /// [`TestServer::start_with`] for a split server, whatever `OSWX_TEST_SPLIT` says. PostgreSQL
+    /// only.
+    pub async fn start_split(settings: impl FnOnce(&mut Settings)) -> Self {
+        Self::start_split_ext(Arc::new(NoExtensions), settings).await
+    }
+
+    /// [`TestServer::start_custom`] for a split server.
+    pub async fn start_split_custom(
+        settings: impl FnOnce(&mut Settings),
+        state: impl FnOnce(&mut AppState),
+    ) -> Self {
+        Self::start_inner(
+            Arc::new(NoExtensions),
+            Split::Own,
+            settings,
+            state,
+            new_journal,
+        )
+        .await
+    }
+
+    /// [`TestServer::start_split`] with the extension `ext`.
+    pub async fn start_split_ext(
+        ext: Arc<dyn Extensions>,
+        settings: impl FnOnce(&mut Settings),
+    ) -> Self {
+        Self::start_inner(ext, Split::Own, settings, |_| {}, new_journal).await
     }
 
     /// Starts with the extension `ext`: the database is opened with its migrations
     /// (`Db::open(&settings, ext)`) and `state.ext` is `ext`; `restart` and `second_node` keep it.
     pub async fn start_ext(ext: Arc<dyn Extensions>, settings: impl FnOnce(&mut Settings)) -> Self {
-        Self::start_inner(ext, settings, |_| {}, new_journal).await
+        Self::start_inner(ext, Split::AsAsked, settings, |_| {}, new_journal).await
     }
 
     /// [`TestServer::start_custom`], with the journal (when the test put in a store of its own) made
     /// by `journal` on that store.
     async fn start_inner(
         ext: Arc<dyn Extensions>,
+        split: Split,
         settings: impl FnOnce(&mut Settings),
         state: impl FnOnce(&mut AppState),
         journal: impl FnOnce(&Arc<dyn Store>) -> JournalWriter,
     ) -> Self {
         let dir = Arc::new(TempDir::new().expect("a temporary directory"));
         let mut s = test_settings(dir.path());
-        let schema = if on_postgres() {
-            let schema = PgSchema::create().await;
-            s.database_url.clone_from(&schema.url);
+        let mut schema = None;
+        if on_postgres() {
+            let made = PgSchema::create().await;
+            s.database_url.clone_from(&made.url);
             s.database_pool = PG_POOL;
-            Some(Arc::new(schema))
-        } else {
-            None
+            schema = Some(made);
+        }
+        let split = match split {
+            Split::AsAsked if !split_asked() => None,
+            Split::AsAsked | Split::Own => {
+                let mut made = PgSchema::create().await;
+                made.empty_at_the_end = NOT_IN_A_DIRECTORY;
+                Some((Arc::new(made), TEST_REGION))
+            }
+            Split::Shared(directory, region) => Some((directory, region)),
         };
+        let directory_schema = split.map(|(directory, region)| {
+            s.directory_database_url.clone_from(&directory.url);
+            s.directory_secret = TEST_DIRECTORY_SECRET.to_owned();
+            s.region = region.to_owned();
+            schema
+                .as_mut()
+                .expect("a split server runs on PostgreSQL")
+                .empty_at_the_end = NOT_IN_A_REGION;
+            directory
+        });
+        let schema = schema.map(Arc::new);
         settings(&mut s);
-        let db = open_store(&s, ext.as_ref()).await;
+        let (db, directory) = open_store(&s, ext.as_ref()).await;
         let (blobs, storage) = open_blobs(&s, dir.path()).await;
         let plain: Arc<dyn Store> = db.store();
         let mut app_state = AppState::new(s, plain.clone(), blobs);
         let providers = Arc::new(FakeProviders::default());
         app_state.oauth = providers.clone();
         app_state.ext = ext;
+        if let Some(directory) = &directory {
+            app_state.use_directory(directory.clone());
+        }
         state(&mut app_state);
         if !std::ptr::addr_eq(Arc::as_ptr(&app_state.store), Arc::as_ptr(&plain)) {
             // The test put in a store of its own: the journal writes through it too.
@@ -545,7 +799,13 @@ impl TestServer {
         } else {
             StoreKind::Custom
         };
-        Self::serve(app_state, providers, db, store_kind, storage, dir, schema).await
+        let databases = Databases {
+            db,
+            directory,
+            schema,
+            directory_schema,
+        };
+        Self::serve(app_state, providers, databases, store_kind, storage, dir).await
     }
 
     /// Starts with the test settings changed by `settings` and the store wrapped in a [`FlakyStore`],
@@ -570,19 +830,48 @@ impl TestServer {
         journal: impl FnOnce(&Arc<dyn Store>) -> JournalWriter,
         state: impl FnOnce(&mut AppState),
     ) -> (Self, Arc<FlakyStore>) {
+        Self::start_flaky_split(Split::AsAsked, settings, journal, state).await
+    }
+
+    /// [`TestServer::start_flaky`] for a split server, whatever `OSWX_TEST_SPLIT` says.
+    /// PostgreSQL only.
+    pub async fn start_split_flaky(
+        settings: impl FnOnce(&mut Settings),
+    ) -> (Self, Arc<FlakyStore>) {
+        Self::start_flaky_split(Split::Own, settings, new_journal, |_| {}).await
+    }
+
+    async fn start_flaky_split(
+        split: Split,
+        settings: impl FnOnce(&mut Settings),
+        journal: impl FnOnce(&Arc<dyn Store>) -> JournalWriter,
+        state: impl FnOnce(&mut AppState),
+    ) -> (Self, Arc<FlakyStore>) {
         let mut handle = None;
         // The outbox is held from the start: its job commits (to claim its lease, every second),
         // and a test that shuts or fails commits means the requests' own.
         let mut held = None;
+        // And a split server's reading of the directory's events, until the test waits for it
+        // (`tailed`, `drained`).
+        let mut tail_held = None;
         let mut server = Self::start_inner(
             Arc::new(NoExtensions),
+            split,
             settings,
             |s| {
-                let flaky = Arc::new(FlakyStore::new(s.store.clone()));
+                let mut flaky = FlakyStore::new(s.store.clone());
+                if s.directory.is_some() {
+                    flaky.directory = Some(RwLock::new(s.accounts.clone()));
+                }
+                let flaky = Arc::new(flaky);
                 handle = Some(flaky.clone());
+                s.accounts = flaky.clone();
                 s.store = flaky;
                 state(s);
                 held = s.room_hooks.outbox_hold.clone().try_write_owned().ok();
+                if s.directory.is_some() {
+                    tail_held = s.room_hooks.tail_hold.clone().try_write_owned().ok();
+                }
             },
             journal,
         )
@@ -590,6 +879,7 @@ impl TestServer {
         let flaky = handle.expect("the state function ran");
         server.store_kind = StoreKind::Flaky(flaky.clone());
         server.outbox_held = Mutex::new(held);
+        server.tail_held = Mutex::new(tail_held);
         (server, flaky)
     }
 
@@ -605,6 +895,35 @@ impl TestServer {
     /// [`TestServer::sql`] that answers the database's refusal instead of panicking.
     pub async fn try_sql(&self, statement: &str) -> anyhow::Result<()> {
         self.db.execute(statement).await
+    }
+
+    /// The database that holds the accounts: the directory of a split server, else the one.
+    fn account_db(&self) -> TestDb {
+        match &self.directory {
+            Some(directory) => TestDb::Postgres(directory.clone()),
+            None => self.db.clone(),
+        }
+    }
+
+    /// [`TestServer::sql`] on the database that holds the accounts.
+    pub async fn account_sql(&self, statement: &str) {
+        self.account_db()
+            .execute(statement)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+
+    /// [`TestServer::scalar`] on the database that holds the accounts.
+    pub async fn account_scalar<T>(&self, query: &str) -> T
+    where
+        T: Send
+            + Unpin
+            + for<'r> sqlx::Decode<'r, sqlx::Sqlite>
+            + sqlx::Type<sqlx::Sqlite>
+            + for<'r> sqlx::Decode<'r, sqlx::Postgres>
+            + sqlx::Type<sqlx::Postgres>,
+    {
+        self.account_db().scalar(query).await
     }
 
     /// The one value a query of the test's own answers.
@@ -627,6 +946,9 @@ impl TestServer {
     pub async fn restart(mut self) -> Self {
         self.shutdown().await;
         self.db.close().await;
+        if let Some(directory) = &self.directory {
+            directory.close().await;
+        }
         let mut state = self.state.clone();
         state.hub = Hub::default();
         // (Its own board, and its own "publisher started" flag: a node starts its own.)
@@ -641,11 +963,26 @@ impl TestServer {
         // (Its own jobs: the first's stay with the first.)
         state.job_set = Arc::default();
         state.outbox = Arc::default();
-        let db = open_store(&state.settings, state.ext.as_ref()).await;
+        state.directory_index = Arc::default();
+        state.directory_tail = Arc::default();
+        let (db, directory) = open_store(&state.settings, state.ext.as_ref()).await;
         let reopened: Arc<dyn Store> = db.store();
         match &self.store_kind {
-            StoreKind::Plain => state.store = reopened,
-            StoreKind::Flaky(flaky) => flaky.set_inner(reopened),
+            StoreKind::Plain => {
+                state.accounts = reopened.clone().account_store();
+                state.store = reopened;
+                if let Some(directory) = &directory {
+                    state.use_directory(directory.clone());
+                }
+            }
+            StoreKind::Flaky(flaky) => {
+                flaky.set_inner(reopened);
+                if let Some(directory) = &directory {
+                    state.use_directory(directory.clone());
+                    flaky.set_directory(state.accounts.clone());
+                    state.accounts = flaky.clone();
+                }
+            }
             StoreKind::Custom => panic!("restart() cannot reopen a store the test put in itself"),
         }
         state.journal = new_journal(&state.store);
@@ -654,20 +991,25 @@ impl TestServer {
         state.node_task = Arc::default();
         state.limits = Arc::new(oswx_server::limits::Limits::with_secret(
             state.settings.sign_in_alarm,
-            &state.settings.cluster_secret,
+            state.settings.limits_secret(),
         ));
         if self.own_port {
             Arc::make_mut(&mut state.settings).node_address = OWN_PORT.to_owned();
         }
         let providers = self.providers.clone();
+        let databases = Databases {
+            db,
+            directory,
+            schema: self.schema.clone(),
+            directory_schema: self.directory_schema.clone(),
+        };
         Self::serve(
             state,
             providers,
-            db,
+            databases,
             self.store_kind.clone(),
             self.storage.clone(),
             self.dir.clone(),
-            self.schema.clone(),
         )
         .await
     }
@@ -714,10 +1056,11 @@ impl TestServer {
             s.node_address = OWN_PORT.to_owned();
         }
         settings(&mut s);
-        let db = open_store(&s, ext.as_ref()).await;
+        let (db, directory) = open_store(&s, ext.as_ref()).await;
         let mut state = self.state.clone();
         state.ext = ext;
         state.store = db.store();
+        state.accounts = state.store.clone().account_store();
         state.journal = new_journal(&state.store);
         state.node_id = oswx_server::store::new_id();
         state.cluster = self.state.cluster.renewed();
@@ -726,6 +1069,10 @@ impl TestServer {
         // (Its own board, and its own "publisher started" flag: a node starts its own.)
         state.online_board = Arc::default();
         state.sessions = Sessions::default();
+        // (After the node's own hub and sessions: the grace is theirs.)
+        if let Some(directory) = &directory {
+            state.use_directory(directory.clone());
+        }
         state.purger = oswx_server::purge::Purger::new(
             self.state.purger.chunk_rows(),
             oswx_server::purge::RETRY,
@@ -734,16 +1081,18 @@ impl TestServer {
         // (Its own jobs: the first's stay with the first.)
         state.job_set = Arc::default();
         state.outbox = Arc::default();
+        state.directory_index = Arc::default();
+        state.directory_tail = Arc::default();
         state.after_commits = Arc::default();
         state.http = Arc::default();
         state.mail = Arc::new(oswx_server::mail::MailSends::new(s.max_mail_sends));
         state.room_hooks = Arc::default();
-        // With a cluster secret the node derives its key from it, as a real one does; without
-        // one it takes the first's (nodes of a real cluster always have a secret).
-        state.limits = Arc::new(if s.cluster_secret.is_empty() {
+        // With a secret for the limits the node derives its key from it, as a real one does;
+        // without one it takes the first's (nodes of a real cluster always have a secret).
+        state.limits = Arc::new(if s.limits_secret().is_empty() {
             self.state.limits.sharing_key(s.sign_in_alarm)
         } else {
-            oswx_server::limits::Limits::with_secret(s.sign_in_alarm, &s.cluster_secret)
+            oswx_server::limits::Limits::with_secret(s.sign_in_alarm, s.limits_secret())
         });
         // (Its own upload quotas and export slots: they are memory of one process.)
         state.uploads = Arc::new(oswx_server::uploads::Uploads::new(
@@ -755,14 +1104,19 @@ impl TestServer {
         state.exports = Arc::new(oswx_server::export::Exports::from_settings(&s));
         state.settings = Arc::new(s);
         state_fn(&mut state);
+        let databases = Databases {
+            db,
+            directory,
+            schema: self.schema.clone(),
+            directory_schema: self.directory_schema.clone(),
+        };
         Self::serve(
             state,
             self.providers.clone(),
-            db,
+            databases,
             StoreKind::Plain,
             self.storage.clone(),
             self.dir.clone(),
-            self.schema.clone(),
         )
         .await
     }
@@ -804,6 +1158,7 @@ impl TestServer {
         let mut buses = Vec::new();
         let first = Self::start_inner(
             first_ext,
+            Split::AsAsked,
             |s| {
                 clustered(s);
                 (settings.take().expect("called once"))(s);
@@ -849,11 +1204,10 @@ impl TestServer {
     async fn serve(
         state: AppState,
         providers: Arc<FakeProviders>,
-        db: TestDb,
+        databases: Databases,
         store_kind: StoreKind,
         storage: TestStorage,
         dir: Arc<TempDir>,
-        schema: Option<Arc<PgSchema>>,
     ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -876,6 +1230,16 @@ impl TestServer {
             })
             .await;
         });
+        // (The region's address is where this server turned out to listen.)
+        if state.directory.is_some() {
+            add_region(&state.settings, state.ext.as_ref(), &base).await;
+        }
+        let Databases {
+            db,
+            directory,
+            schema,
+            directory_schema,
+        } = databases;
         Self {
             base,
             state,
@@ -884,11 +1248,14 @@ impl TestServer {
             store_kind,
             storage,
             dir,
+            directory,
             schema,
+            directory_schema,
             own_port,
             stop: Some(stop),
             task: Some(task),
             outbox_held: Mutex::default(),
+            tail_held: Mutex::default(),
         }
     }
 
@@ -932,13 +1299,17 @@ impl TestServer {
         self.state.cluster.bus().stop();
         self.state.hub.fence_silently();
         self.db.close().await;
+        if let Some(directory) = &self.directory {
+            directory.close().await;
+        }
         self.stop.take();
     }
 
     /// Stops the server as a signal stops the binary: it stops accepting and shuts the state down
     /// (the hub, then the journal, which writes what it has queued), within the settings'
-    /// `shutdown_timeout`. Whatever that left undone is then waited for without a limit.
-    async fn shutdown(&mut self) {
+    /// `shutdown_timeout`. Whatever that left undone is then waited for without a limit. The
+    /// databases stay until the value is dropped.
+    pub async fn shutdown(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -978,6 +1349,14 @@ impl TestServer {
             .unwrap_or_else(PoisonError::into_inner) = Some(guard);
     }
 
+    /// Lets the job that reads the directory's events run.
+    fn release_tail(&self) {
+        self.tail_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
     /// Lets the outbox's job deliver again.
     pub fn release_outbox(&self) {
         self.outbox_held
@@ -986,24 +1365,69 @@ impl TestServer {
             .take();
     }
 
-    /// Waits (10 s at most) until every readable `event` row of the outbox has been delivered.
+    /// Waits (10 s at most) until every readable `event` row of the outbox has been delivered,
+    /// and, on a split server, every row for the directory's index applied and every event of
+    /// the directory read by this region.
     pub async fn drained(&self) {
-        let store = self.db.store();
+        self.release_tail();
         let delivered = async {
-            loop {
-                let rows = store
-                    .outbox_after(&["event"], 0, 10_000)
-                    .await
-                    .expect("the outbox is read");
-                if !rows.iter().any(oswx_server::outbox::readable) {
-                    break;
-                }
+            // (Each job makes work for the other: looked at until both are done at once.)
+            while !(self.outbox_empty().await
+                && self.caught_up().await
+                && self.outbox_empty().await)
+            {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(10), delivered)
+        if tokio::time::timeout(Duration::from_secs(10), delivered)
             .await
-            .expect("the outbox is drained");
+            .is_err()
+        {
+            panic!(
+                "the outbox is not drained: outbox empty {}, events read {}",
+                self.outbox_empty().await,
+                self.caught_up().await
+            );
+        }
+    }
+
+    /// Waits (10 s at most) until this region has applied every event of the directory. At once
+    /// with one database.
+    pub async fn tailed(&self) {
+        self.release_tail();
+        let read = async {
+            while !self.caught_up().await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("the region reads the directory's events");
+    }
+
+    async fn outbox_empty(&self) -> bool {
+        let rows = self
+            .db
+            .store()
+            .outbox_after(&["event", "member", "org", "account_region"], 0, 10_000)
+            .await
+            .expect("the outbox is read");
+        !rows
+            .iter()
+            .any(|row| row.kind != "event" || oswx_server::outbox::readable(row))
+    }
+
+    async fn caught_up(&self) -> bool {
+        if self.directory.is_none() {
+            return true;
+        }
+        let newest: i64 = self
+            .account_scalar("SELECT COALESCE(MAX(id), 0) FROM directory_events")
+            .await;
+        let read: i64 = self
+            .scalar("SELECT COALESCE(MAX(last_id), 0) FROM directory_cursor")
+            .await;
+        read >= newest
     }
 
     /// The test database as this server opened it.
@@ -1222,6 +1646,7 @@ pub struct TcpCut {
     addr: std::net::SocketAddr,
     cut: tokio::sync::watch::Sender<bool>,
     hole: tokio::sync::watch::Sender<bool>,
+    slam: tokio::sync::watch::Sender<bool>,
     accepting: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -1239,6 +1664,7 @@ impl TcpCut {
         let listener = tokio::net::TcpListener::from_std(std_listener).expect("a listener");
         let (cut, cuts) = tokio::sync::watch::channel(false);
         let (hole, holes) = tokio::sync::watch::channel(false);
+        let (slam, slams) = tokio::sync::watch::channel(false);
         // (The task owns the listener: when it ends, the listener is closed.)
         let accepting = tokio::spawn(async move {
             let mut stopped = cuts.clone();
@@ -1248,13 +1674,15 @@ impl TcpCut {
                     _ = stopped.changed() => return,
                 };
                 let Ok((client, _)) = accepted else { continue };
-                tokio::spawn(carry(client, target.clone(), cuts.clone(), holes.clone()));
+                let (cuts, holes) = (cuts.clone(), holes.clone());
+                tokio::spawn(carry(client, target.clone(), cuts, holes, slams.clone()));
             }
         });
         TcpCut {
             addr,
             cut,
             hole,
+            slam,
             accepting: Mutex::new(Some(accepting)),
         }
     }
@@ -1269,6 +1697,12 @@ impl TcpCut {
     /// [`TcpCut::cut`] (or dropping this) ends them afterwards.
     pub fn blackhole(&self) {
         let _ = self.hole.send(true);
+    }
+
+    /// Ends every connection it carries, and from now on takes new ones and closes them at once
+    /// (a proxy whose server is gone).
+    pub fn slam(&self) {
+        let _ = self.slam.send(true);
     }
 
     /// Drops every connection at once, with a reset, and refuses new ones: when this returns the
@@ -1307,7 +1741,11 @@ async fn carry(
     target: String,
     mut cuts: tokio::sync::watch::Receiver<bool>,
     mut holes: tokio::sync::watch::Receiver<bool>,
+    mut slams: tokio::sync::watch::Receiver<bool>,
 ) {
+    if *slams.borrow() {
+        return;
+    }
     if *cuts.borrow() {
         let _ = client.set_zero_linger();
         return;
@@ -1330,6 +1768,7 @@ async fn carry(
     };
     tokio::select! {
         _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+        () = async { let _ = slams.wait_for(|slam| *slam).await; } => {}
         () = async { let _ = cuts.wait_for(|cut| *cut).await; } => {
             // (A zero linger makes dropping a socket reset it instead of closing it in order.)
             let _ = client.set_zero_linger();
@@ -1462,6 +1901,7 @@ impl Drop for TestServer {
         // open files). `Drop` cannot await, and the test's runtime is busy running this, so the
         // closing runs on a runtime of its own on another thread.
         let db = self.db.clone();
+        let directory = self.directory.clone();
         std::thread::scope(|s| {
             s.spawn(|| {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -1470,6 +1910,10 @@ impl Drop for TestServer {
                     .expect("a runtime to close the database");
                 rt.block_on(async {
                     let _ = tokio::time::timeout(Duration::from_secs(5), db.close()).await;
+                    if let Some(directory) = directory {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(5), directory.close()).await;
+                    }
                 });
             });
         });
@@ -1480,6 +1924,8 @@ impl Drop for TestServer {
 /// never takes. Every [`Store`] method delegates; add yours when you add one to the trait.
 pub struct FlakyStore {
     inner: RwLock<Arc<dyn Store>>,
+    /// The accounts, when they are not `inner`'s (a split server's).
+    directory: Option<RwLock<Arc<dyn AccountStore>>>,
     fail_health: AtomicBool,
     fail_commit: Arc<AtomicBool>,
     fail_reverted_by: Arc<AtomicBool>,
@@ -1511,7 +1957,9 @@ pub struct FlakyStore {
     pub org_gate: Arc<oswx_server::room::Gate>,
     /// Shut: every `insert_user` parks here (a registration has then counted the accounts).
     pub user_gate: Arc<oswx_server::room::Gate>,
-    /// Shut: every `erase_user` parks here (an account's deletion then holds its locks).
+    /// Holds [`AccountTx::try_lock_user`] while shut.
+    pub try_lock_gate: Arc<oswx_server::room::Gate>,
+    /// Shut: every `empty_account` parks here (an account's deletion then holds its locks).
     pub erase_gate: Arc<oswx_server::room::Gate>,
     /// Shut: every `release_room_lease` parks here (before it runs) until opened.
     pub release_gate: Arc<oswx_server::room::Gate>,
@@ -1565,12 +2013,16 @@ pub struct FlakyStore {
     deleted_projects_calls: AtomicUsize,
     /// How many [`Store`] calls were made (each goes through `inner`; transactions count once).
     calls: AtomicUsize,
+    /// The token hashes [`AccountStore::session_by_hash`] never answers for.
+    hung_sessions: Mutex<Vec<String>>,
 }
 
 impl FlakyStore {
     pub fn new(inner: Arc<dyn Store>) -> Self {
         Self {
             inner: RwLock::new(inner),
+            directory: None,
+            hung_sessions: Mutex::new(Vec::new()),
             fail_health: AtomicBool::new(false),
             fail_commit: Arc::new(AtomicBool::new(false)),
             fail_reverted_by: Arc::new(AtomicBool::new(false)),
@@ -1598,6 +2050,7 @@ impl FlakyStore {
             head_gate: Arc::default(),
             snapshot_gate: Arc::default(),
             user_gate: Arc::default(),
+            try_lock_gate: Arc::default(),
             erase_gate: Arc::default(),
             release_gate: Arc::default(),
             releases_done: AtomicUsize::new(0),
@@ -1687,6 +2140,15 @@ impl FlakyStore {
     /// until the call is dropped or this is turned off again.
     pub fn hang_heartbeats(&self, hang: bool) {
         self.hang_heartbeats.store(hang, Ordering::SeqCst);
+    }
+
+    /// Makes [`AccountStore::session_by_hash`] never answer for these token hashes (an erratic
+    /// directory).
+    pub fn hang_sessions(&self, token_hashes: Vec<String>) {
+        *self
+            .hung_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = token_hashes;
     }
 
     /// Makes [`Store::deleted_projects`] fail at once (`true`) or delegate again (`false`).
@@ -1807,7 +2269,7 @@ impl FlakyStore {
     }
 
     /// A real transaction wrapped so that it fails, waits and counts as this store was told.
-    fn flaky(&self, inner: Box<dyn Tx>) -> Box<dyn Tx> {
+    fn flaky<T: ?Sized>(&self, inner: Box<T>) -> Box<FlakyTx<T>> {
         Box::new(FlakyTx {
             inner,
             savepoint: false,
@@ -1825,6 +2287,7 @@ impl FlakyStore {
             commit_gate: self.commit_gate.clone(),
             head_gate: self.head_gate.clone(),
             user_gate: self.user_gate.clone(),
+            try_lock_gate: self.try_lock_gate.clone(),
             erase_gate: self.erase_gate.clone(),
             duplicate_identities: self.duplicate_identities.clone(),
             mark_gate: self.mark_gate.clone(),
@@ -1855,6 +2318,26 @@ impl FlakyStore {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The inner store's accounts (counted as a call, like [`FlakyStore::inner`]).
+    fn accounts(&self) -> Arc<dyn AccountStore> {
+        // (Counted as a call either way.)
+        let inner = self.inner();
+        match &self.directory {
+            Some(directory) => directory
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            None => inner.account_store(),
+        }
+    }
+
+    /// The directory's accounts of a split server, after a restart.
+    fn set_directory(&self, accounts: Arc<dyn AccountStore>) {
+        if let Some(directory) = &self.directory {
+            *directory.write().unwrap_or_else(PoisonError::into_inner) = accounts;
+        }
     }
 
     /// Delegates to `inner` from now on (`TestServer::restart` puts the reopened database here).
@@ -1923,6 +2406,156 @@ impl FlakyStore {
 }
 
 #[async_trait]
+impl AccountStore for FlakyStore {
+    async fn begin_accounts(&self) -> anyhow::Result<Box<dyn AccountTx>> {
+        self.before_begin();
+        Ok(self.flaky(self.accounts().begin_accounts().await?))
+    }
+
+    fn ext_db(&self) -> oswx_server::ext_db::ExtDb {
+        self.accounts().ext_db()
+    }
+
+    async fn user_count(&self) -> anyhow::Result<u64> {
+        self.accounts().user_count().await
+    }
+
+    async fn user_by_id(&self, id: &str) -> anyhow::Result<Option<User>> {
+        self.accounts().user_by_id(id).await
+    }
+
+    async fn user_by_email(&self, email: &str) -> anyhow::Result<Option<User>> {
+        self.accounts().user_by_email(email).await
+    }
+
+    async fn session_by_hash(&self, token_hash: &str) -> anyhow::Result<Option<Session>> {
+        let hung = self
+            .hung_sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|h| h == token_hash);
+        if hung {
+            std::future::pending::<()>().await;
+        }
+        self.accounts().session_by_hash(token_hash).await
+    }
+
+    async fn password_reset_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> anyhow::Result<Option<PasswordReset>> {
+        self.accounts().password_reset_by_hash(token_hash).await
+    }
+
+    async fn oauth_identity(
+        &self,
+        provider: &str,
+        subject: &str,
+    ) -> anyhow::Result<Option<OAuthIdentity>> {
+        self.accounts().oauth_identity(provider, subject).await
+    }
+
+    async fn user_identities(&self, user_id: &str) -> anyhow::Result<Vec<OAuthIdentity>> {
+        self.accounts().user_identities(user_id).await
+    }
+
+    async fn take_back_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {
+        self.accounts()
+            .take_back_rate_count(kind, key, bucket)
+            .await
+    }
+
+    async fn delete_rate_key(&self, kind: &str, key: &str) -> anyhow::Result<u64> {
+        self.accounts().delete_rate_key(kind, key).await
+    }
+
+    async fn forget_rate_counts(
+        &self,
+        clears: &[(&str, &str)],
+        take_backs: &[(&str, &str, i64)],
+    ) -> anyhow::Result<()> {
+        self.accounts().forget_rate_counts(clears, take_backs).await
+    }
+
+    async fn add_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {
+        self.accounts().add_rate_count(kind, key, bucket).await
+    }
+
+    async fn rate_total(&self, kind: &str, from_bucket: i64) -> anyhow::Result<i64> {
+        self.accounts().rate_total(kind, from_bucket).await
+    }
+
+    async fn sweep_rate_counts(&self, kind: &str, before_bucket: i64) -> anyhow::Result<u64> {
+        self.accounts().sweep_rate_counts(kind, before_bucket).await
+    }
+
+    async fn rate_count_rows(&self) -> anyhow::Result<u64> {
+        self.accounts().rate_count_rows().await
+    }
+
+    async fn sign_in_network_known(
+        &self,
+        user_id: &str,
+        network: &str,
+        since: f64,
+    ) -> anyhow::Result<bool> {
+        self.known_reads.fetch_add(1, Ordering::SeqCst);
+        self.accounts()
+            .sign_in_network_known(user_id, network, since)
+            .await
+    }
+
+    async fn forget_sign_in_networks(&self, before: f64) -> anyhow::Result<u64> {
+        self.accounts().forget_sign_in_networks(before).await
+    }
+
+    async fn failed_sign_ins(&self, user_id: &str) -> anyhow::Result<i64> {
+        self.accounts().failed_sign_ins(user_id).await
+    }
+
+    async fn user_sessions(&self, user_id: &str) -> anyhow::Result<Vec<Session>> {
+        self.accounts().user_sessions(user_id).await
+    }
+
+    async fn directory_events_after(
+        &self,
+        after: i64,
+        limit: i64,
+    ) -> anyhow::Result<DirectoryEvents> {
+        self.accounts().directory_events_after(after, limit).await
+    }
+
+    async fn member_org_region(
+        &self,
+        user_id: &str,
+        org_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        self.accounts().member_org_region(user_id, org_id).await
+    }
+
+    async fn account_regions(&self, user_id: &str) -> anyhow::Result<Vec<String>> {
+        self.accounts().account_regions(user_id).await
+    }
+
+    async fn directory_orgs(&self, user_id: &str) -> anyhow::Result<Vec<DirectoryOrg>> {
+        self.accounts().directory_orgs(user_id).await
+    }
+
+    async fn creating_orgs(
+        &self,
+        region: &str,
+        before: f64,
+        after: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<Id>> {
+        self.accounts()
+            .creating_orgs(region, before, after, limit)
+            .await
+    }
+}
+
+#[async_trait]
 impl Store for FlakyStore {
     async fn health(&self) -> anyhow::Result<()> {
         if self.fail_health.load(Ordering::SeqCst) {
@@ -1960,6 +2593,19 @@ impl Store for FlakyStore {
         Ok(self.flaky(self.inner().begin().await?))
     }
 
+    async fn begin_whole(&self) -> anyhow::Result<Box<dyn WholeTx>> {
+        self.before_begin();
+        Ok(self.flaky(self.inner().begin_whole().await?))
+    }
+
+    fn account_store(self: Arc<Self>) -> Arc<dyn AccountStore> {
+        self
+    }
+
+    async fn person_by_id(&self, id: &str) -> anyhow::Result<Option<User>> {
+        self.inner().person_by_id(id).await
+    }
+
     async fn begin_journal(&self) -> anyhow::Result<Box<dyn Tx>> {
         self.journal_gate.pass().await;
         self.before_begin();
@@ -1990,39 +2636,8 @@ impl Store for FlakyStore {
             .await
     }
 
-    async fn user_count(&self) -> anyhow::Result<u64> {
-        self.inner().user_count().await
-    }
-
-    async fn user_by_id(&self, id: &str) -> anyhow::Result<Option<User>> {
-        self.inner().user_by_id(id).await
-    }
-
-    async fn user_by_email(&self, email: &str) -> anyhow::Result<Option<User>> {
-        self.inner().user_by_email(email).await
-    }
-
-    async fn session_by_hash(&self, token_hash: &str) -> anyhow::Result<Option<Session>> {
-        self.inner().session_by_hash(token_hash).await
-    }
-
-    async fn password_reset_by_hash(
-        &self,
-        token_hash: &str,
-    ) -> anyhow::Result<Option<PasswordReset>> {
-        self.inner().password_reset_by_hash(token_hash).await
-    }
-
-    async fn oauth_identity(
-        &self,
-        provider: &str,
-        subject: &str,
-    ) -> anyhow::Result<Option<OAuthIdentity>> {
-        self.inner().oauth_identity(provider, subject).await
-    }
-
-    async fn user_identities(&self, user_id: &str) -> anyhow::Result<Vec<OAuthIdentity>> {
-        self.inner().user_identities(user_id).await
+    async fn directory_cursor(&self, region: &str) -> anyhow::Result<Option<i64>> {
+        self.inner().directory_cursor(region).await
     }
 
     async fn org_by_id(&self, id: &str) -> anyhow::Result<Option<Org>> {
@@ -2365,58 +2980,6 @@ impl Store for FlakyStore {
         self.inner().forget_old_nodes(before).await
     }
 
-    async fn take_back_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {
-        self.inner().take_back_rate_count(kind, key, bucket).await
-    }
-
-    async fn delete_rate_key(&self, kind: &str, key: &str) -> anyhow::Result<u64> {
-        self.inner().delete_rate_key(kind, key).await
-    }
-
-    async fn forget_rate_counts(
-        &self,
-        clears: &[(&str, &str)],
-        take_backs: &[(&str, &str, i64)],
-    ) -> anyhow::Result<()> {
-        self.inner().forget_rate_counts(clears, take_backs).await
-    }
-
-    async fn add_rate_count(&self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {
-        self.inner().add_rate_count(kind, key, bucket).await
-    }
-
-    async fn rate_total(&self, kind: &str, from_bucket: i64) -> anyhow::Result<i64> {
-        self.inner().rate_total(kind, from_bucket).await
-    }
-
-    async fn sweep_rate_counts(&self, kind: &str, before_bucket: i64) -> anyhow::Result<u64> {
-        self.inner().sweep_rate_counts(kind, before_bucket).await
-    }
-
-    async fn rate_count_rows(&self) -> anyhow::Result<u64> {
-        self.inner().rate_count_rows().await
-    }
-
-    async fn sign_in_network_known(
-        &self,
-        user_id: &str,
-        network: &str,
-        since: f64,
-    ) -> anyhow::Result<bool> {
-        self.known_reads.fetch_add(1, Ordering::SeqCst);
-        self.inner()
-            .sign_in_network_known(user_id, network, since)
-            .await
-    }
-
-    async fn forget_sign_in_networks(&self, before: f64) -> anyhow::Result<u64> {
-        self.inner().forget_sign_in_networks(before).await
-    }
-
-    async fn failed_sign_ins(&self, user_id: &str) -> anyhow::Result<i64> {
-        self.inner().failed_sign_ins(user_id).await
-    }
-
     async fn assembly_refs(&self, assembly_id: &str) -> anyhow::Result<Vec<AssemblyRefRow>> {
         self.inner().assembly_refs(assembly_id).await
     }
@@ -2459,10 +3022,6 @@ impl Store for FlakyStore {
         self.inner().user_project_roles(user_id).await
     }
 
-    async fn user_sessions(&self, user_id: &str) -> anyhow::Result<Vec<Session>> {
-        self.inner().user_sessions(user_id).await
-    }
-
     async fn changes_by_author(
         &self,
         user_id: &str,
@@ -2485,54 +3044,33 @@ impl Store for FlakyStore {
     }
 }
 
-/// [`FlakyStore`]'s transaction (or a savepoint in one). Every [`Tx`] method delegates; add yours
-/// when you add one.
-pub struct FlakyTx<'a> {
-    inner: Box<dyn Tx + 'a>,
-    /// A savepoint: its commit is not made to fail, hang or wait (only the outer one is).
-    savepoint: bool,
-    fail_commit: Arc<AtomicBool>,
-    fail_reverted_by: Arc<AtomicBool>,
-    fail_head_writes: Arc<AtomicBool>,
-    fail_outbox_inserts: Arc<AtomicBool>,
-    commit_then_fail: Arc<AtomicBool>,
-    fail_document_insert: Arc<AtomicUsize>,
-    hang_commit: Arc<AtomicBool>,
-    refuse_change: Arc<Mutex<Option<String>>>,
-    refuse_server_change: Arc<AtomicBool>,
-    duplicate_inserts: Arc<AtomicUsize>,
-    commit_delay: Arc<Mutex<Duration>>,
+/// What makes a top-level commit of a [`FlakyTx`] fail, hang or wait.
+struct CommitKnobs {
     commit_gate: Arc<oswx_server::room::Gate>,
-    head_gate: Arc<oswx_server::room::Gate>,
-    user_gate: Arc<oswx_server::room::Gate>,
-    erase_gate: Arc<oswx_server::room::Gate>,
-    duplicate_identities: Arc<AtomicBool>,
-    mark_gate: Arc<oswx_server::room::Gate>,
-    org_gate: Arc<oswx_server::room::Gate>,
+    hang_commit: Arc<AtomicBool>,
+    fail_commit: Arc<AtomicBool>,
+    commit_then_fail: Arc<AtomicBool>,
+    commit_delay: Arc<Mutex<Duration>>,
     commit_patience: Arc<Mutex<Option<Duration>>>,
-    ref_writes: Arc<AtomicUsize>,
-    fail_rate_counts: Arc<AtomicBool>,
-    /// How many `sign_in_network_known` reads and C1 `count_failed_sign_in` updates ran.
-    known_reads: Arc<AtomicUsize>,
-    c1_counts: Arc<AtomicUsize>,
 }
 
-#[async_trait]
-impl Tx for FlakyTx<'_> {
-    async fn commit(self: Box<Self>) -> anyhow::Result<()> {
-        if self.savepoint {
-            return self.inner.commit().await;
-        }
+impl CommitKnobs {
+    /// Ends a transaction with `end`: `end(true)` commits it, `end(false)` rolls it back.
+    async fn run<F, Fut>(self, end: F) -> anyhow::Result<()>
+    where
+        F: FnOnce(bool) -> Fut + Send,
+        Fut: Future<Output = anyhow::Result<()>> + Send,
+    {
         self.commit_gate.pass().await;
         if self.hang_commit.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
         if self.fail_commit.load(Ordering::SeqCst) {
-            self.inner.rollback().await?;
+            end(false).await?;
             anyhow::bail!("the flaky store was told to fail commits");
         }
         if self.commit_then_fail.load(Ordering::SeqCst) {
-            self.inner.commit().await?;
+            end(true).await?;
             anyhow::bail!("the flaky store committed, then was told to report an error");
         }
         let delay = *self
@@ -2544,56 +3082,130 @@ impl Tx for FlakyTx<'_> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match patience {
-            None => self.inner.commit().await?,
-            Some(patience) => tokio::time::timeout(patience, self.inner.commit())
+            None => end(true).await?,
+            Some(patience) => tokio::time::timeout(patience, end(true))
                 .await
                 .map_err(|_| anyhow::anyhow!("the flaky store stopped waiting for a commit"))??,
         }
         pause(delay).await;
         Ok(())
     }
+}
+
+impl<T: ?Sized> FlakyTx<T> {
+    fn commit_knobs(&self) -> CommitKnobs {
+        CommitKnobs {
+            commit_gate: self.commit_gate.clone(),
+            hang_commit: self.hang_commit.clone(),
+            fail_commit: self.fail_commit.clone(),
+            commit_then_fail: self.commit_then_fail.clone(),
+            commit_delay: self.commit_delay.clone(),
+            commit_patience: self.commit_patience.clone(),
+        }
+    }
+}
+
+#[async_trait]
+impl<T: AccountTx + ?Sized> AccountTx for FlakyTx<T> {
+    /// A commit like any other: held, failed or delayed as the knobs say.
+    async fn commit_and_chain(&mut self) -> anyhow::Result<()> {
+        let knobs = self.commit_knobs();
+        let inner = &mut self.inner;
+        knobs
+            .run(move |commit| async move {
+                if commit {
+                    inner.commit_and_chain().await
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+    }
+
+    async fn commit(self: Box<Self>) -> anyhow::Result<()> {
+        if self.savepoint {
+            return self.inner.commit().await;
+        }
+        let knobs = self.commit_knobs();
+        let inner = self.inner;
+        knobs
+            .run(move |commit| async move {
+                if commit {
+                    inner.commit().await
+                } else {
+                    inner.rollback().await
+                }
+            })
+            .await
+    }
 
     async fn rollback(self: Box<Self>) -> anyhow::Result<()> {
         self.inner.rollback().await
     }
 
-    async fn savepoint(&mut self) -> anyhow::Result<Box<dyn Tx + '_>> {
-        let (fail_commit, fail_reverted_by) =
-            (self.fail_commit.clone(), self.fail_reverted_by.clone());
-        let (commit_then_fail, hang_commit) =
-            (self.commit_then_fail.clone(), self.hang_commit.clone());
-        let (refuse_change, duplicate_inserts, commit_delay) = (
-            self.refuse_change.clone(),
-            self.duplicate_inserts.clone(),
-            self.commit_delay.clone(),
-        );
-        Ok(Box::new(FlakyTx {
-            inner: self.inner.savepoint().await?,
-            savepoint: true,
-            fail_commit,
-            fail_reverted_by,
-            fail_head_writes: self.fail_head_writes.clone(),
-            fail_outbox_inserts: self.fail_outbox_inserts.clone(),
-            commit_then_fail,
-            fail_document_insert: self.fail_document_insert.clone(),
-            hang_commit,
-            refuse_change,
-            refuse_server_change: self.refuse_server_change.clone(),
-            duplicate_inserts,
-            commit_delay,
-            commit_gate: self.commit_gate.clone(),
-            head_gate: self.head_gate.clone(),
-            user_gate: self.user_gate.clone(),
-            erase_gate: self.erase_gate.clone(),
-            duplicate_identities: self.duplicate_identities.clone(),
-            mark_gate: self.mark_gate.clone(),
-            org_gate: self.org_gate.clone(),
-            commit_patience: self.commit_patience.clone(),
-            ref_writes: self.ref_writes.clone(),
-            fail_rate_counts: self.fail_rate_counts.clone(),
-            known_reads: self.known_reads.clone(),
-            c1_counts: self.c1_counts.clone(),
-        }))
+    fn ext(&mut self) -> &mut dyn oswx_server::ext_db::ExtConn {
+        self.inner.ext()
+    }
+
+    async fn apply_index(
+        &mut self,
+        change: &IndexChange,
+        region: Option<&str>,
+        now: f64,
+    ) -> anyhow::Result<()> {
+        self.inner.apply_index(change, region, now).await
+    }
+
+    async fn add_account_region(&mut self, user_id: &str, region: &str) -> anyhow::Result<()> {
+        self.inner.add_account_region(user_id, region).await
+    }
+
+    async fn lock_region_cursor(&mut self, region: &str) -> anyhow::Result<bool> {
+        self.inner.lock_region_cursor(region).await
+    }
+
+    async fn set_region_cursor(
+        &mut self,
+        region: &str,
+        last_id: i64,
+        now: f64,
+    ) -> anyhow::Result<()> {
+        self.inner.set_region_cursor(region, last_id, now).await
+    }
+
+    async fn prune_directory_events(&mut self, before: f64, limit: i64) -> anyhow::Result<u64> {
+        self.inner.prune_directory_events(before, limit).await
+    }
+
+    async fn orgs_owned_alone_indexed(&mut self, user_id: &str) -> anyhow::Result<Vec<OwnedOrg>> {
+        self.inner.orgs_owned_alone_indexed(user_id).await
+    }
+
+    async fn insert_directory_events(
+        &mut self,
+        region: Option<&str>,
+        events: &[(&str, String)],
+        now: f64,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .insert_directory_events(region, events, now)
+            .await
+    }
+
+    async fn activate_org(&mut self, org_id: &str) -> anyhow::Result<()> {
+        self.inner.activate_org(org_id).await
+    }
+
+    async fn forget_creating_org(&mut self, org_id: &str) -> anyhow::Result<()> {
+        self.inner.forget_creating_org(org_id).await
+    }
+
+    async fn insert_outbox(&mut self, row: &NewOutboxRow) -> anyhow::Result<bool> {
+        let written = self.inner.insert_outbox(row).await?;
+        if self.fail_outbox_inserts.load(Ordering::SeqCst) {
+            anyhow::bail!("the flaky store was told to fail outbox inserts");
+        }
+        Ok(written)
     }
 
     async fn user_count(&mut self) -> anyhow::Result<u64> {
@@ -2637,41 +3249,6 @@ impl Tx for FlakyTx<'_> {
         self.inner.set_user_admin(id, admin).await
     }
 
-    fn ext(&mut self) -> &mut dyn oswx_server::ext_db::ExtConn {
-        self.inner.ext()
-    }
-
-    async fn insert_job_lease(&mut self, name: &str) -> anyhow::Result<bool> {
-        self.inner.insert_job_lease(name).await
-    }
-
-    async fn lock_job_lease(
-        &mut self,
-        name: &str,
-    ) -> anyhow::Result<Option<oswx_server::store::JobLeaseRow>> {
-        self.inner.lock_job_lease(name).await
-    }
-
-    async fn set_job_lease(&mut self, row: &oswx_server::store::JobLeaseRow) -> anyhow::Result<()> {
-        self.inner.set_job_lease(row).await
-    }
-
-    async fn release_job_leases(&mut self, node_id: &str) -> anyhow::Result<()> {
-        self.inner.release_job_leases(node_id).await
-    }
-
-    async fn insert_outbox(&mut self, row: &NewOutboxRow) -> anyhow::Result<bool> {
-        let written = self.inner.insert_outbox(row).await?;
-        if self.fail_outbox_inserts.load(Ordering::SeqCst) {
-            anyhow::bail!("the flaky store was told to fail outbox inserts");
-        }
-        Ok(written)
-    }
-
-    async fn delete_outbox(&mut self, ids: &[i64]) -> anyhow::Result<u64> {
-        self.inner.delete_outbox(ids).await
-    }
-
     async fn insert_session(&mut self, session: &Session) -> anyhow::Result<()> {
         self.inner.insert_session(session).await
     }
@@ -2680,7 +3257,7 @@ impl Tx for FlakyTx<'_> {
         self.inner.delete_session(token_hash).await
     }
 
-    async fn delete_user_sessions(&mut self, user_id: &str) -> anyhow::Result<()> {
+    async fn delete_user_sessions(&mut self, user_id: &str) -> anyhow::Result<Vec<String>> {
         self.inner.delete_user_sessions(user_id).await
     }
 
@@ -2688,7 +3265,7 @@ impl Tx for FlakyTx<'_> {
         &mut self,
         user_id: &str,
         keep: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Vec<String>> {
         self.inner.delete_other_user_sessions(user_id, keep).await
     }
 
@@ -2769,6 +3346,266 @@ impl Tx for FlakyTx<'_> {
 
     async fn delete_expired_login_codes(&mut self, now: f64) -> anyhow::Result<()> {
         self.inner.delete_expired_login_codes(now).await
+    }
+
+    async fn lock_accounts(&mut self) -> anyhow::Result<()> {
+        self.inner.lock_accounts().await
+    }
+
+    async fn lock_user(&mut self, id: &str) -> anyhow::Result<bool> {
+        self.inner.lock_user(id).await
+    }
+
+    async fn try_lock_user(&mut self, id: &str) -> anyhow::Result<bool> {
+        self.try_lock_gate.pass().await;
+        self.inner.try_lock_user(id).await
+    }
+
+    async fn active_admin_count(&mut self) -> anyhow::Result<u64> {
+        self.inner.active_admin_count().await
+    }
+
+    async fn other_active_user_count(&mut self, user_id: &str) -> anyhow::Result<u64> {
+        self.inner.other_active_user_count(user_id).await
+    }
+
+    async fn add_rate_count(&mut self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {
+        if self.fail_rate_counts.load(Ordering::SeqCst) {
+            anyhow::bail!("injected rate count failure");
+        }
+        self.inner.add_rate_count(kind, key, bucket).await
+    }
+
+    async fn rate_buckets(
+        &mut self,
+        kind: &str,
+        key: &str,
+        from_bucket: i64,
+    ) -> anyhow::Result<Vec<(i64, i64)>> {
+        self.inner.rate_buckets(kind, key, from_bucket).await
+    }
+
+    async fn count_failed_sign_in(&mut self, user_id: &str, max: i64) -> anyhow::Result<bool> {
+        self.c1_counts.fetch_add(1, Ordering::SeqCst);
+        self.inner.count_failed_sign_in(user_id, max).await
+    }
+
+    async fn clear_failed_sign_ins(&mut self, user_id: &str) -> anyhow::Result<()> {
+        self.inner.clear_failed_sign_ins(user_id).await
+    }
+
+    async fn remember_sign_in_network(
+        &mut self,
+        user_id: &str,
+        network: &str,
+        now: f64,
+        keep: i64,
+        forget_before: f64,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .remember_sign_in_network(user_id, network, now, keep, forget_before)
+            .await
+    }
+
+    async fn empty_account(
+        &mut self,
+        id: &str,
+        email: &str,
+        name: &str,
+        now: f64,
+    ) -> anyhow::Result<()> {
+        self.erase_gate.pass().await;
+        self.inner.empty_account(id, email, name, now).await
+    }
+}
+
+/// [`FlakyStore`]'s transaction (or a savepoint in one). Every [`Tx`] and [`AccountTx`] method
+/// delegates; add yours when you add one.
+pub struct FlakyTx<T: ?Sized> {
+    inner: Box<T>,
+    /// A savepoint: its commit is not made to fail, hang or wait (only the outer one is).
+    savepoint: bool,
+    fail_commit: Arc<AtomicBool>,
+    fail_reverted_by: Arc<AtomicBool>,
+    fail_head_writes: Arc<AtomicBool>,
+    fail_outbox_inserts: Arc<AtomicBool>,
+    commit_then_fail: Arc<AtomicBool>,
+    fail_document_insert: Arc<AtomicUsize>,
+    hang_commit: Arc<AtomicBool>,
+    refuse_change: Arc<Mutex<Option<String>>>,
+    refuse_server_change: Arc<AtomicBool>,
+    duplicate_inserts: Arc<AtomicUsize>,
+    commit_delay: Arc<Mutex<Duration>>,
+    commit_gate: Arc<oswx_server::room::Gate>,
+    head_gate: Arc<oswx_server::room::Gate>,
+    user_gate: Arc<oswx_server::room::Gate>,
+    try_lock_gate: Arc<oswx_server::room::Gate>,
+    erase_gate: Arc<oswx_server::room::Gate>,
+    duplicate_identities: Arc<AtomicBool>,
+    mark_gate: Arc<oswx_server::room::Gate>,
+    org_gate: Arc<oswx_server::room::Gate>,
+    commit_patience: Arc<Mutex<Option<Duration>>>,
+    ref_writes: Arc<AtomicUsize>,
+    fail_rate_counts: Arc<AtomicBool>,
+    /// How many `sign_in_network_known` reads and C1 `count_failed_sign_in` updates ran.
+    known_reads: Arc<AtomicUsize>,
+    c1_counts: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl<T: Tx + ?Sized> Tx for FlakyTx<T> {
+    async fn commit(self: Box<Self>) -> anyhow::Result<()> {
+        if self.savepoint {
+            return self.inner.commit().await;
+        }
+        let knobs = self.commit_knobs();
+        let inner = self.inner;
+        knobs
+            .run(move |commit| async move {
+                if commit {
+                    inner.commit().await
+                } else {
+                    inner.rollback().await
+                }
+            })
+            .await
+    }
+
+    async fn rollback(self: Box<Self>) -> anyhow::Result<()> {
+        self.inner.rollback().await
+    }
+
+    async fn person_by_id(&mut self, id: &str) -> anyhow::Result<Option<User>> {
+        self.inner.person_by_id(id).await
+    }
+
+    async fn lock_person(&mut self, id: &str) -> anyhow::Result<bool> {
+        self.inner.lock_person(id).await
+    }
+
+    async fn savepoint(&mut self) -> anyhow::Result<Box<dyn Tx + '_>> {
+        let (fail_commit, fail_reverted_by) =
+            (self.fail_commit.clone(), self.fail_reverted_by.clone());
+        let (commit_then_fail, hang_commit) =
+            (self.commit_then_fail.clone(), self.hang_commit.clone());
+        let (refuse_change, duplicate_inserts, commit_delay) = (
+            self.refuse_change.clone(),
+            self.duplicate_inserts.clone(),
+            self.commit_delay.clone(),
+        );
+        Ok(Box::new(FlakyTx {
+            inner: self.inner.savepoint().await?,
+            savepoint: true,
+            fail_commit,
+            fail_reverted_by,
+            fail_head_writes: self.fail_head_writes.clone(),
+            fail_outbox_inserts: self.fail_outbox_inserts.clone(),
+            commit_then_fail,
+            fail_document_insert: self.fail_document_insert.clone(),
+            hang_commit,
+            refuse_change,
+            refuse_server_change: self.refuse_server_change.clone(),
+            duplicate_inserts,
+            commit_delay,
+            commit_gate: self.commit_gate.clone(),
+            head_gate: self.head_gate.clone(),
+            user_gate: self.user_gate.clone(),
+            try_lock_gate: self.try_lock_gate.clone(),
+            erase_gate: self.erase_gate.clone(),
+            duplicate_identities: self.duplicate_identities.clone(),
+            mark_gate: self.mark_gate.clone(),
+            org_gate: self.org_gate.clone(),
+            commit_patience: self.commit_patience.clone(),
+            ref_writes: self.ref_writes.clone(),
+            fail_rate_counts: self.fail_rate_counts.clone(),
+            known_reads: self.known_reads.clone(),
+            c1_counts: self.c1_counts.clone(),
+        }))
+    }
+
+    fn ext(&mut self) -> &mut dyn oswx_server::ext_db::ExtConn {
+        self.inner.ext()
+    }
+
+    async fn insert_job_lease(&mut self, name: &str) -> anyhow::Result<bool> {
+        self.inner.insert_job_lease(name).await
+    }
+
+    async fn lock_job_lease(
+        &mut self,
+        name: &str,
+    ) -> anyhow::Result<Option<oswx_server::store::JobLeaseRow>> {
+        self.inner.lock_job_lease(name).await
+    }
+
+    async fn set_job_lease(&mut self, row: &oswx_server::store::JobLeaseRow) -> anyhow::Result<()> {
+        self.inner.set_job_lease(row).await
+    }
+
+    async fn release_job_leases(&mut self, node_id: &str) -> anyhow::Result<()> {
+        self.inner.release_job_leases(node_id).await
+    }
+
+    async fn apply_index(
+        &mut self,
+        change: &IndexChange,
+        region: Option<&str>,
+        now: f64,
+    ) -> anyhow::Result<()> {
+        self.inner.apply_index(change, region, now).await
+    }
+
+    async fn free_address_of_other_copies(
+        &mut self,
+        user_id: &str,
+        email: &str,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .free_address_of_other_copies(user_id, email)
+            .await
+    }
+
+    async fn update_user_copy(&mut self, account: &User) -> anyhow::Result<()> {
+        self.inner.update_user_copy(account).await
+    }
+
+    async fn empty_user_copy(
+        &mut self,
+        id: &str,
+        email: &str,
+        name: &str,
+        now: f64,
+    ) -> anyhow::Result<()> {
+        self.inner.empty_user_copy(id, email, name, now).await
+    }
+
+    async fn move_directory_cursor(
+        &mut self,
+        region: &str,
+        from: i64,
+        to: i64,
+    ) -> anyhow::Result<bool> {
+        self.inner.move_directory_cursor(region, from, to).await
+    }
+
+    async fn next_owner(&mut self, org_id: &str) -> anyhow::Result<Option<Id>> {
+        self.inner.next_owner(org_id).await
+    }
+
+    async fn put_user_copy(&mut self, account: &User) -> anyhow::Result<()> {
+        self.inner.put_user_copy(account).await
+    }
+
+    async fn insert_outbox(&mut self, row: &NewOutboxRow) -> anyhow::Result<bool> {
+        let written = self.inner.insert_outbox(row).await?;
+        if self.fail_outbox_inserts.load(Ordering::SeqCst) {
+            anyhow::bail!("the flaky store was told to fail outbox inserts");
+        }
+        Ok(written)
+    }
+
+    async fn delete_outbox(&mut self, ids: &[i64]) -> anyhow::Result<u64> {
+        self.inner.delete_outbox(ids).await
     }
 
     async fn insert_org(&mut self, org: &Org) -> anyhow::Result<()> {
@@ -3122,14 +3959,6 @@ impl Tx for FlakyTx<'_> {
         self.inner.lock_live_document(id).await
     }
 
-    async fn lock_accounts(&mut self) -> anyhow::Result<()> {
-        self.inner.lock_accounts().await
-    }
-
-    async fn lock_user(&mut self, id: &str) -> anyhow::Result<bool> {
-        self.inner.lock_user(id).await
-    }
-
     async fn lock_org(&mut self, id: &str) -> anyhow::Result<bool> {
         self.inner.lock_org(id).await
     }
@@ -3196,65 +4025,12 @@ impl Tx for FlakyTx<'_> {
         self.inner.orgs_owned_alone(user_id).await
     }
 
-    async fn active_admin_count(&mut self) -> anyhow::Result<u64> {
-        self.inner.active_admin_count().await
-    }
-
-    async fn other_active_user_count(&mut self, user_id: &str) -> anyhow::Result<u64> {
-        self.inner.other_active_user_count(user_id).await
-    }
-
     async fn user_org_ids(&mut self, user_id: &str) -> anyhow::Result<Vec<Id>> {
         self.inner.user_org_ids(user_id).await
     }
 
-    async fn erase_user(
-        &mut self,
-        id: &str,
-        email: &str,
-        name: &str,
-        now: f64,
-    ) -> anyhow::Result<()> {
-        self.erase_gate.pass().await;
-        self.inner.erase_user(id, email, name, now).await
-    }
-
-    async fn add_rate_count(&mut self, kind: &str, key: &str, bucket: i64) -> anyhow::Result<()> {
-        if self.fail_rate_counts.load(Ordering::SeqCst) {
-            anyhow::bail!("injected rate count failure");
-        }
-        self.inner.add_rate_count(kind, key, bucket).await
-    }
-
-    async fn rate_buckets(
-        &mut self,
-        kind: &str,
-        key: &str,
-        from_bucket: i64,
-    ) -> anyhow::Result<Vec<(i64, i64)>> {
-        self.inner.rate_buckets(kind, key, from_bucket).await
-    }
-
-    async fn count_failed_sign_in(&mut self, user_id: &str, max: i64) -> anyhow::Result<bool> {
-        self.c1_counts.fetch_add(1, Ordering::SeqCst);
-        self.inner.count_failed_sign_in(user_id, max).await
-    }
-
-    async fn clear_failed_sign_ins(&mut self, user_id: &str) -> anyhow::Result<()> {
-        self.inner.clear_failed_sign_ins(user_id).await
-    }
-
-    async fn remember_sign_in_network(
-        &mut self,
-        user_id: &str,
-        network: &str,
-        now: f64,
-        keep: i64,
-        forget_before: f64,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .remember_sign_in_network(user_id, network, now, keep, forget_before)
-            .await
+    async fn remove_memberships(&mut self, user_id: &str) -> anyhow::Result<Vec<Id>> {
+        self.inner.remove_memberships(user_id).await
     }
 
     async fn org_document_ids(&mut self, org_id: &str) -> anyhow::Result<Vec<Id>> {

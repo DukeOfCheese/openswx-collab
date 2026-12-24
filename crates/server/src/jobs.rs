@@ -33,6 +33,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 use tokio::task::JoinHandle;
 
+use crate::sessions::DirectoryDown;
 use crate::state::AppState;
 use crate::store::{JobLeaseRow, Store, Tx};
 
@@ -283,6 +284,9 @@ async fn job_loop<F, Fut>(
         let mut run = AbortOnDrop(tokio::spawn(async move {
             match job(for_job, lease).await {
                 Ok(()) => {}
+                // (The directory is down: its pool says so once a minute, and what it says of the
+                // failure must not be logged with every run.)
+                Err(e) if e.is::<DirectoryDown>() => {}
                 Err(e) => tracing::error!("the job {name} failed: {e:#}"),
             }
         }));

@@ -219,7 +219,7 @@ async fn change_info(store: &dyn Store, doc: &str, seq: Seq) -> anyhow::Result<O
         return Ok(None);
     };
     let name = store
-        .user_by_id(&row.author_id)
+        .person_by_id(&row.author_id)
         .await?
         .map(|u| u.name)
         .unwrap_or_default();

@@ -49,14 +49,16 @@ use sqlx::sqlite::{
 use sqlx::{Acquire, Sqlite, Transaction};
 
 use super::{
-    AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow, ChangeRow, ChangeSize, Document,
-    ExtensionSchema, Folder, HistoryRow, Id, Invite, JobLeaseRow, LoginCode, Member, Membership,
-    NestedRef, NewChange, NewOutboxRow, NodeRow, OAuthIdentity, OAuthState, Org, OrgMember,
-    OrgSummary, OutboxRow, PartRow, PasswordReset, PinnedComponent, Project, ProjectKind,
-    ProjectMember, ProjectWithRole, RoomLease, SchemaError, SchemaStatus, Session, SnapshotRow,
-    Store, Tx, UndoTarget, User, Version, VersionWithAuthor, sql,
+    AccountStore, AccountTx, AssemblyRefRow, AssemblyUse, AuthoredChange, ChangeEventRow,
+    ChangeRow, ChangeSize, DirectoryEventRow, DirectoryEvents, DirectoryOrg, Document,
+    ExtensionSchema, Folder, HistoryRow, Holds, Id, Invite, JobLeaseRow, LoginCode, Member,
+    Membership, NestedRef, NewChange, NewOutboxRow, NodeRow, OAuthIdentity, OAuthState, Org,
+    OrgMember, OrgSummary, OutboxRow, OwnedOrg, PartRow, PasswordReset, PinnedComponent, Project,
+    ProjectKind, ProjectMember, ProjectWithRole, RoomLease, SchemaError, SchemaStatus, Session,
+    SnapshotRow, Store, Tx, UndoTarget, User, Version, VersionWithAuthor, WholeTx, sql,
 };
 use crate::config::{Database, parse_database_url};
+use crate::directory::index::IndexChange;
 use crate::metrics::{self, DbPool};
 
 /// The migrations in `migrations/sqlite/`, embedded in the binary.
@@ -105,6 +107,8 @@ pub struct SqliteStore {
     writer: SqlitePool,
     readers: SqlitePool,
     migrator: &'static Migrator,
+    /// Always [`Holds::All`] in a server: only PostgreSQL databases are split.
+    holds: Holds,
     holder: Holder,
 }
 
@@ -155,6 +159,22 @@ impl SqliteStore {
         Ok(store)
     }
 
+    /// [`SqliteStore::open_with_extension`] for one half of a split server. Only for tests, which
+    /// hold the migrations of a half to the same rules on both databases: a server splits
+    /// PostgreSQL databases only.
+    #[doc(hidden)]
+    pub async fn open_holding(
+        url: &str,
+        auto_migrate: bool,
+        holds: Holds,
+        extension: &[crate::ext::Migration],
+    ) -> Result<Self> {
+        let mut store = Self::connect(url).await?;
+        store.holds = holds;
+        store.bring_up_to_date(auto_migrate, extension).await?;
+        Ok(store)
+    }
+
     /// Opens the database at `url` without looking at its schema (for `migrate` and tools).
     pub async fn connect(url: &str) -> Result<Self> {
         let path = match parse_database_url(url)? {
@@ -194,19 +214,30 @@ impl SqliteStore {
             writer,
             readers,
             migrator: &MIGRATOR,
+            holds: Holds::All,
             holder: Holder::default(),
         })
     }
 
+    /// What the database is for.
+    fn holds(&self) -> Holds {
+        self.holds
+    }
+
     /// Applies the pending migrations, on the writer connection.
     async fn run_migrations(&self) -> Result<()> {
-        Ok(self.migrator.run(&self.writer).await?)
+        let half = super::half_migrator(self.migrator, self.holds)?;
+        Ok(half
+            .as_ref()
+            .unwrap_or(self.migrator)
+            .run(&self.writer)
+            .await?)
     }
 
     /// Applies the extension migrations the database has not had, in one write transaction.
     async fn run_extension_migrations(&self, extension: &[crate::ext::Migration]) -> Result<()> {
         let mut tx = self.begin_tx().await?;
-        q::apply_extension_migrations(tx.conn(), extension).await?;
+        q::apply_extension_migrations(tx.conn(), extension, self.holds).await?;
         tx.commit_tx().await
     }
 

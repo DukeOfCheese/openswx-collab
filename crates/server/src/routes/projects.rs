@@ -99,7 +99,7 @@ async fn list_projects(
     user: CurrentUser,
     ApiPath(org_id): ApiPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let role = require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Member).await?;
+    let role = require_org(&state, &user.id, &org_id, OrgRole::Member).await?;
     let projects: Vec<Value> = visible_projects(state.store.as_ref(), &user.id, &org_id, role)
         .await?
         .into_iter()
@@ -114,7 +114,7 @@ async fn list_libraries(
     user: CurrentUser,
     ApiPath(org_id): ApiPath<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let role = require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Member).await?;
+    let role = require_org(&state, &user.id, &org_id, OrgRole::Member).await?;
     let libraries: Vec<Value> = visible_projects(state.store.as_ref(), &user.id, &org_id, role)
         .await?
         .into_iter()
@@ -135,7 +135,7 @@ async fn create_project(
     let ctx = meta.context(Some(&user));
     let name = clean_name(&body.name)?;
     let kind = kind_in(body.kind)?.unwrap_or(ProjectKind::Project);
-    require_org(state.store.as_ref(), &user.id, &org_id, OrgRole::Member).await?;
+    require_org(&state, &user.id, &org_id, OrgRole::Member).await?;
     check_quota(&state.ext, &ctx, &org_id, Quota::Projects).await?;
     let project = Project {
         id: new_id(),

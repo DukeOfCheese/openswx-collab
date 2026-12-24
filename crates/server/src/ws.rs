@@ -19,6 +19,7 @@
 //! | the first frame is late, text, not a hello, or malformed | `bad_hello` | 4400 |
 //! | `protocol` is not [`PROTOCOL_VERSION`] | `protocol` | 4426 |
 //! | the token is not a live session | `unauthorized` | 4401 |
+//! | on a split server, the directory did not answer and the session has no grace left ([`crate::sessions`]) | `busy` | 4408 |
 //! | the server holds as many document connections as it may ([`crate::Settings::max_document_connections`]; checked at once, before the hello) | `server_full` | 4429 |
 //! | the account has `max_connections_per_user` document connections open already | `too_many_connections` | 4429 |
 //! | the document is missing or deleted, or the account has no role in its project | `not_found` | 4404 |
@@ -58,6 +59,7 @@ use crate::hub::{Connecting, OpenError, RegisterError};
 use crate::room::conn::{self, Outbox, error_frame};
 use crate::room::{JoinError, JoinRequest, close};
 use crate::security::{ProjectRole, token_hash};
+use crate::sessions::DirectoryDown;
 use crate::state::AppState;
 
 /// How long a client has to send its hello.
@@ -122,6 +124,17 @@ async fn refuse(mut socket: WebSocket, code: &str, message: &str, close_code: u1
         }
     })
     .await;
+}
+
+/// Closes a connection whose session could not be looked up: never 4401, which would sign the
+/// client out.
+async fn unchecked(socket: WebSocket, error: anyhow::Error) {
+    if error.is::<DirectoryDown>() {
+        // (Said by the sessions, once in a while rather than per connection.)
+        return refuse(socket, "busy", "try again", close::TOO_SLOW).await;
+    }
+    tracing::error!("a document connection failed: {error:#}");
+    refuse(socket, "server_error", "try again", close::SERVER_ERROR).await
 }
 
 /// The first frame's bytes and message; `None` if it was not a usable hello (or the client went
@@ -201,15 +214,12 @@ async fn serve(
     drop(token);
     let session = match state
         .sessions
-        .session(state.store.as_ref(), &hash, state.clock.now())
+        .session(state.accounts.as_ref(), &hash, state.clock.now())
         .await
     {
         Ok(Some(session)) => session,
         Ok(None) => return refuse(socket, "unauthorized", "sign in again", close::SIGN_IN).await,
-        Err(e) => {
-            server_error(e);
-            return refuse(socket, "server_error", "try again", close::SERVER_ERROR).await;
-        }
+        Err(e) => return unchecked(socket, e).await,
     };
     let user_id = session.user_id.clone();
     let mut session_expires = session.expires_at;
@@ -260,7 +270,7 @@ async fn serve(
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let name = state
             .store
-            .user_by_id(&user_id)
+            .person_by_id(&user_id)
             .await?
             .map(|u| u.name)
             .unwrap_or_default();
@@ -273,7 +283,7 @@ async fn serve(
             // live?
             match state
                 .sessions
-                .session(state.store.as_ref(), &hash, state.clock.now())
+                .session(state.accounts.as_ref(), &hash, state.clock.now())
                 .await
             {
                 Ok(Some(s)) if s.user_id == user_id => session_expires = s.expires_at,
@@ -282,9 +292,8 @@ async fn serve(
                     return refuse(socket, "unauthorized", "sign in again", close::SIGN_IN).await;
                 }
                 Err(e) => {
-                    server_error(e);
                     drop(registration);
-                    return refuse(socket, "server_error", "try again", close::SERVER_ERROR).await;
+                    return unchecked(socket, e).await;
                 }
             }
         }

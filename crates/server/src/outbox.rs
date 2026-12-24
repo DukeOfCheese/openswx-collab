@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::directory::events::{DirectoryEvent, push_event_at};
 use crate::ext::{self, Context, Delivery, Event, Extensions};
 use crate::jobs::{JobLease, LostJobLease};
 use crate::state::AppState;
-use crate::store::{NewOutboxRow, OutboxRow, Tx};
+use crate::store::{AccountTx, NewOutboxRow, OutboxRow, Tx};
 
 /// The job that delivers.
 pub const JOB: &str = "outbox.events";
@@ -58,7 +59,7 @@ impl Status {
     }
 
     /// Notes the oldest waiting row by when it was written.
-    fn waiting(&self, written: Option<f64>, now: f64) {
+    pub(crate) fn waiting(&self, written: Option<f64>, now: f64) {
         let age = written.map_or(0.0, |written| (now - written).max(0.0));
         self.oldest.store(age.to_bits(), Ordering::Relaxed);
     }
@@ -70,7 +71,7 @@ impl Status {
 
     /// Whether to say now that the row `id` stops the delivery: when it is not the row last said
     /// to, and every [`STOPPED_AGAIN`] seconds while it is.
-    fn say_stopped(&self, id: i64, now: f64) -> bool {
+    pub(crate) fn say_stopped(&self, id: i64, now: f64) -> bool {
         let mut stopped = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
         // (A clock set back says it again rather than falling silent.)
         let said = stopped
@@ -133,6 +134,68 @@ pub async fn record(
     }
     tx.insert_outbox(&row(now, ctx, event)?).await?;
     Ok(())
+}
+
+/// [`record`] for the event of an account (sign-in and out, password, providers, disabling), in
+/// the transaction of the accounts. With one database that is the same `event_outbox`. A split
+/// server's directory has none: there the event is a [`DirectoryEvent::Audit`] for this node's
+/// region, whose tail writes it to that region's outbox ([`crate::directory::tail`]). That takes
+/// the directory events' lock, so it is among the transaction's last writes.
+pub async fn record_account(
+    state: &AppState,
+    tx: &mut dyn AccountTx,
+    now: f64,
+    ctx: &Context,
+    event: &Event,
+) -> anyhow::Result<()> {
+    let region = state.directory.as_ref().map(|d| d.region());
+    record_account_at(tx, state.ext.as_ref(), region, now, ctx, event).await
+}
+
+/// [`record_account`] for the operator's commands, which have no [`AppState`]. `region` is the
+/// node's on a split server.
+pub(crate) async fn record_account_at(
+    tx: &mut dyn AccountTx,
+    ext: &dyn Extensions,
+    region: Option<&str>,
+    now: f64,
+    ctx: &Context,
+    event: &Event,
+) -> anyhow::Result<()> {
+    if !ext.wants_events() {
+        return Ok(());
+    }
+    let Some(region) = region else {
+        tx.insert_outbox(&row(now, ctx, event)?).await?;
+        return Ok(());
+    };
+    // (Refused here, not by the region that is to store it.)
+    row(now, ctx, event)?;
+    let audit = DirectoryEvent::Audit {
+        ctx: ctx.clone(),
+        event: event.clone(),
+    };
+    push_event_at(tx, now, Some(region), &[audit]).await
+}
+
+/// The outbox row of an audit event of the directory: `payload` is the directory row's, whose
+/// `ctx` and `event` are copied as they are (a newer node's event is kept, and passed over by the
+/// delivery), keyed by the directory event `id`. `None` when it holds no such two.
+pub(crate) fn relayed_row(id: i64, now: f64, payload: &str) -> Option<NewOutboxRow> {
+    let mut read: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let ctx = read.get_mut("ctx")?.take();
+    let event = read.get_mut("event")?.take();
+    if !ctx.is_object() || !event.is_object() {
+        return None;
+    }
+    let org_id = event.get("org").and_then(|o| o.as_str()).map(str::to_owned);
+    Some(NewOutboxRow {
+        created_at: now,
+        org_id,
+        kind: EVENT,
+        payload: serde_json::json!({"ctx": ctx, "event": event}).to_string(),
+        source_id: Some(id),
+    })
 }
 
 /// [`record`] for each of `events` in turn, with the extension and clock of `state`: what a

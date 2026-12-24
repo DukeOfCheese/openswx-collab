@@ -127,8 +127,8 @@ async fn nobody_disables_themselves_or_the_last_admin() {
     assert_eq!(body["detail"], json!("no such account"));
 
     // The last active admin, asked from outside a request (the command line).
-    let store = server.state.store.clone();
-    let mut tx = store.begin().await.unwrap();
+    let store = server.state.accounts.clone();
+    let mut tx = store.begin_accounts().await.unwrap();
     let refused = set_disabled(&mut *tx, &world.admin_id, true, None)
         .await
         .unwrap();
@@ -140,11 +140,11 @@ async fn nobody_disables_themselves_or_the_last_admin() {
     // With another admin, one of them may be disabled by the other, then no more.
     let (bob, bob_id) = world.editor(&server, "bob@example.com").await;
     server
-        .sql("UPDATE users SET is_server_admin = TRUE WHERE email = 'bob@example.com'")
+        .account_sql("UPDATE users SET is_server_admin = TRUE WHERE email = 'bob@example.com'")
         .await;
     let (status, _) = disable(&server, &bob, &world.admin_id, true).await;
     assert_eq!(status, StatusCode::OK);
-    let mut tx = store.begin().await.unwrap();
+    let mut tx = store.begin_accounts().await.unwrap();
     let refused = set_disabled(&mut *tx, &bob_id, true, None).await.unwrap();
     assert!(
         matches!(refused, Err(AccountRefusal::LastAdmin)),

@@ -1,7 +1,7 @@
-//! The [`Store`](super::Store) and [`Tx`](super::Tx) implementations, written once for both
-//! databases.
+//! The [`Store`](super::Store), [`Tx`](super::Tx), [`AccountStore`](super::AccountStore) and
+//! [`AccountTx`](super::AccountTx) implementations, written once for both databases.
 //!
-//! [`store_impl!`] expands, in `sqlite.rs` and in `postgres.rs`, to the two trait implementations
+//! [`store_impl!`] expands, in `sqlite.rs` and in `postgres.rs`, to the four trait implementations
 //! (one line per method) and to the `q` module: one `async fn` per query, taking the database's
 //! connection type, which binds the arguments of the shared SQL text in [`super::sql`]. The few
 //! statements the dialects cannot share (row locks, the catalogue) are named
@@ -10,6 +10,17 @@
 //! What a store brings itself: its struct with a `migrator` field, `reader()` (a connection for
 //! reads), `begin_tx()`, and its transaction type with `conn()`, `commit_tx()`, `rollback_tx()` and
 //! `savepoint_tx()`.
+
+/// A row of `DIRECTORY_EVENTS_AFTER`: the last id given, and the event's columns, all null when
+/// there is none.
+pub(super) type EventRead = (
+    i64,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<f64>,
+);
 
 /// See the module documentation. `$Store` and `$Tx` are the store and its transaction type,
 /// `$Conn` its connection type, `$dialect` the module of [`super::sql`] with its own statements.
@@ -26,35 +37,55 @@ macro_rules! store_impl {
             /// of them are applied to a database that was empty; the ones an older database has
             /// not had, only when `auto_migrate` is true
             /// ([`SchemaError::ExtensionOutdated`] otherwise).
-            async fn bring_up_to_date(
+            pub(crate) async fn bring_up_to_date(
+                &self,
+                auto_migrate: bool,
+                extension: &[crate::ext::Migration],
+            ) -> Result<()> {
+                self.check_usable(auto_migrate, extension).await?;
+                if !self.schema_status().await?.is_current() {
+                    self.migrate().await?;
+                }
+                self.migrate_extension(extension).await?;
+                Ok(())
+            }
+
+            /// Refuses, without writing anything, a database that
+            /// [`Self::bring_up_to_date`] is not to change ([`SchemaError`]): what that starts
+            /// with, and what a server with two databases asks of both before it upgrades either.
+            pub(crate) async fn check_usable(
                 &self,
                 auto_migrate: bool,
                 extension: &[crate::ext::Migration],
             ) -> Result<()> {
                 self.check_unchanged().await?;
                 let status = self.schema_status().await?;
-                let was_empty = status.current.is_none();
-                let upgrade = status.current.is_some()
-                    && status.unknown.is_empty()
-                    && !status.pending.is_empty();
-                if upgrade && !auto_migrate {
+                if !status.unknown.is_empty() {
+                    bail!(SchemaError::Newer {
+                        unknown: status.unknown,
+                        latest: status.latest,
+                    });
+                }
+                if status.current.is_none() {
+                    // (An empty database is built whole, whatever `auto_migrate` says.)
+                    if q::has_tables(&mut *self.reader().await?).await? {
+                        bail!(SchemaError::Foreign);
+                    }
+                    return Ok(());
+                }
+                if !status.pending.is_empty() && !auto_migrate {
                     bail!(SchemaError::Outdated {
                         current: status.current,
                         latest: status.latest,
                     });
                 }
-                if !status.is_current() {
-                    // Builds an empty database; refuses a newer or foreign one.
-                    self.migrate().await?;
-                }
                 let ours = self.extension_schema(extension).await?;
-                if ours.pending() > 0 && !(auto_migrate || was_empty) {
+                if ours.pending() > 0 && !auto_migrate {
                     bail!(SchemaError::ExtensionOutdated {
                         applied: ours.applied,
                         known: ours.known,
                     });
                 }
-                self.migrate_extension(extension).await?;
                 Ok(())
             }
 
@@ -69,7 +100,9 @@ macro_rules! store_impl {
                 extension: &[crate::ext::Migration],
             ) -> Result<ExtensionSchema> {
                 let applied = q::extension_migrations(&mut *self.reader().await?).await?;
-                let schema = ExtensionSchema::compare(&applied, &$crate::store::sqls(extension))?;
+                let holds = self.holds();
+                let steps = $crate::store::steps(extension);
+                let schema = ExtensionSchema::compare_held(&applied, &steps, holds)?;
                 if schema.unknown() > 0 && !extension.is_empty() {
                     bail!(SchemaError::ExtensionNewer {
                         applied: schema.applied,
@@ -116,7 +149,16 @@ macro_rules! store_impl {
                         .await
                         .context("migrating the database")?;
                 }
-                self.schema_status().await
+                let after = self.schema_status().await?;
+                // A newer server may have migrated since the look above. On a whole database sqlx
+                // refuses that under its lock; a half's run ignores what it does not carry.
+                if self.holds() != $crate::store::Holds::All && !after.unknown.is_empty() {
+                    bail!(SchemaError::Newer {
+                        unknown: after.unknown,
+                        latest: after.latest,
+                    });
+                }
+                Ok(after)
             }
 
             /// Fails when a migration the database has had differs from the one this binary
@@ -138,67 +180,13 @@ macro_rules! store_impl {
         }
 
         #[async_trait]
-        impl Store for $Store {
-            async fn health(&self) -> Result<()> {
-                q::health(&mut *self.reader().await?).await
-            }
-
-            async fn schema_status(&self) -> Result<SchemaStatus> {
-                let applied: Vec<i64> = q::applied_checksums(&mut *self.reader().await?)
-                    .await?
-                    .into_iter()
-                    .map(|(version, _)| version)
-                    .collect();
-                let known: Vec<i64> = self
-                    .migrator
-                    .iter()
-                    .filter(|m| !m.migration_type.is_down_migration())
-                    .map(|m| m.version)
-                    .collect();
-                Ok(SchemaStatus::compare(&applied, &known))
+        impl AccountStore for $Store {
+            async fn begin_accounts(&self) -> Result<Box<dyn AccountTx>> {
+                Ok(Box::new(self.begin_tx().await?))
             }
 
             fn ext_db(&self) -> $crate::ext_db::ExtDb {
                 $crate::ext_db::ExtDb::new(self.ext_backend())
-            }
-
-            async fn job_lease(&self, name: &str) -> Result<Option<JobLeaseRow>> {
-                q::job_lease(&mut *self.reader().await?, name).await
-            }
-
-            async fn outbox_after(
-                &self,
-                kinds: &[&str],
-                after: i64,
-                limit: i64,
-            ) -> Result<Vec<OutboxRow>> {
-                q::outbox_after(&mut *self.reader().await?, kinds, after, limit).await
-            }
-
-            async fn begin(&self) -> Result<Box<dyn Tx>> {
-                Ok(Box::new(self.begin_tx().await?))
-            }
-
-            async fn begin_journal(&self) -> Result<Box<dyn Tx>> {
-                Ok(Box::new(self.begin_journal_tx().await?))
-            }
-
-            async fn deleted_projects(&self, after: &str, limit: i64) -> Result<Vec<Id>> {
-                q::deleted_projects(&mut *self.reader().await?, after, limit).await
-            }
-
-            async fn deleted_orgs(&self, after: &str, limit: i64) -> Result<Vec<Id>> {
-                q::deleted_orgs(&mut *self.reader().await?, after, limit).await
-            }
-
-            async fn documents_of_deleted_project(
-                &self,
-                project_id: &str,
-                after: &str,
-                limit: i64,
-            ) -> Result<Vec<Id>> {
-                let mut c = self.reader().await?;
-                q::documents_of_deleted_project(&mut c, project_id, after, limit).await
             }
 
             async fn user_count(&self) -> Result<u64> {
@@ -236,8 +224,480 @@ macro_rules! store_impl {
                 q::user_identities(&mut *self.reader().await?, user_id).await
             }
 
+            async fn take_back_rate_count(&self, kind: &str, key: &str, bucket: i64) -> Result<()> {
+                let mut tx = self.begin_tx().await?;
+                q::take_back_rate_count(tx.conn(), kind, key, bucket).await?;
+                tx.commit_tx().await
+            }
+
+            async fn delete_rate_key(&self, kind: &str, key: &str) -> Result<u64> {
+                let mut tx = self.begin_tx().await?;
+                let done = q::delete_rate_key(tx.conn(), kind, key).await?;
+                tx.commit_tx().await?;
+                Ok(done)
+            }
+
+            async fn forget_rate_counts(
+                &self,
+                clears: &[(&str, &str)],
+                take_backs: &[(&str, &str, i64)],
+            ) -> Result<()> {
+                let mut tx = self.begin_tx().await?;
+                for (kind, key) in clears {
+                    q::delete_rate_key(tx.conn(), kind, key).await?;
+                }
+                for (kind, key, bucket) in take_backs {
+                    q::take_back_rate_count(tx.conn(), kind, key, *bucket).await?;
+                }
+                tx.commit_tx().await
+            }
+
+            async fn add_rate_count(&self, kind: &str, key: &str, bucket: i64) -> Result<()> {
+                let mut tx = self.begin_tx().await?;
+                q::add_rate_count(tx.conn(), kind, key, bucket).await?;
+                tx.commit_tx().await
+            }
+
+            async fn rate_total(&self, kind: &str, from_bucket: i64) -> Result<i64> {
+                q::rate_total(&mut *self.reader().await?, kind, from_bucket).await
+            }
+
+            async fn sweep_rate_counts(&self, kind: &str, before_bucket: i64) -> Result<u64> {
+                let mut tx = self.begin_tx().await?;
+                let done = q::sweep_rate_counts(tx.conn(), kind, before_bucket).await?;
+                tx.commit_tx().await?;
+                Ok(done)
+            }
+
+            async fn rate_count_rows(&self) -> Result<u64> {
+                q::rate_count_rows(&mut *self.reader().await?).await
+            }
+
+            async fn sign_in_network_known(
+                &self,
+                user_id: &str,
+                network: &str,
+                since: f64,
+            ) -> Result<bool> {
+                q::sign_in_network_known(&mut *self.reader().await?, user_id, network, since).await
+            }
+
+            async fn forget_sign_in_networks(&self, before: f64) -> Result<u64> {
+                let mut tx = self.begin_tx().await?;
+                let done = q::forget_sign_in_networks(tx.conn(), before).await?;
+                tx.commit_tx().await?;
+                Ok(done)
+            }
+
+            async fn failed_sign_ins(&self, user_id: &str) -> Result<i64> {
+                q::failed_sign_ins(&mut *self.reader().await?, user_id).await
+            }
+
+            async fn user_sessions(&self, user_id: &str) -> Result<Vec<Session>> {
+                q::user_sessions(&mut *self.reader().await?, user_id).await
+            }
+
+            async fn directory_orgs(&self, user_id: &str) -> Result<Vec<DirectoryOrg>> {
+                q::directory_orgs(&mut *self.reader().await?, user_id).await
+            }
+
+            async fn member_org_region(
+                &self,
+                user_id: &str,
+                org_id: &str,
+            ) -> Result<Option<String>> {
+                q::member_org_region(&mut *self.reader().await?, user_id, org_id).await
+            }
+
+            async fn account_regions(&self, user_id: &str) -> Result<Vec<String>> {
+                q::account_regions(&mut *self.reader().await?, user_id).await
+            }
+
+            async fn creating_orgs(
+                &self,
+                region: &str,
+                before: f64,
+                after: &str,
+                limit: i64,
+            ) -> Result<Vec<Id>> {
+                q::creating_orgs(&mut *self.reader().await?, region, before, after, limit).await
+            }
+
+            async fn directory_events_after(
+                &self,
+                after: i64,
+                limit: i64,
+            ) -> Result<DirectoryEvents> {
+                q::directory_events_after(&mut *self.reader().await?, after, limit).await
+            }
+        }
+
+        #[async_trait]
+        impl AccountTx for $Tx<'_> {
+            async fn commit(self: Box<Self>) -> Result<()> {
+                self.commit_tx().await
+            }
+
+            async fn commit_and_chain(&mut self) -> Result<()> {
+                sqlx::raw_sql(sql::$dialect::COMMIT_AND_CHAIN)
+                    .execute(self.conn())
+                    .await?;
+                Ok(())
+            }
+
+            async fn rollback(self: Box<Self>) -> Result<()> {
+                self.rollback_tx().await
+            }
+
+            fn ext(&mut self) -> &mut dyn $crate::ext_db::ExtConn {
+                self
+            }
+
+            async fn insert_outbox(&mut self, row: &NewOutboxRow) -> Result<bool> {
+                q::insert_outbox(self.conn(), row).await
+            }
+
+            async fn apply_index(
+                &mut self,
+                change: &IndexChange,
+                region: Option<&str>,
+                now: f64,
+            ) -> Result<()> {
+                q::apply_index(self.conn(), change, region, now).await
+            }
+
+            async fn add_account_region(&mut self, user_id: &str, region: &str) -> Result<()> {
+                q::add_account_region(self.conn(), user_id, region).await
+            }
+
+            async fn lock_region_cursor(&mut self, region: &str) -> Result<bool> {
+                q::lock_region_cursor(self.conn(), region).await
+            }
+
+            async fn set_region_cursor(
+                &mut self,
+                region: &str,
+                last_id: i64,
+                now: f64,
+            ) -> Result<()> {
+                q::set_region_cursor(self.conn(), region, last_id, now).await
+            }
+
+            async fn prune_directory_events(&mut self, before: f64, limit: i64) -> Result<u64> {
+                q::prune_directory_events(self.conn(), before, limit).await
+            }
+
+            async fn orgs_owned_alone_indexed(&mut self, user_id: &str) -> Result<Vec<OwnedOrg>> {
+                q::orgs_owned_alone_indexed(self.conn(), user_id).await
+            }
+
+            async fn insert_directory_events(
+                &mut self,
+                region: Option<&str>,
+                events: &[(&str, String)],
+                now: f64,
+            ) -> Result<()> {
+                q::insert_directory_events(self.conn(), region, events, now).await
+            }
+
+            async fn activate_org(&mut self, org_id: &str) -> Result<()> {
+                q::activate_org(self.conn(), org_id).await
+            }
+
+            async fn forget_creating_org(&mut self, org_id: &str) -> Result<()> {
+                q::forget_creating_org(self.conn(), org_id).await
+            }
+
+            async fn user_count(&mut self) -> Result<u64> {
+                let n = q::user_count(self.conn()).await?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                // Nobody yet: whoever goes on to make the first account holds the accounts lock
+                // while it does, and counts under it.
+                q::lock_accounts(self.conn()).await?;
+                q::user_count(self.conn()).await
+            }
+
+            async fn user_by_id(&mut self, id: &str) -> Result<Option<User>> {
+                q::user_by_id(self.conn(), id).await
+            }
+
+            async fn user_by_email(&mut self, email: &str) -> Result<Option<User>> {
+                q::user_by_email(self.conn(), email).await
+            }
+
+            async fn insert_user(&mut self, user: &User) -> Result<()> {
+                q::insert_user(self.conn(), user).await
+            }
+
+            async fn set_user_name(&mut self, id: &str, name: &str) -> Result<()> {
+                q::set_user_name(self.conn(), id, name).await
+            }
+
+            async fn set_user_password(
+                &mut self,
+                id: &str,
+                password_hash: Option<&str>,
+            ) -> Result<()> {
+                q::set_user_password(self.conn(), id, password_hash).await
+            }
+
+            async fn set_user_email_verified(&mut self, id: &str, verified: bool) -> Result<()> {
+                q::set_user_email_verified(self.conn(), id, verified).await
+            }
+
+            async fn set_user_disabled(&mut self, id: &str, disabled: bool) -> Result<()> {
+                q::set_user_disabled(self.conn(), id, disabled).await
+            }
+
+            async fn set_user_admin(&mut self, id: &str, admin: bool) -> Result<()> {
+                q::set_user_admin(self.conn(), id, admin).await
+            }
+
+            async fn insert_session(&mut self, session: &Session) -> Result<()> {
+                q::insert_session(self.conn(), session).await
+            }
+
+            async fn delete_session(&mut self, token_hash: &str) -> Result<()> {
+                q::delete_session(self.conn(), token_hash).await
+            }
+
+            async fn delete_user_sessions(&mut self, user_id: &str) -> Result<Vec<String>> {
+                q::delete_user_sessions(self.conn(), user_id).await
+            }
+
+            async fn delete_other_user_sessions(
+                &mut self,
+                user_id: &str,
+                keep: &str,
+            ) -> Result<Vec<String>> {
+                q::delete_other_user_sessions(self.conn(), user_id, keep).await
+            }
+
+            async fn delete_expired_user_sessions(
+                &mut self,
+                user_id: &str,
+                now: f64,
+            ) -> Result<()> {
+                q::delete_expired_user_sessions(self.conn(), user_id, now).await
+            }
+
+            async fn insert_password_reset(&mut self, reset: &PasswordReset) -> Result<()> {
+                q::insert_password_reset(self.conn(), reset).await
+            }
+
+            async fn take_password_reset(
+                &mut self,
+                token_hash: &str,
+            ) -> Result<Option<PasswordReset>> {
+                q::take_password_reset(self.conn(), token_hash).await
+            }
+
+            async fn delete_user_password_resets(&mut self, user_id: &str) -> Result<()> {
+                q::delete_user_password_resets(self.conn(), user_id).await
+            }
+
+            async fn delete_expired_password_resets(&mut self, now: f64) -> Result<()> {
+                q::delete_expired_password_resets(self.conn(), now).await
+            }
+
+            async fn oauth_identity(
+                &mut self,
+                provider: &str,
+                subject: &str,
+            ) -> Result<Option<OAuthIdentity>> {
+                q::oauth_identity(self.conn(), provider, subject).await
+            }
+
+            async fn user_identities(&mut self, user_id: &str) -> Result<Vec<OAuthIdentity>> {
+                q::user_identities(self.conn(), user_id).await
+            }
+
+            async fn insert_oauth_identity(&mut self, identity: &OAuthIdentity) -> Result<()> {
+                q::insert_oauth_identity(self.conn(), identity).await
+            }
+
+            async fn delete_user_identities(
+                &mut self,
+                user_id: &str,
+                provider: &str,
+            ) -> Result<()> {
+                q::delete_user_identities(self.conn(), user_id, provider).await
+            }
+
+            async fn insert_oauth_state(&mut self, state: &OAuthState) -> Result<()> {
+                q::insert_oauth_state(self.conn(), state).await
+            }
+
+            async fn take_oauth_state(&mut self, state_hash: &str) -> Result<Option<OAuthState>> {
+                q::take_oauth_state(self.conn(), state_hash).await
+            }
+
+            async fn delete_expired_oauth_states(&mut self, now: f64) -> Result<()> {
+                q::delete_expired_oauth_states(self.conn(), now).await
+            }
+
+            async fn insert_login_code(&mut self, code: &LoginCode) -> Result<()> {
+                q::insert_login_code(self.conn(), code).await
+            }
+
+            async fn take_login_code(&mut self, code_hash: &str) -> Result<Option<LoginCode>> {
+                q::take_login_code(self.conn(), code_hash).await
+            }
+
+            async fn delete_expired_login_codes(&mut self, now: f64) -> Result<()> {
+                q::delete_expired_login_codes(self.conn(), now).await
+            }
+
+            async fn lock_accounts(&mut self) -> Result<()> {
+                q::lock_accounts(self.conn()).await
+            }
+
+            async fn lock_user(&mut self, id: &str) -> Result<bool> {
+                q::lock_user(self.conn(), id).await
+            }
+
+            async fn try_lock_user(&mut self, id: &str) -> Result<bool> {
+                q::try_lock_user(self.conn(), id).await
+            }
+
+            async fn active_admin_count(&mut self) -> Result<u64> {
+                q::active_admin_count(self.conn()).await
+            }
+
+            async fn other_active_user_count(&mut self, user_id: &str) -> Result<u64> {
+                q::other_active_user_count(self.conn(), user_id).await
+            }
+
+            async fn add_rate_count(&mut self, kind: &str, key: &str, bucket: i64) -> Result<()> {
+                q::add_rate_count(self.conn(), kind, key, bucket).await
+            }
+
+            async fn rate_buckets(
+                &mut self,
+                kind: &str,
+                key: &str,
+                from_bucket: i64,
+            ) -> Result<Vec<(i64, i64)>> {
+                q::rate_buckets(self.conn(), kind, key, from_bucket).await
+            }
+
+            async fn count_failed_sign_in(&mut self, user_id: &str, max: i64) -> Result<bool> {
+                q::count_failed_sign_in(self.conn(), user_id, max).await
+            }
+
+            async fn clear_failed_sign_ins(&mut self, user_id: &str) -> Result<()> {
+                q::clear_failed_sign_ins(self.conn(), user_id).await
+            }
+
+            async fn remember_sign_in_network(
+                &mut self,
+                user_id: &str,
+                network: &str,
+                now: f64,
+                keep: i64,
+                forget_before: f64,
+            ) -> Result<()> {
+                q::remember_sign_in_network(self.conn(), user_id, network, now, keep, forget_before)
+                    .await
+            }
+
+            async fn empty_account(
+                &mut self,
+                id: &str,
+                email: &str,
+                name: &str,
+                now: f64,
+            ) -> Result<()> {
+                q::empty_account(self.conn(), id, email, name, now).await
+            }
+        }
+
+        #[async_trait]
+        impl Store for $Store {
+            async fn health(&self) -> Result<()> {
+                q::health(&mut *self.reader().await?).await
+            }
+
+            async fn schema_status(&self) -> Result<SchemaStatus> {
+                let applied: Vec<i64> = q::applied_checksums(&mut *self.reader().await?)
+                    .await?
+                    .into_iter()
+                    .map(|(version, _)| version)
+                    .collect();
+                let versions = |holds| -> Result<Vec<i64>> {
+                    let held = $crate::store::held(self.migrator, holds)?;
+                    Ok(held.into_iter().map(|m| m.version).collect())
+                };
+                Ok(SchemaStatus::compare_held(
+                    &applied,
+                    &versions(self.holds())?,
+                    &versions($crate::store::Holds::All)?,
+                ))
+            }
+
+            fn ext_db(&self) -> $crate::ext_db::ExtDb {
+                $crate::ext_db::ExtDb::new(self.ext_backend())
+            }
+
+            async fn job_lease(&self, name: &str) -> Result<Option<JobLeaseRow>> {
+                q::job_lease(&mut *self.reader().await?, name).await
+            }
+
+            async fn outbox_after(
+                &self,
+                kinds: &[&str],
+                after: i64,
+                limit: i64,
+            ) -> Result<Vec<OutboxRow>> {
+                q::outbox_after(&mut *self.reader().await?, kinds, after, limit).await
+            }
+
+            async fn begin(&self) -> Result<Box<dyn Tx>> {
+                Ok(Box::new(self.begin_tx().await?))
+            }
+
+            async fn begin_whole(&self) -> Result<Box<dyn WholeTx>> {
+                Ok(Box::new(self.begin_tx().await?))
+            }
+
+            fn account_store(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn AccountStore> {
+                self
+            }
+
+            async fn person_by_id(&self, id: &str) -> Result<Option<User>> {
+                q::user_by_id(&mut *self.reader().await?, id).await
+            }
+
+            async fn begin_journal(&self) -> Result<Box<dyn Tx>> {
+                Ok(Box::new(self.begin_journal_tx().await?))
+            }
+
+            async fn deleted_projects(&self, after: &str, limit: i64) -> Result<Vec<Id>> {
+                q::deleted_projects(&mut *self.reader().await?, after, limit).await
+            }
+
+            async fn deleted_orgs(&self, after: &str, limit: i64) -> Result<Vec<Id>> {
+                q::deleted_orgs(&mut *self.reader().await?, after, limit).await
+            }
+
+            async fn documents_of_deleted_project(
+                &self,
+                project_id: &str,
+                after: &str,
+                limit: i64,
+            ) -> Result<Vec<Id>> {
+                let mut c = self.reader().await?;
+                q::documents_of_deleted_project(&mut c, project_id, after, limit).await
+            }
+
             async fn org_by_id(&self, id: &str) -> Result<Option<Org>> {
                 q::org_by_id(&mut *self.reader().await?, id).await
+            }
+
+            async fn directory_cursor(&self, region: &str) -> Result<Option<i64>> {
+                q::directory_cursor(&mut *self.reader().await?, region).await
             }
 
             async fn org_member(&self, org_id: &str, user_id: &str) -> Result<Option<OrgMember>> {
@@ -542,75 +1002,6 @@ macro_rules! store_impl {
                 Ok(forgotten)
             }
 
-            async fn take_back_rate_count(&self, kind: &str, key: &str, bucket: i64) -> Result<()> {
-                let mut tx = self.begin_tx().await?;
-                q::take_back_rate_count(tx.conn(), kind, key, bucket).await?;
-                tx.commit_tx().await
-            }
-
-            async fn delete_rate_key(&self, kind: &str, key: &str) -> Result<u64> {
-                let mut tx = self.begin_tx().await?;
-                let done = q::delete_rate_key(tx.conn(), kind, key).await?;
-                tx.commit_tx().await?;
-                Ok(done)
-            }
-
-            async fn forget_rate_counts(
-                &self,
-                clears: &[(&str, &str)],
-                take_backs: &[(&str, &str, i64)],
-            ) -> Result<()> {
-                let mut tx = self.begin_tx().await?;
-                for (kind, key) in clears {
-                    q::delete_rate_key(tx.conn(), kind, key).await?;
-                }
-                for (kind, key, bucket) in take_backs {
-                    q::take_back_rate_count(tx.conn(), kind, key, *bucket).await?;
-                }
-                tx.commit_tx().await
-            }
-
-            async fn add_rate_count(&self, kind: &str, key: &str, bucket: i64) -> Result<()> {
-                let mut tx = self.begin_tx().await?;
-                q::add_rate_count(tx.conn(), kind, key, bucket).await?;
-                tx.commit_tx().await
-            }
-
-            async fn rate_total(&self, kind: &str, from_bucket: i64) -> Result<i64> {
-                q::rate_total(&mut *self.reader().await?, kind, from_bucket).await
-            }
-
-            async fn sweep_rate_counts(&self, kind: &str, before_bucket: i64) -> Result<u64> {
-                let mut tx = self.begin_tx().await?;
-                let done = q::sweep_rate_counts(tx.conn(), kind, before_bucket).await?;
-                tx.commit_tx().await?;
-                Ok(done)
-            }
-
-            async fn rate_count_rows(&self) -> Result<u64> {
-                q::rate_count_rows(&mut *self.reader().await?).await
-            }
-
-            async fn sign_in_network_known(
-                &self,
-                user_id: &str,
-                network: &str,
-                since: f64,
-            ) -> Result<bool> {
-                q::sign_in_network_known(&mut *self.reader().await?, user_id, network, since).await
-            }
-
-            async fn forget_sign_in_networks(&self, before: f64) -> Result<u64> {
-                let mut tx = self.begin_tx().await?;
-                let done = q::forget_sign_in_networks(tx.conn(), before).await?;
-                tx.commit_tx().await?;
-                Ok(done)
-            }
-
-            async fn failed_sign_ins(&self, user_id: &str) -> Result<i64> {
-                q::failed_sign_ins(&mut *self.reader().await?, user_id).await
-            }
-
             async fn assembly_refs(&self, assembly_id: &str) -> Result<Vec<AssemblyRefRow>> {
                 q::assembly_refs(&mut *self.reader().await?, assembly_id).await
             }
@@ -645,10 +1036,6 @@ macro_rules! store_impl {
 
             async fn user_project_roles(&self, user_id: &str) -> Result<Vec<ProjectWithRole>> {
                 q::user_project_roles(&mut *self.reader().await?, user_id).await
-            }
-
-            async fn user_sessions(&self, user_id: &str) -> Result<Vec<Session>> {
-                q::user_sessions(&mut *self.reader().await?, user_id).await
             }
 
             async fn changes_by_author(
@@ -686,146 +1073,12 @@ macro_rules! store_impl {
                 Ok(Box::new(self.savepoint_tx().await?))
             }
 
-            async fn user_count(&mut self) -> Result<u64> {
-                let n = q::user_count(self.conn()).await?;
-                if n > 0 {
-                    return Ok(n);
-                }
-                // Nobody yet: whoever goes on to make the first account holds the accounts lock
-                // while it does, and counts under it.
-                q::lock_accounts(self.conn()).await?;
-                q::user_count(self.conn()).await
-            }
-
-            async fn user_by_id(&mut self, id: &str) -> Result<Option<User>> {
+            async fn person_by_id(&mut self, id: &str) -> Result<Option<User>> {
                 q::user_by_id(self.conn(), id).await
             }
 
-            async fn user_by_email(&mut self, email: &str) -> Result<Option<User>> {
-                q::user_by_email(self.conn(), email).await
-            }
-
-            async fn insert_user(&mut self, user: &User) -> Result<()> {
-                q::insert_user(self.conn(), user).await
-            }
-
-            async fn set_user_name(&mut self, id: &str, name: &str) -> Result<()> {
-                q::set_user_name(self.conn(), id, name).await
-            }
-
-            async fn set_user_password(
-                &mut self,
-                id: &str,
-                password_hash: Option<&str>,
-            ) -> Result<()> {
-                q::set_user_password(self.conn(), id, password_hash).await
-            }
-
-            async fn set_user_email_verified(&mut self, id: &str, verified: bool) -> Result<()> {
-                q::set_user_email_verified(self.conn(), id, verified).await
-            }
-
-            async fn set_user_disabled(&mut self, id: &str, disabled: bool) -> Result<()> {
-                q::set_user_disabled(self.conn(), id, disabled).await
-            }
-
-            async fn set_user_admin(&mut self, id: &str, admin: bool) -> Result<()> {
-                q::set_user_admin(self.conn(), id, admin).await
-            }
-
-            async fn insert_session(&mut self, session: &Session) -> Result<()> {
-                q::insert_session(self.conn(), session).await
-            }
-
-            async fn delete_session(&mut self, token_hash: &str) -> Result<()> {
-                q::delete_session(self.conn(), token_hash).await
-            }
-
-            async fn delete_user_sessions(&mut self, user_id: &str) -> Result<()> {
-                q::delete_user_sessions(self.conn(), user_id).await
-            }
-
-            async fn delete_other_user_sessions(
-                &mut self,
-                user_id: &str,
-                keep: &str,
-            ) -> Result<()> {
-                q::delete_other_user_sessions(self.conn(), user_id, keep).await
-            }
-
-            async fn delete_expired_user_sessions(
-                &mut self,
-                user_id: &str,
-                now: f64,
-            ) -> Result<()> {
-                q::delete_expired_user_sessions(self.conn(), user_id, now).await
-            }
-
-            async fn insert_password_reset(&mut self, reset: &PasswordReset) -> Result<()> {
-                q::insert_password_reset(self.conn(), reset).await
-            }
-
-            async fn take_password_reset(
-                &mut self,
-                token_hash: &str,
-            ) -> Result<Option<PasswordReset>> {
-                q::take_password_reset(self.conn(), token_hash).await
-            }
-
-            async fn delete_user_password_resets(&mut self, user_id: &str) -> Result<()> {
-                q::delete_user_password_resets(self.conn(), user_id).await
-            }
-
-            async fn delete_expired_password_resets(&mut self, now: f64) -> Result<()> {
-                q::delete_expired_password_resets(self.conn(), now).await
-            }
-
-            async fn oauth_identity(
-                &mut self,
-                provider: &str,
-                subject: &str,
-            ) -> Result<Option<OAuthIdentity>> {
-                q::oauth_identity(self.conn(), provider, subject).await
-            }
-
-            async fn user_identities(&mut self, user_id: &str) -> Result<Vec<OAuthIdentity>> {
-                q::user_identities(self.conn(), user_id).await
-            }
-
-            async fn insert_oauth_identity(&mut self, identity: &OAuthIdentity) -> Result<()> {
-                q::insert_oauth_identity(self.conn(), identity).await
-            }
-
-            async fn delete_user_identities(
-                &mut self,
-                user_id: &str,
-                provider: &str,
-            ) -> Result<()> {
-                q::delete_user_identities(self.conn(), user_id, provider).await
-            }
-
-            async fn insert_oauth_state(&mut self, state: &OAuthState) -> Result<()> {
-                q::insert_oauth_state(self.conn(), state).await
-            }
-
-            async fn take_oauth_state(&mut self, state_hash: &str) -> Result<Option<OAuthState>> {
-                q::take_oauth_state(self.conn(), state_hash).await
-            }
-
-            async fn delete_expired_oauth_states(&mut self, now: f64) -> Result<()> {
-                q::delete_expired_oauth_states(self.conn(), now).await
-            }
-
-            async fn insert_login_code(&mut self, code: &LoginCode) -> Result<()> {
-                q::insert_login_code(self.conn(), code).await
-            }
-
-            async fn take_login_code(&mut self, code_hash: &str) -> Result<Option<LoginCode>> {
-                q::take_login_code(self.conn(), code_hash).await
-            }
-
-            async fn delete_expired_login_codes(&mut self, now: f64) -> Result<()> {
-                q::delete_expired_login_codes(self.conn(), now).await
+            async fn lock_person(&mut self, id: &str) -> Result<bool> {
+                q::lock_user(self.conn(), id).await
             }
 
             async fn insert_org(&mut self, org: &Org) -> Result<()> {
@@ -1126,14 +1379,6 @@ macro_rules! store_impl {
                 q::lock_live_document(self.conn(), id).await
             }
 
-            async fn lock_accounts(&mut self) -> Result<()> {
-                q::lock_accounts(self.conn()).await
-            }
-
-            async fn lock_user(&mut self, id: &str) -> Result<bool> {
-                q::lock_user(self.conn(), id).await
-            }
-
             async fn lock_org(&mut self, id: &str) -> Result<bool> {
                 q::lock_org(self.conn(), id).await
             }
@@ -1194,6 +1439,54 @@ macro_rules! store_impl {
                 q::insert_outbox(self.conn(), row).await
             }
 
+            async fn apply_index(
+                &mut self,
+                change: &IndexChange,
+                region: Option<&str>,
+                now: f64,
+            ) -> Result<()> {
+                q::apply_index(self.conn(), change, region, now).await
+            }
+
+            async fn free_address_of_other_copies(
+                &mut self,
+                user_id: &str,
+                email: &str,
+            ) -> Result<()> {
+                q::free_address_of_other_copies(self.conn(), user_id, email).await
+            }
+
+            async fn put_user_copy(&mut self, account: &User) -> Result<()> {
+                q::put_user_copy(self.conn(), account).await
+            }
+
+            async fn update_user_copy(&mut self, account: &User) -> Result<()> {
+                q::update_user_copy(self.conn(), account).await
+            }
+
+            async fn empty_user_copy(
+                &mut self,
+                id: &str,
+                email: &str,
+                name: &str,
+                now: f64,
+            ) -> Result<()> {
+                q::empty_user_copy(self.conn(), id, email, name, now).await
+            }
+
+            async fn move_directory_cursor(
+                &mut self,
+                region: &str,
+                from: i64,
+                to: i64,
+            ) -> Result<bool> {
+                q::move_directory_cursor(self.conn(), region, from, to).await
+            }
+
+            async fn next_owner(&mut self, org_id: &str) -> Result<Option<Id>> {
+                q::next_owner(self.conn(), org_id).await
+            }
+
             async fn delete_outbox(&mut self, ids: &[i64]) -> Result<u64> {
                 q::delete_outbox(self.conn(), ids).await
             }
@@ -1226,59 +1519,12 @@ macro_rules! store_impl {
                 q::orgs_owned_alone(self.conn(), user_id).await
             }
 
-            async fn active_admin_count(&mut self) -> Result<u64> {
-                q::active_admin_count(self.conn()).await
-            }
-
-            async fn other_active_user_count(&mut self, user_id: &str) -> Result<u64> {
-                q::other_active_user_count(self.conn(), user_id).await
-            }
-
             async fn user_org_ids(&mut self, user_id: &str) -> Result<Vec<Id>> {
                 q::user_org_ids(self.conn(), user_id).await
             }
 
-            async fn erase_user(
-                &mut self,
-                id: &str,
-                email: &str,
-                name: &str,
-                now: f64,
-            ) -> Result<()> {
-                q::erase_user(self.conn(), id, email, name, now).await
-            }
-
-            async fn add_rate_count(&mut self, kind: &str, key: &str, bucket: i64) -> Result<()> {
-                q::add_rate_count(self.conn(), kind, key, bucket).await
-            }
-
-            async fn rate_buckets(
-                &mut self,
-                kind: &str,
-                key: &str,
-                from_bucket: i64,
-            ) -> Result<Vec<(i64, i64)>> {
-                q::rate_buckets(self.conn(), kind, key, from_bucket).await
-            }
-
-            async fn count_failed_sign_in(&mut self, user_id: &str, max: i64) -> Result<bool> {
-                q::count_failed_sign_in(self.conn(), user_id, max).await
-            }
-
-            async fn clear_failed_sign_ins(&mut self, user_id: &str) -> Result<()> {
-                q::clear_failed_sign_ins(self.conn(), user_id).await
-            }
-
-            async fn remember_sign_in_network(
-                &mut self,
-                user_id: &str,
-                network: &str,
-                now: f64,
-                keep: i64,
-                forget_before: f64,
-            ) -> Result<()> {
-                q::remember_sign_in_network(self.conn(), user_id, network, now, keep, forget_before)
-                    .await
+            async fn remove_memberships(&mut self, user_id: &str) -> Result<Vec<Id>> {
+                q::remove_memberships(self.conn(), user_id).await
             }
 
             async fn org_document_ids(&mut self, org_id: &str) -> Result<Vec<Id>> {
@@ -1421,28 +1667,38 @@ macro_rules! store_impl {
                 Ok(())
             }
 
-            /// The extension migrations the database has had: version and checksum, by version.
-            pub async fn extension_migrations(c: &mut $Conn) -> Result<Vec<(i64, String)>> {
-                Ok(sqlx::query_as(sql::EXTENSION_MIGRATIONS)
-                    .fetch_all(c)
-                    .await?)
+            /// The extension migrations the database has had: version, checksum and scope, by
+            /// version.
+            pub async fn extension_migrations(c: &mut $Conn) -> Result<Vec<(i64, String, String)>> {
+                let scoped = applied_checksums(&mut *c).await?.iter().any(|m| m.0 == 5);
+                let query = if scoped {
+                    sql::EXTENSION_MIGRATIONS
+                } else {
+                    sql::EXTENSION_MIGRATIONS_UNSCOPED
+                };
+                Ok(sqlx::query_as(query).fetch_all(c).await?)
             }
 
             /// Inside a transaction that nobody else can be running beside: applies the
             /// `extension` migrations the database has not had (read again here: another
-            /// server may have applied them meanwhile) and records each.
+            /// server may have applied them meanwhile) and records each, under its place in the
+            /// whole list. A database that `holds` one half gets only the steps of its scope.
             pub async fn apply_extension_migrations(
                 c: &mut $Conn,
                 extension: &[crate::ext::Migration],
+                holds: $crate::store::Holds,
             ) -> Result<()> {
                 let applied = extension_migrations(&mut *c).await?;
-                let sqls = $crate::store::sqls(extension);
-                let had = ExtensionSchema::compare(&applied, &sqls)?.applied;
+                let steps = $crate::store::steps(extension);
+                ExtensionSchema::compare_held(&applied, &steps, holds)?;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0.0, |d| d.as_secs_f64());
-                for (place, step) in extension.iter().enumerate().skip(had) {
+                for (place, step) in extension.iter().enumerate() {
                     let version = i64::try_from(place + 1)?;
+                    if !holds.includes(step.scope) || applied.iter().any(|a| a.0 == version) {
+                        continue;
+                    }
                     let migration = step.sql;
                     // (Its text is never put in the error: only which one it was.)
                     sqlx::raw_sql(sqlx::AssertSqlSafe(migration.to_owned()))
@@ -1490,25 +1746,23 @@ macro_rules! store_impl {
                 Ok(())
             }
 
-            pub async fn delete_user_sessions(c: &mut $Conn, user_id: &str) -> Result<()> {
-                sqlx::query(sql::DELETE_USER_SESSIONS)
+            pub async fn delete_user_sessions(c: &mut $Conn, user_id: &str) -> Result<Vec<String>> {
+                Ok(sqlx::query_scalar(sql::DELETE_USER_SESSIONS)
                     .bind(user_id)
-                    .execute(c)
-                    .await?;
-                Ok(())
+                    .fetch_all(c)
+                    .await?)
             }
 
             pub async fn delete_other_user_sessions(
                 c: &mut $Conn,
                 user_id: &str,
                 keep: &str,
-            ) -> Result<()> {
-                sqlx::query(sql::DELETE_OTHER_USER_SESSIONS)
+            ) -> Result<Vec<String>> {
+                Ok(sqlx::query_scalar(sql::DELETE_OTHER_USER_SESSIONS)
                     .bind(user_id)
                     .bind(keep)
-                    .execute(c)
-                    .await?;
-                Ok(())
+                    .fetch_all(c)
+                    .await?)
             }
 
             pub async fn delete_expired_user_sessions(
@@ -2851,6 +3105,14 @@ macro_rules! store_impl {
                 Ok(())
             }
 
+            pub async fn try_lock_user(c: &mut $Conn, id: &str) -> Result<bool> {
+                let found: Option<Id> = sqlx::query_scalar(sql::$dialect::TRY_LOCK_USER)
+                    .bind(id)
+                    .fetch_optional(c)
+                    .await?;
+                Ok(found.is_some())
+            }
+
             pub async fn lock_user(c: &mut $Conn, id: &str) -> Result<bool> {
                 let found: Option<Id> = sqlx::query_scalar(sql::$dialect::LOCK_USER)
                     .bind(id)
@@ -3006,6 +3268,336 @@ macro_rules! store_impl {
                 Ok(())
             }
 
+            pub async fn apply_index(
+                c: &mut $Conn,
+                change: &IndexChange,
+                region: Option<&str>,
+                now: f64,
+            ) -> Result<()> {
+                match change {
+                    IndexChange::Member { org, user, role } => {
+                        let query = match role {
+                            Some(role) => sqlx::query(sql::PUT_ACCOUNT_ORG)
+                                .bind(user)
+                                .bind(org)
+                                .bind(role.as_str()),
+                            None => sqlx::query(sql::DELETE_ACCOUNT_ORG).bind(user).bind(org),
+                        };
+                        query.execute(c).await?;
+                    }
+                    IndexChange::Org { org, name, state } => match (name, state) {
+                        (Some(name), Some(state)) => {
+                            sqlx::query(sql::PUT_ORG_DIRECTORY)
+                                .bind(org)
+                                .bind(region)
+                                .bind(name)
+                                .bind(state.as_str())
+                                .bind(now)
+                                .execute(c)
+                                .await?;
+                        }
+                        (Some(name), None) => {
+                            sqlx::query(sql::SET_ORG_DIRECTORY_NAME)
+                                .bind(org)
+                                .bind(name)
+                                .execute(c)
+                                .await?;
+                        }
+                        (None, Some(state)) => {
+                            sqlx::query(sql::SET_ORG_DIRECTORY_STATE)
+                                .bind(org)
+                                .bind(state.as_str())
+                                .execute(c)
+                                .await?;
+                        }
+                        // (The organisation's row first, as [`forget_creating_org`] takes them.)
+                        (None, None) => {
+                            sqlx::query(sql::DELETE_ORG_DIRECTORY)
+                                .bind(org)
+                                .execute(&mut *c)
+                                .await?;
+                            sqlx::query(sql::DELETE_ACCOUNT_ORGS_OF_ORG)
+                                .bind(org)
+                                .execute(c)
+                                .await?;
+                        }
+                    },
+                    IndexChange::AccountRegion { .. } => {}
+                }
+                Ok(())
+            }
+
+            pub async fn member_org_region(
+                c: &mut $Conn,
+                user_id: &str,
+                org_id: &str,
+            ) -> Result<Option<String>> {
+                let region: Option<Option<String>> = sqlx::query_scalar(sql::MEMBER_ORG_REGION)
+                    .bind(user_id)
+                    .bind(org_id)
+                    .fetch_optional(c)
+                    .await?;
+                Ok(region.flatten())
+            }
+
+            pub async fn account_regions(c: &mut $Conn, user_id: &str) -> Result<Vec<String>> {
+                Ok(sqlx::query_scalar(sql::ACCOUNT_REGIONS)
+                    .bind(user_id)
+                    .fetch_all(c)
+                    .await?)
+            }
+
+            pub async fn directory_orgs(c: &mut $Conn, user_id: &str) -> Result<Vec<DirectoryOrg>> {
+                Ok(sqlx::query_as(sql::DIRECTORY_ORGS)
+                    .bind(user_id)
+                    .fetch_all(c)
+                    .await?)
+            }
+
+            pub async fn creating_orgs(
+                c: &mut $Conn,
+                region: &str,
+                before: f64,
+                after: &str,
+                limit: i64,
+            ) -> Result<Vec<Id>> {
+                Ok(sqlx::query_scalar(sql::CREATING_ORGS)
+                    .bind(region)
+                    .bind(before)
+                    .bind(after)
+                    .bind(limit)
+                    .fetch_all(c)
+                    .await?)
+            }
+
+            pub async fn add_account_region(
+                c: &mut $Conn,
+                user_id: &str,
+                region: &str,
+            ) -> Result<()> {
+                sqlx::query(sql::INSERT_ACCOUNT_REGION)
+                    .bind(user_id)
+                    .bind(region)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn lock_region_cursor(c: &mut $Conn, region: &str) -> Result<bool> {
+                let found: Option<String> = sqlx::query_scalar(sql::$dialect::LOCK_REGION_CURSOR)
+                    .bind(region)
+                    .fetch_optional(c)
+                    .await?;
+                Ok(found.is_some())
+            }
+
+            pub async fn insert_directory_events(
+                c: &mut $Conn,
+                region: Option<&str>,
+                events: &[(&str, String)],
+                now: f64,
+            ) -> Result<()> {
+                let added = sqlx::query(sql::$dialect::INSERT_DIRECTORY_EVENTS)
+                    .bind(region)
+                    .bind(now)
+                    .bind(serde_json::to_string(events)?)
+                    .execute(c)
+                    .await?;
+                // (Without the lock's row nothing would be inserted, and nothing said.)
+                anyhow::ensure!(
+                    added.rows_affected() == u64::try_from(events.len())?,
+                    "the directory's events were not all written: is the row `directory_events` \
+                     of `server_locks` there?"
+                );
+                Ok(())
+            }
+
+            pub async fn activate_org(c: &mut $Conn, org_id: &str) -> Result<()> {
+                sqlx::query(sql::ACTIVATE_ORG)
+                    .bind(org_id)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn forget_creating_org(c: &mut $Conn, org_id: &str) -> Result<()> {
+                let removed = sqlx::query(sql::DELETE_CREATING_ORG)
+                    .bind(org_id)
+                    .execute(&mut *c)
+                    .await?
+                    .rows_affected();
+                if removed > 0 {
+                    sqlx::query(sql::DELETE_ACCOUNT_ORGS_OF_ORG)
+                        .bind(org_id)
+                        .execute(c)
+                        .await?;
+                }
+                Ok(())
+            }
+
+            pub async fn free_address_of_other_copies(
+                c: &mut $Conn,
+                user_id: &str,
+                email: &str,
+            ) -> Result<()> {
+                sqlx::query(sql::FREE_COPY_ADDRESS)
+                    .bind(user_id)
+                    .bind(email)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn update_user_copy(c: &mut $Conn, u: &User) -> Result<()> {
+                sqlx::query(sql::UPDATE_USER_COPY)
+                    .bind(&u.id)
+                    .bind(&u.email)
+                    .bind(&u.name)
+                    .bind(u.disabled)
+                    .bind(u.deleted_at)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn empty_user_copy(
+                c: &mut $Conn,
+                id: &str,
+                email: &str,
+                name: &str,
+                now: f64,
+            ) -> Result<()> {
+                sqlx::query(sql::ERASE_USER)
+                    .bind(id)
+                    .bind(email)
+                    .bind(name)
+                    .bind(false)
+                    .bind(true)
+                    .bind(now)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn directory_events_after(
+                c: &mut $Conn,
+                after: i64,
+                limit: i64,
+            ) -> Result<DirectoryEvents> {
+                let rows: Vec<crate::store::shared::EventRead> =
+                    sqlx::query_as(sql::$dialect::DIRECTORY_EVENTS_AFTER)
+                        .bind(after)
+                        .bind(limit)
+                        .fetch_all(c)
+                        .await?;
+                let given = rows.first().map_or(0, |row| row.0);
+                let events = rows
+                    .into_iter()
+                    .filter_map(|(_, id, region, kind, payload, created_at)| {
+                        Some(DirectoryEventRow {
+                            id: id?,
+                            region,
+                            kind: kind?,
+                            payload: payload?,
+                            created_at: created_at?,
+                        })
+                    })
+                    .collect();
+                Ok(DirectoryEvents { given, events })
+            }
+
+            pub async fn set_region_cursor(
+                c: &mut $Conn,
+                region: &str,
+                last_id: i64,
+                now: f64,
+            ) -> Result<()> {
+                sqlx::query(sql::SET_REGION_CURSOR)
+                    .bind(region)
+                    .bind(last_id)
+                    .bind(now)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
+            pub async fn prune_directory_events(
+                c: &mut $Conn,
+                before: f64,
+                limit: i64,
+            ) -> Result<u64> {
+                Ok(sqlx::query(sql::PRUNE_DIRECTORY_EVENTS)
+                    .bind(before)
+                    .bind(limit)
+                    .execute(c)
+                    .await?
+                    .rows_affected())
+            }
+
+            pub async fn orgs_owned_alone_indexed(
+                c: &mut $Conn,
+                user_id: &str,
+            ) -> Result<Vec<OwnedOrg>> {
+                Ok(sqlx::query_as(sql::ORGS_OWNED_ALONE_INDEXED)
+                    .bind(user_id)
+                    .bind("owner")
+                    .fetch_all(c)
+                    .await?)
+            }
+
+            pub async fn directory_cursor(c: &mut $Conn, region: &str) -> Result<Option<i64>> {
+                Ok(sqlx::query_scalar(sql::DIRECTORY_CURSOR)
+                    .bind(region)
+                    .fetch_optional(c)
+                    .await?)
+            }
+
+            pub async fn move_directory_cursor(
+                c: &mut $Conn,
+                region: &str,
+                from: i64,
+                to: i64,
+            ) -> Result<bool> {
+                let done = sqlx::query(sql::MOVE_DIRECTORY_CURSOR)
+                    .bind(region)
+                    .bind(from)
+                    .bind(to)
+                    .execute(c)
+                    .await?;
+                Ok(done.rows_affected() == 1)
+            }
+
+            pub async fn next_owner(c: &mut $Conn, org_id: &str) -> Result<Option<Id>> {
+                Ok(sqlx::query_scalar(sql::NEXT_OWNER)
+                    .bind(org_id)
+                    .bind("admin")
+                    .fetch_optional(c)
+                    .await?)
+            }
+
+            pub async fn put_user_copy(c: &mut $Conn, u: &User) -> Result<()> {
+                // (A copy says nothing of being an admin or of a confirmed address: `false`.)
+                sqlx::query(sql::INSERT_USER_COPY)
+                    .bind(&u.id)
+                    .bind(&u.email)
+                    .bind(&u.name)
+                    .bind(false)
+                    .bind(u.disabled)
+                    .bind(u.created_at)
+                    .bind(u.deleted_at)
+                    .execute(&mut *c)
+                    .await?;
+                sqlx::query(sql::UPDATE_USER_COPY)
+                    .bind(&u.id)
+                    .bind(&u.email)
+                    .bind(&u.name)
+                    .bind(u.disabled)
+                    .bind(u.deleted_at)
+                    .execute(c)
+                    .await?;
+                Ok(())
+            }
+
             pub async fn outbox_after(
                 c: &mut $Conn,
                 kinds: &[&str],
@@ -3156,7 +3748,20 @@ macro_rules! store_impl {
                     .await?)
             }
 
-            pub async fn erase_user(
+            pub async fn remove_memberships(c: &mut $Conn, id: &str) -> Result<Vec<Id>> {
+                let mut orgs: Vec<Id> = sqlx::query_scalar(sql::DELETE_USER_ORG_MEMBERS)
+                    .bind(id)
+                    .fetch_all(&mut *c)
+                    .await?;
+                orgs.sort();
+                sqlx::query(sql::DELETE_USER_PROJECT_MEMBERS)
+                    .bind(id)
+                    .execute(c)
+                    .await?;
+                Ok(orgs)
+            }
+
+            pub async fn empty_account(
                 c: &mut $Conn,
                 id: &str,
                 email: &str,
@@ -3169,8 +3774,6 @@ macro_rules! store_impl {
                     sql::DELETE_USER_LOGIN_CODES,
                     sql::DELETE_USER_PASSWORD_RESETS,
                     sql::DELETE_USER_SIGN_IN_NETWORKS,
-                    sql::DELETE_USER_ORG_MEMBERS,
-                    sql::DELETE_USER_PROJECT_MEMBERS,
                 ] {
                     sqlx::query(statement).bind(id).execute(&mut *c).await?;
                 }

@@ -312,7 +312,7 @@ async fn test_a_reset_makes_the_address_count_as_confirmed() {
     let verified = || async {
         server
             .state
-            .store
+            .accounts
             .user_by_id(&bob_id)
             .await
             .unwrap()
@@ -456,7 +456,7 @@ async fn an_expired_link_is_refused_and_a_disabled_accounts_link_is_used_up() {
     reset(&server, "bob@example.com").await;
     let (_, token) = link_in(&mailer.sent()[1].text);
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE users SET disabled = TRUE WHERE id = '{bob_id}'"
         ))
         .await;
@@ -468,7 +468,7 @@ async fn an_expired_link_is_refused_and_a_disabled_accounts_link_is_used_up() {
     assert!(
         server
             .state
-            .store
+            .accounts
             .password_reset_by_hash(&hash)
             .await
             .unwrap()
@@ -697,7 +697,7 @@ async fn the_production_state_opens_the_database_and_mails_through_smtp() {
     };
     let state = AppState::from_settings(settings).await.unwrap();
     assert!(state.mailer.configured());
-    assert_eq!(state.store.user_count().await.unwrap(), 0);
+    assert_eq!(state.accounts.user_count().await.unwrap(), 0);
     let unconfigured = AppState::from_settings(Settings {
         smtp_host: String::new(),
         ..state.settings.as_ref().clone()
@@ -753,7 +753,9 @@ async fn two_reset_requests_at_once_leave_one_link() {
     for task in tasks {
         assert_eq!(task.await.unwrap().0, StatusCode::ACCEPTED);
     }
-    let links: i64 = server.scalar("SELECT COUNT(*) FROM password_resets").await;
+    let links: i64 = server
+        .account_scalar("SELECT COUNT(*) FROM password_resets")
+        .await;
     assert_eq!(links, 1);
 }
 

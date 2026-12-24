@@ -31,6 +31,9 @@ use serde_json::{Value, json};
 use crate::access::CurrentUser;
 use crate::client_addr::{ClientAddr, network_of};
 use crate::config::Settings;
+use crate::directory::events::{DirectoryEvent, push_event};
+use crate::directory::projection::project;
+use crate::directory::tail::SIGN_IN_AGAIN;
 use crate::error::{ApiError, ApiJson};
 use crate::ext::{Event, MeView};
 use crate::limits::{self, Check, Verdict};
@@ -38,15 +41,15 @@ use crate::mail::{Mailed, reset_text, send_after_commit};
 use crate::outbox;
 use crate::routes::RequestMeta;
 use crate::routes::meta::{Registration, registration_for};
-use crate::routes::orgs::{accept_invite, approve_invite, find_invite};
+use crate::routes::orgs::{accept_invite, approve_invite, find_invite, listed_orgs};
 use crate::routes::reset_page::reset_page;
 use crate::security::{
     check_password_len, clean_email, hash_password, new_token, token_hash, verify_dummy,
     verify_password,
 };
-use crate::sessions::LABEL_MAX;
-use crate::state::{AppState, Committed};
-use crate::store::{PasswordReset, Session, Tx, User, new_id};
+use crate::sessions::{LABEL_MAX, end_everywhere};
+use crate::state::{AppState, Commit, Committed};
+use crate::store::{AccountTx, PasswordReset, Session, User, new_id};
 
 /// The longest email address accepted (the column's size).
 pub(crate) const EMAIL_MAX: usize = 320;
@@ -104,7 +107,7 @@ pub(crate) fn full_lifetime(settings: &Settings) -> Duration {
 /// Starts a session for `user_id` and answers its token (only the hash is stored). It lasts
 /// `lifetime`, never longer than `session_days`. Does not commit.
 pub(crate) async fn start_session(
-    tx: &mut dyn Tx,
+    tx: &mut dyn AccountTx,
     settings: &Settings,
     user_id: &str,
     label: &str,
@@ -158,7 +161,7 @@ async fn register(
     let email = clean_email(&body.email)
         .map_err(|_| ApiError::Unprocessable("not an email address".into()))?;
     // Before the (slow) hash; checked again in the transaction.
-    if state.store.user_by_email(&email).await?.is_some() {
+    if state.accounts.user_by_email(&email).await?.is_some() {
         return Err(ApiError::Conflict(EMAIL_TAKEN.into()));
     }
     let password_hash = hash_password(&body.password).await;
@@ -173,13 +176,13 @@ async fn register(
         Some(approval) => Some(state.org_turn(approval.org()).await?),
         None => None,
     };
-    let mut tx = state.store.begin().await?;
-    if tx.user_by_email(&email).await?.is_some() {
+    let mut tx = state.begin_pair().await?;
+    if tx.accounts().user_by_email(&email).await?.is_some() {
         return Err(ApiError::Conflict(EMAIL_TAKEN.into()));
     }
     // Counted in the transaction: two first registrations at once cannot both become admin.
-    let mode = registration_for(tx.user_count().await?, &state.settings);
-    let invite = find_invite(&mut *tx, body.invite.as_deref(), &email, now).await?;
+    let mode = registration_for(tx.accounts().user_count().await?, &state.settings);
+    let invite = find_invite(tx.region(), body.invite.as_deref(), &email, now).await?;
     if mode == Registration::Invite && invite.is_none() {
         return Err(ApiError::Forbidden(INVITE_ONLY));
     }
@@ -200,7 +203,7 @@ async fn register(
         created_at: now,
         deleted_at: None,
     };
-    if let Err(e) = tx.insert_user(&user).await {
+    if let Err(e) = tx.accounts().insert_user(&user).await {
         // Two registrations with one address at once: the second finds it taken only here.
         return Err(if crate::store::is_unique_violation(&e) {
             ApiError::Conflict(EMAIL_TAKEN.into())
@@ -210,12 +213,13 @@ async fn register(
     }
     let accepted = match &invite {
         Some(invite) => {
-            Some(accept_invite(&mut *tx, invite, approval.as_ref(), &user.id, now).await?)
+            project(&state, tx.region(), &user).await?;
+            Some(accept_invite(tx.region(), invite, approval.as_ref(), &user.id, now).await?)
         }
         None => None,
     };
     let token = start_session(
-        &mut *tx,
+        tx.accounts(),
         &state.settings,
         &user.id,
         "",
@@ -226,25 +230,38 @@ async fn register(
     let registered = Event::Registered {
         user: user.id.clone(),
     };
-    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &registered).await?;
+    // With one database the account's event comes first. On a split server it is written in
+    // the directory, whose events' lock is the last to be taken.
+    let split = state.directory.is_some();
+    if !split {
+        outbox::record_account(&state, tx.accounts(), now, &ctx, &registered).await?;
+    }
     if let Some(accepted) = &accepted {
-        accepted
-            .record(&mut *tx, state.ext.as_ref(), now, &ctx)
-            .await?;
+        accepted.record(tx.region(), &state, now, &ctx).await?;
+    }
+    if split {
+        outbox::record_account(&state, tx.accounts(), now, &ctx, &registered).await?;
     }
     let ext = state.ext.clone();
-    state
-        .commit_then((tx, turn), |_| async {}, async move {
-            if let Some(accepted) = accepted {
+    let invited = accepted.is_some();
+    let mut commit = Commit::from((tx, turn));
+    if invited {
+        commit = commit.rechecking(&user.id);
+    }
+    let joined = state
+        .commit_joining(commit, move |joined| async move {
+            if let Some(accepted) = accepted.filter(|_| joined) {
                 accepted.notify(ext, ctx).await;
             }
         })
         .await?;
     tracing::info!(user = %user.id, server_admin = first, "account created");
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({"token": token, "user": me_out(&user)})),
-    ))
+    let mut answer = json!({"token": token, "user": me_out(&user)});
+    // (A split server only: the account was made, the invite is still to be accepted.)
+    if invited && !joined {
+        answer["joined"] = json!(false);
+    }
+    Ok((StatusCode::CREATED, Json(answer)))
 }
 
 // ------------------------------------------------------------------ sign-in
@@ -269,7 +286,7 @@ struct SignInTrail {
 impl SignInTrail {
     /// What a successful sign-in writes, in the transaction that makes it: the account's failure
     /// count (C1) is cleared and the network is remembered as one it signs in from.
-    async fn record_in(&self, tx: &mut dyn Tx, user: &str, now: f64) -> anyhow::Result<()> {
+    async fn record_in(&self, tx: &mut dyn AccountTx, user: &str, now: f64) -> anyhow::Result<()> {
         tx.clear_failed_sign_ins(user).await?;
         if !self.network.is_empty() {
             tx.remember_sign_in_network(
@@ -291,7 +308,7 @@ impl SignInTrail {
         let cleared = state
             .limits
             .forget_after_sign_in(
-                &*state.store,
+                &*state.accounts,
                 &self.login_key,
                 &self.email_key,
                 &self.counted,
@@ -329,7 +346,7 @@ async fn check(
     let user = if email.is_empty() {
         None
     } else {
-        state.store.user_by_email(&email).await?
+        state.accounts.user_by_email(&email).await?
     };
     // What the limits keep is hashed: an address, a client or a network is never stored.
     let network = network_of(ip);
@@ -344,7 +361,7 @@ async fn check(
         false
     } else {
         state
-            .store
+            .accounts
             .sign_in_network_known(subject, &network_key, now - limits::KNOWN_NETWORK_FOR)
             .await?
             && active.is_some()
@@ -369,7 +386,7 @@ async fn check(
     // requests cannot all find the count below the limit. A database error refuses the attempt.
     let (verdict, counted) = state
         .limits
-        .check(&*state.store, now, &checks, Some(c1_user))
+        .check(&*state.accounts, now, &checks, Some(c1_user))
         .await?;
     limits::refused(&verdict)?;
     // Every refusal costs one scrypt run, so the timing does not tell them apart.
@@ -385,7 +402,7 @@ async fn check(
         // (The alarm's count is not part of the answer: the attempt is refused either way.)
         if let Err(e) = state
             .limits
-            .count_failure(&*state.store, &state.node_id, now)
+            .count_failure(&*state.accounts, &state.node_id, now)
             .await
         {
             tracing::warn!("a failed sign-in could not be counted for the alarm: {e:#}");
@@ -431,7 +448,7 @@ pub async fn check_password(
     // As `login` does once the sign-in is made: this client's counts are taken back (a success is
     // not an attempt that counts), and C1 and the known network are put right.
     let now = state.clock.now();
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.accounts.begin_accounts().await?;
     trail.record_in(&mut *tx, &user.id, now).await?;
     tx.commit().await?;
     trail.forget_counts(state).await;
@@ -446,7 +463,7 @@ async fn login(
 ) -> Result<Json<Value>, ApiError> {
     let (user, trail) = check(&state, &ip, &body.email, &body.password).await?;
     let now = state.clock.now();
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.accounts.begin_accounts().await?;
     tx.delete_expired_user_sessions(&user.id, now).await?;
     let token = start_session(
         &mut *tx,
@@ -462,7 +479,7 @@ async fn login(
         user: user.id.clone(),
     };
     let ctx = meta.context(None).with_actor(&user.id);
-    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &signed_in).await?;
+    outbox::record_account(&state, &mut *tx, now, &ctx, &signed_in).await?;
     state.commit(tx).await?;
     // The session exists: what follows is housekeeping and never changes the answer.
     trail.forget_counts(&state).await;
@@ -476,13 +493,14 @@ async fn logout(
     user: CurrentUser,
     meta: RequestMeta,
 ) -> Result<StatusCode, ApiError> {
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.accounts.begin_accounts().await?;
     tx.delete_session(&user.token_hash).await?;
     let (revoker, hash) = (state.clone(), user.token_hash.clone());
     let ctx = meta.context(Some(&user));
     let signed_out = Event::SignedOut { user: user.id };
     let now = state.clock.now();
-    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &signed_out).await?;
+    outbox::record_account(&state, &mut *tx, now, &ctx, &signed_out).await?;
+    end_everywhere(&state, &mut *tx, std::slice::from_ref(&hash), SIGN_IN_AGAIN).await?;
     state
         .commit_then(
             tx,
@@ -505,7 +523,7 @@ async fn logout(
 /// The signed-in account's row (401 if it vanished since the session was checked).
 async fn load(state: &AppState, user: &CurrentUser) -> Result<User, ApiError> {
     state
-        .store
+        .accounts
         .user_by_id(&user.id)
         .await?
         .ok_or(ApiError::Unauthorized)
@@ -513,12 +531,8 @@ async fn load(state: &AppState, user: &CurrentUser) -> Result<User, ApiError> {
 
 async fn me(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Value>, ApiError> {
     let account = load(&state, &user).await?;
-    let owns_an_org = state
-        .store
-        .orgs_of_user(&account.id)
-        .await?
-        .iter()
-        .any(|org| org.role == "owner");
+    let orgs = listed_orgs(&state, &account.id).await?;
+    let owns_an_org = orgs.iter().any(|org| org["role"] == "owner");
     let extra = crate::ext::me_info(
         &state.ext,
         &MeView {
@@ -528,6 +542,7 @@ async fn me(State(state): State<AppState>, user: CurrentUser) -> Result<Json<Val
         },
     );
     let mut out = me_out(&account);
+    out["orgs"] = Value::Array(orgs);
     // The extension adds keys; the server's own are never replaced.
     if let (Some(out), Value::Object(extra)) = (out.as_object_mut(), extra) {
         for (key, value) in extra {
@@ -561,7 +576,7 @@ pub(crate) async fn confirm(
     }
     let now = state.clock.now();
     let recent = state
-        .store
+        .accounts
         .session_by_hash(token_hash)
         .await?
         .is_some_and(|s| now - s.created_at <= RECENT_SIGN_IN_SECS);
@@ -614,13 +629,15 @@ async fn update_me(
     if name.is_none() && password_hash.is_none() {
         return Ok(Json(me_out(&user)));
     }
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.accounts.begin_accounts().await?;
+    let mut ended = Vec::new();
     if let Some(name) = name {
         tx.set_user_name(&user.id, name).await?;
     }
     if let Some(hash) = &password_hash {
         tx.set_user_password(&user.id, Some(hash)).await?;
-        tx.delete_other_user_sessions(&user.id, &current.token_hash)
+        ended = tx
+            .delete_other_user_sessions(&user.id, &current.token_hash)
             .await?;
         // A reset link sent before the change would undo it.
         tx.delete_user_password_resets(&user.id).await?;
@@ -631,7 +648,15 @@ async fn update_me(
             user: user.id.clone(),
         };
         let (ctx, now) = (meta.context(Some(&current)), state.clock.now());
-        outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &event).await?;
+        outbox::record_account(&state, &mut *tx, now, &ctx, &event).await?;
+    }
+    // What a split server's other regions are told: the last writes.
+    end_everywhere(&state, &mut *tx, &ended, SIGN_IN_AGAIN).await?;
+    if name.is_some() {
+        let renamed = DirectoryEvent::UserChanged {
+            user: user.id.clone(),
+        };
+        push_event(&state, &mut *tx, None, &[renamed]).await?;
     }
     let (revoker, revoked) = (state.clone(), user.id.clone());
     state
@@ -692,7 +717,7 @@ async fn request_reset(
     ];
     let (verdict, _) = state
         .limits
-        .check(&*state.store, now, &checks, None)
+        .check(&*state.accounts, now, &checks, None)
         .await?;
     if verdict != Verdict::Allowed {
         return Ok(answer);
@@ -700,14 +725,14 @@ async fn request_reset(
     let user = if email.is_empty() {
         None
     } else {
-        state.store.user_by_email(&email).await?
+        state.accounts.user_by_email(&email).await?
     };
     let Some(user) = user.filter(User::active) else {
         return Ok(answer);
     };
     let settings = &state.settings;
     let token = new_token();
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.accounts.begin_accounts().await?;
     // Only the newest link works: one request at a time per account replaces it.
     tx.lock_user(&user.id).await?;
     tx.delete_user_password_resets(&user.id).await?;
@@ -727,7 +752,7 @@ async fn request_reset(
         user: user.id.clone(),
     };
     let ctx = meta.context(None);
-    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &requested).await?;
+    outbox::record_account(&state, &mut *tx, now, &ctx, &requested).await?;
     let after = state.clone();
     state
         .commit_then(tx, |_| async {}, async move {
@@ -758,7 +783,7 @@ async fn request_reset(
 /// Forgets the sign-in counts of `email` (L2) and of `email` with `ip` (L1), as a completed reset
 /// does. A failure is logged: the password is set and the answer does not change.
 async fn forget_sign_in_failures(state: &AppState, email: &str, ip: &str) {
-    let store = &*state.store;
+    let store = &*state.accounts;
     let cleared = async {
         state
             .limits
@@ -801,7 +826,7 @@ async fn confirm_reset(
     let now = state.clock.now();
     // Before the (slow) hash, so that guessing tokens costs us nothing.
     let usable = state
-        .store
+        .accounts
         .password_reset_by_hash(&hash)
         .await?
         .is_some_and(|r| r.expires_at >= now);
@@ -810,7 +835,7 @@ async fn confirm_reset(
     }
     let password_hash = hash_password(&body.password).await;
 
-    let mut tx = state.store.begin().await?;
+    let mut tx = state.accounts.begin_accounts().await?;
     // Taken in the transaction: of two requests with one link, one wins.
     let Some(reset) = tx.take_password_reset(&hash).await? else {
         return Err(expired());
@@ -827,7 +852,7 @@ async fn confirm_reset(
     };
     tx.set_user_password(&user.id, Some(&password_hash)).await?;
     tx.set_user_email_verified(&user.id, true).await?;
-    tx.delete_user_sessions(&user.id).await?;
+    let ended = tx.delete_user_sessions(&user.id).await?;
     tx.delete_user_password_resets(&user.id).await?;
     tx.clear_failed_sign_ins(&user.id).await?;
     let (revoker, revoked) = (state.clone(), user.id.clone());
@@ -837,7 +862,8 @@ async fn confirm_reset(
         user: user.id.clone(),
     };
     let ctx = meta.context(None).with_actor(&user.id);
-    outbox::record(&mut *tx, state.ext.as_ref(), now, &ctx, &completed).await?;
+    outbox::record_account(&state, &mut *tx, now, &ctx, &completed).await?;
+    end_everywhere(&state, &mut *tx, &ended, SIGN_IN_AGAIN).await?;
     state
         .commit_then(
             tx,

@@ -725,13 +725,16 @@ pub fn start_node(state: &AppState) {
         }
     };
     let (hub, store, clock) = (state.hub.clone(), state.store.clone(), state.clock.clone());
+    let accounts = state.accounts.clone();
     let every = Duration::from_secs_f64(state.settings.access_recheck);
     let rechecking = move || {
         let (hub, store, clock) = (hub.clone(), store.clone(), clock.clone());
+        let accounts = accounts.clone();
         async move {
             loop {
                 tokio::time::sleep(every).await;
-                hub.recheck_access(store.as_ref(), clock.now()).await;
+                hub.recheck_access(accounts.as_ref(), store.as_ref(), clock.now())
+                    .await;
             }
         }
     };

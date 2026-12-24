@@ -19,15 +19,16 @@ in `detail`; they say so below). Times are float seconds since the epoch; ids ar
 | | |
 |---|---|
 | `GET /api/health` | `{"ok": true}` while the process serves; a few connections are kept for it alone when the server is full |
-| `GET /api/ready` | 200 `{"ok": true}` when the database and the storage answer and the journal writer runs, else 503 `{"ok": false}` |
-| `GET /api/server` | `{name, version, protocol, registration, oauth, email, edition}`: registration mode (`first_user`, `invite`, `open`), sign-in providers, whether it can send email, protocol version (2); an extension may add fields, and its keys win over these (`edition` is `core` without one) |
+| `GET /api/ready` | 200 `{"ok": true}` when the database and the storage answer and the journal writer runs, else 503 `{"ok": false}`. A [split server](#a-split-server-regions) adds `directory` (`true` or `false`: whether its directory answers), which does not decide the status |
+| `GET /api/server` | `{name, version, protocol, registration, oauth, email, edition, regions}`: registration mode (`first_user`, `invite`, `open`), sign-in providers, whether it can send email, protocol version (2); an extension may add fields, and its keys win over these (`edition` is `core` without one). `regions` is `[{id, name, api_base, accepting}]` on a [split server](#a-split-server-regions) and `[]` with one database; `accepting` is `false` for a region that takes no new organisations |
 | `GET /metrics` | Prometheus text, only with `Authorization: Bearer <OSWX_COLLAB_METRICS_TOKEN>` (401 without it); 404 when no token is set |
-| `POST /api/auth/register` `{email, password, name, invite?}` | → `{token, user}` |
-| `POST /api/auth/login` `{email, password}` · `POST /api/auth/logout` · `GET/PATCH /api/me` | `GET /api/me` may carry keys an extension adds (a client ignores keys it does not know); the server's own keys are never replaced by them |
+| `POST /api/auth/register` `{email, password, name, invite?}` | → `{token, user}`; a [split server](#a-split-server-regions) may add `"joined": false` |
+| `POST /api/auth/login` `{email, password}` · `POST /api/auth/logout` · `GET/PATCH /api/me` | `GET /api/me` may carry keys an extension adds (a client ignores keys it does not know); the server's own keys are never replaced by them. `GET /api/me` (not `PATCH`) has `orgs`, the list `GET /api/orgs` answers |
 | `GET /api/admin/users?email=<email>` | server admins: `{id, email, name, is_server_admin, disabled}` of the account with that address; 404 `no such account`, 422 `not an email address` |
 | `PUT /api/admin/users/{user_id}/disabled` `{disabled: bool}` | server admins: disable or enable an account → `{id, disabled}`. A disabled account cannot sign in, its sessions end and its open documents close 4401. Asking for what already is is not an error. 404 `no such account`; 409 `you cannot disable your own account` or `the last server admin cannot be disabled`. Both admin routes answer 403 `needs a server admin` to anyone else |
 | `DELETE /api/me` `{current_password?}` | delete your account (password, or a sign-in from the last 10 minutes); refused (409) while you are an organisation's only owner or the server's last admin |
-| `GET /api/me/export` | everything the server holds about you, as JSON |
+| `GET /api/me/export` | everything the server holds about you, as JSON: `{account, organisations, regions, sessions, projects, versions_you_named, changes_you_made, exported_at}`; an organisation is `{id, name, role, since}` and `regions` is `[]`. A split server answers less, and the rest region by region: see [Exporting an account](#exporting-an-account) |
+| `GET /api/me/export/region` | what this database holds about your work: `{organisations, projects, versions_you_named, changes_you_made, exported_at}` (`HEAD` is 405); see [Exporting an account](#exporting-an-account) |
 | `POST /api/auth/password-reset` `{email}` | emails a link to `/reset-password/<token>` (a page that sets the password); 202 for any well-formed request (whether or not there is such an account, and when the request was limited), 501 when the server cannot send email |
 | `POST /api/auth/password-reset/confirm` `{token, password}` | sets it, signs out everywhere, and lifts the sign-in limits (429) that count against the account: the hourly sign-in limit (L2) on its email address, its ceiling on failed sign-ins from new networks, and the ten-minute limit for the client that completes the reset. Other clients' ten-minute counts, and the per-network ones, expire within ten minutes |
 | `GET /api/auth/oauth/{google\|github}/start?redirect_uri=http://127.0.0.1:<port>/…&code_challenge=&invite=` | browser sign-in; ends on the loopback address with `?code=` or `?error=` |
@@ -35,7 +36,7 @@ in `detail`; they say so below). Times are float seconds since the epoch; ids ar
 | `POST /api/auth/oauth/{google\|github}/link` `{redirect_uri, code_challenge}` | signed in: add a provider to this account; returns `{url}` to open in the browser |
 | `POST /api/auth/oauth/link/finish` `{code, code_verifier}` | finishes a `link` |
 | `GET /api/me/providers` · `POST /api/me/providers/{name}/unlink` | the providers on your account; remove one |
-| `GET/POST /api/orgs` · `PATCH /api/orgs/{id}` · `GET /api/orgs/{id}/members` · `PATCH/DELETE …/members/{user}` | |
+| `GET/POST /api/orgs` · `PATCH /api/orgs/{id}` · `GET /api/orgs/{id}/members` · `PATCH/DELETE …/members/{user}` | the list is `[{id, name, role, members, region, api_base}]` (`region` and `api_base` are `null` with one database; `api_base` is also `null` for an organisation whose region the directory no longer lists). `POST` takes `{name, region?}` → `{id, name, role, members}`; 422 `no such region` (with one database, for any), 409 `this region does not take new organisations`, 421 for [another region](#a-split-server-regions) |
 | `DELETE /api/orgs/{id}` `{confirm_name, current_password?}` | owners: delete the organisation and everything in it |
 | `GET /api/orgs/{id}/export` | owners: a zip of every document (content, history, versions), the members and the blobs (`HEAD` is 405) |
 | `GET/POST /api/orgs/{id}/invites` · `DELETE …/invites/{id}` · `POST /api/invites/accept` `{token}` | an invite with an `email` is emailed when the server can (`send_email: false` to skip); the answer says `emailed` (see below). An organisation has at most 1,000 open (unused, unexpired) invites: one more is 409 |
@@ -71,6 +72,57 @@ Roles. Organisation: owner > admin > member. Project: owner > editor > viewer. O
 admins own every project. **A project you are not in answers 404**, exactly like one that does not exist
 (so do its documents, folders and blobs).
 
+### A split server (regions)
+
+A server may be split: accounts and sessions are in one **directory**, and organisations with their documents
+are in **regions**, each reached at its own address, its `api_base`. One token works in every region. With one
+database there are no regions: `regions` is `[]`, `region` and `api_base` are `null`, and nothing answers 421.
+
+- **Where to send a request.** `GET /api/orgs` (and `orgs` in `GET /api/me`) lists your organisations of
+  every region. Send what is about one (its projects, documents, invites and WebSockets) to its `api_base`.
+  A region shows its own organisations at once; what changed in another region may take about a second to
+  show in its list.
+- **421 `wrong_region`.** Every `/api/orgs/{org_id}` route answers a member of an organisation of another
+  region with
+
+  ```json
+  {"detail": {"code": "wrong_region", "message": "this organisation is in another region",
+              "api_base": "https://eu.collab.example.org"}}
+  ```
+
+  Send the request there. Anyone else gets 404, as for an organisation that does not exist. (For about a
+  second after they were removed, or it was deleted, another region may still answer a former member 421.)
+  Project, folder, document and invite ids of another region are 404.
+- **Creating an organisation.** `region` is an `id` from `regions`; without it, the region of the server you
+  asked. A region that takes no new organisations (`accepting` `false`: do not offer it) is 409, also when you
+  named none. For another region than
+  the server's, `POST /api/orgs` answers 421 with the message `organisations of that region are created
+  there`: send the same request to its `api_base`.
+- **Invites.** An invite's link is on the `api_base` of its organisation's region, and only that region knows
+  it: accept it, or register with it, there. Elsewhere it is as if there were no invite (registration and
+  browser sign-in go on without it, or are refused where only invited people may register).
+- **`"joined": false`.** Registering with an invite can answer 201 with `"joined": false`: the account and its
+  token were made, but the invite was not accepted. Read `GET /api/orgs`, and if the organisation is not
+  there, accept the invite with `POST /api/invites/accept` at its address. (A browser sign-in in the same
+  case signs in and says nothing: the list shows whether you joined.)
+- Making a member an owner whose account has been deleted is 409 `that account has been deleted`.
+
+**When the directory is down.** A request the server cannot answer without it is 503 `the server is busy; try
+again`, usually within about 10 seconds, and a WebSocket gets `error` `busy` and close 4408. **Neither is a sign-out:** keep the token and
+retry, with back-off. Open documents go on, and roles are still checked. A session the server saw confirmed
+recently (within its grace, 5 minutes unless set otherwise) still works for requests about this region's
+projects and documents. Signing in, registering, the lists of organisations (`/api/me`, `/api/orgs`),
+`/api/server` and changes to accounts answer 503.
+
+#### Exporting an account
+
+With one database `GET /api/me/export` holds everything. On a split server it answers what the directory
+holds, `{account, organisations, regions, sessions, exported_at}`: an organisation of the region you asked
+has `since`, one of another region does not, and `regions` is `[{id, api_base}]`, the regions that hold more
+about you. Then ask each of those for `GET /api/me/export/region`. To put the parts together, merge
+`organisations` by `id`, a region's own entry winning. When the directory cannot be read,
+`GET /api/me/export` is 503 and nothing is recorded. Both routes count as your one export at a time (429).
+
 ### What the status codes mean
 
 | | |
@@ -82,10 +134,11 @@ admins own every project. **A project you are not in answers 404**, exactly like
 | 404 | not there, or not yours to see (the same answer) |
 | 409 | a conflict the message names (a name taken, the last owner leaving, a part still used by assemblies). Also **`another request changed the same thing at the same moment; try again`**: the database put this request behind another one (or waited 5 s for its lock) and nothing was written; send it again. And 409 `the server could not check this with its extensions in time; try again` when an extension did not answer within 5 s |
 | 413 | the body is too large (1 MiB for most routes, 8 MB to create a document, `max_blob_bytes` for a blob) |
+| 421 | a [split server](#a-split-server-regions) only: another region serves what you asked for; `detail` is `{"code": "wrong_region", "message", "api_base"}` |
 | 422 | the body has the wrong shape or fails a check (text holding the zero character is refused everywhere) |
 | 429 | too many attempts: the answer is `too many attempts; try again in a few minutes` with a `Retry-After: <seconds>` header (the wait after which the attempt is let in). Sign-in: 10 in 10 minutes for one email address from one client address, 100 in an hour for one email address from anywhere, and 100 failures in 10 minutes from one network (20 while the server's sign-in alarm is on). OAuth start and link: 600 in 10 minutes for one client address. An IPv6 client counts as its /64, a network is an IPv4 /24 or an IPv6 /64. A successful sign-in clears the counts of the address and its client; a completed password reset lifts what is described at `password-reset/confirm`. A password sign-in can also be refused with `too many failed sign-ins: reset your password, or sign in from a network you have used before` (an account with 100 failed sign-ins from networks it has not signed in from; **no `Retry-After`**, waiting does not help; a sign-in from a network the account used in the last 90 days, or a completed reset, ends it). The limits are shared by every server on the database. A database error while counting refuses the request (500, or the error's own status), never lets it through. Or as many of this as the server does at once for you: blob uploads of your account (4) or organisation (8), exports (one per account; two organisation exports and two account exports per server, `max_exports`) |
 | 500 | the server failed; logged on the server. Rare; something unexpected, such as a database refusing a duplicate the route did not foresee |
-| 503 | the server could not get to the request; **nothing was done**, send it again later. `the server is busy; try again` (no database connection came free, the organisation already has 64 requests queued or one waited 10 s for its turn, a statement ran out of time), `the request took too long; try again` (no answer within the request time limit, 60 s), a blob upload that found no room in the server's upload memory, or too many large bodies being read at once |
+| 503 | the server could not get to the request; **nothing was done**, send it again later. `the server is busy; try again` (no database connection came free, the organisation already has 64 requests queued or one waited 10 s for its turn, a statement ran out of time), `the request took too long; try again` (no answer within the request time limit, 60 s), a blob upload that found no room in the server's upload memory, or too many large bodies being read at once. On a split server also `the server is busy; try again` while the directory does not answer: it is not a sign-out |
 | 504 | `{"detail": {"code": "outcome_unknown", "message": "the restore may have been done; reload the document"}}`: the request was passed on to another server (a restore of a document it holds) that may have done it, and no answer came back in time. **It may have been done**: reload before trying again |
 
 #### Refusals by an extension
@@ -271,7 +324,7 @@ with the connection kept. Every `code` an `error` frame carries:
 | `too_many_connections` | 4429 | your account has 64 document connections open already (`max_connections_per_user`); close one, reconnecting will not help |
 | `server_full` | 4429 | the server holds as many document connections as it may (`max_connections` less an eighth, and less at least 256, kept for REST); sent at once, before the `hello` is read. Try again later, with back-off |
 | `not_found` | 4404 | the document does not exist, was deleted, or is not yours to open (the same answer) |
-| `busy` | 4408 | the server could not take the join in time; reconnect |
+| `busy` | 4408 | the server could not take the join in time, or (a [split server](#a-split-server-regions)) its directory did not answer; reconnect. Not a sign-out |
 | `moved` | 4410 | the document is open on another server and could not be relayed to it (the holder is unreachable, or the request came from another server), or this server is stopping (it drains) or has lost its place in the cluster; see 4410 below: reconnect at once |
 | `shutting_down` | 1001 | |
 | `server_error` | 1011 | try again |
@@ -519,12 +572,18 @@ project went or changed (reconnect to get the new one; this includes the end of 
 4404 when the document, its project or its organisation was deleted. Sessions and roles are also checked
 against the database every 30 s.
 
+On a split server a session that ends, or an account that is disabled or deleted, in another region closes
+this region's connections within about a second. While the directory is down, open documents go on and roles
+are still checked here; what happened to accounts in other regions arrives when it is back.
+
 ### Several servers
 
 In a cluster (the server runs with `OSWX_COLLAB_CLUSTER_SECRET`) a client may connect to any server. When
 the document is open on another one, the server the client reached **relays** the connection to the holder:
 the client sees one WebSocket and the same messages as on a direct connection, and the holder checks
-the session and role again. Nothing in a client changes. What a client can notice:
+the session and role again. Nothing in a client changes. (Each region of a
+[split server](#a-split-server-regions) is a cluster of its own: nothing is relayed between regions.) What a
+client can notice:
 
 - The `hello` is carried to the holder as it came in. The `welcome` is the holder's, and goes out first;
   everything after it follows, and a client that reads slowly is treated as the holder treats any slow

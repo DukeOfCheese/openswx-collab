@@ -175,8 +175,9 @@ fn error(back: &Back) -> &str {
     &back["error"][0]
 }
 
+/// A count of the account tables' rows.
 async fn count(server: &TestServer, sql: &str) -> i64 {
-    server.scalar(sql).await
+    server.account_scalar(sql).await
 }
 
 // ------------------------------------------------------------------ ported from test_accounts.py
@@ -902,7 +903,7 @@ async fn every_error_code_reaches_the_loopback_address() {
     assert_eq!(s, StatusCode::CREATED, "{inv}");
     let invite = inv["token"].as_str().unwrap().to_owned();
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "INSERT INTO users (id, email, name, password_hash, is_server_admin, disabled, \
              email_verified, created_at, deleted_at) VALUES ('{}', 'pwd@example.com', 'pwd', \
              'scrypt$x', FALSE, FALSE, FALSE, 0, NULL)",
@@ -923,18 +924,16 @@ async fn every_error_code_reaches_the_loopback_address() {
         0
     );
     assert_eq!(
-        count(
-            &server,
-            "SELECT COUNT(*) FROM invites WHERE accepted_by IS NULL"
-        )
-        .await,
+        server
+            .scalar::<i64>("SELECT COUNT(*) FROM invites WHERE accepted_by IS NULL")
+            .await,
         1
     );
     // (identity_in_use: test_oauth_does_not_join_an_account_nobody_verified, through the API)
     // account_disabled: a disabled account with a provider identity cannot sign in
     let (back, _) = oauth(&server, "google", "ada", None).await; // (a code from before)
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE users SET disabled = TRUE WHERE id = '{ada_id}'"
         ))
         .await;
@@ -982,7 +981,8 @@ async fn the_first_account_made_through_a_provider_is_the_admin_with_a_confirmed
     let me = server.get("/api/me", Some(&token)).await.1;
     assert_eq!(
         me,
-        json!({"id": id, "email": "ada@example.com", "name": "ada", "is_server_admin": true})
+        json!({"id": id, "email": "ada@example.com", "name": "ada", "is_server_admin": true,
+               "orgs": []})
     );
     assert_eq!(
         count(
@@ -1053,14 +1053,12 @@ async fn an_invite_carried_through_a_provider_gives_its_roles_once() {
     assert_eq!(orgs[0]["role"], "admin");
     // (an organisation admin owns every project; the grant is kept as given)
     assert_eq!(
-        count(
-            &server,
-            &format!(
+        server
+            .scalar::<i64>(&format!(
                 "SELECT COUNT(*) FROM project_members WHERE project_id = '{}' AND role = 'viewer'",
                 w.project
-            )
-        )
-        .await,
+            ))
+            .await,
         1
     );
     // used up
@@ -1264,20 +1262,20 @@ async fn a_store_error_after_the_state_is_taken_still_goes_back_to_the_app() {
     // Every insert of a login code fails in the database, each database in its own words.
     if common::on_postgres() {
         server
-            .sql(
+            .account_sql(
                 "CREATE FUNCTION no_codes() RETURNS trigger LANGUAGE plpgsql AS \
                  $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$",
             )
             .await;
         server
-            .sql(
+            .account_sql(
                 "CREATE TRIGGER no_codes BEFORE INSERT ON login_codes \
                  FOR EACH ROW EXECUTE FUNCTION no_codes()",
             )
             .await;
     } else {
         server
-            .sql(
+            .account_sql(
                 "CREATE TRIGGER no_codes BEFORE INSERT ON login_codes \
                  BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
             )
@@ -1378,7 +1376,7 @@ async fn a_link_whose_account_was_disabled_meanwhile_is_account_disabled() {
         .await;
     assert_eq!(s, StatusCode::OK);
     server
-        .sql(&format!(
+        .account_sql(&format!(
             "UPDATE users SET disabled = TRUE WHERE id = '{admin_id}'"
         ))
         .await;
@@ -1875,7 +1873,7 @@ async fn ada_with_a_password() -> (TestServer, Id) {
     server.providers.person("ada", "ada@example.com");
     let (_, id) = server.register("ada@example.com").await;
     server
-        .sql("UPDATE users SET email_verified = TRUE WHERE email = 'ada@example.com'")
+        .account_sql("UPDATE users SET email_verified = TRUE WHERE email = 'ada@example.com'")
         .await;
     (server, id)
 }
@@ -1897,7 +1895,10 @@ async fn an_oauth_sign_in_lifts_c1_and_the_email_counts() {
         let status = password_from(&server, "ada@example.com", "not the password", &from).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "try {k}");
     }
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 100);
+    assert_eq!(
+        server.state.accounts.failed_sign_ins(&id).await.unwrap(),
+        100
+    );
     assert_eq!(l2_rows(&server).await, 1);
     // C1 (and L2) are full: the owner cannot get in by password from a network never used.
     assert_eq!(
@@ -1909,7 +1910,7 @@ async fn an_oauth_sign_in_lifts_c1_and_the_email_counts() {
     let (s, body) = exchange_from(&server, &back, "198.51.100.7").await;
     assert_eq!(s, StatusCode::OK, "{body}");
     assert_eq!(body["user"]["id"], id.as_str());
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 0);
+    assert_eq!(server.state.accounts.failed_sign_ins(&id).await.unwrap(), 0);
     assert_eq!(l2_rows(&server).await, 0);
     assert_eq!(
         password_from(&server, "ada@example.com", common::PASSWORD, "198.51.101.7").await,
@@ -1929,7 +1930,7 @@ async fn an_oauth_sign_in_makes_its_network_known() {
             password_from(&server, "ada@example.com", "not the password", "192.0.2.77").await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "try {k}");
     }
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 0);
+    assert_eq!(server.state.accounts.failed_sign_ins(&id).await.unwrap(), 0);
     // From a network it has not used they do.
     let status = password_from(
         &server,
@@ -1939,7 +1940,7 @@ async fn an_oauth_sign_in_makes_its_network_known() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 1);
+    assert_eq!(server.state.accounts.failed_sign_ins(&id).await.unwrap(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1949,7 +1950,7 @@ async fn a_failed_or_refused_oauth_sign_in_lifts_nothing() {
         let from = format!("203.0.113.{}", k + 1);
         password_from(&server, "ada@example.com", "not the password", &from).await;
     }
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 3);
+    assert_eq!(server.state.accounts.failed_sign_ins(&id).await.unwrap(), 3);
     assert_eq!(l2_rows(&server).await, 1);
 
     // The provider refuses the code, or the person declines: no code comes back.
@@ -1997,16 +1998,70 @@ async fn a_failed_or_refused_oauth_sign_in_lifts_nothing() {
     // A disabled account's code is refused.
     let (back, _) = oauth(&server, "google", "ada", None).await;
     server
-        .sql("UPDATE users SET disabled = TRUE WHERE email = 'ada@example.com'")
+        .account_sql("UPDATE users SET disabled = TRUE WHERE email = 'ada@example.com'")
         .await;
     assert_eq!(
         exchange_from(&server, &back, "192.0.2.10").await.0,
         StatusCode::FORBIDDEN
     );
-    assert_eq!(server.state.store.failed_sign_ins(&id).await.unwrap(), 3);
+    assert_eq!(server.state.accounts.failed_sign_ins(&id).await.unwrap(), 3);
     assert_eq!(l2_rows(&server).await, 1);
     assert_eq!(
         count(&server, "SELECT COUNT(*) FROM sign_in_networks").await,
         0
     );
+}
+
+/// A split server commits the account first: if the region's commit then fails, the sign-in still
+/// stands and the invite can still be used.
+#[tokio::test]
+async fn a_split_sign_in_with_an_invite_survives_a_lost_second_commit() {
+    if !common::on_postgres() {
+        return;
+    }
+    let server = TestServer::start_split(google).await;
+    server.providers.person("bob", "bob@example.com");
+    server.providers.person("cy", "cy@example.com");
+    let (ada, _) = server.register("ada@example.com").await;
+    let (_, org) = server
+        .post("/api/orgs", Some(&ada), json!({"name": "Robotics"}))
+        .await;
+    let path = format!("/api/orgs/{}/invites", org["id"].as_str().unwrap());
+    // A first sign-in with an invite joins.
+    let (_, invite) = server.post(&path, Some(&ada), json!({})).await;
+    let (back, _) = oauth(&server, "google", "cy", invite["token"].as_str()).await;
+    assert_eq!(exchange(&server, &back).await.0, StatusCode::OK);
+    assert_eq!(
+        server
+            .scalar::<i64>("SELECT COUNT(*) FROM org_members")
+            .await,
+        2
+    );
+
+    let (_, invite) = server.post(&path, Some(&ada), json!({})).await;
+    let invite = invite["token"].as_str().unwrap().to_owned();
+    server
+        .sql(
+            "CREATE FUNCTION refuse_it() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$",
+        )
+        .await;
+    server
+        .sql(
+            "CREATE CONSTRAINT TRIGGER refuse_it AFTER INSERT ON org_members DEFERRABLE \
+             INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_it()",
+        )
+        .await;
+    let (back, _) = oauth(&server, "google", "bob", Some(&invite)).await;
+    let (status, body) = exchange(&server, &back).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    server.sql("DROP TRIGGER refuse_it ON org_members").await;
+    let (status, body) = server
+        .post(
+            "/api/invites/accept",
+            body["token"].as_str(),
+            json!({ "token": invite }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

@@ -9,6 +9,7 @@ use crate::blobs::{self, Blobs, LocalBlobs, S3Blobs, S3Config};
 use crate::clock::Clock;
 use crate::cluster::STOPPED;
 use crate::config::{Settings, Storage};
+use crate::directory::{Directory, RegionRow};
 use crate::error::ApiError;
 use crate::export::Exports;
 use crate::ext::{Extensions, NoExtensions};
@@ -20,13 +21,20 @@ use crate::oauth::{HttpProviders, NoProviders, OAuthHttp};
 use crate::org_queue::{OrgQueue, OrgTurn};
 use crate::purge::Purger;
 use crate::sessions::Sessions;
-use crate::store::{Store, Tx, new_id};
+use crate::store::{AccountStore, AccountTx, Id, PgStore, Store, Tx, User, WholeTx, new_id};
 use crate::uploads::Uploads;
 
 /// The server's shared state. Cloning is cheap: every field is shared.
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<dyn Store>,
+    /// Accounts, sessions and sign-in ([`AccountStore`]): with one database, the same store as
+    /// `store`; on a split server, the directory's ([`AppState::use_directory`]). A request that
+    /// changes both takes [`AppState::begin_pair`].
+    pub accounts: Arc<dyn AccountStore>,
+    /// The directory of a split server, beside which `store` is this region's database; `None`
+    /// with one database.
+    pub directory: Option<Arc<Directory>>,
     pub blobs: Arc<dyn Blobs>,
     pub hub: Hub,
     /// Who is online in the documents the other nodes hold ([`crate::online`]).
@@ -76,6 +84,12 @@ pub struct AppState {
     pub job_set: Arc<crate::jobs::JobSet>,
     /// What this node remembers of the outbox's deliveries ([`crate::outbox`]).
     pub outbox: Arc<crate::outbox::Status>,
+    /// The same of the job that applies the outbox's rows to the directory's index
+    /// ([`crate::directory::index`]).
+    pub directory_index: Arc<crate::outbox::Status>,
+    /// What this node remembers of its region's reading of the directory's events
+    /// ([`crate::directory::tail`]).
+    pub directory_tail: Arc<crate::directory::tail::Status>,
     /// How many project copies run at once ([`crate::project_copy::COPIES_AT_ONCE`] permits).
     pub copies: Arc<tokio::sync::Semaphore>,
     /// The organisations with a copy running: each has at most one ([`crate::project_copy::OrgCopy`]).
@@ -103,31 +117,206 @@ impl Committed {
     }
 }
 
+/// The transaction of a request that changes both accounts and organisations
+/// ([`AppState::begin_pair`]).
+pub enum PairTx {
+    /// One database: one transaction over both.
+    One(Box<dyn WholeTx>),
+    /// The accounts and the organisations are in two databases.
+    Two {
+        accounts: Box<dyn AccountTx>,
+        region: Box<dyn Tx>,
+    },
+}
+
+/// What [`PairTx::commit`] made permanent, when it did not fail.
+#[derive(Debug)]
+pub enum PairCommitted {
+    Both,
+    /// Two databases: the accounts committed and the region's commit failed (with its error; a
+    /// lost connection leaves it uncertain whether the region's took effect).
+    AccountsOnly(anyhow::Error),
+}
+
+impl PairTx {
+    /// The side that writes the account tables.
+    pub fn accounts(&mut self) -> &mut dyn AccountTx {
+        match self {
+            Self::One(tx) => &mut **tx,
+            Self::Two { accounts, .. } => &mut **accounts,
+        }
+    }
+
+    /// The side that writes the organisations' tables.
+    pub fn region(&mut self) -> &mut dyn Tx {
+        match self {
+            Self::One(tx) => &mut **tx,
+            Self::Two { region, .. } => &mut **region,
+        }
+    }
+
+    /// Commits, the accounts first: an account without its membership can ask for it again, a
+    /// membership without its account cannot.
+    ///
+    /// # Errors
+    ///
+    /// The accounts' commit (or the one transaction's) reported an error; the region's is then
+    /// not committed.
+    pub async fn commit(self) -> anyhow::Result<PairCommitted> {
+        match self {
+            Self::One(tx) => AccountTx::commit(tx).await?,
+            Self::Two { accounts, region } => {
+                accounts.commit().await?;
+                if let Err(e) = region.commit().await {
+                    return Ok(PairCommitted::AccountsOnly(e));
+                }
+            }
+        }
+        Ok(PairCommitted::Both)
+    }
+}
+
 /// What [`AppState::commit_then`] commits: a transaction, and the turn of the organisation it
-/// changes if the request took one. Made from `tx`, `(tx, turn)` or `(tx, Option<turn>)`.
+/// changes if the request took one. Made from `tx`, `(tx, turn)` or `(tx, Option<turn>)`; a
+/// transaction of the accounts from `tx` alone.
 pub struct Commit {
-    tx: Box<dyn Tx>,
+    tx: Pending,
     turn: Option<OrgTurn>,
+    /// Released once `tx` has committed.
+    held: Option<HeldAccount>,
+    /// The new account whose gains in the region depend on it ([`Commit::rechecking`]).
+    recheck: Option<Id>,
+}
+
+impl Commit {
+    fn new(tx: Pending, turn: Option<OrgTurn>) -> Self {
+        Self {
+            tx,
+            turn,
+            held: None,
+            recheck: None,
+        }
+    }
+
+    /// Keeps the account locked in the directory until the transaction has committed
+    /// ([`AppState::hold_account`]).
+    pub(crate) fn holding(mut self, held: Option<HeldAccount>) -> Self {
+        self.held = held;
+        self
+    }
+
+    /// For [`AppState::commit_joining`] with a pair that makes the account `user` and gives it
+    /// something in the region: on a split server the region commits only if, after the accounts
+    /// did, the account can still be locked and may still sign in.
+    pub(crate) fn rechecking(mut self, user: &str) -> Self {
+        self.recheck = Some(user.to_owned());
+        self
+    }
+}
+
+/// An account's row, locked in a split server's directory until this is dropped or released.
+pub(crate) struct HeldAccount {
+    tx: Box<dyn AccountTx>,
+    /// The account as read under the lock.
+    pub(crate) account: User,
+}
+
+impl HeldAccount {
+    async fn release(self) {
+        // (Nothing was written: a failure ends the transaction and with it the lock.)
+        if let Err(e) = self.tx.commit().await {
+            tracing::debug!("the lock on an account ended with an error: {e:#}");
+        }
+    }
+}
+
+/// Commits the pair of a new account that gains something in the region: the accounts first
+/// (until then nobody else sees the account), then the region's under the account's lock, if it
+/// may still sign in. The region's transaction holds organisations' locks here, so nothing of the
+/// directory is waited for: the lock is only tried (who has it may be waiting for one of them),
+/// and the transaction that tries it is on the connection the accounts committed on (who holds
+/// the pool's others may be waiting for a connection of the region's).
+async fn commit_new_account(
+    mut accounts: Box<dyn AccountTx>,
+    region: Box<dyn Tx>,
+    user: &str,
+) -> anyhow::Result<PairCommitted> {
+    accounts.commit_and_chain().await?;
+    let held = async {
+        let locked = accounts.try_lock_user(user).await?;
+        let account = accounts.user_by_id(user).await?;
+        anyhow::ensure!(
+            locked && account.is_some_and(|account| account.active()),
+            "the new account is in use or may no longer sign in"
+        );
+        Ok(())
+    };
+    // (Dropping the region's transaction undoes it.)
+    if let Err(e) = held.await {
+        return Ok(PairCommitted::AccountsOnly(e));
+    }
+    let done = region.commit().await;
+    if let Err(e) = accounts.commit().await {
+        tracing::debug!("the lock on an account ended with an error: {e:#}");
+    }
+    Ok(match done {
+        Ok(()) => PairCommitted::Both,
+        Err(e) => PairCommitted::AccountsOnly(e),
+    })
+}
+
+/// The transaction of a [`Commit`].
+enum Pending {
+    Region(Box<dyn Tx>),
+    Accounts(Box<dyn AccountTx>),
+    Pair(PairTx),
+}
+
+impl Pending {
+    /// Commits. Only a pair can have made less permanent than it holds.
+    async fn commit(self) -> anyhow::Result<PairCommitted> {
+        match self {
+            Self::Region(tx) => tx.commit().await?,
+            Self::Accounts(tx) => tx.commit().await?,
+            Self::Pair(pair) => return pair.commit().await,
+        }
+        Ok(PairCommitted::Both)
+    }
 }
 
 impl From<Box<dyn Tx>> for Commit {
     fn from(tx: Box<dyn Tx>) -> Self {
-        Self { tx, turn: None }
+        Self::new(Pending::Region(tx), None)
+    }
+}
+
+impl From<Box<dyn AccountTx>> for Commit {
+    fn from(tx: Box<dyn AccountTx>) -> Self {
+        Self::new(Pending::Accounts(tx), None)
+    }
+}
+
+impl From<PairTx> for Commit {
+    fn from(tx: PairTx) -> Self {
+        Self::new(Pending::Pair(tx), None)
+    }
+}
+
+impl From<(PairTx, Option<OrgTurn>)> for Commit {
+    fn from((tx, turn): (PairTx, Option<OrgTurn>)) -> Self {
+        Self::new(Pending::Pair(tx), turn)
     }
 }
 
 impl From<(Box<dyn Tx>, OrgTurn)> for Commit {
     fn from((tx, turn): (Box<dyn Tx>, OrgTurn)) -> Self {
-        Self {
-            tx,
-            turn: Some(turn),
-        }
+        Self::new(Pending::Region(tx), Some(turn))
     }
 }
 
 impl From<(Box<dyn Tx>, Option<OrgTurn>)> for Commit {
     fn from((tx, turn): (Box<dyn Tx>, Option<OrgTurn>)) -> Self {
-        Self { tx, turn }
+        Self::new(Pending::Region(tx), turn)
     }
 }
 
@@ -200,8 +389,9 @@ impl AppState {
     /// providers ([`NoProviders`]: every call to one fails) and a
     /// [`MemoryMailer`] (which keeps messages rather than sending them; it reports itself as
     /// configured exactly when the settings name a mail server and a sender). Replace any public
-    /// field afterwards to change it (after replacing `store`, start a new `journal` on it). A
-    /// running server is built with [`AppState::from_settings`].
+    /// field afterwards to change it (after replacing `store`, start a new `journal` on it and
+    /// replace `accounts`; on a split server `accounts` comes with the directory,
+    /// [`AppState::use_directory`]). A running server is built with [`AppState::from_settings`].
     ///
     /// Starts the journal writer, so it must be called inside a tokio runtime.
     pub fn new(settings: Settings, store: Arc<dyn Store>, blobs: Arc<dyn Blobs>) -> Self {
@@ -216,12 +406,14 @@ impl AppState {
         let exports = Arc::new(Exports::from_settings(&settings));
         let limits = Arc::new(crate::limits::Limits::with_secret(
             settings.sign_in_alarm,
-            &settings.cluster_secret,
+            settings.limits_secret(),
         ));
         let cluster = crate::cluster::Cluster::new(
             crate::bus::LocalBus::new(),
             crate::cluster::ClusterTiming::for_dead_after(settings.node_dead_after),
         );
+        let (hub, sessions) = (Hub::default(), Sessions::default());
+        hub.tell(sessions.clone());
         Self {
             uploads: Arc::new(uploads),
             http: Arc::default(),
@@ -229,14 +421,16 @@ impl AppState {
             journal,
             node_id: new_id(),
             node_task: Arc::default(),
+            accounts: store.clone().account_store(),
+            directory: None,
             store,
             blobs,
-            hub: Hub::default(),
+            hub,
             online_board: Arc::default(),
             mailer,
             ext: Arc::new(NoExtensions),
             settings: Arc::new(settings),
-            sessions: Sessions::default(),
+            sessions,
             clock: Clock::system(),
             cluster,
             oauth: Arc::new(NoProviders),
@@ -249,6 +443,8 @@ impl AppState {
             limits,
             job_set: Arc::default(),
             outbox: Arc::default(),
+            directory_index: Arc::default(),
+            directory_tail: Arc::default(),
             copies: Arc::new(tokio::sync::Semaphore::new(
                 crate::project_copy::COPIES_AT_ONCE,
             )),
@@ -270,10 +466,56 @@ impl AppState {
         self.org_queue.turn(org).await
     }
 
-    /// The extension's access to the database for `scope`. (In 4a every scope is the one
-    /// database.)
+    /// The transaction of a request that changes both accounts and organisations (registering,
+    /// a browser sign-in, deleting an account). One that changes one side opens one of that side
+    /// ([`AccountStore::begin_accounts`] or [`Store::begin`]).
+    ///
+    /// # Errors
+    ///
+    /// The database's.
+    pub async fn begin_pair(&self) -> anyhow::Result<PairTx> {
+        if self.directory.is_none() {
+            return Ok(PairTx::One(self.store.begin_whole().await?));
+        }
+        // (The accounts first, as they are committed.)
+        Ok(PairTx::Two {
+            accounts: self.accounts.begin_accounts().await?,
+            region: self.store.begin().await?,
+        })
+    }
+
+    /// Makes this the state of a split server whose directory is `db`: the accounts are its, and
+    /// `store` is the database of the settings' region.
+    pub fn use_directory(&mut self, db: PgStore) {
+        let db = db.into_directory();
+        self.accounts = Arc::new(db.clone()).account_store();
+        self.directory = Some(Arc::new(Directory::new(self.settings.region.clone(), db)));
+        self.sessions.split(self.settings.directory_grace);
+        self.hub.tell(self.sessions.clone());
+    }
+
+    /// The regions of the directory (as read within the last minute); none with one database.
+    ///
+    /// # Errors
+    ///
+    /// The directory's database's.
+    pub async fn regions(&self) -> anyhow::Result<Vec<RegionRow>> {
+        match &self.directory {
+            Some(directory) => directory.regions().await,
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// The extension's access to the database for `scope`: the directory's for
+    /// [`Scope::Directory`](crate::ext::Scope::Directory) on a split server, else the region's
+    /// (with one database, every scope is it).
     pub fn ext_db(&self, scope: crate::ext::Scope) -> crate::ext_db::ExtDb {
-        self.store.ext_db().with_scope(scope)
+        match &self.directory {
+            Some(directory) if scope == crate::ext::Scope::Directory => {
+                Store::ext_db(directory.db()).with_scope(scope)
+            }
+            _ => self.store.ext_db().with_scope(scope),
+        }
     }
 
     /// Tells the purger that something was marked deleted (or that the server has just started).
@@ -343,10 +585,20 @@ impl AppState {
         A: Future<Output = T> + Send + 'static,
     {
         let gate = self.room_hooks.after_commit.clone();
-        let Commit { tx, turn } = tx.into();
+        let Commit { tx, turn, held, .. } = tx.into();
         self.detached(async move {
-            let committed = tx.commit().await;
-            // The organisation's next request may begin: what follows holds no transaction.
+            // (A pair of which only the accounts committed is an error too.)
+            let committed = tx.commit().await.and_then(|committed| match committed {
+                PairCommitted::Both => Ok(()),
+                PairCommitted::AccountsOnly(e) => {
+                    Err(e.context("the accounts committed; the region's commit failed"))
+                }
+            });
+            // The account and then the organisation's next request are free: what follows
+            // holds no transaction.
+            if let Some(held) = held {
+                held.release().await;
+            }
             drop(turn);
             gate.pass().await;
             let outcome = if committed.is_ok() {
@@ -361,6 +613,68 @@ impl AppState {
             }
         })
         .await
+    }
+
+    /// [`AppState::commit_then`] for a request whose account counts with or without what it
+    /// gains in the region (registering, a browser sign-in), and which revokes nothing: when, on
+    /// a split server, the accounts commit and the region's does not, that is a success too.
+    /// `announcing` is told whether the region's part was committed, and that is the answer.
+    ///
+    /// `false` (which a client is told as `"joined": false`) can be wrong when only the answer to
+    /// the region's commit was lost: a client should then read the list of its organisations.
+    pub(crate) async fn commit_joining<F, A>(
+        &self,
+        tx: impl Into<Commit>,
+        announcing: F,
+    ) -> Result<bool, ApiError>
+    where
+        F: FnOnce(bool) -> A + Send + 'static,
+        A: Future<Output = ()> + Send + 'static,
+    {
+        let gate = self.room_hooks.after_commit.clone();
+        let Commit {
+            tx, turn, recheck, ..
+        } = tx.into();
+        self.detached(async move {
+            let committed = match (tx, recheck) {
+                // (Two databases: a split server's.)
+                (Pending::Pair(PairTx::Two { accounts, region }), Some(user)) => {
+                    commit_new_account(accounts, region, &user).await
+                }
+                (tx, _) => tx.commit().await,
+            };
+            drop(turn);
+            gate.pass().await;
+            let joined = match committed? {
+                PairCommitted::Both => true,
+                PairCommitted::AccountsOnly(e) => {
+                    tracing::warn!(
+                        "an account was made or signed in, but the region's commit failed; an \
+                         invite it carried can be used again: {e:#}"
+                    );
+                    false
+                }
+            };
+            announcing(joined).await;
+            Ok(joined)
+        })
+        .await
+    }
+
+    /// On a split server, locks the account's row in the directory and reads it there anew; 401
+    /// if it may no longer sign in. `None` with one database, where the request's own
+    /// transaction locks the row. Taken after the organisation's turn and before the region's
+    /// transaction (the lock order of [`crate::directory`]).
+    pub(crate) async fn hold_account(&self, user: &str) -> Result<Option<HeldAccount>, ApiError> {
+        if self.directory.is_none() {
+            return Ok(None);
+        }
+        let mut tx = self.accounts.begin_accounts().await?;
+        tx.lock_user(user).await?;
+        match tx.user_by_id(user).await? {
+            Some(account) if account.active() => Ok(Some(HeldAccount { tx, account })),
+            _ => Err(ApiError::Unauthorized),
+        }
     }
 
     /// Runs `work` in a tracked task of its own, which a dropped caller does not cancel.
@@ -382,7 +696,8 @@ impl AppState {
     }
 
     /// The state of a running server: the database `settings.database_url` names (opened, and its
-    /// schema brought up to date as [`SqliteStore::open`] and [`PgStore::open`] do), the blob storage
+    /// schema brought up to date as [`SqliteStore::open`] and [`PgStore::open`] do; on a split
+    /// server the directory too, [`crate::admin`]), the blob storage
     /// `settings.storage_url` names (a folder, [`LocalBlobs`], whose abandoned temporary files are
     /// swept now and every hour; or a bucket, [`S3Blobs`], which must take a write, a read and a
     /// removal before the server starts), mail through the operator's SMTP server ([`SmtpMailer`]) and the real Google and GitHub
@@ -398,9 +713,8 @@ impl AppState {
         settings: Settings,
         ext: Arc<dyn Extensions>,
     ) -> anyhow::Result<Self> {
-        let store = crate::admin::Db::open(&settings, ext.as_ref())
-            .await?
-            .store();
+        let opened = crate::admin::open_server(&settings, ext.as_ref()).await?;
+        let store = opened.region.store();
         let blobs: Arc<dyn Blobs> = match settings.storage()? {
             Storage::Local(folder) => {
                 let local = Arc::new(LocalBlobs::new(folder)?);
@@ -417,6 +731,9 @@ impl AppState {
         let mailer = Arc::new(SmtpMailer::new(&settings)?);
         let oauth = Arc::new(HttpProviders::new(&settings)?);
         let mut state = Self::new(settings, store, blobs);
+        if let Some(directory) = opened.directory {
+            state.use_directory(directory);
+        }
         // (A server that shares its database with others talks to them through it.)
         if !crate::cluster::one_server_only(&state.settings)
             && let Ok(crate::config::Database::Postgres(url)) = state.settings.database()
@@ -495,6 +812,8 @@ impl AppState {
         // the drain, which may be long.)
         self.job_set.stop().await;
         self.outbox.not_holding();
+        self.directory_index.not_holding();
+        self.directory_tail.not_holding();
         // One deadline for both writes, so the accept loop is held for `DRAIN_ROW_WAIT` at most.
         let both = tokio::time::timeout(DRAIN_ROW_WAIT, async {
             tokio::join!(
@@ -616,5 +935,91 @@ pub fn app(state: AppState) -> axum::Router {
     // After `start`: rows left from before a restart are delivered only to an extension that has
     // had the chance to make itself ready.
     crate::outbox::start(&state);
+    crate::directory::start(&state);
     crate::routes::router(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::SqliteStore;
+
+    /// Two databases, each with its own account and organisation table rows to tell them apart.
+    async fn two() -> (tempfile::TempDir, SqliteStore, SqliteStore) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let url = |name: &str| {
+            let dir = dir.path().to_string_lossy().replace('\\', "/");
+            format!("sqlite://{dir}/{name}.db")
+        };
+        let accounts = SqliteStore::open(&url("accounts"), true).await.unwrap();
+        let region = SqliteStore::open(&url("region"), true).await.unwrap();
+        (dir, accounts, region)
+    }
+
+    /// A pair over two databases, each side with one write that a commit keeps. `fail` names the
+    /// side whose commit the database refuses (a deferred foreign key with no parent).
+    async fn written(accounts: &SqliteStore, region: &SqliteStore, fail: &str) -> PairTx {
+        let mut pair = PairTx::Two {
+            accounts: accounts.begin_accounts().await.unwrap(),
+            region: region.begin().await.unwrap(),
+        };
+        pair.accounts()
+            .ext()
+            .execute("INSERT INTO server_locks (name) VALUES ('pair')", &[])
+            .await
+            .unwrap();
+        pair.region()
+            .ext()
+            .execute("INSERT INTO server_locks (name) VALUES ('pair')", &[])
+            .await
+            .unwrap();
+        let ext = match fail {
+            "accounts" => pair.accounts().ext(),
+            "region" => pair.region().ext(),
+            _ => return pair,
+        };
+        for statement in [
+            "PRAGMA defer_foreign_keys = ON",
+            "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, label) \
+             VALUES ('t', 'nobody', 1.0, 2.0, '')",
+        ] {
+            ext.execute(statement, &[]).await.unwrap();
+        }
+        pair
+    }
+
+    async fn kept(store: &SqliteStore) -> bool {
+        crate::store::Store::ext_db(store)
+            .fetch_optional("SELECT name FROM server_locks WHERE name = 'pair'", &[])
+            .await
+            .unwrap()
+            .is_some()
+    }
+
+    #[tokio::test]
+    async fn a_pair_of_two_databases_commits_both() {
+        let (_dir, accounts, region) = two().await;
+        let pair = written(&accounts, &region, "neither").await;
+        assert!(matches!(pair.commit().await, Ok(PairCommitted::Both)));
+        assert!(kept(&accounts).await && kept(&region).await);
+    }
+
+    #[tokio::test]
+    async fn a_failed_accounts_commit_commits_nothing() {
+        let (_dir, accounts, region) = two().await;
+        let pair = written(&accounts, &region, "accounts").await;
+        assert!(pair.commit().await.is_err());
+        assert!(!kept(&accounts).await && !kept(&region).await);
+    }
+
+    #[tokio::test]
+    async fn a_failed_region_commit_leaves_the_accounts_committed() {
+        let (_dir, accounts, region) = two().await;
+        let pair = written(&accounts, &region, "region").await;
+        assert!(matches!(
+            pair.commit().await,
+            Ok(PairCommitted::AccountsOnly(_))
+        ));
+        assert!(kept(&accounts).await && !kept(&region).await);
+    }
 }

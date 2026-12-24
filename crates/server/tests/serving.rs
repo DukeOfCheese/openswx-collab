@@ -85,17 +85,25 @@ fn blob_path(w: &World, sha: &str) -> String {
 
 // ------------------------------------------------------------------ time limits
 
+/// A server started again with requests limited to `seconds`, once a test's data is set up: on a
+/// loaded machine the setting up (an organisation above all) can take longer than the limits
+/// these tests are about.
+async fn limiting_requests(mut server: TestServer, seconds: f64) -> TestServer {
+    Arc::make_mut(&mut server.state.settings).request_timeout = seconds;
+    server.restart().await
+}
+
 #[tokio::test]
 async fn a_download_that_moves_slowly_survives_and_one_that_stalls_is_cut() {
     // Both limits far below how long the slow download takes; the storage's own idle limit far
     // above, so that it is not what ends the stalled one.
     let server = TestServer::start_with(|s| {
         s.write_timeout = 1.0;
-        s.request_timeout = 1.0;
         s.blob_idle_timeout = 300.0;
     })
     .await;
     let w = World::new(&server).await.unwrap();
+    let server = limiting_requests(server, 1.0).await;
     // Far more than the connection's buffers hold.
     let body = noise(48 * MIB, 23);
     let sha = store_blob(&server, &w, &body).await;
@@ -1858,12 +1866,9 @@ async fn paced_creation(
 #[tokio::test]
 async fn a_body_that_keeps_coming_does_not_count_against_the_request_limit() {
     // Half a second to answer; 2,000 bytes a second is fast enough.
-    let server = TestServer::start_with(|s| {
-        s.request_timeout = 0.5;
-        s.min_upload_rate = 2000;
-    })
-    .await;
+    let server = TestServer::start_with(|s| s.min_upload_rate = 2000).await;
     let w = World::new(&server).await.unwrap();
+    let server = limiting_requests(server, 0.5).await;
     let mut content = part();
     content["note"] = json!("x".repeat(30_000));
     let body = serde_json::to_vec(&json!({"name": "Slow but sure", "content": content})).unwrap();

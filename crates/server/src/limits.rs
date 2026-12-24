@@ -9,11 +9,13 @@
 //!
 //! Every number is in this file. Keys are keyed hashes (HMAC-SHA256) before they reach the store
 //! (an email address or an IP address is never stored or logged). The HMAC key never goes in the
-//! database: with `OSWX_COLLAB_CLUSTER_SECRET` set it is derived from the secret (HMAC-SHA256 of
-//! the secret over [`KEY_CONTEXT`]), so every node of a cluster agrees; without one it is 32
-//! random bytes made at start and kept in memory only, so that counts and known networks start
-//! afresh when the server restarts. A copy of the database therefore cannot be used to find out
-//! whose address or network is in it by trying the likely values. The store keeps what it is given.
+//! database: with a secret ([`crate::config::Settings::limits_secret`]:
+//! `OSWX_COLLAB_DIRECTORY_SECRET` on a split server, else `OSWX_COLLAB_CLUSTER_SECRET`) it is
+//! derived from it (HMAC-SHA256 of the secret over [`KEY_CONTEXT`]), so every node that counts in
+//! one database agrees; without one it is 32 random bytes made at start and kept in memory only, so
+//! that counts and known networks start afresh when the server restarts. A copy of the database
+//! therefore cannot be used to find out whose address or network is in it by trying the likely
+//! values. The store keeps what it is given.
 //!
 //! Known residual: on PostgreSQL the row lock of the upsert serialises attempts on one key only
 //! within one bucket. Two attempts either side of a bucket boundary (every 60 s for the 600 s
@@ -30,7 +32,7 @@ use sha2::Sha256;
 use crate::error::ApiError;
 use crate::metrics::{self, LimitName};
 use crate::state::AppState;
-use crate::store::{Store, Tx};
+use crate::store::{AccountStore, AccountTx};
 
 /// One limit: at most `max` attempts per `window` seconds, counted under `kind`.
 #[derive(Clone, Copy, Debug)]
@@ -291,17 +293,18 @@ impl Limits {
         Limits::keyed(alarm_threshold, HashKey::random())
     }
 
-    /// Like [`Limits::new`], with the hash key derived from the cluster secret (every node with
-    /// the same secret makes the same keys). An empty secret is [`Limits::new`].
-    pub fn with_secret(alarm_threshold: u64, cluster_secret: &str) -> Limits {
-        if cluster_secret.is_empty() {
+    /// Like [`Limits::new`], with the hash key derived from `secret`
+    /// ([`crate::config::Settings::limits_secret`]; every node with the same secret makes the same
+    /// keys). An empty secret is [`Limits::new`].
+    pub fn with_secret(alarm_threshold: u64, secret: &str) -> Limits {
+        if secret.is_empty() {
             Limits::new(alarm_threshold)
         } else {
-            Limits::keyed(alarm_threshold, HashKey::derived(cluster_secret))
+            Limits::keyed(alarm_threshold, HashKey::derived(secret))
         }
     }
 
-    /// Limits with this one's hash key. For the test harness's two-node case without a cluster
+    /// Limits with this one's hash key. For the test harness's two-node case without a
     /// secret only: a real node derives its key from the secret ([`Limits::with_secret`]).
     #[doc(hidden)]
     pub fn sharing_key(&self, alarm_threshold: u64) -> Limits {
@@ -384,14 +387,14 @@ impl Limits {
     /// A database error: the caller refuses the request, it never skips a limit.
     pub async fn check(
         &self,
-        store: &dyn Store,
+        store: &dyn AccountStore,
         now: f64,
         checks: &[Check],
         c1_user: Option<&str>,
     ) -> anyhow::Result<(Verdict, Counted)> {
         let mut order: Vec<&Check> = checks.iter().collect();
         order.sort_by(|a, b| (a.rule.kind, &a.key).cmp(&(b.rule.kind, &b.key)));
-        let mut tx = store.begin().await?;
+        let mut tx = store.begin_accounts().await?;
         let outcome = self.run(&mut *tx, now, &order, c1_user).await;
         let (refusing, c1_full, counted) = match outcome {
             Ok(done) => done,
@@ -435,7 +438,7 @@ impl Limits {
     /// their waits), whether C1 is full, and what was counted.
     async fn run(
         &self,
-        tx: &mut dyn Tx,
+        tx: &mut dyn AccountTx,
         now: f64,
         order: &[&Check],
         c1_user: Option<&str>,
@@ -483,7 +486,7 @@ impl Limits {
     /// A database error.
     pub async fn take_back(
         &self,
-        store: &dyn Store,
+        store: &dyn AccountStore,
         counted: &Counted,
         kind: &str,
     ) -> anyhow::Result<()> {
@@ -504,7 +507,7 @@ impl Limits {
     /// A database error (nothing is forgotten then).
     pub async fn forget_after_sign_in(
         &self,
-        store: &dyn Store,
+        store: &dyn AccountStore,
         login_key: &str,
         email_key: &str,
         counted: &Counted,
@@ -525,7 +528,12 @@ impl Limits {
     /// # Errors
     ///
     /// A database error.
-    pub async fn clear(&self, store: &dyn Store, kind: &str, key: &str) -> anyhow::Result<()> {
+    pub async fn clear(
+        &self,
+        store: &dyn AccountStore,
+        kind: &str,
+        key: &str,
+    ) -> anyhow::Result<()> {
         store.delete_rate_key(kind, key).await?;
         Ok(())
     }
@@ -537,7 +545,7 @@ impl Limits {
     /// A database error.
     pub async fn count_failure(
         &self,
-        store: &dyn Store,
+        store: &dyn AccountStore,
         node_id: &str,
         now: f64,
     ) -> anyhow::Result<()> {
@@ -554,7 +562,7 @@ impl Limits {
     /// # Errors
     ///
     /// A database error (the alarm keeps its state).
-    pub async fn refresh_alarm(&self, store: &dyn Store, now: f64) -> anyhow::Result<bool> {
+    pub async fn refresh_alarm(&self, store: &dyn AccountStore, now: f64) -> anyhow::Result<bool> {
         let total = store
             .rate_total(ALARM_KIND, first_bucket(now, ALARM_WINDOW))
             .await?;
@@ -577,7 +585,7 @@ impl Limits {
     /// # Errors
     ///
     /// A database error.
-    pub async fn sweep(&self, store: &dyn Store, now: f64) -> anyhow::Result<()> {
+    pub async fn sweep(&self, store: &dyn AccountStore, now: f64) -> anyhow::Result<()> {
         for (kind, window) in KINDS {
             store
                 .sweep_rate_counts(kind, first_bucket(now, window) - 1)
@@ -602,6 +610,14 @@ impl Limits {
     }
 }
 
+/// Says that the alarm could not be read; nothing when the directory is down, which its pool says
+/// once a minute.
+fn say_unread(e: &anyhow::Error) {
+    if !e.is::<crate::sessions::DirectoryDown>() {
+        tracing::warn!("the sign-in alarm could not be read: {e:#}");
+    }
+}
+
 /// Starts the task that reads the alarm every [`ALARM_REREAD`] and sweeps every [`SWEEP_EVERY`], at
 /// most once per [`Limits`]. It logs an error at warn and goes on, and stops when the hub does.
 pub fn start(state: &AppState) {
@@ -609,7 +625,7 @@ pub fn start(state: &AppState) {
     if limits.started.swap(true, Ordering::SeqCst) {
         return;
     }
-    let store = state.store.clone();
+    let store = state.accounts.clone();
     let clock = state.clock.clone();
     let hub = state.hub.clone();
     let this = limits.clone();
@@ -621,7 +637,7 @@ pub fn start(state: &AppState) {
         sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // (A node that starts into an alarm knows it at once.)
         if let Err(e) = this.refresh_alarm(store.as_ref(), clock.now()).await {
-            tracing::warn!("the sign-in alarm could not be read: {e:#}");
+            say_unread(&e);
         }
         loop {
             if hub.is_closing() {
@@ -633,7 +649,7 @@ pub fn start(state: &AppState) {
                         break;
                     }
                     if let Err(e) = this.refresh_alarm(store.as_ref(), clock.now()).await {
-                        tracing::warn!("the sign-in alarm could not be read: {e:#}");
+                        say_unread(&e);
                     }
                 }
                 _ = sweep.tick() => {
@@ -656,6 +672,9 @@ pub fn start(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    use crate::config::Settings;
     use crate::metrics::LIMIT_NAMES;
 
     #[test]
@@ -732,6 +751,28 @@ mod tests {
             Limits::with_secret(5, "").key(&["x"]),
             Limits::with_secret(5, "").key(&["x"])
         );
+    }
+
+    /// A node of a split server keys its counts with the directory's secret: the directory holds
+    /// them, and every region counts in it.
+    #[tokio::test]
+    async fn a_split_server_keys_the_limits_with_the_directory_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = format!("sqlite://{}/collab.db", dir.path().display());
+        let store = crate::store::sqlite::SqliteStore::open(&file, true)
+            .await
+            .unwrap();
+        let blobs = crate::blobs::LocalBlobs::new(dir.path().join("files")).unwrap();
+        // (`new` only reads the settings: the store here stands in for both databases.)
+        let settings = Settings {
+            directory_database_url: "postgres://directory/accounts".into(),
+            directory_secret: "d".repeat(32),
+            cluster_secret: "c".repeat(32),
+            ..Settings::default()
+        };
+        let state = AppState::new(settings, Arc::new(store), Arc::new(blobs));
+        let directory = Limits::with_secret(5, &"d".repeat(32));
+        assert_eq!(state.limits.key(&["x"]), directory.key(&["x"]));
     }
 
     #[test]
