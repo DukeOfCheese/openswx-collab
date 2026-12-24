@@ -151,7 +151,7 @@ async fn server_info_has_the_python_shape_with_protocol_2() {
     assert_eq!(listed.is_empty(), !server.state.settings.is_split());
     let regions: Vec<_> = listed
         .into_iter()
-        .map(|r| json!({"id": r.id, "name": r.name, "api_base": r.api_base}))
+        .map(|r| json!({"id": r.id, "name": r.name, "api_base": r.api_base, "accepting": r.accepting}))
         .collect();
     assert_eq!(
         body,

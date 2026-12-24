@@ -13,15 +13,16 @@ use common::{
 };
 use oswx_server::admin::{self, open_server};
 use oswx_server::directory::events::{DirectoryEvent, SESSIONS_PER_EVENT, push_event};
-use oswx_server::directory::{index, reconcile};
+use oswx_server::directory::{REGIONS_FRESH, index, reconcile};
 use oswx_server::error::BUSY;
-use oswx_server::ext::{Extensions, Scope};
+use oswx_server::ext::{Extensions, NoExtensions, Scope};
 use oswx_server::hub::RECHECK_AT_ONCE;
 use oswx_server::jobs::{self, JobLease};
 use oswx_server::security::token_hash;
 use oswx_server::sessions::{self, TRUST_SECS};
 use oswx_server::state::PairTx;
-use oswx_server::store::User;
+use oswx_server::store::postgres::PgConfig;
+use oswx_server::store::{PgStore, User};
 use oswx_server::{AppState, Clock, Settings};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -1206,7 +1207,7 @@ async fn a_new_organisation_is_listed_at_once() {
     assert_eq!(server.get("/api/me", Some(&ada)).await.1["orgs"], listed);
     assert_eq!(
         server.get("/api/server", None).await.1["regions"],
-        json!([{"id": "us-1", "name": "us-1", "api_base": server.base}])
+        json!([{"id": "us-1", "name": "us-1", "api_base": server.base, "accepting": true}])
     );
 }
 
@@ -2773,4 +2774,146 @@ async fn the_end_check_of_a_half_catches_a_row() {
     let said = dropped.expect_err("the check passed");
     let said = said.downcast_ref::<String>().unwrap();
     assert!(said.contains("sessions (1)"), "{said}");
+}
+
+/// What a client that gives up at 30 s still gets an answer within, when the directory is gone.
+const ANSWERED_WITHIN: Duration = Duration::from_secs(12);
+
+/// Every request that needs the directory answers in time, on a server with its own pools.
+async fn requests_are_answered_in_time(never_answers: bool) {
+    let (server, cut) = cuttable().await;
+    let (token, _) = server.register("ada@example.com").await;
+    // (Signed in and never used: there is no grace to answer it with.)
+    let unseen = server.login("ada@example.com", PASSWORD).await;
+    assert_eq!(
+        server.get("/api/orgs", Some(&token)).await.0,
+        StatusCode::OK
+    );
+    // Past the time a session is trusted, within its grace: the list asks the directory twice.
+    server.state.clock.advance(31.0);
+    if never_answers {
+        cut.blackhole();
+    } else {
+        cut.cut().await;
+    }
+    let started = Instant::now();
+    let took = |what: &'static str| {
+        let after = started.elapsed();
+        assert!(after < ANSWERED_WITHIN, "{what} answered after {after:?}");
+    };
+    let body = json!({"email": "ada@example.com", "password": PASSWORD});
+    let (info, orgs, me, sign_in, ready) = tokio::join!(
+        async {
+            let answered = server.get("/api/server", None).await;
+            took("/api/server");
+            answered
+        },
+        async {
+            let answered = server.get("/api/orgs", Some(&token)).await;
+            took("/api/orgs");
+            answered
+        },
+        async {
+            let answered = server.get("/api/me", Some(&unseen)).await;
+            took("/api/me");
+            answered
+        },
+        async {
+            let answered = server.post("/api/auth/login", None, body).await;
+            took("sign-in");
+            answered
+        },
+        async {
+            let answered = server.get("/api/ready", None).await;
+            took("/api/ready");
+            answered
+        },
+    );
+    for answered in [info, orgs, me, sign_in] {
+        assert_eq!(answered, busy());
+    }
+    assert_eq!(
+        ready,
+        (StatusCode::OK, json!({"ok": true, "directory": false}))
+    );
+}
+
+#[tokio::test]
+async fn requests_are_answered_in_time_when_the_directory_is_gone() {
+    if !on_postgres() {
+        return;
+    }
+    requests_are_answered_in_time(false).await;
+}
+
+#[tokio::test]
+async fn requests_are_answered_in_time_when_the_directory_never_answers() {
+    if !on_postgres() {
+        return;
+    }
+    requests_are_answered_in_time(true).await;
+}
+
+#[tokio::test]
+async fn only_the_served_directory_gives_up_on_a_connection_early() {
+    if !on_postgres() {
+        return;
+    }
+    let (server, _cut) = cuttable().await;
+    let directory = server.state.directory.as_ref().expect("a split server");
+    assert_eq!(
+        directory.db().acquire_timeouts(),
+        [Duration::from_secs(8); 4]
+    );
+    // What a region's database and a server with one database are opened as.
+    let schema = PgSchema::create().await;
+    let one = PgStore::connect(&schema.url, PgConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(one.acquire_timeouts(), [Duration::from_secs(30); 4]);
+    one.close().await;
+}
+
+#[tokio::test]
+async fn the_server_says_which_regions_take_new_organisations() {
+    if !on_postgres() {
+        return;
+    }
+    let (us, eu) = two_regions().await;
+    let (ada, _) = us.register("ada@example.com").await;
+    let accepting = async || {
+        let (status, info) = us.get("/api/server", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let regions = info["regions"].as_array().unwrap().clone();
+        regions
+            .iter()
+            .map(|r| (r["id"].clone(), r["accepting"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let both = |eu: bool| vec![(json!("eu-1"), json!(eu)), (json!("us-1"), json!(true))];
+    assert_eq!(accepting().await, both(true));
+    let none: Arc<dyn Extensions> = Arc::new(NoExtensions);
+    admin::region_add(
+        &eu.state.settings,
+        none.as_ref(),
+        "eu-1",
+        None,
+        &eu.base,
+        Some(false),
+    )
+    .await
+    .unwrap();
+    // (Read within the last minute: the answer is that reading's.)
+    assert_eq!(accepting().await, both(true));
+    let directory = us.state.directory.as_ref().expect("a split server");
+    directory.age_regions(REGIONS_FRESH);
+    assert_eq!(accepting().await, both(false));
+    let (status, body) = us
+        .post(
+            "/api/orgs",
+            Some(&ada),
+            json!({"name": "No", "region": "eu-1"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
 }

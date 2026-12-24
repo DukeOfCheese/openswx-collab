@@ -106,6 +106,11 @@ pub const MAX_LOCK_TIMEOUT: f64 = 20.0;
 pub const MAX_JOURNAL_LOCK_TIMEOUT: f64 = 7.5;
 /// How long a caller waits for a connection.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a request waits for a connection to a split server's directory: below the 30 s a
+/// client waits, so that it is told 503 `busy` rather than giving up with no answer, and above
+/// the 5 s a statement waits for a lock by default, so that a directory that is only busy is
+/// waited for. A server's start, and the commands, wait [`ACQUIRE_TIMEOUT`].
+const DIRECTORY_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(8);
 /// The longest one statement may run (waiting for a lock included), in milliseconds.
 const STATEMENT_TIMEOUT_MS: u32 = 30_000;
 /// How long a transaction may sit without a statement before the database ends it, in
@@ -513,16 +518,26 @@ impl PgStore {
             if let Some(password) = password {
                 options = options.password(password);
             }
-            PgPoolOptions::new()
-                .max_connections(of.options().get_max_connections())
+            of.options()
+                .clone()
                 .acquire_timeout(acquire)
                 .connect_lazy_with(options)
         };
         Self {
             transactions: again(&self.transactions),
             reads: again(&self.reads),
+            journal: again(&self.journal),
+            nodes: again(&self.nodes),
             ..self.clone()
         }
+    }
+
+    /// How long each pool waits for a connection (for tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn acquire_timeouts(&self) -> [Duration; 4] {
+        [&self.transactions, &self.reads, &self.journal, &self.nodes]
+            .map(|pool| pool.options().get_acquire_timeout())
     }
 
     /// A connection for reads (each statement sees what was committed when it started).
@@ -530,15 +545,21 @@ impl PgStore {
         self.connected(metrics::acquiring(DbPool::Reads, self.reads.acquire()).await)
     }
 
-    /// This database as a split server's directory: a failure to get a connection to it (by
+    /// This database as a split server's directory: from here on its pools wait
+    /// [`DIRECTORY_ACQUIRE_TIMEOUT`] for a connection (one that is already this is left as it
+    /// is), and a failure to get a connection to it (by
     /// [`PgStore::reader`] or [`PgStore::begin_tx`]), whatever the reason, is
     /// [`DirectoryDown`], which routes answer 503 `busy`. Nothing was sent, so nothing was
     /// done. A failure later, a commit's above all, is left as it is: its outcome may be
     /// unknown.
     #[must_use]
-    pub(crate) fn into_directory(mut self) -> Self {
-        self.directory.get_or_insert_default();
-        self
+    pub(crate) fn into_directory(self) -> Self {
+        if self.directory.is_some() {
+            return self;
+        }
+        let mut served = self.reopened(None, None, None, DIRECTORY_ACQUIRE_TIMEOUT);
+        served.directory = Some(Arc::default());
+        served
     }
 
     /// `got`, a connection or why there is none, as this database's errors are said.

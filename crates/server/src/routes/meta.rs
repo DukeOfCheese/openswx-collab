@@ -203,7 +203,10 @@ async fn server(State(state): State<AppState>) -> Result<Json<Value>, ApiError> 
         .regions()
         .await?
         .into_iter()
-        .map(|r| json!({"id": r.id, "name": r.name, "api_base": r.api_base}))
+        .map(|r| {
+            json!({"id": r.id, "name": r.name, "api_base": r.api_base,
+                   "accepting": r.accepting})
+        })
         .collect();
     let mut info = json!({
         "name": "openswx-collab",

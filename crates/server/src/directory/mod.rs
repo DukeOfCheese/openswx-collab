@@ -76,6 +76,15 @@ impl Directory {
         &self.db
     }
 
+    /// Makes what was read of the regions `by` older (for tests of [`REGIONS_FRESH`]).
+    #[doc(hidden)]
+    pub fn age_regions(&self, by: Duration) {
+        let mut kept = self.regions.lock().unwrap_or_else(PoisonError::into_inner);
+        *kept = kept
+            .take()
+            .and_then(|(at, rows)| Some((at.checked_sub(by)?, rows)));
+    }
+
     /// Every region, by id, as read at most [`REGIONS_FRESH`] ago.
     ///
     /// # Errors
