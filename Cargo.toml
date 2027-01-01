@@ -41,7 +41,7 @@ uuid = { version = "1", features = ["v4"] }
 imbl = "7"
 rmpv = "1"
 # Reads a password from the terminal without showing it (`create-admin`, `reset-password`).
-rpassword = "7"
+rpassword = "8"
 # An in-process S3 server for the storage tests (dev-dependencies only).
 s3s = "0.17"
 s3s-fs = "0.17"
